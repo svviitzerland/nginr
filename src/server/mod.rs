@@ -309,12 +309,13 @@ impl Server {
                     let h2 = s.get_ref().1.alpn_protocol() == Some(b"h2");
                     if fast && h2 {
                         let st = crate::fast::ConnState::new(rt.global.read_header_timeout);
+                        let pace = crate::fast::Pace::default();
                         let cx = crate::fast::ConnCx {
                             server: self,
                             key,
                             remote,
                             tls: true,
-                            w: crate::fast::Wr::new(true, &rt.global),
+                            w: crate::fast::Wr::new(true, &rt.global, &pace),
                             st: &st,
                         };
                         let fut = crate::fast::h2::serve(&mut s, cx, local);
@@ -380,6 +381,7 @@ impl Server {
         rt: &Runtime,
     ) -> Option<bytes::Bytes> {
         let st = crate::fast::ConnState::new(rt.global.read_header_timeout);
+        let pace = crate::fast::Pace::default();
         let fut = crate::fast::serve(
             io,
             crate::fast::ConnCx {
@@ -387,7 +389,7 @@ impl Server {
                 key,
                 remote,
                 tls,
-                w: crate::fast::Wr::new(tls, &rt.global),
+                w: crate::fast::Wr::new(tls, &rt.global, &pace),
                 st: &st,
             },
         );

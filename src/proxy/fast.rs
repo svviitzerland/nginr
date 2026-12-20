@@ -8,7 +8,7 @@
 
 use super::upstream::Upstream;
 use super::{ReverseProxy, status_matches};
-use crate::fast::{FastIo, Head, paced, push_date, push_error, write_all};
+use crate::fast::{FastIo, Head, push_date, push_error, write_all};
 use bytes::{Buf, BytesMut};
 use http::StatusCode;
 use std::cell::RefCell;
@@ -585,7 +585,7 @@ impl ReverseProxy {
     pub async fn fast_run<S: FastIo>(
         &self,
         io: &mut S,
-        w: crate::fast::Wr,
+        w: crate::fast::Wr<'_>,
         rbuf: &mut BytesMut,
         ureq: &mut Vec<u8>,
         wbuf: &mut Vec<u8>,
@@ -664,7 +664,7 @@ impl ReverseProxy {
     async fn fast_fail<S: FastIo>(
         &self,
         io: &mut S,
-        w: crate::fast::Wr,
+        w: crate::fast::Wr<'_>,
         wbuf: &mut Vec<u8>,
         status: u16,
         job: &Job<'_>,
@@ -712,7 +712,7 @@ impl ReverseProxy {
     async fn attempt<S: FastIo>(
         &self,
         io: &mut S,
-        w: crate::fast::Wr,
+        w: crate::fast::Wr<'_>,
         rbuf: &mut BytesMut,
         ureq: &[u8],
         wbuf: &mut Vec<u8>,
@@ -802,7 +802,7 @@ impl ReverseProxy {
                 rbuf.advance(take);
                 left -= take as u64;
             }
-            let r = within(deadline, self.read_head(&mut conn, wbuf, job))
+            let r = within(deadline, self.read_head(&mut conn, wbuf, job, w))
                 .await
                 .ok_or(TIMED_OUT)?;
             match r {
@@ -844,7 +844,11 @@ impl ReverseProxy {
                     }
                     conn.buf.clear();
                     conn.buf.reserve(RELAY_CHUNK.min(left as usize));
-                    match paced(self.read_idle, conn.stream.read_buf(&mut conn.buf)).await {
+                    match w
+                        .pace
+                        .run(self.read_idle, conn.stream.read_buf(&mut conn.buf))
+                        .await
+                    {
                         Ok(r) if r > 0 => {}
                         _ => return Err(Fail::Client),
                     }
@@ -868,7 +872,11 @@ impl ReverseProxy {
                     }
                     conn.buf.clear();
                     conn.buf.reserve(RELAY_CHUNK);
-                    match paced(self.read_idle, conn.stream.read_buf(&mut conn.buf)).await {
+                    match w
+                        .pace
+                        .run(self.read_idle, conn.stream.read_buf(&mut conn.buf))
+                        .await
+                    {
                         Ok(r) if r > 0 => {}
                         _ => return Err(Fail::Client),
                     }
@@ -887,7 +895,11 @@ impl ReverseProxy {
                     wbuf.clear();
                     conn.buf.clear();
                     conn.buf.reserve(RELAY_CHUNK);
-                    match paced(self.read_idle, conn.stream.read_buf(&mut conn.buf)).await {
+                    match w
+                        .pace
+                        .run(self.read_idle, conn.stream.read_buf(&mut conn.buf))
+                        .await
+                    {
                         Ok(0) => break,
                         Ok(_) => {}
                         Err(_) => return Err(Fail::Client),
@@ -920,6 +932,7 @@ impl ReverseProxy {
         conn: &mut UpConn,
         wbuf: &mut Vec<u8>,
         job: &Job<'_>,
+        w: crate::fast::Wr<'_>,
     ) -> Result<RespHead, Fail> {
         let mut interim = 0;
         loop {
@@ -958,7 +971,11 @@ impl ReverseProxy {
             if conn.buf.capacity() - conn.buf.len() < 1024 {
                 conn.buf.reserve(8 * 1024);
             }
-            match paced(self.read_idle, conn.stream.read_buf(&mut conn.buf)).await {
+            match w
+                .pace
+                .run(self.read_idle, conn.stream.read_buf(&mut conn.buf))
+                .await
+            {
                 Ok(n) if n > 0 => {}
                 Err(e) if e.kind() == std::io::ErrorKind::TimedOut && wbuf.is_empty() => {
                     return Err(TIMED_OUT);

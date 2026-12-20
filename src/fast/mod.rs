@@ -522,7 +522,7 @@ pub struct ConnCx<'a> {
     pub key: SocketAddr,
     pub remote: SocketAddr,
     pub tls: bool,
-    pub w: Wr,
+    pub w: Wr<'a>,
     pub st: &'a ConnState,
 }
 
@@ -782,59 +782,93 @@ impl<S: FastIo> Future for Idle<'_, S> {
     }
 }
 
+/// The one timer a connection uses for its write and upstream-read limits. It is armed
+/// only when a step has to wait, and then left in place: later waits find it already
+/// registered, so a busy connection touches the timer wheel about once per timeout.
+#[derive(Default)]
+pub struct Pace {
+    sleep: parking_lot::Mutex<Option<std::pin::Pin<Box<tokio::time::Sleep>>>>,
+}
+
+impl Pace {
+    /// Run one step. It may wait for the peer for as long as `limit` allows. A step that
+    /// completes at once reads no clock and touches no timer.
+    pub(crate) async fn run<T>(
+        &self,
+        limit: Duration,
+        f: impl Future<Output = io::Result<T>>,
+    ) -> io::Result<T> {
+        let mut f = std::pin::pin!(f);
+        let mut until = None;
+        std::future::poll_fn(|cx| {
+            if let Poll::Ready(r) = f.as_mut().poll(cx) {
+                return Poll::Ready(r);
+            }
+            let at = *until.get_or_insert_with(|| tokio::time::Instant::now() + limit);
+            let mut slot = self.sleep.lock();
+            let s = slot.get_or_insert_with(|| Box::pin(tokio::time::sleep_until(at)));
+            if s.deadline() > at {
+                s.as_mut().reset(at);
+            }
+            loop {
+                if s.as_mut().poll(cx).is_pending() {
+                    return Poll::Pending;
+                }
+                if tokio::time::Instant::now() >= at {
+                    return Poll::Ready(Err(io::ErrorKind::TimedOut.into()));
+                }
+                // it fired for an earlier wait
+                s.as_mut().reset(at);
+            }
+        })
+        .await
+    }
+}
+
 /// How writes to one client behave: whether TLS needs a flush, and the `timeouts` that
-/// bound a client that stops reading or stops sending its body.
+/// bound a client that stops reading or stops sending its body. A client that stops
+/// reading does not hold the connection (and whatever upstream is behind it) forever.
 #[derive(Clone, Copy)]
-pub struct Wr {
+pub struct Wr<'a> {
     pub tls: bool,
     pub stall: Duration,
     pub body_idle: Duration,
+    pub pace: &'a Pace,
 }
 
-impl Wr {
-    pub fn new(tls: bool, g: &crate::config::build::GlobalOptions) -> Wr {
+impl<'a> Wr<'a> {
+    pub fn new(tls: bool, g: &crate::config::build::GlobalOptions, pace: &'a Pace) -> Wr<'a> {
         Wr {
             tls,
             stall: g.write_timeout,
             body_idle: g.read_body_timeout,
+            pace,
         }
     }
 }
 
-/// Run one write step. It may wait for the client for as long as `timeouts write` allows,
-/// so a client that stops reading does not hold the connection (and whatever upstream is
-/// behind it) forever. Nearly every write completes at once and never touches a timer.
-pub(crate) async fn paced<T>(
-    limit: Duration,
-    f: impl Future<Output = io::Result<T>>,
-) -> io::Result<T> {
-    let mut f = std::pin::pin!(f);
-    if let Some(r) = futures_util::FutureExt::now_or_never(f.as_mut()) {
-        return r;
-    }
-    match tokio::time::timeout(limit, f).await {
-        Ok(r) => r,
-        Err(_) => Err(io::ErrorKind::TimedOut.into()),
-    }
-}
-
 /// Write `data`, flushing TLS.
-pub async fn write_all<S: FastIo>(io: &mut S, w: Wr, data: &[u8]) -> io::Result<()> {
+pub async fn write_all<S: FastIo>(io: &mut S, w: Wr<'_>, data: &[u8]) -> io::Result<()> {
     let mut done = 0;
     while done < data.len() {
-        match paced(w.stall, io.write(&data[done..])).await? {
+        match w.pace.run(w.stall, io.write(&data[done..])).await? {
             0 => return Err(io::ErrorKind::WriteZero.into()),
             n => done += n,
         }
     }
     if w.tls {
-        paced(w.stall, io.flush()).await?;
+        w.pace.run(w.stall, io.flush()).await?;
     }
     Ok(())
 }
 
 /// Write a response head and its body with one system call where the transport allows it.
-pub async fn write_pair<S: FastIo>(io: &mut S, w: Wr, head: &[u8], body: &[u8]) -> io::Result<()> {
+pub async fn write_pair<S: FastIo>(
+    io: &mut S,
+    w: Wr<'_>,
+    head: &[u8],
+    body: &[u8],
+) -> io::Result<()> {
     if w.tls || !io.is_write_vectored() {
         // TLS copies into records anyway
         write_all(io, w, head).await?;
@@ -843,7 +877,7 @@ pub async fn write_pair<S: FastIo>(io: &mut S, w: Wr, head: &[u8], body: &[u8]) 
     let mut done = 0;
     while done < head.len() {
         let bufs = [io::IoSlice::new(&head[done..]), io::IoSlice::new(body)];
-        match paced(w.stall, io.write_vectored(&bufs)).await? {
+        match w.pace.run(w.stall, io.write_vectored(&bufs)).await? {
             0 => return Err(io::ErrorKind::WriteZero.into()),
             n => done += n,
         }
