@@ -408,19 +408,48 @@ impl<F: Future> Future for Guard<'_, F> {
 
 /// A stream the fast lane can serve. `poll_idle` lets an idle keep-alive connection wait
 /// for its next request without holding a read buffer.
+///
+/// `fresh` says nothing was read from the socket yet. A new socket is assumed readable
+/// until a read proves otherwise, so only a look at it tells whether bytes are there: a
+/// connection that was opened and then sends nothing must not be given buffers.
 pub trait FastIo: AsyncRead + AsyncWrite + Unpin + Send {
-    fn poll_idle(&mut self, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+    fn poll_idle(&mut self, _cx: &mut Context<'_>, _fresh: bool) -> Poll<io::Result<()>> {
         Poll::Ready(Ok(()))
     }
 }
 
+fn poll_arrived(
+    tcp: &tokio::net::TcpStream,
+    cx: &mut Context<'_>,
+    fresh: bool,
+) -> Poll<io::Result<()>> {
+    if !fresh {
+        return tcp.poll_read_ready(cx);
+    }
+    let mut one = [0u8; 1];
+    let mut buf = tokio::io::ReadBuf::new(&mut one);
+    // bytes, a close or an error: the read that follows reports which
+    tcp.poll_peek(cx, &mut buf).map(|_| Ok(()))
+}
+
 impl FastIo for tokio::net::TcpStream {
-    fn poll_idle(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        self.poll_read_ready(cx)
+    fn poll_idle(&mut self, cx: &mut Context<'_>, fresh: bool) -> Poll<io::Result<()>> {
+        poll_arrived(self, cx, fresh)
     }
 }
 
-impl FastIo for tokio_rustls::server::TlsStream<tokio::net::TcpStream> {}
+impl FastIo for tokio_rustls::server::TlsStream<tokio::net::TcpStream> {
+    fn poll_idle(&mut self, cx: &mut Context<'_>, fresh: bool) -> Poll<io::Result<()>> {
+        use std::io::BufRead;
+        let (tcp, tls) = self.get_mut();
+        // decrypted bytes may already be waiting inside the TLS session
+        match tls.reader().fill_buf() {
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => poll_arrived(tcp, cx, fresh),
+            // data, a clean close or an error: the next read reports which
+            _ => Poll::Ready(Ok(())),
+        }
+    }
+}
 
 thread_local! {
     /// Read and write buffers are borrowed per burst of requests and returned when the
@@ -578,11 +607,26 @@ struct Scratch<'a> {
 /// buffer moves on while the upstream answers.
 #[derive(Default)]
 struct Kept {
-    method: String,
-    host: String,
-    uri: String,
-    user_agent: String,
-    referer: String,
+    /// method, host, target, user agent and referer, one after the other
+    text: Vec<u8>,
+    ends: [u32; 5],
+}
+
+impl Kept {
+    fn set(&mut self, parts: [&[u8]; 5]) {
+        self.text.clear();
+        for (end, part) in self.ends.iter_mut().zip(parts) {
+            self.text.extend_from_slice(part);
+            *end = self.text.len() as u32;
+        }
+    }
+    fn get(&self, i: usize) -> &[u8] {
+        let from = if i == 0 { 0 } else { self.ends[i - 1] as usize };
+        &self.text[from..self.ends[i] as usize]
+    }
+    fn text(&self, i: usize) -> &str {
+        std::str::from_utf8(self.get(i)).unwrap_or("")
+    }
 }
 
 /// One access log line from the fast lane.
@@ -711,22 +755,13 @@ fn step<'r>(buf: &[u8], rt: &'r Runtime, cx: &ConnCx<'_>, s: &mut Scratch<'_>) -
                 return Action::Decline;
             }
             if site.log.is_some() {
-                let k = &mut *s.kept;
-                let put = |to: &mut String, v: &str| {
-                    to.clear();
-                    to.push_str(v);
-                };
-                put(&mut k.method, head.method);
-                put(&mut k.host, host);
-                put(&mut k.uri, head.target);
-                put(
-                    &mut k.user_agent,
-                    std::str::from_utf8(head.user_agent).unwrap_or(""),
-                );
-                put(
-                    &mut k.referer,
-                    std::str::from_utf8(head.referer).unwrap_or(""),
-                );
+                s.kept.set([
+                    head.method.as_bytes(),
+                    host.as_bytes(),
+                    head.target.as_bytes(),
+                    head.user_agent,
+                    head.referer,
+                ]);
             }
             Action::Proxy {
                 rp,
@@ -769,6 +804,7 @@ impl<S: FastIo> Future for ReadMore<'_, S> {
 struct Idle<'a, S> {
     io: &'a mut S,
     st: &'a ConnState,
+    fresh: bool,
 }
 
 impl<S: FastIo> Future for Idle<'_, S> {
@@ -778,7 +814,8 @@ impl<S: FastIo> Future for Idle<'_, S> {
         if self.st.closing() {
             return Poll::Ready(Ok(false));
         }
-        self.io.poll_idle(cx).map(|r| r.map(|_| true))
+        let fresh = self.fresh;
+        self.io.poll_idle(cx, fresh).map(|r| r.map(|_| true))
     }
 }
 
@@ -791,6 +828,33 @@ pub struct Pace {
 }
 
 impl Pace {
+    /// A step is waiting for the peer. False while it may keep waiting (the timer will
+    /// wake the task), true once it has waited for `limit`. `until` belongs to the step:
+    /// None when the wait begins.
+    pub(crate) fn expired(
+        &self,
+        cx: &mut Context<'_>,
+        until: &mut Option<tokio::time::Instant>,
+        limit: Duration,
+    ) -> bool {
+        let at = *until.get_or_insert_with(|| tokio::time::Instant::now() + limit);
+        let mut slot = self.sleep.lock();
+        let s = slot.get_or_insert_with(|| Box::pin(tokio::time::sleep_until(at)));
+        if s.deadline() > at {
+            s.as_mut().reset(at);
+        }
+        loop {
+            if s.as_mut().poll(cx).is_pending() {
+                return false;
+            }
+            if tokio::time::Instant::now() >= at {
+                return true;
+            }
+            // it fired for an earlier wait
+            s.as_mut().reset(at);
+        }
+    }
+
     /// Run one step. It may wait for the peer for as long as `limit` allows. A step that
     /// completes at once reads no clock and touches no timer.
     pub(crate) async fn run<T>(
@@ -804,22 +868,10 @@ impl Pace {
             if let Poll::Ready(r) = f.as_mut().poll(cx) {
                 return Poll::Ready(r);
             }
-            let at = *until.get_or_insert_with(|| tokio::time::Instant::now() + limit);
-            let mut slot = self.sleep.lock();
-            let s = slot.get_or_insert_with(|| Box::pin(tokio::time::sleep_until(at)));
-            if s.deadline() > at {
-                s.as_mut().reset(at);
+            if self.expired(cx, &mut until, limit) {
+                return Poll::Ready(Err(io::ErrorKind::TimedOut.into()));
             }
-            loop {
-                if s.as_mut().poll(cx).is_pending() {
-                    return Poll::Pending;
-                }
-                if tokio::time::Instant::now() >= at {
-                    return Poll::Ready(Err(io::ErrorKind::TimedOut.into()));
-                }
-                // it fired for an earlier wait
-                s.as_mut().reset(at);
-            }
+            Poll::Pending
         })
         .await
     }
@@ -848,41 +900,90 @@ impl<'a> Wr<'a> {
 }
 
 /// Write `data`, flushing TLS.
-pub async fn write_all<S: FastIo>(io: &mut S, w: Wr<'_>, data: &[u8]) -> io::Result<()> {
-    let mut done = 0;
-    while done < data.len() {
-        match w.pace.run(w.stall, io.write(&data[done..])).await? {
-            0 => return Err(io::ErrorKind::WriteZero.into()),
-            n => done += n,
-        }
-    }
-    if w.tls {
-        w.pace.run(w.stall, io.flush()).await?;
-    }
-    Ok(())
+pub fn write_all<'a, S: FastIo>(io: &'a mut S, w: Wr<'a>, data: &'a [u8]) -> Write<'a, S> {
+    write_pair(io, w, data, &[])
 }
 
 /// Write a response head and its body with one system call where the transport allows it.
-pub async fn write_pair<S: FastIo>(
-    io: &mut S,
-    w: Wr<'_>,
-    head: &[u8],
-    body: &[u8],
-) -> io::Result<()> {
-    if w.tls || !io.is_write_vectored() {
-        // TLS copies into records anyway
-        write_all(io, w, head).await?;
-        return write_all(io, w, body).await;
+pub fn write_pair<'a, S: FastIo>(
+    io: &'a mut S,
+    w: Wr<'a>,
+    head: &'a [u8],
+    body: &'a [u8],
+) -> Write<'a, S> {
+    // TLS copies into records anyway
+    let vectored = !w.tls && io.is_write_vectored();
+    Write {
+        io,
+        w,
+        head,
+        body,
+        done: 0,
+        vectored,
+        until: None,
     }
-    let mut done = 0;
-    while done < head.len() {
-        let bufs = [io::IoSlice::new(&head[done..]), io::IoSlice::new(body)];
-        match w.pace.run(w.stall, io.write_vectored(&bufs)).await? {
-            0 => return Err(io::ErrorKind::WriteZero.into()),
-            n => done += n,
+}
+
+/// A write of up to two slices, bounded by the write timeout. Written by hand rather than
+/// as an async fn: it is part of every connection's task, and this form is a fraction of
+/// the size.
+pub struct Write<'a, S> {
+    io: &'a mut S,
+    w: Wr<'a>,
+    head: &'a [u8],
+    body: &'a [u8],
+    done: usize,
+    vectored: bool,
+    /// When the step that is waiting gives up.
+    until: Option<tokio::time::Instant>,
+}
+
+impl<S: FastIo> Future for Write<'_, S> {
+    type Output = io::Result<()>;
+    fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        let me = &mut *self;
+        let total = me.head.len() + me.body.len();
+        while me.done < total {
+            let r = if me.done < me.head.len() {
+                if me.vectored && !me.body.is_empty() {
+                    let bufs = [
+                        io::IoSlice::new(&me.head[me.done..]),
+                        io::IoSlice::new(me.body),
+                    ];
+                    Pin::new(&mut *me.io).poll_write_vectored(cx, &bufs)
+                } else {
+                    Pin::new(&mut *me.io).poll_write(cx, &me.head[me.done..])
+                }
+            } else {
+                Pin::new(&mut *me.io).poll_write(cx, &me.body[me.done - me.head.len()..])
+            };
+            match r {
+                Poll::Ready(Ok(0)) => return Poll::Ready(Err(io::ErrorKind::WriteZero.into())),
+                Poll::Ready(Ok(n)) => {
+                    me.done += n;
+                    me.until = None;
+                }
+                Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
+                Poll::Pending => return me.wait(cx),
+            }
         }
+        if me.w.tls {
+            match Pin::new(&mut *me.io).poll_flush(cx) {
+                Poll::Ready(r) => return Poll::Ready(r),
+                Poll::Pending => return me.wait(cx),
+            }
+        }
+        Poll::Ready(Ok(()))
     }
-    write_all(io, w, &body[done - head.len()..]).await
+}
+
+impl<S> Write<'_, S> {
+    fn wait(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        if self.w.pace.expired(cx, &mut self.until, self.w.stall) {
+            return Poll::Ready(Err(io::ErrorKind::TimedOut.into()));
+        }
+        Poll::Pending
+    }
 }
 
 /// Close the write side. A TLS close has a record to send, so it gets the same limit as
@@ -892,38 +993,82 @@ pub async fn finish<S: FastIo>(io: &mut S, w: Wr<'_>) {
 }
 
 /// Serve requests until the connection ends or needs the full pipeline.
-pub async fn serve<S: FastIo>(io: &mut S, cx: ConnCx<'_>) -> Outcome {
-    let mut rbuf = BytesMut::new();
-    let mut wbuf: Vec<u8> = Vec::new();
-    let mut ureq: Vec<u8> = Vec::new();
+///
+/// A connection spends most of its life waiting for the next request, and ten thousand of
+/// them may be waiting at once. So what stays in the task while it waits is kept small:
+/// the buffers belong to a burst, which takes them when bytes arrive and gives them back
+/// when the connection has no more to do, and the proxy machinery is allocated per
+/// request.
+pub async fn serve<S: FastIo>(io: &mut S, cx: &ConnCx<'_>) -> Outcome {
     let mut ip = String::new();
-    let out = run(io, &cx, &mut rbuf, &mut wbuf, &mut ureq, &mut ip).await;
-    give_wbuf(wbuf);
-    match out {
-        Outcome::Closed => {
-            give_rbuf(rbuf);
-            Outcome::Closed
+    let mut first = true;
+    loop {
+        let idle = Idle {
+            io,
+            st: cx.st,
+            fresh: first,
+        };
+        match idle.await {
+            Ok(true) => {}
+            _ => return Outcome::Closed,
         }
-        h => h,
+        match burst(io, cx, &mut ip, first).await {
+            None => {
+                first = false;
+                let rt = cx.server.local_runtime();
+                cx.st.set(Instant::now() + rt.global.idle_timeout);
+            }
+            Some(out) => return out,
+        }
     }
 }
 
-async fn run<S: FastIo>(
+/// The buffers of one burst. They go back to the worker's pool when the burst ends,
+/// however it ends.
+struct Bufs {
+    rbuf: BytesMut,
+    wbuf: Vec<u8>,
+    ureq: Vec<u8>,
+    kept: Kept,
+}
+
+impl Drop for Bufs {
+    fn drop(&mut self) {
+        give_rbuf(std::mem::take(&mut self.rbuf));
+        give_wbuf(std::mem::take(&mut self.wbuf));
+        give_wbuf(std::mem::take(&mut self.ureq));
+        give_wbuf(std::mem::take(&mut self.kept.text));
+    }
+}
+
+/// Requests from the moment bytes arrive until the connection is idle again (None) or is
+/// finished with the fast lane.
+async fn burst<S: FastIo>(
     io: &mut S,
     cx: &ConnCx<'_>,
-    rbuf: &mut BytesMut,
-    wbuf: &mut Vec<u8>,
-    ureq: &mut Vec<u8>,
     ip: &mut String,
-) -> Outcome {
-    let mut kept = Kept::default();
+    first: bool,
+) -> Option<Outcome> {
+    let mut bufs = Bufs {
+        rbuf: take_rbuf(),
+        wbuf: take_wbuf(),
+        ureq: take_wbuf(),
+        kept: Kept::default(),
+    };
+    let Bufs {
+        rbuf,
+        wbuf,
+        ureq,
+        kept,
+    } = &mut bufs;
     let mut partial = false;
-    let mut first = true;
-    // whether the header deadline of the request being read is set (the caller set the
-    // first one)
-    let mut armed = true;
+    // whether the header deadline of the request being read is set: the first request's
+    // was set when the connection was accepted
+    let mut armed = first;
     // the write limits of the configuration the current request arrived under
     let mut w = cx.w;
+    // nothing was read yet: the bytes that woke this burst are still in the socket
+    let mut fresh = true;
     loop {
         if rbuf.is_empty() || partial {
             if !wbuf.is_empty() {
@@ -931,7 +1076,7 @@ async fn run<S: FastIo>(
                 // the request that was read before it
                 cx.st.park();
                 if write_all(io, w, wbuf).await.is_err() {
-                    return Outcome::Closed;
+                    return Some(Outcome::Closed);
                 }
                 wbuf.clear();
                 if partial {
@@ -940,31 +1085,14 @@ async fn run<S: FastIo>(
                     cx.st.set(Instant::now() + rt.global.read_header_timeout);
                 }
             }
-            let rt = cx.server.local_runtime();
-            if rbuf.is_empty() {
-                if !first {
-                    // idle between requests: give the buffers back and wait
-                    cx.st.set(Instant::now() + rt.global.idle_timeout);
-                    if rbuf.capacity() > 0 {
-                        give_rbuf(std::mem::take(rbuf));
-                        give_wbuf(std::mem::take(wbuf));
-                    }
-                }
-                drop(rt);
-                match (Idle { io, st: cx.st }).await {
-                    Ok(true) => {}
-                    _ => return Outcome::Closed,
-                }
-                if rbuf.capacity() == 0 {
-                    *rbuf = take_rbuf();
-                    *wbuf = take_wbuf();
-                }
-            } else {
-                drop(rt);
+            if rbuf.is_empty() && !fresh {
+                // idle between requests: give everything back and wait
+                return None;
             }
+            fresh = false;
             match (ReadMore { io, buf: rbuf }).await {
                 Ok(n) if n > 0 => {}
-                _ => return Outcome::Closed,
+                _ => return Some(Outcome::Closed),
             }
             if !armed {
                 // a request has started: it must complete within the header timeout
@@ -974,7 +1102,6 @@ async fn run<S: FastIo>(
             }
             partial = false;
         }
-        first = false;
         let rt = cx.server.local_runtime();
         w.stall = rt.global.write_timeout;
         w.body_idle = rt.global.read_body_timeout;
@@ -986,13 +1113,14 @@ async fn run<S: FastIo>(
                 wbuf: &mut *wbuf,
                 ureq: &mut *ureq,
                 ip: &mut *ip,
-                kept: &mut kept,
+                kept: &mut *kept,
             },
         );
         match action {
             Action::Partial => {
                 if rbuf.len() > MAX_HEAD {
-                    return handoff(io, cx, w, rbuf, wbuf).await;
+                    // too long for this engine: the full pipeline decides
+                    break;
                 }
                 if !armed {
                     // its first bytes came in with the request before it
@@ -1001,7 +1129,7 @@ async fn run<S: FastIo>(
                 }
                 partial = true;
             }
-            Action::Decline => return handoff(io, cx, w, rbuf, wbuf).await,
+            Action::Decline => break,
             Action::Done { consumed, close } => {
                 armed = false;
                 rbuf.advance(consumed);
@@ -1010,12 +1138,12 @@ async fn run<S: FastIo>(
                     if write_all(io, w, wbuf).await.is_ok() {
                         finish(io, w).await;
                     }
-                    return Outcome::Closed;
+                    return Some(Outcome::Closed);
                 }
                 if wbuf.len() >= FLUSH_AT {
                     cx.st.park();
                     if write_all(io, w, wbuf).await.is_err() {
-                        return Outcome::Closed;
+                        return Some(Outcome::Closed);
                     }
                     wbuf.clear();
                 }
@@ -1031,11 +1159,11 @@ async fn run<S: FastIo>(
                 let ok = write_pair(io, w, wbuf, &body).await.is_ok();
                 wbuf.clear();
                 if !ok {
-                    return Outcome::Closed;
+                    return Some(Outcome::Closed);
                 }
                 if close || cx.st.closing() {
                     finish(io, w).await;
-                    return Outcome::Closed;
+                    return Some(Outcome::Closed);
                 }
             }
             Action::Proxy {
@@ -1048,14 +1176,17 @@ async fn run<S: FastIo>(
                 cx.st.park();
                 if !wbuf.is_empty() {
                     if write_all(io, w, wbuf).await.is_err() {
-                        return Outcome::Closed;
+                        return Some(Outcome::Closed);
                     }
                     wbuf.clear();
                 }
                 let close = job.close;
                 let started = Instant::now();
                 let mut seen = crate::proxy::fast::Seen::default();
-                let r = rp.fast_run(io, w, rbuf, ureq, wbuf, job, &mut seen).await;
+                // The proxy's state machine is several times the size of everything else
+                // here. It gets its own allocation for the length of the request, so a
+                // connection that is not being proxied right now does not carry it.
+                let r = Box::pin(rp.fast_run(io, w, rbuf, ureq, wbuf, job, &mut seen)).await;
                 if let Some(l) = logger
                     && seen.status != 0
                 {
@@ -1063,15 +1194,15 @@ async fn run<S: FastIo>(
                         l,
                         Line {
                             remote: cx.remote.ip(),
-                            method: &kept.method,
-                            host: &kept.host,
-                            uri: &kept.uri,
+                            method: kept.text(0),
+                            host: kept.text(1),
+                            uri: kept.text(2),
                             proto: "HTTP/1.1",
                             status: seen.status,
                             size: seen.size,
                             started,
-                            user_agent: kept.user_agent.as_bytes(),
-                            referer: kept.referer.as_bytes(),
+                            user_agent: kept.get(3),
+                            referer: kept.get(4),
                             upstream: seen.upstream.map(|i| rp.fast_upstream(i)),
                         },
                     );
@@ -1080,33 +1211,26 @@ async fn run<S: FastIo>(
                     Ok(true) if !close && !cx.st.closing() => {}
                     Ok(_) => {
                         finish(io, w).await;
-                        return Outcome::Closed;
+                        return Some(Outcome::Closed);
                     }
                     // the client is gone or stopped reading: nothing more to send it
-                    Err(()) => return Outcome::Closed,
+                    Err(()) => return Some(Outcome::Closed),
                 }
                 cx.st
                     .set(Instant::now() + cx.server.local_runtime().global.idle_timeout);
             }
         }
     }
-}
-
-async fn handoff<S: FastIo>(
-    io: &mut S,
-    cx: &ConnCx<'_>,
-    w: Wr<'_>,
-    rbuf: &mut BytesMut,
-    wbuf: &mut Vec<u8>,
-) -> Outcome {
+    // The full pipeline takes over: it gets the bytes read so far, after the responses
+    // already built have gone out.
     if !wbuf.is_empty() {
         cx.st.park();
         if write_all(io, w, wbuf).await.is_err() {
-            return Outcome::Closed;
+            return Some(Outcome::Closed);
         }
         wbuf.clear();
     }
-    Outcome::Handoff(std::mem::take(rbuf).freeze())
+    Some(Outcome::Handoff(std::mem::take(rbuf).freeze()))
 }
 
 /// Replays bytes the fast lane already read, then continues with the stream.
