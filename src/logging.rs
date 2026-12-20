@@ -14,6 +14,9 @@ use std::time::Duration;
 const FLUSH_EVERY: Duration = Duration::from_millis(100);
 /// A worker's pending lines beyond this are dropped: the disk is not keeping up.
 const MAX_PENDING: usize = 4 * 1024 * 1024;
+/// A worker whose pending lines pass this wakes the writer without waiting for its next
+/// round, so a busy worker is emptied long before it is full.
+const WAKE_AT: usize = 512 * 1024;
 /// One buffer per worker thread, so appending a line takes a lock nobody else wants.
 const SHARDS: usize = 64;
 
@@ -252,7 +255,14 @@ impl AccessLog {
             self.inner.dropped.fetch_add(1, Ordering::Relaxed);
             return;
         }
+        let before = pending.len();
         pending.extend_from_slice(line);
+        if before < WAKE_AT && pending.len() >= WAKE_AT {
+            drop(pending);
+            if let Some(t) = self.inner.writer.get() {
+                t.unpark();
+            }
+        }
     }
 
     pub fn write(&self, r: &Record) {
