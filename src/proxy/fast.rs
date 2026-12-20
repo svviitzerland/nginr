@@ -64,7 +64,9 @@ const TIMED_OUT: Fail = Fail::Upstream {
 struct UpConn {
     stream: TcpStream,
     buf: BytesMut,
+    /// When it went idle, and for how long the upstream said it keeps idle connections.
     since: Instant,
+    keep_for: Option<Duration>,
 }
 
 struct HostPool {
@@ -84,10 +86,14 @@ fn pool_take(host: &Arc<str>, idle_timeout: Duration) -> Option<UpConn> {
             .find(|h| Arc::ptr_eq(&h.host, host) || h.host == *host)?;
         let now = Instant::now();
         while let Some(c) = hp.idle.pop() {
-            if now.duration_since(c.since) >= idle_timeout {
-                // the stack is newest-first: everything below is older still
-                hp.idle.clear();
-                return None;
+            // An upstream that announces its own idle timeout closes at that moment. Using
+            // the connection close to it races with that close: retire it a second early.
+            let limit = match c.keep_for {
+                Some(k) => idle_timeout.min(k.saturating_sub(Duration::from_secs(1))),
+                None => idle_timeout,
+            };
+            if now.duration_since(c.since) >= limit {
+                continue;
             }
             // An idle upstream has nothing to say. Readable means it closed (or sent junk).
             // The runtime tracks readiness, so this costs a syscall only in that case.
@@ -159,6 +165,8 @@ struct RespHead {
     keep: bool,
     /// The Content-Length sent to the client, if one was.
     length: Option<u64>,
+    /// Seconds from the upstream's `Keep-Alive: timeout=`.
+    keep_for: Option<u32>,
 }
 
 enum RespParse {
@@ -247,6 +255,7 @@ fn response_head(
     let mut length: Option<u64> = None;
     let mut seen_server = false;
     let mut seen_date = false;
+    let mut keep_for: Option<u32> = None;
     for h in resp.headers.iter() {
         let n = h.name;
         if hop(n) {
@@ -259,6 +268,12 @@ fn response_head(
                         keep = true;
                     }
                 }
+            } else if eq(n, "keep-alive") {
+                keep_for = h
+                    .value
+                    .split(|b| *b == b',')
+                    .filter_map(|p| p.trim_ascii().strip_prefix(b"timeout="))
+                    .find_map(|v| std::str::from_utf8(v).ok()?.trim().parse().ok());
             } else if eq(n, "transfer-encoding") {
                 if chunked || !h.value.trim_ascii().eq_ignore_ascii_case(b"chunked") {
                     out.truncate(start);
@@ -311,6 +326,7 @@ fn response_head(
             framing: Framing::None,
             keep: true,
             length: None,
+            keep_for: None,
         });
     }
     let bodyless = head_only || status == 204 || status == 304;
@@ -353,6 +369,7 @@ fn response_head(
         framing,
         keep: keep && framing != Framing::UntilClose,
         length: if chunked { None } else { length },
+        keep_for,
     })
 }
 
@@ -679,6 +696,7 @@ impl ReverseProxy {
                     stream,
                     buf: BytesMut::with_capacity(8 * 1024),
                     since: Instant::now(),
+                    keep_for: None,
                 })
             }
             _ => Err(Fail::Upstream {
@@ -882,6 +900,7 @@ impl ReverseProxy {
             if conn.buf.capacity() > 2 * RELAY_CHUNK {
                 conn.buf = BytesMut::with_capacity(8 * 1024);
             }
+            conn.keep_for = head.keep_for.map(|s| Duration::from_secs(s as u64));
             pool_put(&up.hostport, conn, self.tcfg.max_idle_per_host);
         }
         seen.status = head.status;

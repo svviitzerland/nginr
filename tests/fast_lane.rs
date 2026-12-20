@@ -548,3 +548,56 @@ async fn connections_per_address_are_limited() {
     let mut d = TcpStream::connect(("127.0.0.1", p)).await.unwrap();
     assert!(get(&mut d).await);
 }
+
+/// An upstream that says how long it keeps idle connections (as Node does) and then closes
+/// them: requests spaced just past that moment must not hit the dying connection.
+#[tokio::test(flavor = "multi_thread")]
+async fn upstream_keep_alive_timeout_is_honored() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    static CONNS: AtomicUsize = AtomicUsize::new(0);
+    let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let up = l.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        loop {
+            let Ok((mut s, _)) = l.accept().await else {
+                continue;
+            };
+            CONNS.fetch_add(1, Ordering::SeqCst);
+            tokio::spawn(async move {
+                let mut buf = [0u8; 4096];
+                loop {
+                    // close two seconds after going idle, like `Keep-Alive: timeout=2`
+                    match tokio::time::timeout(Duration::from_secs(2), s.read(&mut buf)).await {
+                        Ok(Ok(n)) if n > 0 => {}
+                        _ => return,
+                    }
+                    let reply = "HTTP/1.1 200 OK\r\nKeep-Alive: timeout=2\r\nContent-Length: 2\r\n\r\nok";
+                    if s.write_all(reply.as_bytes()).await.is_err() {
+                        return;
+                    }
+                }
+            });
+        }
+    });
+    let p = free_port();
+    let _s = start_with(
+        "\tworkers 1\n",
+        &format!(":{p} {{\n\treverse_proxy 127.0.0.1:{up}\n}}\n"),
+    )
+    .await;
+    let mut c = TcpStream::connect(("127.0.0.1", p)).await.unwrap();
+    let mut buf = [0u8; 1024];
+    // POST is never replayed, so a race with the upstream's close would surface as a 502
+    for gap in [0u64, 300, 1200, 1900, 1950, 2000, 2050, 1100] {
+        tokio::time::sleep(Duration::from_millis(gap)).await;
+        c.write_all(b"POST /x HTTP/1.1\r\nHost: x\r\nContent-Length: 0\r\n\r\n")
+            .await
+            .unwrap();
+        let n = c.read(&mut buf).await.unwrap();
+        let head = String::from_utf8_lossy(&buf[..n]);
+        assert!(head.starts_with("HTTP/1.1 200"), "after {gap} ms: {head}");
+    }
+    // connections were reused while fresh and replaced once they neared the timeout
+    let conns = CONNS.load(Ordering::SeqCst);
+    assert!((2..=7).contains(&conns), "{conns} upstream connections");
+}
