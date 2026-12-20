@@ -42,19 +42,90 @@ const READ_CHUNK: usize = 4096;
 /// What a site compiles to when the fast lane can serve it.
 pub enum Plan {
     Files(files::FilesPlan),
-    Proxy(SharedHandler),
+    Proxy(SharedHandler, Extra),
+}
+
+/// Fixed response fields from `header` directives, serialized once at config time.
+#[derive(Default)]
+pub struct Extra {
+    /// HTTP/1 lines, each CRLF-terminated.
+    pub h1: Box<[u8]>,
+    /// The same fields as an HPACK fragment.
+    pub h2: Box<[u8]>,
+    /// Fields of a proxied response that these replace (lowercase).
+    pub strip: Box<[Box<str>]>,
+}
+
+/// Fields the engines write themselves. A `header` that touches one needs the full chain.
+const OWN_FIELDS: [&str; 16] = [
+    "accept-ranges",
+    "connection",
+    "content-encoding",
+    "content-length",
+    "content-type",
+    "date",
+    "etag",
+    "keep-alive",
+    "last-modified",
+    "proxy-connection",
+    "server",
+    "te",
+    "trailer",
+    "transfer-encoding",
+    "upgrade",
+    "vary",
+];
+
+fn extra(kinds: &[FastKind], proxied: bool) -> Option<Extra> {
+    use crate::http::handlers::headers::FixedMode;
+    let mut seen: Vec<&str> = Vec::new();
+    let mut e = (Vec::new(), Vec::new(), Vec::new());
+    for k in kinds {
+        let FastKind::Header(h) = k else { continue };
+        for (name, value, mode) in h.fixed_fields()? {
+            // one directive overriding another: the chain knows the order, we do not
+            if seen.contains(&name) || OWN_FIELDS.contains(&name) {
+                return None;
+            }
+            seen.push(name);
+            if proxied {
+                match mode {
+                    // depends on what the upstream sent
+                    FixedMode::Default => return None,
+                    FixedMode::Set => e.2.push(name.into()),
+                    FixedMode::Add => {}
+                }
+            }
+            e.0.extend_from_slice(name.as_bytes());
+            e.0.extend_from_slice(b": ");
+            e.0.extend_from_slice(value.as_bytes());
+            e.0.extend_from_slice(b"\r\n");
+            hpack::put_field(&mut e.1, name, value.as_bytes());
+        }
+    }
+    Some(Extra {
+        h1: e.0.into(),
+        h2: e.1.into(),
+        strip: e.2.into(),
+    })
 }
 
 /// Decide at config time whether a site is simple enough for the fast lane: a static file
 /// tree (optionally compressed) or a plain reverse proxy, with nothing else in the chain.
-pub fn plan(entries: &[Entry], has_log: bool, has_errors: bool) -> Option<Plan> {
-    if has_log || has_errors || entries.iter().any(|e| e.matcher.is_some()) {
+pub fn plan(entries: &[Entry], has_errors: bool) -> Option<Plan> {
+    if has_errors || entries.iter().any(|e| e.matcher.is_some()) {
         return None;
     }
     let kinds: Option<Vec<FastKind>> = entries.iter().map(|e| e.handler.fast()).collect();
     let kinds = kinds?;
     match kinds.as_slice() {
-        [FastKind::Proxy(p)] if p.fast_ok() => Some(Plan::Proxy(entries[0].handler.clone())),
+        [rest @ .., FastKind::Proxy(p)] if p.fast_ok() => {
+            if !rest.iter().all(|k| matches!(k, FastKind::Header(_))) {
+                return None;
+            }
+            let handler = entries[entries.len() - 1].handler.clone();
+            Some(Plan::Proxy(handler, extra(rest, true)?))
+        }
         [rest @ .., FastKind::Files(fs)] => {
             let mut root = None;
             let mut enc = None;
@@ -62,10 +133,12 @@ pub fn plan(entries: &[Entry], has_log: bool, has_errors: bool) -> Option<Plan> 
                 match k {
                     FastKind::Root(r) if root.is_none() => root = Some(r.to_path_buf()),
                     FastKind::Encode(e) if enc.is_none() => enc = Some(e.fast_plan()),
+                    FastKind::Header(_) => {}
                     _ => return None,
                 }
             }
-            fs.fast_plan(root, enc).map(Plan::Files)
+            let extra = extra(rest, false)?;
+            Some(Plan::Files(fs.fast_plan(root, enc)?.with_extra(extra)))
         }
         _ => None,
     }
@@ -84,6 +157,8 @@ pub struct Head<'b> {
     pub if_modified_since: Option<&'b [u8]>,
     pub accept_encoding: Option<&'b [u8]>,
     pub range: bool,
+    pub user_agent: &'b [u8],
+    pub referer: &'b [u8],
 }
 
 enum Parsed<'b> {
@@ -118,6 +193,8 @@ fn parse<'b>(buf: &'b [u8], slots: &'b mut [MaybeUninit<httparse::Header<'b>>]) 
         if_modified_since: None,
         accept_encoding: None,
         range: false,
+        user_agent: b"",
+        referer: b"",
     };
     let mut seen_host = false;
     let mut seen_len = false;
@@ -139,6 +216,8 @@ fn parse<'b>(buf: &'b [u8], slots: &'b mut [MaybeUninit<httparse::Header<'b>>]) 
             7 if n.eq_ignore_ascii_case(b"upgrade") || n.eq_ignore_ascii_case(b"trailer") => {
                 return Parsed::Decline;
             }
+            7 if n.eq_ignore_ascii_case(b"referer") => h.referer = v,
+            10 if n.eq_ignore_ascii_case(b"user-agent") => h.user_agent = v,
             8 if n.eq_ignore_ascii_case(b"if-range") => h.range = true,
             10 if n.eq_ignore_ascii_case(b"connection") => {
                 for tok in v.split(|b| *b == b',') {
@@ -424,12 +503,13 @@ pub fn status_line(status: u16) -> &'static [u8] {
 }
 
 /// A bodyless error response (upstream failures).
-pub fn push_error(out: &mut Vec<u8>, status: u16, server_header: bool, close: bool) {
+pub fn push_error(out: &mut Vec<u8>, status: u16, server_header: bool, close: bool, extra: &[u8]) {
     out.extend_from_slice(status_line(status));
     if server_header {
         out.extend_from_slice(b"Server: nginr\r\n");
     }
     push_date(out);
+    out.extend_from_slice(extra);
     if close {
         out.extend_from_slice(b"Connection: close\r\n");
     }
@@ -469,7 +549,8 @@ enum Action<'r> {
     },
     Proxy {
         rp: &'r crate::proxy::ReverseProxy,
-        job: crate::proxy::fast::Job,
+        job: crate::proxy::fast::Job<'r>,
+        log: Option<&'r crate::logging::AccessLog>,
     },
 }
 
@@ -489,6 +570,72 @@ struct Scratch<'a> {
     wbuf: &'a mut Vec<u8>,
     ureq: &'a mut Vec<u8>,
     ip: &'a mut String,
+    /// Request facts kept for the access log of a proxied request.
+    kept: &'a mut Kept,
+}
+
+/// What the access log says about a request, copied out of the read buffer because the
+/// buffer moves on while the upstream answers.
+#[derive(Default)]
+struct Kept {
+    method: String,
+    host: String,
+    uri: String,
+    user_agent: String,
+    referer: String,
+}
+
+/// One access log line from the fast lane.
+pub(crate) struct Line<'a> {
+    pub remote: std::net::IpAddr,
+    pub method: &'a str,
+    pub host: &'a str,
+    pub uri: &'a str,
+    pub proto: &'static str,
+    pub status: u16,
+    pub size: Option<u64>,
+    pub started: Instant,
+    pub user_agent: &'a [u8],
+    pub referer: &'a [u8],
+    pub upstream: Option<&'a str>,
+}
+
+pub(crate) fn log(log: &crate::logging::AccessLog, l: Line) {
+    use std::io::Write;
+    // the longest address is 45 characters
+    let mut ip = [0u8; 48];
+    let mut w = &mut ip[..];
+    let _ = write!(w, "{}", l.remote);
+    let left = w.len();
+    let n = ip.len() - left;
+    // a field value with bytes outside visible ASCII is logged as empty
+    fn text(v: &[u8]) -> &str {
+        if v.iter().all(|b| (0x20..0x7f).contains(b) || *b == b'\t') {
+            std::str::from_utf8(v).unwrap_or("")
+        } else {
+            ""
+        }
+    }
+    log.write(&crate::logging::Record {
+        ts: SystemTime::now()
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .map(|d| d.as_secs_f64())
+            .unwrap_or(0.0),
+        remote_ip: std::str::from_utf8(&ip[..n]).unwrap_or(""),
+        method: l.method,
+        host: l.host,
+        uri: l.uri,
+        proto: l.proto,
+        status: l.status,
+        size: l.size,
+        duration_ms: l.started.elapsed().as_secs_f64() * 1000.0,
+        user_agent: text(l.user_agent),
+        referer: text(l.referer),
+        upstream: l.upstream,
+        cache: None,
+        user: None,
+        request_id: crate::logging::RequestId(fastrand::u64(..)),
+    });
 }
 
 fn step<'r>(buf: &[u8], rt: &'r Runtime, cx: &ConnCx<'_>, s: &mut Scratch<'_>) -> Action<'r> {
@@ -516,8 +663,26 @@ fn step<'r>(buf: &[u8], rt: &'r Runtime, cx: &ConnCx<'_>, s: &mut Scratch<'_>) -
         Some(Plan::Files(p)) => {
             let start = Instant::now();
             match files::serve(p, &head, s.wbuf, rt.global.server_header) {
-                Some((status, big)) => {
+                Some(files::Served { status, size, big }) => {
                     crate::metrics::observe(status, start.elapsed().as_secs_f64());
+                    if let Some(l) = &site.log {
+                        log(
+                            l,
+                            Line {
+                                remote: cx.remote.ip(),
+                                method: head.method,
+                                host,
+                                uri: head.target,
+                                proto: "HTTP/1.1",
+                                status,
+                                size,
+                                started: start,
+                                user_agent: head.user_agent,
+                                referer: head.referer,
+                                upstream: None,
+                            },
+                        );
+                    }
                     match big {
                         Some(body) => Action::Big {
                             consumed: head.len,
@@ -533,7 +698,7 @@ fn step<'r>(buf: &[u8], rt: &'r Runtime, cx: &ConnCx<'_>, s: &mut Scratch<'_>) -
                 None => Action::Decline,
             }
         }
-        Some(Plan::Proxy(h)) => {
+        Some(Plan::Proxy(h, extra)) => {
             let Some(FastKind::Proxy(rp)) = h.fast() else {
                 return Action::Decline;
             };
@@ -545,9 +710,30 @@ fn step<'r>(buf: &[u8], rt: &'r Runtime, cx: &ConnCx<'_>, s: &mut Scratch<'_>) -
             if !rp.fast_build(&head, s.ureq, cx.remote.ip(), s.ip, cx.tls) {
                 return Action::Decline;
             }
+            if site.log.is_some() {
+                let k = &mut *s.kept;
+                let put = |to: &mut String, v: &str| {
+                    to.clear();
+                    to.push_str(v);
+                };
+                put(&mut k.method, head.method);
+                put(&mut k.host, host);
+                put(&mut k.uri, head.target);
+                put(
+                    &mut k.user_agent,
+                    std::str::from_utf8(head.user_agent).unwrap_or(""),
+                );
+                put(
+                    &mut k.referer,
+                    std::str::from_utf8(head.referer).unwrap_or(""),
+                );
+            }
             Action::Proxy {
                 rp,
+                log: site.log.as_deref(),
                 job: crate::proxy::fast::Job {
+                    extra,
+                    server_header: rt.global.server_header,
                     head_len: head.len,
                     body: head.body,
                     close: head.close,
@@ -686,6 +872,7 @@ async fn run<S: FastIo>(
     ureq: &mut Vec<u8>,
     ip: &mut String,
 ) -> Outcome {
+    let mut kept = Kept::default();
     let mut partial = false;
     let mut first = true;
     // whether the header deadline of the request being read is set (the caller set the
@@ -743,6 +930,7 @@ async fn run<S: FastIo>(
                 wbuf: &mut *wbuf,
                 ureq: &mut *ureq,
                 ip: &mut *ip,
+                kept: &mut kept,
             },
         );
         match action {
@@ -791,7 +979,11 @@ async fn run<S: FastIo>(
                     return Outcome::Closed;
                 }
             }
-            Action::Proxy { rp, job } => {
+            Action::Proxy {
+                rp,
+                job,
+                log: logger,
+            } => {
                 if !wbuf.is_empty() {
                     if write_all(io, cx.w, wbuf).await.is_err() {
                         return Outcome::Closed;
@@ -802,11 +994,32 @@ async fn run<S: FastIo>(
                 rbuf.advance(job.head_len);
                 cx.st.park();
                 let close = job.close;
-                let server_header = rt.global.server_header;
-                match rp
-                    .fast_run(io, cx.w, rbuf, ureq, wbuf, job, server_header)
-                    .await
+                let started = Instant::now();
+                let mut seen = crate::proxy::fast::Seen::default();
+                let r = rp
+                    .fast_run(io, cx.w, rbuf, ureq, wbuf, job, &mut seen)
+                    .await;
+                if let Some(l) = logger
+                    && seen.status != 0
                 {
+                    log(
+                        l,
+                        Line {
+                            remote: cx.remote.ip(),
+                            method: &kept.method,
+                            host: &kept.host,
+                            uri: &kept.uri,
+                            proto: "HTTP/1.1",
+                            status: seen.status,
+                            size: seen.size,
+                            started,
+                            user_agent: kept.user_agent.as_bytes(),
+                            referer: kept.referer.as_bytes(),
+                            upstream: seen.upstream.map(|i| rp.fast_upstream(i)),
+                        },
+                    );
+                }
+                match r {
                     Ok(true) if !close && !cx.st.closing() => {}
                     _ => {
                         let _ = io.shutdown().await;

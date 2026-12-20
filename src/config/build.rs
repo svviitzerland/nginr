@@ -642,7 +642,7 @@ pub fn build(doc: Document, source: String) -> Result<Runtime, String> {
             let site_obj = Arc::new(Site {
                 fast: global
                     .fast_lane
-                    .then(|| crate::fast::plan(&entries, log.is_some(), errors.is_some()))
+                    .then(|| crate::fast::plan(&entries, errors.is_some()))
                     .flatten(),
                 hosts: hosts.clone(),
                 entries: vec![Entry {

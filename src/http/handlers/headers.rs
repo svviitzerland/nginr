@@ -130,6 +130,38 @@ impl Header {
     }
 }
 
+/// How a fixed response field combines with what the response already carries.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum FixedMode {
+    Set,
+    Add,
+    Default,
+}
+
+impl Header {
+    /// The response fields this directive adds, when all of them are fixed text. The fast
+    /// lane appends those as prepared bytes. None: only the handler chain can apply it.
+    pub fn fixed_fields(&self) -> Option<Vec<(&str, &str, FixedMode)>> {
+        if self.request {
+            return None;
+        }
+        self.ops
+            .iter()
+            .map(|op| {
+                let (k, t, mode) = match op {
+                    Op::Set(k, t) => (k, t, FixedMode::Set),
+                    Op::Add(k, t) => (k, t, FixedMode::Add),
+                    Op::Default(k, t) => (k, t, FixedMode::Default),
+                    _ => return None,
+                };
+                let v = t.literal()?;
+                HeaderValue::from_str(v).ok()?;
+                Some((k.as_str(), v, mode))
+            })
+            .collect()
+    }
+}
+
 /// Copy of the request line + headers (no body) for rendering placeholders later.
 pub fn snapshot(req: &Req) -> Req {
     let mut s = http::Request::new(crate::http::empty_body());
@@ -171,5 +203,8 @@ impl Handler for Header {
             }
             Ok(resp)
         })
+    }
+    fn fast(&self) -> Option<crate::http::FastKind<'_>> {
+        Some(crate::http::FastKind::Header(self))
     }
 }

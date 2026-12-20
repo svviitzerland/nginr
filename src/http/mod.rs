@@ -56,6 +56,7 @@ pub enum FastKind<'a> {
     Encode(&'a handlers::encode::Encode),
     Files(&'a handlers::file_server::FileServer),
     Proxy(&'a crate::proxy::ReverseProxy),
+    Header(&'a handlers::headers::Header),
 }
 
 /// A response produced by an error path; `handle_errors` routes react to it.

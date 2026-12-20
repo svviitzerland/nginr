@@ -24,13 +24,25 @@ const MAX_RESP_HEADERS: usize = 100;
 const RELAY_CHUNK: usize = 64 * 1024;
 
 /// The request being proxied, reduced to what the relay needs.
-pub struct Job {
+pub struct Job<'a> {
+    /// Fixed response fields from `header` directives.
+    pub extra: &'a crate::fast::Extra,
+    pub server_header: bool,
     pub head_len: usize,
     pub body: u64,
     pub close: bool,
     pub head_only: bool,
     /// Safe to send again when it is unclear whether the upstream acted on it.
     pub idempotent: bool,
+}
+
+/// What the access log needs to know about a proxied request. Status 0: nothing was sent.
+#[derive(Default)]
+pub struct Seen {
+    pub status: u16,
+    pub size: Option<u64>,
+    /// Index of the upstream that answered.
+    pub upstream: Option<usize>,
 }
 
 /// Interim (1xx) responses forwarded for one request.
@@ -145,6 +157,8 @@ struct RespHead {
     status: u16,
     framing: Framing,
     keep: bool,
+    /// The Content-Length sent to the client, if one was.
+    length: Option<u64>,
 }
 
 enum RespParse {
@@ -178,6 +192,7 @@ fn response_head(
     head_only: bool,
     server_header: bool,
     client_close: bool,
+    extra: &crate::fast::Extra,
 ) -> RespParse {
     let mut slots = [httparse::EMPTY_HEADER; MAX_RESP_HEADERS];
     let mut resp = httparse::Response::new(&mut slots);
@@ -259,6 +274,10 @@ fn response_head(
         {
             continue;
         }
+        // a `header` directive that sets this field replaces the upstream's
+        if extra.strip.iter().any(|s| eq(n, s)) {
+            continue;
+        }
         if eq(n, "content-length") {
             let v = h.value.trim_ascii();
             if v.is_empty() || v.len() > 18 || !v.iter().all(u8::is_ascii_digit) {
@@ -291,6 +310,7 @@ fn response_head(
             status,
             framing: Framing::None,
             keep: true,
+            length: None,
         });
     }
     let bodyless = head_only || status == 204 || status == 304;
@@ -322,6 +342,7 @@ fn response_head(
     if !seen_date {
         push_date(out);
     }
+    out.extend_from_slice(&extra.h1);
     if client_close || framing == Framing::UntilClose {
         out.extend_from_slice(b"Connection: close\r\n");
     }
@@ -331,6 +352,7 @@ fn response_head(
         status,
         framing,
         keep: keep && framing != Framing::UntilClose,
+        length: if chunked { None } else { length },
     })
 }
 
@@ -451,6 +473,11 @@ impl Chunked {
 
 impl ReverseProxy {
     /// Whether this proxy's configuration needs nothing the fast lane lacks.
+    /// The address of upstream `i`, as the access log names it.
+    pub fn fast_upstream(&self, i: usize) -> &str {
+        &self.ups[i].hostport
+    }
+
     pub fn fast_ok(&self) -> bool {
         self.header_up.is_empty()
             && self.header_down.is_empty()
@@ -536,8 +563,8 @@ impl ReverseProxy {
         rbuf: &mut BytesMut,
         ureq: &mut Vec<u8>,
         wbuf: &mut Vec<u8>,
-        job: Job,
-        server_header: bool,
+        job: Job<'_>,
+        seen: &mut Seen,
     ) -> Result<bool, ()> {
         let started = Instant::now();
         // a body that is already here travels with the head, in the same write
@@ -552,9 +579,7 @@ impl ReverseProxy {
         let mut attempt = 0usize;
         loop {
             let Some(idx) = self.policy.pick(&self.ups, &tried, |_| String::new()) else {
-                return self
-                    .fast_fail(io, w, wbuf, 503, &job, server_header, started)
-                    .await;
+                return self.fast_fail(io, w, wbuf, 503, &job, seen, started).await;
             };
             let up = &self.ups[idx];
             let st = &up.state;
@@ -562,11 +587,12 @@ impl ReverseProxy {
             st.requests.inc();
             crate::metrics::UPSTREAM_REQUESTS.inc();
             let r = self
-                .attempt(io, w, rbuf, ureq, wbuf, &job, rest, up, server_header)
+                .attempt(io, w, rbuf, ureq, wbuf, &job, rest, up, seen)
                 .await;
             st.inflight.dec();
             match r {
                 Ok((keep, status)) => {
+                    seen.upstream = Some(idx);
                     let took = started.elapsed();
                     st.last_latency_us
                         .store(took.as_micros() as u64, Ordering::Relaxed);
@@ -581,6 +607,7 @@ impl ReverseProxy {
                 }
                 Err(Fail::Client) => return Err(()),
                 Err(Fail::Upstream { connect, status }) => {
+                    seen.upstream = Some(idx);
                     st.record_failure(self.max_fails, self.fail_duration);
                     crate::metrics::UPSTREAM_ERRORS.inc();
                     tracing::warn!(upstream = %up.hostport, "proxy error ({status})");
@@ -600,7 +627,7 @@ impl ReverseProxy {
                         continue;
                     }
                     return self
-                        .fast_fail(io, w, wbuf, status, &job, server_header, started)
+                        .fast_fail(io, w, wbuf, status, &job, seen, started)
                         .await;
                 }
             }
@@ -614,15 +641,19 @@ impl ReverseProxy {
         w: crate::fast::Wr,
         wbuf: &mut Vec<u8>,
         status: u16,
-        job: &Job,
-        server_header: bool,
+        job: &Job<'_>,
+        seen: &mut Seen,
         started: Instant,
     ) -> Result<bool, ()> {
         wbuf.clear();
         // an unread request body would be taken for the next request: close instead
         let close = job.close || job.body > 0;
-        push_error(wbuf, status, server_header, close);
+        push_error(wbuf, status, job.server_header, close, &job.extra.h1);
         let r = write_all(io, w, wbuf).await;
+        if r.is_ok() {
+            seen.status = status;
+            seen.size = Some(0);
+        }
         wbuf.clear();
         crate::metrics::observe(status, started.elapsed().as_secs_f64());
         match r {
@@ -658,10 +689,10 @@ impl ReverseProxy {
         rbuf: &mut BytesMut,
         ureq: &[u8],
         wbuf: &mut Vec<u8>,
-        job: &Job,
+        job: &Job<'_>,
         rest: u64,
         up: &Upstream,
-        server_header: bool,
+        seen: &mut Seen,
     ) -> Result<(bool, u16), Fail> {
         // One deadline covers connecting, sending the request and reading the response
         // head, as it does on the full pipeline.
@@ -744,12 +775,9 @@ impl ReverseProxy {
                 rbuf.advance(take);
                 left -= take as u64;
             }
-            let r = within(
-                deadline,
-                self.read_head(&mut conn, wbuf, job, server_header),
-            )
-            .await
-            .ok_or(TIMED_OUT)?;
+            let r = within(deadline, self.read_head(&mut conn, wbuf, job))
+                .await
+                .ok_or(TIMED_OUT)?;
             match r {
                 Ok(h) => break h,
                 Err(Fail::Upstream { .. })
@@ -847,6 +875,8 @@ impl ReverseProxy {
             }
             pool_put(&up.hostport, conn, self.tcfg.max_idle_per_host);
         }
+        seen.status = head.status;
+        seen.size = head.length;
         // after an early answer part of the request body is still unread: close
         Ok((
             !job.close && !early && head.framing != Framing::UntilClose,
@@ -860,13 +890,19 @@ impl ReverseProxy {
         &self,
         conn: &mut UpConn,
         wbuf: &mut Vec<u8>,
-        job: &Job,
-        server_header: bool,
+        job: &Job<'_>,
     ) -> Result<RespHead, Fail> {
         let mut interim = 0;
         loop {
             if !conn.buf.is_empty() {
-                match response_head(&conn.buf, wbuf, job.head_only, server_header, job.close) {
+                match response_head(
+                    &conn.buf,
+                    wbuf,
+                    job.head_only,
+                    job.server_header,
+                    job.close,
+                    job.extra,
+                ) {
                     RespParse::Head(h) if h.status < 200 => {
                         interim += 1;
                         if interim > MAX_INTERIM {
@@ -913,7 +949,7 @@ mod tests {
 
     fn head(raw: &[u8]) -> Option<(String, Framing, bool)> {
         let mut out = Vec::new();
-        match response_head(raw, &mut out, false, false, false) {
+        match response_head(raw, &mut out, false, false, false, &Default::default()) {
             RespParse::Head(h) => Some((String::from_utf8(out).unwrap(), h.framing, h.keep)),
             _ => None,
         }

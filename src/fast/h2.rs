@@ -714,6 +714,8 @@ impl<'a> Conn<'a> {
             accept_encoding: None,
         };
         let mut plain = true;
+        let mut user_agent: &[u8] = b"";
+        let mut referer: &[u8] = b"";
         let mut length: Option<u64> = None;
         let mut regular = false;
         let mut malformed = false;
@@ -751,6 +753,8 @@ impl<'a> Conn<'a> {
                 b"if-modified-since" => q.if_modified_since = Some(v),
                 b"accept-encoding" => q.accept_encoding = Some(v),
                 b"range" | b"if-range" => plain = false,
+                b"user-agent" => user_agent = v,
+                b"referer" => referer = v,
                 b"content-length" => {
                     let n = std::str::from_utf8(v)
                         .ok()
@@ -795,12 +799,30 @@ impl<'a> Conn<'a> {
             q.path = p.split('?').next().unwrap_or("/");
             let start = Instant::now();
             let server_header = rt.global.server_header;
-            if let Some(status) = files::lookup(plan, &q, |hit| {
-                let status = hit.status;
+            if let Some((status, size)) = files::lookup(plan, &q, |hit| {
+                let seen = (hit.status, hit.length);
                 self.file_response(id, hit, server_header);
-                status
+                seen
             }) {
                 crate::metrics::observe(status, start.elapsed().as_secs_f64());
+                if let Some(l) = &site.log {
+                    super::log(
+                        l,
+                        super::Line {
+                            remote: self.cx.remote.ip(),
+                            method: if q.head_only { "HEAD" } else { "GET" },
+                            host: h,
+                            uri: p,
+                            proto: "HTTP/2.0",
+                            status,
+                            size,
+                            started: start,
+                            user_agent,
+                            referer,
+                            upstream: None,
+                        },
+                    );
+                }
                 return Ok(());
             }
         }
@@ -822,6 +844,7 @@ impl<'a> Conn<'a> {
         hpack::put_named(&mut self.wbuf, hpack::DATE, &super::date_bytes());
         self.wbuf.extend_from_slice(hit.common_h2);
         self.wbuf.extend_from_slice(hit.head_h2);
+        self.wbuf.extend_from_slice(hit.extra_h2);
         let len = self.wbuf.len() - at - 9;
         let flags = END_HEADERS | if hit.body.is_none() { END_STREAM } else { 0 };
         let mut head = Vec::with_capacity(9);

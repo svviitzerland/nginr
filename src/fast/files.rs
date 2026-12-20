@@ -31,6 +31,7 @@ pub struct FilesPlan {
     root: PathBuf,
     index: Vec<String>,
     enc: Option<EncPlan>,
+    extra: super::Extra,
 }
 
 impl FilesPlan {
@@ -40,7 +41,14 @@ impl FilesPlan {
             root,
             index,
             enc,
+            extra: Default::default(),
         }
+    }
+
+    /// Fixed fields from `header` directives, sent with every response.
+    pub fn with_extra(mut self, extra: super::Extra) -> FilesPlan {
+        self.extra = extra;
+        self
     }
 }
 
@@ -50,6 +58,8 @@ struct Variant {
     /// The same fields as an HPACK fragment, and how much of it is the ETag.
     h2: Box<[u8]>,
     h2_etag: usize,
+    /// How much of `head` a 304 repeats.
+    h1_validators: usize,
     body: Bytes,
 }
 
@@ -140,11 +150,13 @@ fn load(plan: &FilesPlan, url_path: &str) -> Option<Entry> {
     }
     let etag = file_server::etag_for(mtime, size, None);
     let ctype = file_server::content_type(&path);
-    let compressible = plan.enc.as_ref().is_some_and(|e| {
-        ctype.to_str().is_ok_and(|ct| {
-            size >= e.min_len && encode::compressible(ct) && !ct.starts_with("text/event-stream")
-        })
-    });
+    // a type that can be compressed varies by Accept-Encoding, even while this file is
+    // too small to be worth it
+    let varies = plan.enc.is_some()
+        && ctype
+            .to_str()
+            .is_ok_and(|ct| encode::compressible(ct) && !ct.starts_with("text/event-stream"));
+    let compressible = varies && plan.enc.as_ref().is_some_and(|e| size >= e.min_len);
     let modified = httpdate::fmt_http_date(mtime);
     let mut common = Vec::with_capacity(160);
     let mut common_h2 = Vec::with_capacity(96);
@@ -155,7 +167,7 @@ fn load(plan: &FilesPlan, url_path: &str) -> Option<Entry> {
     common.extend_from_slice(b"\r\n");
     hpack::put_field(&mut common_h2, "content-type", ctype.as_bytes());
     hpack::put_field(&mut common_h2, "last-modified", modified.as_bytes());
-    if compressible {
+    if varies {
         common.extend_from_slice(b"Vary: Accept-Encoding\r\n");
         hpack::put_field(&mut common_h2, "vary", b"Accept-Encoding");
     }
@@ -163,13 +175,15 @@ fn load(plan: &FilesPlan, url_path: &str) -> Option<Entry> {
     let mut head = Vec::with_capacity(96);
     head.extend_from_slice(b"ETag: ");
     head.extend_from_slice(etag.as_bytes());
-    head.extend_from_slice(b"\r\nAccept-Ranges: bytes\r\nContent-Length: ");
+    head.extend_from_slice(b"\r\nAccept-Ranges: bytes\r\n");
+    let h1_validators = head.len();
+    head.extend_from_slice(b"Content-Length: ");
     head.extend_from_slice(length.as_bytes());
     head.extend_from_slice(b"\r\n");
     let mut h2 = Vec::with_capacity(64);
     hpack::put_field(&mut h2, "etag", etag.as_bytes());
-    let h2_etag = h2.len();
     hpack::put_field(&mut h2, "accept-ranges", b"bytes");
+    let h2_etag = h2.len();
     hpack::put_field(&mut h2, "content-length", length.as_bytes());
     Some(Entry {
         checked: Instant::now(),
@@ -188,6 +202,7 @@ fn load(plan: &FilesPlan, url_path: &str) -> Option<Entry> {
             head: head.into_boxed_slice(),
             h2: h2.into_boxed_slice(),
             h2_etag,
+            h1_validators,
             body,
         },
         compressible,
@@ -221,7 +236,9 @@ fn make_variant(e: &Entry, enc: Enc, level: Option<i32>) -> Option<Variant> {
     // the bytes differ from the identity form, so the validator is weak
     head.extend_from_slice(b"ETag: W/");
     head.extend_from_slice(&e.etag);
-    head.extend_from_slice(b"\r\nContent-Encoding: ");
+    head.extend_from_slice(b"\r\n");
+    let h1_validators = head.len();
+    head.extend_from_slice(b"Content-Encoding: ");
     head.extend_from_slice(enc.name().as_bytes());
     head.extend_from_slice(b"\r\nContent-Length: ");
     let length = body.len().to_string();
@@ -239,6 +256,7 @@ fn make_variant(e: &Entry, enc: Enc, level: Option<i32>) -> Option<Variant> {
         head: head.into_boxed_slice(),
         h2: h2.into_boxed_slice(),
         h2_etag,
+        h1_validators,
         body,
     })
 }
@@ -284,6 +302,19 @@ pub struct Hit<'a> {
     pub head_h2: &'a [u8],
     /// None when the response has no body (HEAD, 304, empty file).
     pub body: Option<&'a Bytes>,
+    /// The Content-Length sent, if one was.
+    pub length: Option<u64>,
+    /// Fields from `header` directives, in both forms.
+    pub extra: &'a [u8],
+    pub extra_h2: &'a [u8],
+}
+
+/// What `serve` wrote.
+pub struct Served {
+    pub status: u16,
+    pub size: Option<u64>,
+    /// A body too large to copy: it follows the head in the write buffer.
+    pub big: Option<Bytes>,
 }
 
 /// Find the cached response for `q` and hand it to `f`. None means the full pipeline
@@ -362,12 +393,7 @@ pub fn lookup<R>(plan: &FilesPlan, q: &Query, f: impl FnOnce(Hit) -> R) -> Optio
         };
         let (head, head_h2) = if status == 304 {
             // validators only: no entity length for a response without a body
-            let etag_line = v
-                .head
-                .split_inclusive(|b| *b == b'\n')
-                .next()
-                .unwrap_or(&[]);
-            (etag_line, &v.h2[..v.h2_etag])
+            (&v.head[..v.h1_validators], &v.h2[..v.h2_etag])
         } else {
             (&*v.head, &*v.h2)
         };
@@ -379,18 +405,16 @@ pub fn lookup<R>(plan: &FilesPlan, q: &Query, f: impl FnOnce(Hit) -> R) -> Optio
             common_h2: &e.common_h2,
             head_h2,
             body: (!bodyless).then_some(&v.body),
+            length: (status != 304).then_some(v.body.len() as u64),
+            extra: &plan.extra.h1,
+            extra_h2: &plan.extra.h2,
         }))
     })
 }
 
 /// Write the HTTP/1 response for `h` into `out`. Returns the status and, for bodies too
 /// large to copy, the body to send after `out`. None: the full pipeline should answer.
-pub fn serve(
-    plan: &FilesPlan,
-    h: &Head,
-    out: &mut Vec<u8>,
-    server_header: bool,
-) -> Option<(u16, Option<Bytes>)> {
+pub fn serve(plan: &FilesPlan, h: &Head, out: &mut Vec<u8>, server_header: bool) -> Option<Served> {
     let head_only = match h.method {
         "GET" => false,
         "HEAD" => true,
@@ -414,17 +438,23 @@ pub fn serve(
         super::push_date(out);
         out.extend_from_slice(hit.common);
         out.extend_from_slice(hit.head);
+        out.extend_from_slice(hit.extra);
         if h.close {
             out.extend_from_slice(b"Connection: close\r\n");
         }
         out.extend_from_slice(b"\r\n");
-        match hit.body {
+        let big = match hit.body {
             Some(b) if b.len() <= super::INLINE_BODY => {
                 out.extend_from_slice(b);
-                (hit.status, None)
+                None
             }
-            Some(b) => (hit.status, Some(b.clone())),
-            None => (hit.status, None),
+            Some(b) => Some(b.clone()),
+            None => None,
+        };
+        Served {
+            status: hit.status,
+            size: hit.length,
+            big,
         }
     })
 }
