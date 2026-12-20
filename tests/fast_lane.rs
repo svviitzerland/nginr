@@ -74,6 +74,17 @@ async fn read_response<S: tokio::io::AsyncRead + Unpin>(c: &mut S) -> std::io::R
     }
 }
 
+/// True when the server closed this connection without answering: the end of the stream
+/// or a reset, in time. A connection left open and silent is not a refusal.
+async fn refused(s: &mut TcpStream) -> bool {
+    let _ = s.write_all(b"GET / HTTP/1.1\r\nHost: x\r\n\r\n").await;
+    let mut buf = [0u8; 256];
+    matches!(
+        tokio::time::timeout(Duration::from_secs(2), s.read(&mut buf)).await,
+        Ok(Ok(0)) | Ok(Err(_))
+    )
+}
+
 async fn raw(port: u16, req: &[u8]) -> String {
     let mut s = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
     s.write_all(req).await.unwrap();
@@ -571,7 +582,7 @@ async fn connections_per_address_are_limited() {
     let mut b = TcpStream::connect(("127.0.0.1", p)).await.unwrap();
     assert!(get(&mut a).await && get(&mut b).await);
     let mut c = TcpStream::connect(("127.0.0.1", p)).await.unwrap();
-    assert!(!get(&mut c).await, "a third connection was served");
+    assert!(refused(&mut c).await, "a third connection was not closed");
     // a slot frees up when a connection closes
     drop(a);
     tokio::time::sleep(Duration::from_millis(300)).await;
@@ -743,13 +754,10 @@ async fn a_tunnel_keeps_its_connection_slot() {
     tokio::time::sleep(Duration::from_millis(300)).await;
     // the tunnel is the one connection this address may have
     let mut second = TcpStream::connect(("127.0.0.1", p)).await.unwrap();
-    let _ = second.write_all(b"GET / HTTP/1.1\r\nHost: x\r\n\r\n").await;
-    let mut buf = [0u8; 256];
-    let served = matches!(
-        tokio::time::timeout(Duration::from_secs(2), second.read(&mut buf)).await,
-        Ok(Ok(n)) if n > 0
+    assert!(
+        refused(&mut second).await,
+        "a second connection was not closed beside the tunnel"
     );
-    assert!(!served, "a second connection was served beside the tunnel");
     // the tunnel still works, and closing it frees the slot
     tunnel.write_all(b"ping").await.unwrap();
     let mut echo = [0u8; 4];

@@ -888,6 +888,11 @@ impl Pace {
         }
     }
 
+    /// Whether a step has waited for the peer and nobody has asked since.
+    pub(crate) fn waited(&self) -> bool {
+        self.waited.load(Ordering::Relaxed)
+    }
+
     /// True when a step waited for the peer since the last call: time has passed that
     /// nobody measured.
     pub(crate) fn take_waited(&self) -> bool {
@@ -1285,17 +1290,18 @@ async fn burst<S: FastIo>(
 pub struct Rewind<S> {
     pre: Bytes,
     io: S,
-    stall: Duration,
+    /// Where the write timeout in force is read from, so a reload reaches this connection.
+    server: std::sync::Arc<crate::server::Server>,
     sleep: Option<Pin<Box<tokio::time::Sleep>>>,
     waiting: bool,
 }
 
 impl<S> Rewind<S> {
-    pub fn new(pre: Bytes, io: S, stall: Duration) -> Self {
+    pub fn new(pre: Bytes, io: S, server: std::sync::Arc<crate::server::Server>) -> Self {
         Rewind {
             pre,
             io,
-            stall,
+            server,
             sleep: None,
             waiting: false,
         }
@@ -1309,7 +1315,9 @@ impl<S> Rewind<S> {
         }
         if !self.waiting {
             self.waiting = true;
-            let at = tokio::time::Instant::now() + self.stall;
+            // the limit of the configuration current when the wait begins
+            let stall = self.server.current.load().global.write_timeout;
+            let at = tokio::time::Instant::now() + stall;
             match &mut self.sleep {
                 Some(s) => s.as_mut().reset(at),
                 None => self.sleep = Some(Box::pin(tokio::time::sleep_until(at))),

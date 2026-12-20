@@ -618,7 +618,7 @@ impl ReverseProxy {
             st.requests.inc();
             crate::metrics::UPSTREAM_REQUESTS.inc();
             let r = self
-                .attempt(io, w, rbuf, ureq, wbuf, &job, rest, up, seen)
+                .attempt(io, w, rbuf, ureq, wbuf, &job, rest, up, seen, attempt == 0)
                 .await;
             st.inflight.dec();
             match r {
@@ -746,20 +746,29 @@ impl ReverseProxy {
         rest: u64,
         up: &Upstream,
         seen: &mut Seen,
+        first: bool,
     ) -> Result<(bool, u16, Instant), Fail> {
         // One deadline covers connecting, sending the request and reading the response
         // head, as it does on the full pipeline.
         let deadline = self
             .resp_header_timeout
             .map(|t| tokio::time::Instant::now() + t);
-        let (mut conn, mut reused) =
-            match pool_take(&up.hostport, self.tcfg.idle_timeout, job.started) {
-                Some(c) => (c, true),
-                None => (
-                    within(deadline, self.dial(up)).await.ok_or(TIMED_OUT)??,
-                    false,
-                ),
-            };
+        // How old an idle connection is must be judged now. The reading taken when the
+        // request arrived will do unless something has waited since (an earlier try, a
+        // write to a slow client).
+        let checkout = if first && !w.pace.waited() {
+            job.started
+        } else {
+            Instant::now()
+        };
+        let (mut conn, mut reused) = match pool_take(&up.hostport, self.tcfg.idle_timeout, checkout)
+        {
+            Some(c) => (c, true),
+            None => (
+                within(deadline, self.dial(up)).await.ok_or(TIMED_OUT)??,
+                false,
+            ),
+        };
         // the client stopped sending its body because the upstream answered early
         let mut early = false;
         // An idle connection may have been closed by the upstream a moment ago. If the

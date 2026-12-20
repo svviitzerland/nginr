@@ -603,6 +603,7 @@ impl Handler for ReverseProxy {
                             pool,
                             idle: None,
                             limit: self.read_idle,
+                            fails: (self.max_fails, self.fail_duration),
                         };
                         return Ok(http::Response::from_parts(rparts, guarded.boxed_unsync()));
                     }
@@ -742,6 +743,8 @@ struct GuardedBody {
     /// Runs while the upstream is silent in the middle of a response.
     idle: Option<Pin<Box<tokio::time::Sleep>>>,
     limit: Duration,
+    /// `max_fails` and `fail_duration`, for a response that stops arriving.
+    fails: (u32, Duration),
 }
 
 impl Drop for GuardedBody {
@@ -774,6 +777,11 @@ impl HttpBody for GuardedBody {
                     .get_or_insert_with(|| Box::pin(tokio::time::sleep(limit)));
                 if idle.as_mut().poll(cx).is_ready() {
                     self.idle = None;
+                    // the response is lost, and the upstream is the one that failed
+                    if let Some(s) = &self.state {
+                        s.record_failure(self.fails.0, self.fails.1);
+                    }
+                    crate::metrics::UPSTREAM_ERRORS.inc();
                     return Poll::Ready(Some(Err("upstream sent nothing for too long".into())));
                 }
             }

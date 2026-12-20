@@ -75,6 +75,7 @@ const STREAM_CLOSED: u32 = 5;
 const FRAME_SIZE_ERROR: u32 = 6;
 const REFUSED_STREAM: u32 = 7;
 const COMPRESSION_ERROR: u32 = 9;
+const CANCEL: u32 = 8;
 const ENHANCE_YOUR_CALM: u32 = 0xb;
 
 /// Shared between a response task and the connection, for back-pressure and cancellation.
@@ -100,6 +101,8 @@ struct Stream {
     shared: Option<Arc<Shared>>,
     /// A request waiting for the rest of its body before it runs.
     held: Option<Box<Held>>,
+    /// When a held request's body last moved.
+    body_at: Option<Instant>,
     /// The response is complete: the rest of the request body is read and discarded.
     draining: bool,
     drained: usize,
@@ -136,6 +139,7 @@ impl Stream {
             remote_closed: true,
             shared: None,
             held: None,
+            body_at: None,
             draining: false,
             drained: 0,
             task: None,
@@ -188,6 +192,8 @@ struct Conn<'a> {
     control_n: u32,
     /// Resets sent since the last frame was handled.
     provoked: u32,
+    /// How many requests are held back waiting for their body.
+    held_n: usize,
     /// Streams opened lately, and streams we reset lately. Finished streams keep no
     /// state, so these tell a frame for a closed stream from one for a stream that never
     /// existed, and frames that were already in flight when we reset from misbehaviour.
@@ -205,6 +211,12 @@ impl<'a> Conn<'a> {
         // A reset the client provoked frees its stream slot like one it sent, so it draws
         // on the same budget (the frame loop checks it).
         self.provoked += 1;
+        self.rst_ours(id, code);
+    }
+
+    /// Reset a stream for a reason on our side (a handler failed, a body timed out). It
+    /// is not the client's doing, so it does not count against the client.
+    fn rst_ours(&mut self, id: u32, code: u32) {
         self.resets[self.resets_at % 16] = id;
         self.resets_at += 1;
         frame_head(&mut self.wbuf, 4, RST_STREAM, 0, id);
@@ -244,6 +256,7 @@ impl<'a> Conn<'a> {
         let Some(s) = self.streams.remove(&id) else {
             return;
         };
+        self.held_n -= s.held.is_some() as usize;
         // a handler still waiting on an upstream must not outlive its stream
         if let Some(t) = &s.task {
             t.abort();
@@ -606,6 +619,9 @@ impl<'a> Conn<'a> {
                 s.recv_win += refill as i64;
                 s.recv_unacked = 0;
             }
+            if s.held.is_some() {
+                s.body_at = Some(self.now);
+            }
             if !data.is_empty()
                 && let Some(tx) = &s.body_tx
             {
@@ -619,6 +635,7 @@ impl<'a> Conn<'a> {
             }
             s.remote_closed = true;
             run = s.held.take();
+            self.held_n -= run.is_some() as usize;
             if s.end_sent {
                 self.drop_stream(id);
             }
@@ -693,6 +710,7 @@ impl<'a> Conn<'a> {
             }
             s.remote_closed = true;
             let run = s.held.take();
+            self.held_n -= run.is_some() as usize;
             if s.end_sent {
                 self.drop_stream(id);
             }
@@ -987,6 +1005,8 @@ impl<'a> Conn<'a> {
         };
         if !end_stream && length.is_some_and(|l| l <= HOLD_BODY) {
             s.held = Some(Box::new(held));
+            s.body_at = Some(self.now);
+            self.held_n += 1;
             self.streams.insert(id, s);
         } else {
             self.streams.insert(id, s);
@@ -1048,7 +1068,7 @@ impl<'a> Conn<'a> {
             }
             Ev::Reset { id } => {
                 if self.streams.contains_key(&id) {
-                    self.rst(id, INTERNAL_ERROR);
+                    self.rst_ours(id, INTERNAL_ERROR);
                     self.drop_stream(id);
                 }
             }
@@ -1328,6 +1348,7 @@ pub async fn serve<S: FastIo>(io: &mut S, cx: ConnCx<'_>, local: SocketAddr) {
         control_at: Instant::now(),
         control_n: 0,
         provoked: 0,
+        held_n: 0,
         opened: [0; 32],
         opened_at: 0,
         resets: [0; 16],
@@ -1347,6 +1368,8 @@ pub async fn serve<S: FastIo>(io: &mut S, cx: ConnCx<'_>, local: SocketAddr) {
     let mut preface = true;
     // when a response blocked on the client's flow control window gives up
     let mut stall: Option<Instant> = None;
+    // wakes the connection when a held request's body is overdue
+    let mut body_timer: Option<Pin<Box<tokio::time::Sleep>>> = None;
     loop {
         if preface && rbuf.len() >= PREFACE.len() {
             if &rbuf[..PREFACE.len()] != PREFACE {
@@ -1365,8 +1388,11 @@ pub async fn serve<S: FastIo>(io: &mut S, cx: ConnCx<'_>, local: SocketAddr) {
                     Err(code) => {
                         c.goaway(code);
                         cx.st.park();
-                        if super::write_all(io, cx.w, &c.wbuf).await.is_ok() {
-                            super::finish(io, cx.w).await;
+                        let rt = cx.server.local_runtime();
+                        let w = super::Wr::new(true, &rt.global, cx.w.pace);
+                        drop(rt);
+                        if super::write_all(io, w, &c.wbuf).await.is_ok() {
+                            super::finish(io, w).await;
                         }
                         return;
                     }
@@ -1379,15 +1405,42 @@ pub async fn serve<S: FastIo>(io: &mut S, cx: ConnCx<'_>, local: SocketAddr) {
         while let Ok(ev) = ev_rx.try_recv() {
             c.on_event(ev);
         }
+        // the limits of the configuration in force now, so a reload reaches this connection
+        let rt = cx.server.local_runtime();
+        let w = super::Wr::new(true, &rt.global, cx.w.pace);
+        // A request held back until its body is complete must keep receiving it: the
+        // `read_body` timeout applies here as it does to a body a handler reads. Pings
+        // keep the connection alive, not a body that stopped.
+        let mut body_due: Option<Instant> = None;
+        if c.held_n > 0 {
+            let limit = rt.global.read_body_timeout;
+            let mut late: Vec<u32> = Vec::new();
+            for (id, s) in &c.streams {
+                if let (Some(_), Some(at)) = (&s.held, s.body_at) {
+                    let due = at + limit;
+                    if due <= c.now {
+                        late.push(*id);
+                    } else if body_due.is_none_or(|d| due < d) {
+                        body_due = Some(due);
+                    }
+                }
+            }
+            for id in late {
+                c.rst_ours(id, CANCEL);
+                c.drop_stream(id);
+            }
+        }
+        match (body_due, &mut body_timer) {
+            (Some(due), Some(t)) => t.as_mut().reset(due.into()),
+            (Some(due), None) => body_timer = Some(Box::pin(tokio::time::sleep_until(due.into()))),
+            _ => {}
+        }
         let before = c.wbuf.len();
         c.pump();
         let progressed = c.wbuf.len() > before;
         if cx.st.closing() && !c.goaway_sent {
             c.goaway(NO_ERROR);
         }
-        // the limits of the configuration in force now, so a reload reaches this connection
-        let rt = cx.server.local_runtime();
-        let w = super::Wr::new(true, &rt.global, cx.w.pace);
         if !c.wbuf.is_empty() {
             // bounded by the write timeout alone, not by the idle deadline set earlier
             cx.st.park();
@@ -1438,6 +1491,12 @@ pub async fn serve<S: FastIo>(io: &mut S, cx: ConnCx<'_>, local: SocketAddr) {
             }
             if let Poll::Ready(Some(ev)) = ev_rx.poll_recv(pcx) {
                 return Poll::Ready(Woke::Ev(ev));
+            }
+            if body_due.is_some()
+                && let Some(t) = &mut body_timer
+                && t.as_mut().poll(pcx).is_ready()
+            {
+                return Poll::Ready(Woke::Tick);
             }
             if rbuf.capacity() - rbuf.len() < 4096 {
                 rbuf.reserve(16 * 1024);

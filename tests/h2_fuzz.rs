@@ -289,6 +289,77 @@ async fn one_request_names_one_host() {
     assert!(frames.iter().any(|(t, _)| *t == HEADERS), "{frames:?}");
 }
 
+/// A request whose announced body never arrives is given up on after `read_body`, even
+/// while pings keep the connection busy.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_body_that_never_arrives_is_given_up_on() {
+    nginr::init_crypto();
+    let store = tempfile::tempdir().unwrap();
+    let port = std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
+    let src = format!(
+        "{{\n\tadmin off\n\tstorage {}\n\tservers {{\n\t\ttimeouts {{\n\t\t\tread_body 1s\n\t\t}}\n\t}}\n}}\nhttps://localhost:{port} {{\n\treverse_proxy 127.0.0.1:9\n}}\n",
+        store.path().display(),
+    );
+    let rt = nginr::config::build::load_str(&src, "test").unwrap();
+    let server = Server::new(rt, None);
+    server.start().await.unwrap();
+
+    let tcp = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+    let name = ServerName::try_from("localhost").unwrap();
+    let mut s = connector().connect(name, tcp).await.unwrap();
+    // POST with one byte of body announced, and the stream left open
+    let mut block = vec![0x83, 0x87, 0x41, 9];
+    block.extend_from_slice(b"localhost");
+    block.extend_from_slice(&[0x04, 2]);
+    block.extend_from_slice(b"/x");
+    block.extend_from_slice(&field("content-length", "1"));
+    let mut out = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n".to_vec();
+    frame(&mut out, 4, 0, 0, &[]);
+    frame(&mut out, 1, 0x04, 1, &block);
+    s.write_all(&out).await.unwrap();
+    s.flush().await.unwrap();
+
+    let started = std::time::Instant::now();
+    let mut got = Vec::new();
+    let mut buf = vec![0u8; 1 << 14];
+    let mut reset = false;
+    let mut ping_at = started;
+    while !reset && started.elapsed() < Duration::from_secs(5) {
+        // a ping every 200 ms: traffic on the connection, none on the stream
+        if std::time::Instant::now() >= ping_at {
+            ping_at += Duration::from_millis(200);
+            let mut ping = Vec::new();
+            frame(&mut ping, 6, 0, 0, &[0; 8]);
+            s.write_all(&ping).await.unwrap();
+            s.flush().await.unwrap();
+        }
+        if let Ok(Ok(n)) = tokio::time::timeout(Duration::from_millis(100), s.read(&mut buf)).await
+        {
+            assert!(n > 0, "the connection was closed, not the stream");
+            got.extend_from_slice(&buf[..n]);
+        }
+        let mut at = 0;
+        while at + 9 <= got.len() {
+            let len = u32::from_be_bytes([0, got[at], got[at + 1], got[at + 2]]) as usize;
+            let stream = u32::from_be_bytes([got[at + 5], got[at + 6], got[at + 7], got[at + 8]]);
+            assert_ne!(got[at + 3], 7, "the connection was shut down");
+            if got[at + 3] == 3 && stream == 1 {
+                reset = true;
+            }
+            at += 9 + len;
+        }
+    }
+    assert!(reset, "the stalled request was never reset");
+    assert!(
+        started.elapsed() >= Duration::from_millis(900),
+        "reset before the limit"
+    );
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn hostile_frames_do_not_break_the_server() {
     let hook = std::panic::take_hook();

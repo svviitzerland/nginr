@@ -416,11 +416,7 @@ impl Server {
                 }
                 async move { handler::handle(req, rt, key, remote, local, tls).await }
             });
-        let io = TokioIo::new(crate::fast::Rewind::new(
-            pre,
-            stream,
-            rt.global.write_timeout,
-        ));
+        let io = TokioIo::new(crate::fast::Rewind::new(pre, stream, self.clone()));
         if tls || rt.global.h2c {
             self.serve_http(&http_builder(&rt), io, service).await;
             return;
