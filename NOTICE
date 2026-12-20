@@ -1,0 +1,6 @@
+nginr
+Copyright 2026 Farhan Aulianda
+
+This product includes a port of the Ketama consistent hashing ring from
+Pingora (https://github.com/cloudflare/pingora), Copyright Cloudflare, Inc.,
+licensed under the Apache License, Version 2.0.

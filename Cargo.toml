@@ -1,0 +1,74 @@
+[package]
+name = "nginr"
+version = "0.1.0"
+license = "Apache-2.0"
+description = "Fast as nginx. Easy as Caddy. Secure by default."
+repository = "https://github.com/svviitzerland/nginr"
+edition = "2024"
+
+[dependencies]
+ahash = "0.8.17"
+anyhow = "1.0.105"
+arc-swap = "1.9.5"
+async-compression = { version = "0.4.54", features = ["tokio", "gzip", "brotli", "zstd"] }
+aws-lc-rs = "1.20.0"
+base64 = "0.23.1"
+bcrypt = "0.19.3"
+bytes = "1.12.2"
+clap = { version = "4.6.10", features = ["derive", "env"] }
+crc32fast = "1.5.6"
+fastrand = "2.5.0"
+futures-util = "0.3.34"
+http = "1.6.0"
+http-body = "1.1.0"
+http-body-util = "0.1.5"
+httpdate = "1.0.4"
+hyper = { version = "1.13.1", features = ["full"] }
+hyper-rustls = { version = "0.27.11", default-features = false, features = ["http1", "http2", "ring", "tls12", "webpki-roots", "logging", "aws-lc-rs"] }
+hyper-util = { version = "0.1.22", features = ["full"] }
+instant-acme = { version = "0.8.6", default-features = false, features = ["ring", "hyper-rustls", "rcgen", "aws-lc-rs"] }
+libc = "0.2.192"
+mimalloc = "0.1.52"
+mime_guess = "2.0.5"
+moka = { version = "0.12.16", features = ["sync"] }
+parking_lot = "0.13.0"
+percent-encoding = "2.3.2"
+rcgen = { version = "0.14.12", default-features = false, features = ["aws_lc_rs", "crypto", "pem", "ring", "x509-parser"] }
+regex = "1.13.2"
+rustls = { version = "0.23.49", default-features = false, features = ["ring", "std", "tls12", "logging", "aws_lc_rs", "prefer-post-quantum"] }
+rustls-pemfile = "2.2.0"
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = "1.0.157"
+socket2 = { version = "0.6.7", features = ["all"] }
+thiserror = "2.0.21"
+time = "0.3.55"
+tokio = { version = "1.54.2", features = ["full"] }
+tokio-rustls = { version = "0.26.6", default-features = false, features = ["ring", "logging", "tls12", "aws_lc_rs"] }
+tokio-stream = "0.1.19"
+tokio-util = { version = "0.7.20", features = ["io", "rt"] }
+tracing = "0.1.45"
+tracing-subscriber = { version = "0.3.24", features = ["env-filter", "json"] }
+webpki-roots = "1.0.12"
+x509-parser = "0.18.1"
+
+[dev-dependencies]
+bcrypt = "0.19.3"
+bytes = "1.12.2"
+http-body-util = "0.1.5"
+hyper-util = "0.1.22"
+reqwest = "0.13.5"
+tempfile = "3.27.0"
+
+[lib]
+name = "nginr"
+path = "src/lib.rs"
+
+[[bin]]
+name = "nginr"
+path = "src/main.rs"
+
+[profile.release]
+lto = "fat"
+codegen-units = 1
+opt-level = 3
+strip = true
