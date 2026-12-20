@@ -117,7 +117,7 @@ where
                 .duration_since(std::time::UNIX_EPOCH)
                 .map(|d| d.as_secs_f64())
                 .unwrap_or(0.0),
-            remote_ip: ctx.remote.ip().to_string(),
+            remote_ip: &ctx.remote.ip().to_string(),
             method: s.method().as_str(),
             host: &host,
             uri: &uri,
@@ -130,7 +130,7 @@ where
             upstream: ctx.upstream.as_deref(),
             cache: ctx.cache_status,
             user: ctx.user.as_deref(),
-            request_id: format!("{:016x}", ctx.request_id),
+            request_id: crate::logging::RequestId(ctx.request_id),
         });
     }
     Ok(resp)
