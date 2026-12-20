@@ -172,9 +172,11 @@ reverse_proxy h2c://grpc:50051</code></pre>
 	transport http {
 		dial_timeout 3s
 		response_header_timeout 30s
+		read_idle_timeout 5m
 		keepalive 90s
 	}
 }</code></pre>
+<p>An upstream that sends nothing for <code>read_idle_timeout</code> (5 minutes by default) is given up on with a 504, so a hung backend can not pile up connections. If the upstream announces its own idle limit with <code>Keep-Alive: timeout=</code>, pooled connections are retired just before it. That removes the random 502 you get when a proxy reuses a connection the backend is closing.</p>
 </section><section id="load-balancing"><h2>Load balancing</h2>
 <pre><code>reverse_proxy app1:8080 app2:8080 app3:8080 {
 	lb_policy least_conn
@@ -235,7 +237,9 @@ reverse_proxy app:8080</code></pre>
 <li><b>TLS.</b> rustls on AWS-LC. TLS 1.2 and 1.3 only. X25519MLKEM768 post-quantum key exchange preferred, then X25519 and P-256. Session tickets with rotating keys.</li>
 <li><b>Files.</b> Request paths are decoded and resolved inside the site root. <code>..</code> and encoded tricks can not escape it.</li>
 <li><b>Client IPs.</b> Forwarded headers from untrusted clients are replaced, not appended.</li>
-<li><b>Slow clients.</b> Header read and TLS handshake timeouts, body size limits and <code>max_connections</code> load shedding.</li>
+<li><b>Slow clients.</b> Timeouts for reading headers, reading bodies, writing responses and TLS handshakes. A client that stops reading is cut off. <code>max_connections</code> sheds load and <code>max_connections_per_ip</code> caps what one address can hold.</li>
+<li><b>Request smuggling.</b> A request has exactly one length or it is refused. Conflicting <code>Content-Length</code> and <code>Transfer-Encoding</code>, folded headers and bare line feeds never reach an upstream. An HTTP/2 request whose <code>Host</code> disagrees with <code>:authority</code> is reset.</li>
+<li><b>Tested against attacks.</b> Every parser is fuzzed on each CI run. The HTTP/2 engine passes all 146 h2spec cases and is hit with hostile frame sequences. The fast engines and the full pipeline are compared response by response.</li>
 <li><b>Admin API.</b> Bound to localhost:2019. Requests with a non loopback Host or a foreign Origin are rejected, which stops DNS rebinding.</li>
 <li><b>Supply chain.</b> Releases are built by GitHub Actions with signed provenance. CI runs <code>cargo audit</code> on every push.</li>
 </ul>
@@ -272,7 +276,7 @@ request_body {
 	output file /var/log/nginr/access.log
 	format json        # or common, console
 }</code></pre>
-<p>Access logs are written by a background thread, so a slow disk never slows a request.</p>
+<p>Each worker collects its own lines and a background thread writes them every 100 ms, so logging costs a request almost nothing and a slow disk never slows one. Lines from different workers can land slightly out of order. Sort on <code>ts</code> if order matters. Sites with <code>log</code> still run on the fast engines.</p>
 </section><section id="global-options"><h2>Global options</h2>
 <pre><code>{
 	email you@example.com
@@ -282,11 +286,14 @@ request_body {
 	fast_lane on             # nginr's own HTTP engines, or off
 	grace_period 10s         # drain time on reload and stop
 	max_connections 100000
+	max_connections_per_ip 200   # IPv6 clients count per /64
 	trusted_proxies 10.0.0.0/8
 	servers {
 		protocols h1 h2
 		timeouts {
 			read_header 10s
+			read_body 60s        # longest pause inside a request body
+			write 30s            # longest a client may stop reading
 			idle 2m
 		}
 	}
@@ -294,7 +301,7 @@ request_body {
 </section><section id="admin"><h2>Admin API and metrics</h2>
 <div class="tscroll"><table><tr><th>Endpoint</th><th>Does</th></tr>
 <tr><td><code>GET /status</code></td><td>HTML status page</td></tr>
-<tr><td><code>GET /metrics</code></td><td>Prometheus metrics</td></tr>
+<tr><td><code>GET /metrics</code></td><td>Prometheus metrics, with requests per site and per upstream</td></tr>
 <tr><td><code>GET /upstreams</code></td><td>Live upstream health and load</td></tr>
 <tr><td><code>GET /certificates</code></td><td>Certificates and their expiry</td></tr>
 <tr><td><code>POST /load</code></td><td>Apply a new config</td></tr>
@@ -336,7 +343,7 @@ nginr stop       # finish in flight requests, then exit</code></pre>
 <li>nginx ran with <code>worker_cpu_affinity auto</code>, <code>reuseport</code>, <code>open_file_cache</code> and upstream keepalive.</li>
 </ul>
 <h3>Why it is fast</h3>
-<p>Simple sites, meaning static files or a plain <code>reverse_proxy</code>, are served by nginr's own HTTP/1.1 and HTTP/2 engines. They keep ready made response bytes per worker, write each burst of responses with one system call and keep every connection on the CPU core its packets arrive on. Anything unusual falls back to the full pipeline on the same connection. Turn this off with <code>fast_lane off</code>.</p>
+<p>Simple sites, meaning static files or a plain <code>reverse_proxy</code>, with or without <code>log</code>, <code>encode</code> and fixed <code>header</code> lines, are served by nginr's own HTTP/1.1 and HTTP/2 engines. They keep ready made response bytes per worker, write each burst of responses with one system call and keep every connection on the CPU core its packets arrive on. Anything unusual falls back to the full pipeline on the same connection. Turn this off with <code>fast_lane off</code>.</p>
 </section><section id="cli"><h2>CLI reference</h2>
 <div class="tscroll"><table><tr><th>Command</th><th>Does</th></tr>
 <tr><td><code>nginr run</code></td><td>Run in the foreground. <code>--config</code>, <code>--watch</code>, <code>--log-format json</code></td></tr>
