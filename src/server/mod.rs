@@ -257,9 +257,9 @@ impl Server {
                     _ = self.shutdown_deadline() => {}
                 }
             }
-            ListenerKind::Http(_) => {
+            ListenerKind::Http(router) => {
                 let tls = lcfg.tls;
-                let builder = http_builder(&rt);
+                let fast = router.fast;
                 // Each request uses the configuration that is current when it arrives, so a reload
                 // takes effect on keep-alive and HTTP/2 connections immediately; in-flight requests
                 // finish on the generation they started with.
@@ -271,7 +271,7 @@ impl Server {
                 if tls {
                     let acceptor =
                         tokio_rustls::TlsAcceptor::from(crate::tls::server_config(rt.global.h2));
-                    let s = match tokio::time::timeout(
+                    let mut s = match tokio::time::timeout(
                         Duration::from_secs(10),
                         acceptor.accept(stream),
                     )
@@ -288,14 +288,35 @@ impl Server {
                             return;
                         }
                     };
-                    self.serve_http(&builder, TokioIo::new(s), service).await;
-                } else if rt.global.h2c {
-                    self.serve_http(&builder, TokioIo::new(stream), service)
-                        .await;
+                    let h2 = s.get_ref().1.alpn_protocol() == Some(b"h2");
+                    let pre = if fast && !h2 {
+                        match self.fast_lane(&mut s, key, remote, true, &rt).await {
+                            Some(pre) => pre,
+                            None => return,
+                        }
+                    } else {
+                        bytes::Bytes::new()
+                    };
+                    let io = TokioIo::new(crate::fast::Rewind::new(pre, s));
+                    self.serve_http(&http_builder(&rt), io, service).await;
                 } else {
-                    // plain HTTP/1.x: no protocol sniffing, no rewind buffer
+                    let mut stream = stream;
+                    let pre = if fast {
+                        match self.fast_lane(&mut stream, key, remote, false, &rt).await {
+                            Some(pre) => pre,
+                            None => return,
+                        }
+                    } else {
+                        bytes::Bytes::new()
+                    };
+                    let io = TokioIo::new(crate::fast::Rewind::new(pre, stream));
+                    if rt.global.h2c {
+                        self.serve_http(&http_builder(&rt), io, service).await;
+                        return;
+                    }
+                    // plain HTTP/1.x: no protocol sniffing
                     let conn = h1_builder(&rt)
-                        .serve_connection(TokioIo::new(stream), service)
+                        .serve_connection(io, service)
                         .with_upgrades();
                     tokio::pin!(conn);
                     if !(ShutdownAware {
@@ -311,6 +332,36 @@ impl Server {
                     }
                 }
             }
+        }
+    }
+
+    /// Serve the connection on the fast lane. Returns the unread bytes when the full
+    /// pipeline has to take over, None when the connection is finished.
+    async fn fast_lane<S: crate::fast::FastIo>(
+        self: &Arc<Self>,
+        io: &mut S,
+        key: SocketAddr,
+        remote: SocketAddr,
+        tls: bool,
+        rt: &Runtime,
+    ) -> Option<bytes::Bytes> {
+        let st = crate::fast::ConnState::new(rt.global.read_header_timeout);
+        let fut = crate::fast::serve(
+            io,
+            crate::fast::ConnCx {
+                server: self,
+                key,
+                remote,
+                tls,
+                st: &st,
+            },
+        );
+        tokio::pin!(fut);
+        let guard =
+            crate::fast::Guard::new(fut.as_mut(), &st, &self.shutdown, rt.global.grace_period);
+        match guard.await {
+            Some(crate::fast::Outcome::Handoff(pre)) => Some(pre),
+            _ => None,
         }
     }
 

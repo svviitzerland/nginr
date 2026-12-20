@@ -6,6 +6,7 @@
 
 pub mod admin;
 pub mod config;
+pub mod fast;
 pub mod http;
 pub mod limits;
 pub mod logging;

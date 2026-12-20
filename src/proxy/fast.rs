@@ -1,0 +1,884 @@
+//! Reverse proxying on the fast lane. The upstream request is serialized into one buffer
+//! straight from the parsed client head, the upstream response head is parsed in place and
+//! re-emitted, and bodies are relayed through one reusable buffer per connection. Upstream
+//! connections are raw sockets kept per worker.
+//!
+//! Framing is never guessed: one Content-Length or `chunked`, nothing else. Anything
+//! ambiguous from the upstream is answered with 502 instead of being forwarded.
+
+use super::upstream::Upstream;
+use super::{ReverseProxy, status_matches};
+use crate::fast::{FastIo, Head, push_date, push_error, write_all};
+use bytes::{Buf, BytesMut};
+use http::StatusCode;
+use std::cell::RefCell;
+use std::net::IpAddr;
+use std::sync::Arc;
+use std::sync::atomic::Ordering;
+use std::time::{Duration, Instant};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpStream;
+
+const MAX_RESP_HEAD: usize = 64 * 1024;
+const MAX_RESP_HEADERS: usize = 100;
+const RELAY_CHUNK: usize = 64 * 1024;
+
+/// The request being proxied, reduced to what the relay needs.
+pub struct Job {
+    pub head_len: usize,
+    pub body: u64,
+    pub close: bool,
+    pub head_only: bool,
+}
+
+struct UpConn {
+    stream: TcpStream,
+    buf: BytesMut,
+    since: Instant,
+}
+
+struct HostPool {
+    host: Arc<str>,
+    idle: Vec<UpConn>,
+}
+
+thread_local! {
+    static POOL: RefCell<Vec<HostPool>> = const { RefCell::new(Vec::new()) };
+}
+
+fn pool_take(host: &Arc<str>, idle_timeout: Duration) -> Option<UpConn> {
+    POOL.with(|p| {
+        let mut p = p.borrow_mut();
+        let hp = p
+            .iter_mut()
+            .find(|h| Arc::ptr_eq(&h.host, host) || h.host == *host)?;
+        let now = Instant::now();
+        while let Some(c) = hp.idle.pop() {
+            if now.duration_since(c.since) >= idle_timeout {
+                // the stack is newest-first: everything below is older still
+                hp.idle.clear();
+                return None;
+            }
+            // An idle upstream has nothing to say. Readable means it closed (or sent junk).
+            // The runtime tracks readiness, so this costs a syscall only in that case.
+            let mut probe = [0u8; 1];
+            match c.stream.try_read(&mut probe) {
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => return Some(c),
+                _ => continue,
+            }
+        }
+        None
+    })
+}
+
+fn pool_put(host: &Arc<str>, mut c: UpConn, max_idle: usize) {
+    if max_idle == 0 {
+        return;
+    }
+    c.since = Instant::now();
+    POOL.with(|p| {
+        let mut p = p.borrow_mut();
+        let i = match p
+            .iter()
+            .position(|h| Arc::ptr_eq(&h.host, host) || h.host == *host)
+        {
+            Some(i) => i,
+            None => {
+                if p.len() >= 256 {
+                    p.retain(|h| !h.idle.is_empty());
+                }
+                p.push(HostPool {
+                    host: host.clone(),
+                    idle: Vec::new(),
+                });
+                p.len() - 1
+            }
+        };
+        if p[i].idle.len() < max_idle {
+            p[i].idle.push(c);
+        }
+    });
+}
+
+enum Fail {
+    /// The client side broke or already received part of a response: close it.
+    Client,
+    /// Nothing was sent to the client yet.
+    Upstream { connect: bool, status: u16 },
+}
+
+const fn upstream_err() -> Fail {
+    Fail::Upstream {
+        connect: false,
+        status: 502,
+    }
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Framing {
+    None,
+    Len(u64),
+    Chunked,
+    UntilClose,
+}
+
+struct RespHead {
+    len: usize,
+    status: u16,
+    framing: Framing,
+    keep: bool,
+}
+
+enum RespParse {
+    Partial,
+    Bad,
+    Head(RespHead),
+}
+
+fn eq(a: &str, b: &str) -> bool {
+    a.eq_ignore_ascii_case(b)
+}
+
+/// Hop-by-hop fields a proxy must not forward (RFC 9110 section 7.6.1).
+fn hop(name: &str) -> bool {
+    match name.len() {
+        2 => eq(name, "te"),
+        7 => eq(name, "upgrade") || eq(name, "trailer"),
+        10 => eq(name, "connection") || eq(name, "keep-alive"),
+        16 => eq(name, "proxy-connection"),
+        17 => eq(name, "transfer-encoding"),
+        18 => eq(name, "proxy-authenticate"),
+        19 => eq(name, "proxy-authorization"),
+        _ => false,
+    }
+}
+
+/// Parse an upstream response head and write the client's version of it into `out`.
+fn response_head(
+    buf: &[u8],
+    out: &mut Vec<u8>,
+    head_only: bool,
+    server_header: bool,
+    client_close: bool,
+) -> RespParse {
+    let mut slots = [httparse::EMPTY_HEADER; MAX_RESP_HEADERS];
+    let mut resp = httparse::Response::new(&mut slots);
+    let len = match resp.parse(buf) {
+        Ok(httparse::Status::Complete(n)) => n,
+        Ok(httparse::Status::Partial) => return RespParse::Partial,
+        Err(_) => return RespParse::Bad,
+    };
+    let (Some(status), Some(version)) = (resp.code, resp.version) else {
+        return RespParse::Bad;
+    };
+    if !(100..=599).contains(&status) || status == 101 {
+        return RespParse::Bad;
+    }
+    let start = out.len();
+    out.extend_from_slice(b"HTTP/1.1 ");
+    let mut code = [0u8; 3];
+    code[0] = b'0' + (status / 100) as u8;
+    code[1] = b'0' + (status / 10 % 10) as u8;
+    code[2] = b'0' + (status % 10) as u8;
+    out.extend_from_slice(&code);
+    out.push(b' ');
+    out.extend_from_slice(resp.reason.unwrap_or("").as_bytes());
+    out.extend_from_slice(b"\r\n");
+
+    let mut keep = version == 1;
+    let mut chunked = false;
+    let mut length: Option<u64> = None;
+    let mut seen_server = false;
+    let mut seen_date = false;
+    for h in resp.headers.iter() {
+        let n = h.name;
+        if hop(n) {
+            if eq(n, "connection") {
+                for tok in h.value.split(|b| *b == b',') {
+                    let tok = tok.trim_ascii();
+                    if tok.eq_ignore_ascii_case(b"close") {
+                        keep = false;
+                    } else if tok.eq_ignore_ascii_case(b"keep-alive") {
+                        keep = true;
+                    } else if !tok.is_empty() {
+                        // it names other fields to drop: not worth a fast path
+                        out.truncate(start);
+                        return RespParse::Bad;
+                    }
+                }
+            } else if eq(n, "transfer-encoding") {
+                if chunked || !h.value.trim_ascii().eq_ignore_ascii_case(b"chunked") {
+                    out.truncate(start);
+                    return RespParse::Bad;
+                }
+                chunked = true;
+            }
+            continue;
+        }
+        if eq(n, "content-length") {
+            let v = h.value.trim_ascii();
+            if v.is_empty() || v.len() > 18 || !v.iter().all(u8::is_ascii_digit) {
+                out.truncate(start);
+                return RespParse::Bad;
+            }
+            let n = v.iter().fold(0u64, |a, b| a * 10 + (b - b'0') as u64);
+            if length.is_some_and(|l| l != n) {
+                out.truncate(start);
+                return RespParse::Bad;
+            }
+            length = Some(n);
+            continue;
+        }
+        match n.len() {
+            4 if eq(n, "date") => seen_date = true,
+            6 if eq(n, "server") => seen_server = true,
+            _ => {}
+        }
+        out.extend_from_slice(n.as_bytes());
+        out.extend_from_slice(b": ");
+        out.extend_from_slice(h.value);
+        out.extend_from_slice(b"\r\n");
+    }
+    if status < 200 {
+        // interim response: forwarded as is, the real one follows
+        out.extend_from_slice(b"\r\n");
+        return RespParse::Head(RespHead {
+            len,
+            status,
+            framing: Framing::None,
+            keep: true,
+        });
+    }
+    let bodyless = head_only || status == 204 || status == 304;
+    let framing = if chunked {
+        // Transfer-Encoding wins and a Content-Length next to it is dropped (RFC 9112 6.3)
+        out.extend_from_slice(b"Transfer-Encoding: chunked\r\n");
+        if bodyless {
+            Framing::None
+        } else {
+            Framing::Chunked
+        }
+    } else if let Some(n) = length {
+        out.extend_from_slice(b"Content-Length: ");
+        out.extend_from_slice(n.to_string().as_bytes());
+        out.extend_from_slice(b"\r\n");
+        if bodyless {
+            Framing::None
+        } else {
+            Framing::Len(n)
+        }
+    } else if bodyless {
+        Framing::None
+    } else {
+        Framing::UntilClose
+    };
+    if server_header && !seen_server {
+        out.extend_from_slice(b"Server: nginr\r\n");
+    }
+    if !seen_date {
+        push_date(out);
+    }
+    if client_close || framing == Framing::UntilClose {
+        out.extend_from_slice(b"Connection: close\r\n");
+    }
+    out.extend_from_slice(b"\r\n");
+    RespParse::Head(RespHead {
+        len,
+        status,
+        framing,
+        keep: keep && framing != Framing::UntilClose,
+    })
+}
+
+/// Follows a chunked body without decoding it, to know where it ends.
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Chunk {
+    Size,
+    Ext,
+    SizeLf,
+    Data,
+    DataCr,
+    DataLf,
+    Trailer,
+    TrailerLine,
+    EndLf,
+    Done,
+}
+
+struct Chunked {
+    st: Chunk,
+    size: u64,
+    digits: u8,
+}
+
+impl Chunked {
+    fn new() -> Self {
+        Chunked {
+            st: Chunk::Size,
+            size: 0,
+            digits: 0,
+        }
+    }
+
+    /// Consume bytes of the body. Returns how many belong to it. Err on bad framing.
+    fn feed(&mut self, b: &[u8]) -> Result<usize, ()> {
+        let mut i = 0;
+        while i < b.len() && self.st != Chunk::Done {
+            let c = b[i];
+            match self.st {
+                Chunk::Size => match c {
+                    b'0'..=b'9' | b'a'..=b'f' | b'A'..=b'F' => {
+                        if self.digits >= 15 {
+                            return Err(());
+                        }
+                        self.digits += 1;
+                        self.size = self.size * 16 + (c as char).to_digit(16).unwrap_or(0) as u64;
+                    }
+                    b';' | b' ' | b'\t' if self.digits > 0 => self.st = Chunk::Ext,
+                    b'\r' if self.digits > 0 => self.st = Chunk::SizeLf,
+                    _ => return Err(()),
+                },
+                Chunk::Ext => match c {
+                    b'\r' => self.st = Chunk::SizeLf,
+                    b'\n' => return Err(()),
+                    _ => {}
+                },
+                Chunk::SizeLf => {
+                    if c != b'\n' {
+                        return Err(());
+                    }
+                    self.st = if self.size == 0 {
+                        Chunk::Trailer
+                    } else {
+                        Chunk::Data
+                    };
+                }
+                Chunk::Data => {
+                    let take = (self.size).min((b.len() - i) as u64);
+                    self.size -= take;
+                    i += take as usize;
+                    if self.size == 0 {
+                        self.st = Chunk::DataCr;
+                    }
+                    continue;
+                }
+                Chunk::DataCr => {
+                    if c != b'\r' {
+                        return Err(());
+                    }
+                    self.st = Chunk::DataLf;
+                }
+                Chunk::DataLf => {
+                    if c != b'\n' {
+                        return Err(());
+                    }
+                    self.st = Chunk::Size;
+                    self.digits = 0;
+                }
+                Chunk::Trailer => {
+                    self.st = if c == b'\r' {
+                        Chunk::EndLf
+                    } else {
+                        Chunk::TrailerLine
+                    };
+                }
+                Chunk::TrailerLine => {
+                    if c == b'\n' {
+                        self.st = Chunk::Trailer;
+                    }
+                }
+                Chunk::EndLf => {
+                    if c != b'\n' {
+                        return Err(());
+                    }
+                    self.st = Chunk::Done;
+                }
+                Chunk::Done => {}
+            }
+            i += 1;
+        }
+        Ok(i)
+    }
+
+    fn done(&self) -> bool {
+        self.st == Chunk::Done
+    }
+}
+
+impl ReverseProxy {
+    /// Whether this proxy's configuration needs nothing the fast lane lacks.
+    pub fn fast_ok(&self) -> bool {
+        self.header_up.is_empty()
+            && self.header_down.is_empty()
+            && !self.needs_request
+            && !self.h2c
+            && !self.ups.is_empty()
+            && self.ups.iter().all(|u| u.scheme == super::Scheme::Http)
+    }
+
+    /// Serialize the upstream request head for `h` into `out`. False: decline.
+    pub fn fast_build(
+        &self,
+        h: &Head,
+        out: &mut Vec<u8>,
+        remote: IpAddr,
+        remote_str: &str,
+        tls: bool,
+    ) -> bool {
+        out.extend_from_slice(h.method.as_bytes());
+        out.push(b' ');
+        out.extend_from_slice(h.target.as_bytes());
+        out.extend_from_slice(b" HTTP/1.1\r\n");
+        let mut xff: Option<&[u8]> = None;
+        let mut xfp: Option<&[u8]> = None;
+        let mut xfh: Option<&[u8]> = None;
+        for hd in h.headers {
+            let n = hd.name;
+            if hop(n) {
+                if eq(n, "te") && hd.value.eq_ignore_ascii_case(b"trailers") {
+                    out.extend_from_slice(b"TE: trailers\r\n");
+                }
+                continue;
+            }
+            if n.len() >= 15 && n.as_bytes()[..12].eq_ignore_ascii_case(b"x-forwarded-") {
+                if eq(n, "x-forwarded-for") {
+                    if xff.is_some() {
+                        return false;
+                    }
+                    xff = Some(hd.value);
+                    continue;
+                } else if eq(n, "x-forwarded-proto") {
+                    xfp = Some(hd.value);
+                    continue;
+                } else if eq(n, "x-forwarded-host") {
+                    xfh = Some(hd.value);
+                    continue;
+                }
+            }
+            out.extend_from_slice(n.as_bytes());
+            out.extend_from_slice(b": ");
+            out.extend_from_slice(hd.value);
+            out.extend_from_slice(b"\r\n");
+        }
+        // X-Forwarded-*: incoming values count only when they come from a trusted proxy
+        let trusted = !self.trusted.is_empty() && self.trusted.iter().any(|c| c.contains(remote));
+        out.extend_from_slice(b"X-Forwarded-For: ");
+        if trusted && let Some(prev) = xff {
+            out.extend_from_slice(prev);
+            out.extend_from_slice(b", ");
+        }
+        out.extend_from_slice(remote_str.as_bytes());
+        out.extend_from_slice(b"\r\nX-Forwarded-Proto: ");
+        match (trusted, xfp) {
+            (true, Some(p)) => out.extend_from_slice(p),
+            _ => out.extend_from_slice(if tls { b"https" } else { b"http" }),
+        }
+        out.extend_from_slice(b"\r\nX-Forwarded-Host: ");
+        match (trusted, xfh) {
+            (true, Some(fh)) => out.extend_from_slice(fh),
+            _ => out.extend_from_slice(h.host),
+        }
+        out.extend_from_slice(b"\r\n\r\n");
+        true
+    }
+
+    /// Proxy one request. `rbuf` starts at the request body, `ureq` holds the serialized
+    /// upstream head. Ok(keep_alive) once a response went out, Err to drop the client.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn fast_run<S: FastIo>(
+        &self,
+        io: &mut S,
+        tls: bool,
+        rbuf: &mut BytesMut,
+        ureq: &mut Vec<u8>,
+        wbuf: &mut Vec<u8>,
+        job: Job,
+        server_header: bool,
+    ) -> Result<bool, ()> {
+        let started = Instant::now();
+        // a body that is already here travels with the head, in the same write
+        let inline = (job.body.min(rbuf.len() as u64)) as usize;
+        if inline > 0 {
+            ureq.extend_from_slice(&rbuf[..inline]);
+            rbuf.advance(inline);
+        }
+        let rest = job.body - inline as u64;
+        let replayable = rest == 0;
+        let mut tried: Vec<usize> = Vec::new();
+        let mut attempt = 0usize;
+        loop {
+            let Some(idx) = self.policy.pick(&self.ups, &tried, |_| String::new()) else {
+                return self
+                    .fast_fail(io, tls, wbuf, 503, &job, server_header, started)
+                    .await;
+            };
+            let up = &self.ups[idx];
+            let st = &up.state;
+            st.inflight.inc();
+            st.requests.inc();
+            crate::metrics::UPSTREAM_REQUESTS.inc();
+            let r = self
+                .attempt(io, tls, rbuf, ureq, wbuf, &job, rest, up, server_header)
+                .await;
+            st.inflight.dec();
+            match r {
+                Ok((keep, status)) => {
+                    let took = started.elapsed();
+                    st.last_latency_us
+                        .store(took.as_micros() as u64, Ordering::Relaxed);
+                    if !self.unhealthy_status.is_empty()
+                        && let Ok(s) = StatusCode::from_u16(status)
+                        && self.unhealthy_status.iter().any(|p| status_matches(p, s))
+                    {
+                        st.record_failure(self.max_fails, self.fail_duration);
+                    }
+                    crate::metrics::observe(status, took.as_secs_f64());
+                    return Ok(keep);
+                }
+                Err(Fail::Client) => return Err(()),
+                Err(Fail::Upstream { connect, status }) => {
+                    st.record_failure(self.max_fails, self.fail_duration);
+                    crate::metrics::UPSTREAM_ERRORS.inc();
+                    tracing::warn!(upstream = %up.hostport, "proxy error ({status})");
+                    tried.push(idx);
+                    attempt += 1;
+                    let can_retry = connect
+                        && replayable
+                        && (attempt <= self.retries
+                            || (!self.try_duration.is_zero()
+                                && started.elapsed() < self.try_duration))
+                        && tried.len() < self.ups.len().max(1) + self.retries;
+                    if can_retry {
+                        if tried.len() >= self.ups.len() {
+                            tried.clear();
+                            tokio::time::sleep(Duration::from_millis(250)).await;
+                        }
+                        continue;
+                    }
+                    return self
+                        .fast_fail(io, tls, wbuf, status, &job, server_header, started)
+                        .await;
+                }
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn fast_fail<S: FastIo>(
+        &self,
+        io: &mut S,
+        tls: bool,
+        wbuf: &mut Vec<u8>,
+        status: u16,
+        job: &Job,
+        server_header: bool,
+        started: Instant,
+    ) -> Result<bool, ()> {
+        wbuf.clear();
+        // an unread request body would be taken for the next request: close instead
+        let close = job.close || job.body > 0;
+        push_error(wbuf, status, server_header, close);
+        let r = write_all(io, tls, wbuf).await;
+        wbuf.clear();
+        crate::metrics::observe(status, started.elapsed().as_secs_f64());
+        match r {
+            Ok(()) => Ok(!close),
+            Err(_) => Err(()),
+        }
+    }
+
+    async fn dial(&self, up: &Upstream) -> Result<UpConn, Fail> {
+        let connect = TcpStream::connect(&*up.hostport);
+        match tokio::time::timeout(self.tcfg.dial_timeout, connect).await {
+            Ok(Ok(stream)) => {
+                let _ = stream.set_nodelay(true);
+                Ok(UpConn {
+                    stream,
+                    buf: BytesMut::with_capacity(8 * 1024),
+                    since: Instant::now(),
+                })
+            }
+            _ => Err(Fail::Upstream {
+                connect: true,
+                status: 502,
+            }),
+        }
+    }
+
+    /// One try against one upstream. Ok((keep client alive, status)).
+    #[allow(clippy::too_many_arguments)]
+    async fn attempt<S: FastIo>(
+        &self,
+        io: &mut S,
+        tls: bool,
+        rbuf: &mut BytesMut,
+        ureq: &[u8],
+        wbuf: &mut Vec<u8>,
+        job: &Job,
+        rest: u64,
+        up: &Upstream,
+        server_header: bool,
+    ) -> Result<(bool, u16), Fail> {
+        let (mut conn, mut reused) = match pool_take(&up.hostport, self.tcfg.idle_timeout) {
+            Some(c) => (c, true),
+            None => (self.dial(up).await?, false),
+        };
+        // An idle connection may have been closed by the upstream a moment ago. If the
+        // request could not be written, or nothing at all came back, try once more on a
+        // fresh connection. The body not yet read from the client is still intact then.
+        let head = loop {
+            conn.buf.clear();
+            if conn.stream.write_all(ureq).await.is_err() {
+                if !reused {
+                    return Err(upstream_err());
+                }
+                conn = self.dial(up).await?;
+                reused = false;
+                continue;
+            }
+            // Relay the rest of the request body.
+            let mut left = rest;
+            while left > 0 {
+                if rbuf.is_empty() {
+                    rbuf.reserve(RELAY_CHUNK.min(left as usize));
+                    match io.read_buf(rbuf).await {
+                        Ok(n) if n > 0 => {}
+                        _ => return Err(Fail::Client),
+                    }
+                }
+                let take = (left.min(rbuf.len() as u64)) as usize;
+                if conn.stream.write_all(&rbuf[..take]).await.is_err() {
+                    return Err(upstream_err());
+                }
+                rbuf.advance(take);
+                left -= take as u64;
+            }
+            let read = self.read_head(&mut conn, wbuf, job, server_header);
+            let r = match self.resp_header_timeout {
+                Some(t) => match tokio::time::timeout(t, read).await {
+                    Ok(r) => r,
+                    Err(_) => {
+                        return Err(Fail::Upstream {
+                            connect: false,
+                            status: 504,
+                        });
+                    }
+                },
+                None => read.await,
+            };
+            match r {
+                Ok(h) => break h,
+                Err(Fail::Upstream { .. }) if reused && rest == 0 && conn.buf.is_empty() => {
+                    conn = self.dial(up).await?;
+                    reused = false;
+                }
+                Err(e) => return Err(e),
+            }
+        };
+        conn.buf.advance(head.len);
+
+        // Body: whatever arrived with the head leaves in the same write as the head.
+        let mut clean = true;
+        match head.framing {
+            Framing::None => {
+                write_all(io, tls, wbuf).await.map_err(|_| Fail::Client)?;
+            }
+            Framing::Len(n) => {
+                let mut left = n;
+                loop {
+                    let take = (left.min(conn.buf.len() as u64)) as usize;
+                    left -= take as u64;
+                    if wbuf.is_empty() {
+                        write_all(io, tls, &conn.buf[..take]).await
+                    } else {
+                        wbuf.extend_from_slice(&conn.buf[..take]);
+                        write_all(io, tls, wbuf).await
+                    }
+                    .map_err(|_| Fail::Client)?;
+                    wbuf.clear();
+                    conn.buf.advance(take);
+                    if left == 0 {
+                        break;
+                    }
+                    conn.buf.clear();
+                    conn.buf.reserve(RELAY_CHUNK.min(left as usize));
+                    match conn.stream.read_buf(&mut conn.buf).await {
+                        Ok(r) if r > 0 => {}
+                        _ => return Err(Fail::Client),
+                    }
+                }
+            }
+            Framing::Chunked => {
+                let mut ck = Chunked::new();
+                loop {
+                    let take = ck.feed(&conn.buf).map_err(|_| Fail::Client)?;
+                    if wbuf.is_empty() {
+                        write_all(io, tls, &conn.buf[..take]).await
+                    } else {
+                        wbuf.extend_from_slice(&conn.buf[..take]);
+                        write_all(io, tls, wbuf).await
+                    }
+                    .map_err(|_| Fail::Client)?;
+                    wbuf.clear();
+                    conn.buf.advance(take);
+                    if ck.done() {
+                        break;
+                    }
+                    conn.buf.clear();
+                    conn.buf.reserve(RELAY_CHUNK);
+                    match conn.stream.read_buf(&mut conn.buf).await {
+                        Ok(r) if r > 0 => {}
+                        _ => return Err(Fail::Client),
+                    }
+                }
+            }
+            Framing::UntilClose => {
+                clean = false;
+                loop {
+                    if wbuf.is_empty() {
+                        write_all(io, tls, &conn.buf).await
+                    } else {
+                        wbuf.extend_from_slice(&conn.buf);
+                        write_all(io, tls, wbuf).await
+                    }
+                    .map_err(|_| Fail::Client)?;
+                    wbuf.clear();
+                    conn.buf.clear();
+                    conn.buf.reserve(RELAY_CHUNK);
+                    match conn.stream.read_buf(&mut conn.buf).await {
+                        Ok(0) => break,
+                        Ok(_) => {}
+                        Err(_) => return Err(Fail::Client),
+                    }
+                }
+            }
+        }
+        wbuf.clear();
+        // anything left over is not part of this response: do not reuse the connection
+        if clean && head.keep && conn.buf.is_empty() {
+            if conn.buf.capacity() > 2 * RELAY_CHUNK {
+                conn.buf = BytesMut::with_capacity(8 * 1024);
+            }
+            pool_put(&up.hostport, conn, self.tcfg.max_idle_per_host);
+        }
+        Ok((
+            !job.close && head.framing != Framing::UntilClose,
+            head.status,
+        ))
+    }
+
+    /// Read until a final response head is parsed. Its client form ends up in `wbuf`
+    /// (after any interim 1xx responses).
+    async fn read_head(
+        &self,
+        conn: &mut UpConn,
+        wbuf: &mut Vec<u8>,
+        job: &Job,
+        server_header: bool,
+    ) -> Result<RespHead, Fail> {
+        loop {
+            if !conn.buf.is_empty() {
+                match response_head(&conn.buf, wbuf, job.head_only, server_header, job.close) {
+                    RespParse::Head(h) if h.status < 200 => {
+                        conn.buf.advance(h.len);
+                        continue;
+                    }
+                    RespParse::Head(h) => return Ok(h),
+                    RespParse::Bad => {
+                        // interim responses already forwarded cannot be taken back
+                        return Err(if wbuf.is_empty() {
+                            upstream_err()
+                        } else {
+                            Fail::Client
+                        });
+                    }
+                    RespParse::Partial if conn.buf.len() > MAX_RESP_HEAD => {
+                        return Err(upstream_err());
+                    }
+                    RespParse::Partial => {}
+                }
+            }
+            if conn.buf.capacity() - conn.buf.len() < 1024 {
+                conn.buf.reserve(8 * 1024);
+            }
+            match conn.stream.read_buf(&mut conn.buf).await {
+                Ok(n) if n > 0 => {}
+                _ => {
+                    return Err(if wbuf.is_empty() {
+                        upstream_err()
+                    } else {
+                        Fail::Client
+                    });
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn head(raw: &[u8]) -> Option<(String, Framing, bool)> {
+        let mut out = Vec::new();
+        match response_head(raw, &mut out, false, false, false) {
+            RespParse::Head(h) => Some((String::from_utf8(out).unwrap(), h.framing, h.keep)),
+            _ => None,
+        }
+    }
+
+    #[test]
+    fn response_framing() {
+        let (out, f, keep) =
+            head(b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\nKeep-Alive: x\r\nDate: d\r\n\r\n")
+                .unwrap();
+        assert!(f == Framing::Len(5) && keep);
+        assert_eq!(
+            out,
+            "HTTP/1.1 200 OK\r\nDate: d\r\nContent-Length: 5\r\n\r\n"
+        );
+        let (out, f, _) =
+            head(b"HTTP/1.1 200 OK\r\nDate: d\r\nContent-Length: 5\r\nTransfer-Encoding: chunked\r\n\r\n")
+                .unwrap();
+        assert!(f == Framing::Chunked && !out.contains("Content-Length"));
+        let (out, f, keep) = head(b"HTTP/1.0 200 OK\r\nDate: d\r\n\r\n").unwrap();
+        assert!(f == Framing::UntilClose && !keep && out.contains("Connection: close"));
+        let (_, f, keep) =
+            head(b"HTTP/1.1 204 No Content\r\nDate: d\r\nConnection: close\r\n\r\n").unwrap();
+        assert!(f == Framing::None && !keep);
+    }
+
+    #[test]
+    fn ambiguous_responses_are_refused() {
+        for bad in [
+            &b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\nContent-Length: 6\r\n\r\n"[..],
+            b"HTTP/1.1 200 OK\r\nContent-Length: 5x\r\n\r\n",
+            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: gzip, chunked\r\n\r\n",
+            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nTransfer-Encoding: chunked\r\n\r\n",
+            b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: x\r\n\r\n",
+        ] {
+            assert!(head(bad).is_none(), "{}", String::from_utf8_lossy(bad));
+        }
+    }
+
+    #[test]
+    fn chunked_boundaries() {
+        let body = b"4;ext=1\r\nWiki\r\n5\r\npedia\r\n0\r\nX-T: 1\r\n\r\nNEXT";
+        // any split of the input finds the same end
+        for cut in 0..body.len() {
+            let mut ck = Chunked::new();
+            let a = ck.feed(&body[..cut]).unwrap();
+            assert_eq!(a, cut.min(body.len() - 4));
+            let b = if ck.done() {
+                0
+            } else {
+                ck.feed(&body[cut..]).unwrap()
+            };
+            assert!(ck.done());
+            assert_eq!(a + b, body.len() - 4);
+        }
+        for bad in [&b"zz\r\n"[..], b"4\r\nWikiXX", b"4\nWiki\r\n", b"\r\n"] {
+            assert!(Chunked::new().feed(bad).is_err());
+        }
+    }
+}

@@ -285,6 +285,8 @@ impl Handler for ErrorH {
 /// `root [<matcher>] <path>`
 pub struct Root {
     path: Template,
+    /// Set when the path has no placeholders.
+    fixed: Option<std::path::PathBuf>,
 }
 impl Root {
     fn build(n: &Node) -> Result<Root, String> {
@@ -292,9 +294,9 @@ impl Root {
             .args
             .first()
             .ok_or_else(|| format!("{}: root needs a path", n.loc()))?;
-        Ok(Root {
-            path: Template::parse(p),
-        })
+        let path = Template::parse(p);
+        let fixed = (path.is_static() && !p.contains('\\')).then(|| p.into());
+        Ok(Root { path, fixed })
     }
 }
 impl Handler for Root {
@@ -306,6 +308,9 @@ impl Handler for Root {
     ) -> BoxFut<'a, HandlerResult> {
         ctx.root = Some(self.path.render(&req, ctx).into());
         next.run(req, ctx)
+    }
+    fn fast(&self) -> Option<super::FastKind<'_>> {
+        self.fixed.as_deref().map(super::FastKind::Root)
     }
 }
 

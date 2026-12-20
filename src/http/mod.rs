@@ -44,6 +44,18 @@ pub trait Handler: Send + Sync {
     fn is_terminal(&self) -> bool {
         false
     }
+    /// How the fast lane can stand in for this handler, if it can.
+    fn fast(&self) -> Option<FastKind<'_>> {
+        None
+    }
+}
+
+/// The handlers the fast lane knows how to replace.
+pub enum FastKind<'a> {
+    Root(&'a std::path::Path),
+    Encode(&'a handlers::encode::Encode),
+    Files(&'a handlers::file_server::FileServer),
+    Proxy(&'a crate::proxy::ReverseProxy),
 }
 
 /// A response produced by an error path; `handle_errors` routes react to it.

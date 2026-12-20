@@ -254,6 +254,8 @@ pub struct Site {
     pub errors: Option<Vec<Entry>>,
     pub log: Option<Arc<AccessLog>>,
     pub label: String,
+    /// Set when the fast lane can serve this site without the handler chain.
+    pub fast: Option<crate::fast::Plan>,
 }
 
 pub enum ListenerKind {
@@ -272,10 +274,13 @@ pub struct HostRouter {
     exact: HashMap<String, Arc<Site>>,
     wildcard: Vec<(HostPattern, Arc<Site>)>,
     catch_all: Option<Arc<Site>>,
+    /// Whether any site here can be served by the fast lane.
+    pub fast: bool,
 }
 
 impl HostRouter {
     pub fn add(&mut self, site: Arc<Site>) {
+        self.fast |= site.fast.is_some();
         if site.hosts.is_empty() {
             if self.catch_all.is_none() {
                 self.catch_all = Some(site);
@@ -611,6 +616,7 @@ pub fn build(doc: Document, source: String) -> Result<Runtime, String> {
         let errors = errors.map(Arc::new);
         for ((port, tls), hosts) in per_listener {
             let site_obj = Arc::new(Site {
+                fast: crate::fast::plan(&entries, log.is_some(), errors.is_some()),
                 hosts: hosts.clone(),
                 entries: vec![Entry {
                     matcher: None,
@@ -682,6 +688,7 @@ pub fn build(doc: Document, source: String) -> Result<Runtime, String> {
                     entries,
                     errors: None,
                     log: None,
+                    fast: None,
                     label: format!("redirect {host}"),
                 }));
             }
