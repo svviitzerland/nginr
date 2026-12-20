@@ -1,0 +1,452 @@
+use clap::{Parser, Subcommand};
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+#[global_allocator]
+static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
+#[derive(Parser)]
+#[command(
+    name = "nginr",
+    version,
+    about = "nginr (\"engine rust\") — fast, safe, automatic-HTTPS web server and reverse proxy"
+)]
+struct Cli {
+    #[command(subcommand)]
+    cmd: Cmd,
+}
+
+#[derive(Subcommand)]
+enum Cmd {
+    /// Run the server in the foreground
+    Run {
+        /// Config file (default: ./Nginrfile, then ./Caddyfile)
+        #[arg(short, long, env = "NGINR_CONFIG")]
+        config: Option<PathBuf>,
+        /// Reload automatically when the config file changes
+        #[arg(short, long)]
+        watch: bool,
+        /// Log format for server logs: console or json
+        #[arg(long, default_value = "console")]
+        log_format: String,
+    },
+    /// Check a config file for errors without running it
+    Validate {
+        #[arg(short, long)]
+        config: Option<PathBuf>,
+    },
+    /// Format a config file (prints to stdout unless --overwrite)
+    Fmt {
+        file: Option<PathBuf>,
+        #[arg(long)]
+        overwrite: bool,
+    },
+    /// Load the config file into a running server via the admin API (zero downtime)
+    Reload {
+        #[arg(short, long)]
+        config: Option<PathBuf>,
+        #[arg(long, default_value = "localhost:2019")]
+        address: String,
+    },
+    /// Gracefully stop a running server via the admin API
+    Stop {
+        #[arg(long, default_value = "localhost:2019")]
+        address: String,
+    },
+    /// Zero-downtime binary upgrade of a running server (re-execs the installed binary)
+    Upgrade {
+        #[arg(long, default_value = "localhost:2019")]
+        address: String,
+    },
+    /// Quick reverse proxy: nginr reverse-proxy --from :8080 --to localhost:3000
+    ReverseProxy {
+        #[arg(long, default_value = ":8080")]
+        from: String,
+        #[arg(long, required = true)]
+        to: Vec<String>,
+        /// Skip TLS verification for HTTPS upstreams
+        #[arg(long)]
+        insecure: bool,
+        /// Print an access log line per request
+        #[arg(long)]
+        access_log: bool,
+        /// Change the Host header to the upstream's
+        #[arg(long)]
+        change_host_header: bool,
+    },
+    /// Quick static file server: nginr file-server --root ./public --listen :8080 --browse
+    FileServer {
+        #[arg(long, default_value = ".")]
+        root: PathBuf,
+        #[arg(long, default_value = ":8080")]
+        listen: String,
+        #[arg(long)]
+        browse: bool,
+        #[arg(long)]
+        access_log: bool,
+    },
+    /// Hash a password for basic_auth (bcrypt)
+    HashPassword {
+        #[arg(long)]
+        plaintext: Option<String>,
+        #[arg(long, default_value_t = 12)]
+        cost: u32,
+    },
+    /// Convert an nginx config into an Nginrfile
+    Adapt {
+        /// Path to nginx.conf (or a sites-enabled file)
+        #[arg(long)]
+        nginx: PathBuf,
+        /// Write to this file instead of stdout
+        #[arg(long)]
+        out: Option<PathBuf>,
+    },
+    /// Install the local CA root into the system trust store
+    Trust,
+    /// Print version
+    Version,
+}
+
+fn default_config() -> Option<PathBuf> {
+    ["Nginrfile", "nginrfile", "Caddyfile"]
+        .iter()
+        .map(PathBuf::from)
+        .find(|p| p.exists())
+}
+
+fn init_logging(debug: bool, json: bool) {
+    let default = if debug {
+        "debug,hyper=info,h2=info,rustls=info"
+    } else {
+        "info"
+    };
+    let filter = tracing_subscriber::EnvFilter::try_from_env("NGINR_LOG")
+        .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new(default));
+    let b = tracing_subscriber::fmt()
+        .with_env_filter(filter)
+        .with_target(false);
+    if json {
+        b.json().init();
+    } else {
+        b.init();
+    }
+}
+
+fn main() {
+    nginr::init_crypto();
+    let cli = Cli::parse();
+    let code = match cli.cmd {
+        Cmd::Run {
+            config,
+            watch,
+            log_format,
+        } => {
+            let path = config.or_else(default_config);
+            let Some(path) = path else {
+                eprintln!(
+                    "no config: pass --config <file> or create ./Nginrfile\n\nexample Nginrfile:\n\n  example.com {{\n      reverse_proxy localhost:3000\n  }}\n"
+                );
+                std::process::exit(2);
+            };
+            match nginr::config::build::load_file(&path) {
+                Ok(rt) => run(rt, Some(path), watch, log_format == "json"),
+                Err(e) => {
+                    eprintln!("config error: {e}");
+                    2
+                }
+            }
+        }
+        Cmd::Validate { config } => {
+            let Some(path) = config.or_else(default_config) else {
+                eprintln!("no config file found");
+                std::process::exit(2);
+            };
+            match nginr::config::build::load_file(&path) {
+                Ok(rt) => {
+                    let sites: usize = rt.doc.sites.len();
+                    println!(
+                        "✓ {} is valid ({} site block(s), {} listener(s))",
+                        path.display(),
+                        sites,
+                        rt.listeners.len()
+                    );
+                    if !rt.certs.acme.is_empty() {
+                        println!("  automatic HTTPS (ACME): {}", rt.certs.acme.join(", "));
+                    }
+                    if !rt.certs.internal.is_empty() {
+                        println!("  local CA certificates: {}", rt.certs.internal.join(", "));
+                    }
+                    0
+                }
+                Err(e) => {
+                    eprintln!("✗ {e}");
+                    1
+                }
+            }
+        }
+        Cmd::Fmt { file, overwrite } => {
+            let Some(path) = file.or_else(default_config) else {
+                eprintln!("no config file found");
+                std::process::exit(2);
+            };
+            match nginr::config::parser::parse_file(&path) {
+                Ok(doc) => {
+                    let out = nginr::config::parser::format_document(&doc);
+                    if overwrite {
+                        if let Err(e) = std::fs::write(&path, out) {
+                            eprintln!("{e}");
+                            1
+                        } else {
+                            0
+                        }
+                    } else {
+                        print!("{out}");
+                        0
+                    }
+                }
+                Err(e) => {
+                    eprintln!("{e}");
+                    1
+                }
+            }
+        }
+        Cmd::Reload { config, address } => {
+            let Some(path) = config.or_else(default_config) else {
+                eprintln!("no config file found");
+                std::process::exit(2);
+            };
+            match std::fs::read_to_string(&path) {
+                Ok(src) => admin_call(&address, "POST", "/load", Some(src)),
+                Err(e) => {
+                    eprintln!("reading {}: {e}", path.display());
+                    1
+                }
+            }
+        }
+        Cmd::Stop { address } => admin_call(&address, "POST", "/stop", None),
+        Cmd::Upgrade { address } => admin_call(&address, "POST", "/upgrade", None),
+        Cmd::ReverseProxy {
+            from,
+            to,
+            insecure,
+            access_log,
+            change_host_header,
+        } => {
+            let mut body = format!(
+                "\treverse_proxy {} {{\n\t\tlb_policy round_robin\n",
+                to.join(" ")
+            );
+            if insecure {
+                body.push_str("\t\ttransport http {\n\t\t\ttls_insecure_skip_verify\n\t\t}\n");
+            }
+            if change_host_header {
+                body.push_str("\t\theader_up Host {upstream_hostport}\n");
+            }
+            body.push_str("\t}\n");
+            if access_log {
+                body.push_str("\tlog {\n\t\tformat console\n\t}\n");
+            }
+            let src = format!("{{\n\tadmin off\n}}\n{from} {{\n{body}}}\n");
+            one_liner(&src)
+        }
+        Cmd::FileServer {
+            root,
+            listen,
+            browse,
+            access_log,
+        } => {
+            let root = root.canonicalize().unwrap_or(root);
+            let mut body = format!(
+                "\troot * \"{}\"\n\tencode\n\tfile_server{} {{\n\t\tprecompressed\n\t}}\n",
+                root.display(),
+                if browse { " browse" } else { "" }
+            );
+            if access_log {
+                body.push_str("\tlog {\n\t\tformat console\n\t}\n");
+            }
+            let src = format!("{{\n\tadmin off\n}}\n{listen} {{\n{body}}}\n");
+            one_liner(&src)
+        }
+        Cmd::HashPassword { plaintext, cost } => {
+            let pw = match plaintext {
+                Some(p) => p,
+                None => {
+                    eprint!("Enter password: ");
+                    let mut s = String::new();
+                    let _ = std::io::stdin().read_line(&mut s);
+                    s.trim_end_matches(['\n', '\r']).to_string()
+                }
+            };
+            match bcrypt::hash(pw, cost) {
+                Ok(h) => {
+                    println!("{h}");
+                    0
+                }
+                Err(e) => {
+                    eprintln!("{e}");
+                    1
+                }
+            }
+        }
+        Cmd::Adapt { nginx, out } => adapt(&nginx, out.as_deref()),
+        Cmd::Trust => match nginr::tls::internal::trust(&nginr::config::build::default_storage()) {
+            Ok(()) => 0,
+            Err(e) => {
+                eprintln!("{e}");
+                1
+            }
+        },
+        Cmd::Version => {
+            println!("nginr {}", env!("CARGO_PKG_VERSION"));
+            0
+        }
+    };
+    std::process::exit(code);
+}
+
+fn adapt(nginx: &Path, out: Option<&Path>) -> i32 {
+    let src = match std::fs::read_to_string(nginx) {
+        Ok(s) => s,
+        Err(e) => {
+            eprintln!("reading {}: {e}", nginx.display());
+            return 1;
+        }
+    };
+    match nginr::nginx_import::convert(&src) {
+        Ok(c) => {
+            for w in &c.warnings {
+                eprintln!("warning: {w}");
+            }
+            match out {
+                Some(p) => {
+                    if let Err(e) = std::fs::write(p, &c.nginrfile) {
+                        eprintln!("{e}");
+                        return 1;
+                    }
+                    eprintln!("wrote {}", p.display());
+                }
+                None => print!("{}", c.nginrfile),
+            }
+            0
+        }
+        Err(e) => {
+            eprintln!("{e}");
+            1
+        }
+    }
+}
+
+fn one_liner(src: &str) -> i32 {
+    match nginr::config::build::load_str(src, "<command line>") {
+        Ok(rt) => run(rt, None, false, false),
+        Err(e) => {
+            eprintln!("{e}");
+            2
+        }
+    }
+}
+
+fn run(
+    rt: nginr::config::build::Runtime,
+    path: Option<PathBuf>,
+    watch: bool,
+    json_logs: bool,
+) -> i32 {
+    init_logging(rt.global.debug, json_logs);
+    // Requests are served by thread-per-core workers. This runtime only runs control work:
+    // admin API, signals, ACME and health checks.
+    nginr::server::workers::configure(rt.global.workers.unwrap_or(0));
+    let mut builder = tokio::runtime::Builder::new_multi_thread();
+    builder
+        .enable_all()
+        .thread_name("nginr-control")
+        .worker_threads(2);
+    let runtime = match builder.build() {
+        Ok(r) => r,
+        Err(e) => {
+            eprintln!("starting runtime: {e}");
+            return 1;
+        }
+    };
+    runtime.block_on(async move {
+        let server = nginr::server::Server::new(rt, path.clone());
+        if let Err(e) = server.start().await {
+            tracing::error!("{e}");
+            return 1;
+        }
+        #[cfg(unix)]
+        {
+            nginr::server::notify_parent();
+            tokio::spawn(nginr::server::signals(server.clone()));
+        }
+        #[cfg(not(unix))]
+        {
+            let s = server.clone();
+            tokio::spawn(async move {
+                let _ = tokio::signal::ctrl_c().await;
+                s.trigger_shutdown();
+            });
+        }
+        if watch && let Some(p) = path {
+            tokio::spawn(watch_file(server.clone(), p));
+        }
+        server.wait_shutdown().await;
+        tracing::info!("stopped");
+        0
+    })
+}
+
+async fn watch_file(server: std::sync::Arc<nginr::server::Server>, path: PathBuf) {
+    let mtime = |p: &Path| std::fs::metadata(p).and_then(|m| m.modified()).ok();
+    let mut last = mtime(&path);
+    loop {
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        let now = mtime(&path);
+        if now != last {
+            last = now;
+            tracing::info!("{} changed; reloading", path.display());
+            if let Err(e) = server.reload_from_file().await {
+                tracing::error!("reload failed, keeping current config: {e}");
+            }
+        }
+    }
+}
+
+/// Minimal blocking HTTP/1.1 client for the admin API (keeps the CLI dependency-free).
+fn admin_call(address: &str, method: &str, path: &str, body: Option<String>) -> i32 {
+    use std::io::{Read, Write};
+    let addr = if address.starts_with("localhost:") {
+        address.replacen("localhost", "127.0.0.1", 1)
+    } else {
+        address.to_string()
+    };
+    let mut s = match std::net::TcpStream::connect(&addr) {
+        Ok(s) => s,
+        Err(e) => {
+            eprintln!("cannot reach admin API at {address}: {e} (is nginr running?)");
+            return 1;
+        }
+    };
+    let _ = s.set_read_timeout(Some(Duration::from_secs(60)));
+    let body = body.unwrap_or_default();
+    let req = format!(
+        "{method} {path} HTTP/1.1\r\nHost: localhost\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    );
+    if let Err(e) = s.write_all(req.as_bytes()) {
+        eprintln!("{e}");
+        return 1;
+    }
+    let mut resp = String::new();
+    let _ = s.read_to_string(&mut resp);
+    let (head, payload) = resp.split_once("\r\n\r\n").unwrap_or((&resp, ""));
+    let ok = head.starts_with("HTTP/1.1 2");
+    let text = payload.trim();
+    if ok {
+        println!("{text}");
+        0
+    } else {
+        eprintln!("{text}");
+        1
+    }
+}

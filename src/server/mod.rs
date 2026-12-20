@@ -1,0 +1,578 @@
+//! The server: listeners, connections, hot reload, graceful shutdown and binary upgrade.
+//!
+//! * Each connection pins the config generation it was accepted under (like nginx's old
+//!   workers finishing their requests) while new connections see the new config at once —
+//!   but without spawning new processes for a reload.
+//! * Listeners persist across reloads; only added/removed addresses are (un)bound.
+//! * `SIGUSR2` starts a new binary that inherits the listening sockets (Pingora-style
+//!   graceful upgrade); the old process drains and exits.
+
+pub mod handler;
+pub mod listener;
+pub mod workers;
+
+use crate::config::build::{ListenerKind, Runtime};
+use crate::metrics;
+use arc_swap::ArcSwap;
+use hyper_util::rt::{TokioExecutor, TokioIo, TokioTimer};
+use hyper_util::server::conn::auto;
+use parking_lot::Mutex;
+use std::collections::HashMap;
+use std::future::Future;
+use std::net::SocketAddr;
+use std::path::PathBuf;
+use std::pin::Pin;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::Duration;
+use tokio_util::sync::CancellationToken;
+use tokio_util::task::TaskTracker;
+
+struct ListenerHandle {
+    cancel: CancellationToken,
+    #[cfg(unix)]
+    fds: Vec<i32>,
+}
+
+/// A configuration as seen from one worker thread. Each worker wraps the shared runtime in
+/// its own Arc, so per-request clones bump a counter only that core touches.
+pub type LocalRt = Arc<Arc<Runtime>>;
+
+static SERVER_IDS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+thread_local! {
+    static LOCAL_RT: std::cell::RefCell<Vec<(u64, u64, LocalRt)>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+pub struct Server {
+    pub current: ArcSwap<Runtime>,
+    listeners: Mutex<HashMap<SocketAddr, ListenerHandle>>,
+    pub config_path: Option<PathBuf>,
+    shutdown: CancellationToken,
+    generation: Mutex<CancellationToken>,
+    conns: TaskTracker,
+    active: AtomicUsize,
+    reload_lock: tokio::sync::Mutex<()>,
+    id: u64,
+    cfg_gen: std::sync::atomic::AtomicU64,
+}
+
+impl Server {
+    pub fn new(rt: Runtime, config_path: Option<PathBuf>) -> Arc<Server> {
+        Arc::new(Server {
+            current: ArcSwap::from_pointee(rt),
+            listeners: Mutex::new(HashMap::new()),
+            config_path,
+            shutdown: CancellationToken::new(),
+            generation: Mutex::new(CancellationToken::new()),
+            conns: TaskTracker::new(),
+            active: AtomicUsize::new(0),
+            reload_lock: tokio::sync::Mutex::new(()),
+            id: SERVER_IDS.fetch_add(1, Ordering::Relaxed),
+            cfg_gen: std::sync::atomic::AtomicU64::new(0),
+        })
+    }
+
+    /// The current config for this thread. Only a shared read on the hot path: the generation
+    /// counter changes on reload, and then this thread takes a fresh copy once.
+    pub fn local_runtime(&self) -> LocalRt {
+        let g = self.cfg_gen.load(Ordering::Acquire);
+        LOCAL_RT.with(|c| {
+            let mut c = c.borrow_mut();
+            if let Some(e) = c.iter_mut().find(|e| e.0 == self.id) {
+                if e.1 != g {
+                    *e = (self.id, g, Arc::new(self.current.load_full()));
+                }
+                return e.2.clone();
+            }
+            let rt: LocalRt = Arc::new(self.current.load_full());
+            c.push((self.id, g, rt.clone()));
+            rt
+        })
+    }
+
+    /// Bind listeners and start everything for the initial configuration.
+    pub async fn start(self: &Arc<Self>) -> Result<(), String> {
+        let rt = self.current.load_full();
+        prepare_tls(&rt)?;
+        self.sync_listeners(&rt)?;
+        self.start_tasks(&rt);
+        crate::admin::start(self.clone(), &rt).await;
+        for (addr, l) in &rt.listeners {
+            let kind = match (&l.kind, l.tls) {
+                (ListenerKind::Tcp(_), _) => "tcp",
+                (_, true) => "https",
+                _ => "http",
+            };
+            tracing::info!("listening on {kind}://{addr}");
+        }
+        Ok(())
+    }
+
+    fn start_tasks(&self, rt: &Runtime) {
+        let token = CancellationToken::new();
+        let old = std::mem::replace(&mut *self.generation.lock(), token.clone());
+        old.cancel();
+        let tasks: Vec<_> = std::mem::take(&mut *rt.tasks.lock());
+        for t in tasks {
+            let tok = token.clone();
+            tokio::spawn(async move {
+                tokio::select! {
+                    _ = tok.cancelled() => {}
+                    _ = t => {}
+                }
+            });
+        }
+        if !rt.certs.acme.is_empty() {
+            let cfg = crate::tls::acme::AcmeCfg {
+                ca: rt.global.acme_ca.clone(),
+                email: rt.global.email.clone(),
+                storage: rt.global.storage.clone(),
+            };
+            let domains = rt.certs.acme.clone();
+            let tok = token.clone();
+            tokio::spawn(async move {
+                tokio::select! {
+                    _ = tok.cancelled() => {}
+                    _ = crate::tls::acme::manage(cfg, domains) => {}
+                }
+            });
+        }
+    }
+
+    fn sync_listeners(self: &Arc<Self>, rt: &Runtime) -> Result<(), String> {
+        let mut ls = self.listeners.lock();
+        // bind new first so a failure leaves the old config untouched
+        let mut fresh = Vec::new();
+        let n = workers::count();
+        for addr in rt.listeners.keys() {
+            if !ls.contains_key(addr) {
+                match listener::bind_group(*addr, n) {
+                    Ok(l) => fresh.push((*addr, l)),
+                    Err(e) => return Err(e.to_string()),
+                }
+            }
+        }
+        let removed: Vec<SocketAddr> = ls
+            .keys()
+            .filter(|a| !rt.listeners.contains_key(a))
+            .cloned()
+            .collect();
+        for a in removed {
+            if let Some(h) = ls.remove(&a) {
+                h.cancel.cancel();
+                tracing::info!(addr = %a, "stopped listening");
+            }
+        }
+        for (addr, group) in fresh {
+            let cancel = CancellationToken::new();
+            #[cfg(unix)]
+            let fds = group.iter().map(std::os::fd::AsRawFd::as_raw_fd).collect();
+            ls.insert(
+                addr,
+                ListenerHandle {
+                    cancel: cancel.clone(),
+                    #[cfg(unix)]
+                    fds,
+                },
+            );
+            for (l, h) in group.into_iter().zip(workers::handles()) {
+                let me = self.clone();
+                let cancel = cancel.clone();
+                h.spawn(async move {
+                    match tokio::net::TcpListener::from_std(l) {
+                        Ok(l) => me.accept_loop(addr, l, cancel).await,
+                        Err(e) => tracing::error!(%addr, "registering listener: {e}"),
+                    }
+                });
+            }
+        }
+        Ok(())
+    }
+
+    async fn accept_loop(
+        self: Arc<Self>,
+        addr: SocketAddr,
+        l: tokio::net::TcpListener,
+        cancel: CancellationToken,
+    ) {
+        loop {
+            let accepted = tokio::select! {
+                _ = cancel.cancelled() => return,
+                _ = self.shutdown.cancelled() => return,
+                r = l.accept() => r,
+            };
+            match accepted {
+                Ok((stream, remote)) => {
+                    // dual-stack sockets report IPv4 clients as ::ffff:a.b.c.d
+                    let remote = SocketAddr::new(remote.ip().to_canonical(), remote.port());
+                    let rt = self.local_runtime();
+                    let max = rt.global.max_connections;
+                    if max > 0 && self.active.load(Ordering::Relaxed) >= max {
+                        // shed load early instead of letting latency balloon
+                        metrics::CONNECTIONS_SHED.inc();
+                        drop(stream);
+                        continue;
+                    }
+                    let _ = stream.set_nodelay(true);
+                    let local = stream
+                        .local_addr()
+                        .map(|l| SocketAddr::new(l.ip().to_canonical(), l.port()))
+                        .unwrap_or(addr);
+                    let me = self.clone();
+                    self.active.fetch_add(1, Ordering::Relaxed);
+                    metrics::CONNECTIONS_ACTIVE.inc();
+                    metrics::CONNECTIONS_TOTAL.inc();
+                    self.conns.spawn(async move {
+                        me.connection(stream, addr, remote, local, rt).await;
+                        me.active.fetch_sub(1, Ordering::Relaxed);
+                        metrics::CONNECTIONS_ACTIVE.dec();
+                    });
+                }
+                Err(e) => {
+                    // EMFILE/ENFILE etc.: back off briefly rather than spinning
+                    tracing::error!(%addr, "accept error: {e}");
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                }
+            }
+        }
+    }
+
+    async fn connection(
+        self: &Arc<Self>,
+        stream: tokio::net::TcpStream,
+        key: SocketAddr,
+        remote: SocketAddr,
+        local: SocketAddr,
+        rt: LocalRt,
+    ) {
+        let Some(lcfg) = rt.listeners.get(&key) else {
+            return;
+        };
+        match &lcfg.kind {
+            ListenerKind::Tcp(sp) => {
+                let sp = sp.clone();
+                tokio::select! {
+                    _ = sp.serve(stream, remote, local) => {}
+                    _ = self.shutdown_deadline() => {}
+                }
+            }
+            ListenerKind::Http(_) => {
+                let tls = lcfg.tls;
+                let builder = http_builder(&rt);
+                // Each request uses the configuration that is current when it arrives, so a reload
+                // takes effect on keep-alive and HTTP/2 connections immediately; in-flight requests
+                // finish on the generation they started with.
+                let me = self.clone();
+                let service = hyper::service::service_fn(move |req| {
+                    let rt = me.local_runtime();
+                    async move { handler::handle(req, rt, key, remote, local, tls).await }
+                });
+                if tls {
+                    let acceptor =
+                        tokio_rustls::TlsAcceptor::from(crate::tls::server_config(rt.global.h2));
+                    let s = match tokio::time::timeout(
+                        Duration::from_secs(10),
+                        acceptor.accept(stream),
+                    )
+                    .await
+                    {
+                        Ok(Ok(s)) => s,
+                        Ok(Err(e)) => {
+                            metrics::TLS_HANDSHAKE_ERRORS.inc();
+                            tracing::debug!(%remote, "TLS handshake failed: {e}");
+                            return;
+                        }
+                        Err(_) => {
+                            metrics::TLS_HANDSHAKE_ERRORS.inc();
+                            return;
+                        }
+                    };
+                    self.serve_http(&builder, TokioIo::new(s), service).await;
+                } else if rt.global.h2c {
+                    self.serve_http(&builder, TokioIo::new(stream), service)
+                        .await;
+                } else {
+                    // plain HTTP/1.x: no protocol sniffing, no rewind buffer
+                    let conn = h1_builder(&rt)
+                        .serve_connection(TokioIo::new(stream), service)
+                        .with_upgrades();
+                    tokio::pin!(conn);
+                    if !(ShutdownAware {
+                        fut: conn.as_mut(),
+                        token: &self.shutdown,
+                        wait: None,
+                    })
+                    .await
+                    {
+                        conn.as_mut().graceful_shutdown();
+                        let _ = tokio::time::timeout(self.current.load().global.grace_period, conn)
+                            .await;
+                    }
+                }
+            }
+        }
+    }
+
+    async fn serve_http<I, S>(&self, builder: &auto::Builder<TokioExecutor>, io: I, service: S)
+    where
+        I: hyper::rt::Read + hyper::rt::Write + Unpin + Send + 'static,
+        S: hyper::service::Service<
+                hyper::Request<hyper::body::Incoming>,
+                Response = crate::http::Resp,
+                Error = crate::http::Abort,
+            > + Send
+            + 'static,
+        S::Future: Send + 'static,
+    {
+        let conn = builder.serve_connection_with_upgrades(io, service);
+        tokio::pin!(conn);
+        if (ShutdownAware {
+            fut: conn.as_mut(),
+            token: &self.shutdown,
+            wait: None,
+        })
+        .await
+        {
+            return;
+        }
+        // graceful: finish in-flight requests, refuse new ones on this connection
+        conn.as_mut().graceful_shutdown();
+        let _ = tokio::time::timeout(self.current.load().global.grace_period, conn).await;
+    }
+
+    async fn shutdown_deadline(&self) {
+        self.shutdown.cancelled().await;
+        tokio::time::sleep(self.current.load().global.grace_period).await;
+    }
+
+    /// Validate and apply a new configuration without dropping connections.
+    pub async fn apply(self: &Arc<Self>, rt: Runtime) -> Result<(), String> {
+        let _g = self.reload_lock.lock().await;
+        prepare_tls(&rt)?;
+        self.sync_listeners(&rt)?;
+        self.start_tasks(&rt);
+        let rt = Arc::new(rt);
+        self.current.store(rt.clone());
+        self.cfg_gen.fetch_add(1, Ordering::Release);
+        crate::admin::start(self.clone(), &rt).await;
+        metrics::CONFIG_RELOADS.inc();
+        tracing::info!("configuration reloaded");
+        Ok(())
+    }
+
+    pub async fn reload_from_file(self: &Arc<Self>) -> Result<(), String> {
+        let path = self
+            .config_path
+            .clone()
+            .ok_or("no config file to reload (started without --config)")?;
+        let rt = crate::config::build::load_file(&path)?;
+        self.apply(rt).await
+    }
+
+    pub fn trigger_shutdown(&self) {
+        self.shutdown.cancel();
+    }
+
+    /// Stop accepting, let in-flight requests finish (bounded by grace_period), then return.
+    pub async fn wait_shutdown(&self) {
+        self.shutdown.cancelled().await;
+        self.generation.lock().cancel();
+        self.conns.close();
+        let grace = self.current.load().global.grace_period;
+        let n = self.active.load(Ordering::Relaxed);
+        if n > 0 {
+            tracing::info!("draining {n} connection(s), up to {grace:?}");
+        }
+        if tokio::time::timeout(grace + Duration::from_millis(500), self.conns.wait())
+            .await
+            .is_err()
+        {
+            tracing::warn!("grace period elapsed; closing remaining connections");
+        }
+    }
+
+    /// Zero-downtime binary upgrade: spawn the (possibly new) executable with our listening
+    /// sockets; it signals us to drain once it is serving.
+    #[cfg(unix)]
+    pub fn upgrade(&self) -> Result<u32, String> {
+        let ls = self.listeners.lock();
+        let mut spec = String::new();
+        for (addr, h) in ls.iter() {
+            let fds: Vec<String> = h.fds.iter().map(|fd| fd.to_string()).collect();
+            for fd in &h.fds {
+                listener::set_cloexec(*fd, false);
+            }
+            spec.push_str(&format!("{addr}={};", fds.join(",")));
+        }
+        let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+        let args: Vec<String> = std::env::args().skip(1).collect();
+        let child = std::process::Command::new(exe)
+            .args(&args)
+            .env(listener::INHERIT_ENV, spec)
+            .env(listener::PARENT_ENV, std::process::id().to_string())
+            .spawn()
+            .map_err(|e| format!("spawning new process: {e}"))?;
+        for h in ls.values() {
+            for fd in &h.fds {
+                listener::set_cloexec(*fd, true);
+            }
+        }
+        tracing::info!(
+            pid = child.id(),
+            "started new process for upgrade; waiting for it to take over"
+        );
+        Ok(child.id())
+    }
+
+    pub fn active_connections(&self) -> usize {
+        self.active.load(Ordering::Relaxed)
+    }
+}
+
+/// Drives a connection until it ends (true) or shutdown starts (false). Unlike a select!
+/// over the cancellation token, the token is polled once to register for wakeup and after
+/// that only checked with an atomic load, so connection wakeups stay cheap.
+struct ShutdownAware<'a, F> {
+    fut: Pin<&'a mut F>,
+    token: &'a CancellationToken,
+    wait: Option<Pin<Box<tokio_util::sync::WaitForCancellationFuture<'a>>>>,
+}
+
+impl<F: Future> Future for ShutdownAware<'_, F>
+where
+    F::Output: ResultLike,
+{
+    type Output = bool;
+    fn poll(mut self: Pin<&mut Self>, cx: &mut std::task::Context<'_>) -> std::task::Poll<bool> {
+        if let std::task::Poll::Ready(r) = self.fut.as_mut().poll(cx) {
+            r.trace();
+            return std::task::Poll::Ready(true);
+        }
+        if self.wait.is_none() {
+            let w = Box::pin(self.token.cancelled());
+            self.wait = Some(w);
+            if self.wait.as_mut().unwrap().as_mut().poll(cx).is_ready() {
+                return std::task::Poll::Ready(false);
+            }
+        } else if self.token.is_cancelled() {
+            return std::task::Poll::Ready(false);
+        }
+        std::task::Poll::Pending
+    }
+}
+
+trait ResultLike {
+    fn trace(self);
+}
+
+impl<E: std::fmt::Display> ResultLike for Result<(), E> {
+    fn trace(self) {
+        if let Err(e) = self {
+            tracing::trace!("connection error: {e}");
+        }
+    }
+}
+
+fn h1_builder(rt: &Runtime) -> hyper::server::conn::http1::Builder {
+    let mut b = hyper::server::conn::http1::Builder::new();
+    b.timer(TokioTimer::new())
+        .header_read_timeout(rt.global.read_header_timeout)
+        .keep_alive(true)
+        .half_close(false)
+        .max_buf_size(256 * 1024);
+    b
+}
+
+fn http_builder(rt: &Runtime) -> auto::Builder<TokioExecutor> {
+    let mut b = auto::Builder::new(TokioExecutor::new());
+    b.http1()
+        .timer(TokioTimer::new())
+        .header_read_timeout(rt.global.read_header_timeout)
+        .keep_alive(true)
+        .half_close(false)
+        .max_buf_size(256 * 1024);
+    b.http2()
+        .timer(TokioTimer::new())
+        .max_concurrent_streams(256)
+        .adaptive_window(true)
+        .keep_alive_interval(Some(Duration::from_secs(30)))
+        .keep_alive_timeout(Duration::from_secs(20))
+        .max_header_list_size(64 * 1024);
+    if !rt.global.h2 {
+        b = b.http1_only();
+    }
+    b
+}
+
+/// Make sure every certificate the config needs is available (or being obtained).
+pub fn prepare_tls(rt: &Runtime) -> Result<(), String> {
+    let needs_internal = !rt.certs.internal.is_empty() || !rt.certs.acme.is_empty();
+    if needs_internal || rt.listeners.values().any(|l| l.tls) {
+        crate::tls::internal::init(&rt.global.storage)?;
+    }
+    crate::tls::internal::set_on_demand(&rt.certs.internal);
+    for n in &rt.certs.internal {
+        if !crate::tls::STORE.has(n) {
+            let ck = crate::tls::internal::issue(std::slice::from_ref(n))?;
+            crate::tls::STORE.insert(std::slice::from_ref(n), ck);
+        }
+    }
+    for (names, cert, key) in &rt.certs.manual {
+        let ck = crate::tls::load_manual(cert, key)?;
+        crate::tls::STORE.insert(names, ck);
+    }
+    let acme = crate::tls::acme::AcmeCfg {
+        ca: rt.global.acme_ca.clone(),
+        email: rt.global.email.clone(),
+        storage: rt.global.storage.clone(),
+    };
+    for d in &rt.certs.acme {
+        crate::tls::acme::load_cached(&acme, d);
+    }
+    Ok(())
+}
+
+/// Process signals: HUP reload, USR2 upgrade, TERM/INT/QUIT graceful stop.
+#[cfg(unix)]
+pub async fn signals(server: Arc<Server>) {
+    use tokio::signal::unix::{SignalKind, signal};
+    let mut hup = signal(SignalKind::hangup()).expect("SIGHUP handler");
+    let mut usr2 = signal(SignalKind::user_defined2()).expect("SIGUSR2 handler");
+    let mut term = signal(SignalKind::terminate()).expect("SIGTERM handler");
+    let mut int = signal(SignalKind::interrupt()).expect("SIGINT handler");
+    let mut quit = signal(SignalKind::quit()).expect("SIGQUIT handler");
+    loop {
+        tokio::select! {
+            _ = hup.recv() => {
+                tracing::info!("SIGHUP: reloading configuration");
+                if let Err(e) = server.reload_from_file().await {
+                    tracing::error!("reload failed, keeping current config: {e}");
+                }
+            }
+            _ = usr2.recv() => {
+                tracing::info!("SIGUSR2: starting binary upgrade");
+                if let Err(e) = server.upgrade() {
+                    tracing::error!("upgrade failed: {e}");
+                }
+            }
+            _ = term.recv() => { tracing::info!("SIGTERM: graceful shutdown"); server.trigger_shutdown(); return; }
+            _ = int.recv() => { tracing::info!("SIGINT: graceful shutdown"); server.trigger_shutdown(); return; }
+            _ = quit.recv() => { tracing::info!("SIGQUIT: graceful shutdown"); server.trigger_shutdown(); return; }
+        }
+    }
+}
+
+/// When started by an upgrading parent, tell it we're serving so it can drain.
+#[cfg(unix)]
+pub fn notify_parent() {
+    if let Ok(pid) = std::env::var(listener::PARENT_ENV)
+        && let Ok(pid) = pid.parse::<i32>()
+    {
+        // SAFETY: sending a signal has no memory-safety implications.
+        unsafe {
+            libc::kill(pid, libc::SIGTERM);
+        }
+        tracing::info!(parent = pid, "took over listeners; asked parent to drain");
+    }
+}

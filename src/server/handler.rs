@@ -1,0 +1,141 @@
+//! Per-request entry point: ACME challenges, host routing, handle_errors, logging, metrics.
+
+use crate::config::build::ListenerKind;
+use crate::http::placeholder::proto_str;
+use crate::http::{Abort, Ctx, ErrorMarker, Next, Resp, full_body};
+use crate::logging::Record;
+use http::{HeaderValue, Response, StatusCode, header};
+use http_body_util::BodyExt;
+use hyper::body::Incoming;
+use std::net::SocketAddr;
+
+static SERVER: HeaderValue = HeaderValue::from_static("nginr");
+
+pub async fn handle(
+    req: http::Request<Incoming>,
+    rt: super::LocalRt,
+    key: SocketAddr,
+    remote: SocketAddr,
+    local: SocketAddr,
+    tls: bool,
+) -> Result<Resp, Abort> {
+    // ACME HTTP-01 challenges are answered before any routing.
+    if !tls
+        && req.uri().path().starts_with("/.well-known/acme-challenge/")
+        && let Some(ka) = crate::tls::acme::challenge_response(req.uri().path())
+    {
+        let mut r = Response::new(full_body(ka));
+        r.headers_mut()
+            .insert(header::CONTENT_TYPE, HeaderValue::from_static("text/plain"));
+        return Ok(r);
+    }
+    let req = req.map(|b| {
+        b.map_err(|e| Box::new(e) as crate::http::BoxError)
+            .boxed_unsync()
+    });
+    let host = crate::http::request_host(&req);
+    let Some(ListenerKind::Http(router)) = rt.listeners.get(&key).map(|l| &l.kind) else {
+        return Ok(crate::http::error_response(StatusCode::MISDIRECTED_REQUEST));
+    };
+    let Some(site) = router.route(&host).cloned() else {
+        let mut r = crate::http::text_response(
+            StatusCode::NOT_FOUND,
+            format!("no site configured for host '{host}'\n"),
+        );
+        r.headers_mut().insert(header::SERVER, SERVER.clone());
+        metrics_observe(&r, &Ctx::new(remote, local, tls, "/".parse().unwrap()));
+        return Ok(r);
+    };
+
+    let mut ctx = Ctx::new(remote, local, tls, req.uri().clone());
+    // Request facts kept for logging and for handle_errors (which needs a request to route).
+    let need_snapshot = site.log.is_some() || site.errors.is_some();
+    let snapshot = need_snapshot.then(|| crate::http::handlers::headers::snapshot(&req));
+
+    let chain = Next {
+        chain: &site.entries,
+        parent: None,
+    };
+    let mut resp = chain.run(req, &mut ctx).await?;
+
+    if let (Some(errors), Some(marker)) = (
+        &site.errors,
+        resp.extensions().get::<ErrorMarker>().copied(),
+    ) {
+        ctx.error_status = Some(marker.0);
+        if let Some(snap) = &snapshot {
+            let mut ereq = crate::http::handlers::headers::snapshot(snap);
+            *ereq.uri_mut() = ctx.original_uri.clone();
+            let n = Next {
+                chain: errors,
+                parent: None,
+            };
+            let mut er = n.run(ereq, &mut ctx).await?;
+            // keep the original status unless the error route chose one explicitly
+            if er.status() == StatusCode::OK || er.extensions().get::<ErrorMarker>().is_some() {
+                *er.status_mut() = marker.0;
+            }
+            resp = er;
+        }
+    }
+
+    let server_hdr_removed = resp
+        .extensions_mut()
+        .remove::<crate::http::handlers::headers::NoServerHeader>()
+        .is_some();
+    if rt.global.server_header
+        && !server_hdr_removed
+        && !resp.headers().contains_key(header::SERVER)
+    {
+        resp.headers_mut().insert(header::SERVER, SERVER.clone());
+    }
+    resp.extensions_mut().remove::<ErrorMarker>();
+
+    metrics_observe(&resp, &ctx);
+    if let (Some(log), Some(s)) = (&site.log, &snapshot) {
+        let hdr = |h: header::HeaderName| {
+            s.headers()
+                .get(h)
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or("")
+                .to_string()
+        };
+        let ua = hdr(header::USER_AGENT);
+        let referer = hdr(header::REFERER);
+        let uri = ctx
+            .original_uri
+            .path_and_query()
+            .map(|p| p.as_str().to_string())
+            .unwrap_or_else(|| "/".into());
+        let size = resp
+            .headers()
+            .get(header::CONTENT_LENGTH)
+            .and_then(|v| v.to_str().ok())
+            .and_then(|v| v.parse().ok());
+        log.write(&Record {
+            ts: std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_secs_f64())
+                .unwrap_or(0.0),
+            remote_ip: ctx.remote.ip().to_string(),
+            method: s.method().as_str(),
+            host: &host,
+            uri: &uri,
+            proto: proto_str(s.version()),
+            status: resp.status().as_u16(),
+            size,
+            duration_ms: ctx.start.elapsed().as_secs_f64() * 1000.0,
+            user_agent: &ua,
+            referer: &referer,
+            upstream: ctx.upstream.as_deref(),
+            cache: ctx.cache_status,
+            user: ctx.user.as_deref(),
+            request_id: format!("{:016x}", ctx.request_id),
+        });
+    }
+    Ok(resp)
+}
+
+fn metrics_observe(resp: &Resp, ctx: &Ctx) {
+    crate::metrics::observe(resp.status().as_u16(), ctx.start.elapsed().as_secs_f64());
+}

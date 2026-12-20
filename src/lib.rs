@@ -1,0 +1,22 @@
+//! nginr ("engine rust") — a web server and reverse proxy combining nginx's performance
+//! model, Caddy's ease of use and Pingora's architecture.
+//!
+//! The crate is usable as a library: build a [`config::build::Runtime`] from Nginrfile text
+//! and run it with [`server::Server`], or implement [`http::Handler`] for custom logic.
+
+pub mod admin;
+pub mod config;
+pub mod http;
+pub mod limits;
+pub mod logging;
+pub mod metrics;
+pub mod nginx_import;
+pub mod proxy;
+pub mod server;
+pub mod tls;
+pub mod util;
+
+/// Install the process-wide rustls crypto provider (ring). Safe to call more than once.
+pub fn init_crypto() {
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+}

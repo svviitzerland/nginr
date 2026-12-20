@@ -1,0 +1,298 @@
+//! Admin API (default `localhost:2019`), Caddy-style: live config load/reload without
+//! restarts, upstream health, metrics, cache purge and a status page.
+
+use crate::config::build::Runtime;
+use crate::http::{Resp, full_body};
+use crate::server::Server;
+use http::{HeaderValue, Method, Response, StatusCode, header};
+use http_body_util::BodyExt;
+use hyper::body::Incoming;
+use hyper_util::rt::{TokioExecutor, TokioIo};
+use parking_lot::Mutex;
+use std::sync::{Arc, LazyLock};
+use tokio_util::sync::CancellationToken;
+
+static RUNNING: LazyLock<Mutex<Option<(String, CancellationToken)>>> =
+    LazyLock::new(|| Mutex::new(None));
+
+/// (Re)start the admin listener if its address changed. Returns a boxed future to break the
+/// async type cycle start → route → Server::apply → start.
+pub fn start(
+    server: Arc<Server>,
+    rt: &Runtime,
+) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>> {
+    let want = rt.global.admin.clone();
+    Box::pin(start_inner(server, want))
+}
+
+async fn start_inner(server: Arc<Server>, want: Option<String>) {
+    {
+        let mut cur = RUNNING.lock();
+        match (&*cur, &want) {
+            (Some((a, _)), Some(w)) if a == w => return,
+            (None, None) => return,
+            _ => {}
+        }
+        if let Some((_, tok)) = cur.take() {
+            tok.cancel();
+        }
+    }
+    let Some(addr) = want else { return };
+    let bind = if addr.starts_with("localhost:") {
+        addr.replacen("localhost", "127.0.0.1", 1)
+    } else {
+        addr.clone()
+    };
+    let l = match tokio::net::TcpListener::bind(&bind).await {
+        Ok(l) => l,
+        Err(e) => {
+            tracing::warn!("admin API not started on {addr}: {e}");
+            return;
+        }
+    };
+    let tok = CancellationToken::new();
+    *RUNNING.lock() = Some((addr.clone(), tok.clone()));
+    tracing::info!("admin API on http://{addr}");
+    tokio::spawn(async move {
+        loop {
+            let (s, _) = tokio::select! {
+                _ = tok.cancelled() => return,
+                r = l.accept() => match r { Ok(v) => v, Err(_) => continue },
+            };
+            let server = server.clone();
+            tokio::spawn(async move {
+                let svc = hyper::service::service_fn(move |req| {
+                    let server = server.clone();
+                    async move { Ok::<_, std::convert::Infallible>(route(req, server).await) }
+                });
+                let _ = hyper_util::server::conn::auto::Builder::new(TokioExecutor::new())
+                    .serve_connection(TokioIo::new(s), svc)
+                    .await;
+            });
+        }
+    });
+}
+
+fn json(status: StatusCode, v: serde_json::Value) -> Resp {
+    let mut r = Response::new(full_body(serde_json::to_vec_pretty(&v).unwrap_or_default()));
+    *r.status_mut() = status;
+    r.headers_mut().insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("application/json"),
+    );
+    r
+}
+
+fn text(status: StatusCode, s: impl Into<String>, ct: &'static str) -> Resp {
+    let mut r = Response::new(full_body(s.into()));
+    *r.status_mut() = status;
+    r.headers_mut()
+        .insert(header::CONTENT_TYPE, HeaderValue::from_static(ct));
+    r
+}
+
+/// Block DNS-rebinding / cross-site requests: only loopback hosts, no foreign Origin.
+fn allowed(req: &http::Request<Incoming>) -> bool {
+    let host = req
+        .headers()
+        .get(header::HOST)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
+    let h = crate::http::strip_port(host);
+    let local = matches!(h, "localhost" | "127.0.0.1" | "[::1]" | "::1");
+    let origin_ok = match req
+        .headers()
+        .get(header::ORIGIN)
+        .and_then(|v| v.to_str().ok())
+    {
+        None => true,
+        Some(o) => {
+            let oh = o.split("://").nth(1).unwrap_or("");
+            matches!(
+                crate::http::strip_port(oh),
+                "localhost" | "127.0.0.1" | "[::1]"
+            )
+        }
+    };
+    local && origin_ok
+}
+
+async fn route(req: http::Request<Incoming>, server: Arc<Server>) -> Resp {
+    if !allowed(&req) {
+        return json(
+            StatusCode::FORBIDDEN,
+            serde_json::json!({"error": "admin API only accepts loopback hosts"}),
+        );
+    }
+    let path = req.uri().path().trim_end_matches('/').to_string();
+    let method = req.method().clone();
+    match (method, path.as_str()) {
+        (Method::GET, "") => json(
+            StatusCode::OK,
+            serde_json::json!({
+                "server": "nginr", "version": env!("CARGO_PKG_VERSION"),
+                "endpoints": ["GET /config", "GET /config.json", "POST /load", "POST /reload", "POST /stop", "POST /upgrade",
+                              "GET /metrics", "GET /upstreams", "GET /certificates", "DELETE /cache", "GET /status", "GET /health"]
+            }),
+        ),
+        (Method::GET, "/health") => text(StatusCode::OK, "ok\n", "text/plain"),
+        (Method::GET, "/config") => text(
+            StatusCode::OK,
+            server.current.load().source.clone(),
+            "text/plain; charset=utf-8",
+        ),
+        (Method::GET, "/config.json") => json(
+            StatusCode::OK,
+            serde_json::to_value(&server.current.load().doc).unwrap_or_default(),
+        ),
+        (Method::POST, "/load") => {
+            let body = match req.into_body().collect().await {
+                Ok(b) => b.to_bytes(),
+                Err(e) => {
+                    return json(
+                        StatusCode::BAD_REQUEST,
+                        serde_json::json!({"error": e.to_string()}),
+                    );
+                }
+            };
+            let src = String::from_utf8_lossy(&body).to_string();
+            let file = server
+                .config_path
+                .as_ref()
+                .map(|p| p.display().to_string())
+                .unwrap_or_else(|| "admin".into());
+            match crate::config::build::load_str(&src, &file) {
+                Ok(rt) => match server.apply(rt).await {
+                    Ok(()) => json(StatusCode::OK, serde_json::json!({"status": "loaded"})),
+                    Err(e) => json(StatusCode::BAD_REQUEST, serde_json::json!({"error": e})),
+                },
+                Err(e) => json(StatusCode::BAD_REQUEST, serde_json::json!({"error": e})),
+            }
+        }
+        (Method::POST, "/reload") => match server.reload_from_file().await {
+            Ok(()) => json(StatusCode::OK, serde_json::json!({"status": "reloaded"})),
+            Err(e) => json(StatusCode::BAD_REQUEST, serde_json::json!({"error": e})),
+        },
+        (Method::POST, "/stop") => {
+            server.trigger_shutdown();
+            json(StatusCode::OK, serde_json::json!({"status": "stopping"}))
+        }
+        #[cfg(unix)]
+        (Method::POST, "/upgrade") => match server.upgrade() {
+            Ok(pid) => json(
+                StatusCode::OK,
+                serde_json::json!({"status": "upgrading", "new_pid": pid}),
+            ),
+            Err(e) => json(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                serde_json::json!({"error": e}),
+            ),
+        },
+        (Method::GET, "/metrics") => text(
+            StatusCode::OK,
+            crate::metrics::render(),
+            "text/plain; version=0.0.4",
+        ),
+        (Method::GET, "/upstreams") | (Method::GET, "/reverse_proxy/upstreams") => json(
+            StatusCode::OK,
+            serde_json::to_value(crate::proxy::upstream::status_all()).unwrap_or_default(),
+        ),
+        (Method::GET, "/certificates") => {
+            json(StatusCode::OK, serde_json::json!(crate::tls::STORE.names()))
+        }
+        (Method::DELETE, "/cache") | (Method::POST, "/cache/purge") => {
+            let zones = crate::http::handlers::cache::purge_all();
+            json(StatusCode::OK, serde_json::json!({"purged_zones": zones}))
+        }
+        (Method::GET, "/status") => text(
+            StatusCode::OK,
+            status_page(&server),
+            "text/html; charset=utf-8",
+        ),
+        _ => json(
+            StatusCode::NOT_FOUND,
+            serde_json::json!({"error": "not found"}),
+        ),
+    }
+}
+
+fn esc(s: &str) -> String {
+    s.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+}
+
+fn status_page(server: &Server) -> String {
+    use crate::metrics::*;
+    let rt = server.current.load();
+    let mut sites = String::new();
+    for (addr, l) in &rt.listeners {
+        let (kind, labels) = match &l.kind {
+            crate::config::build::ListenerKind::Tcp(_) => ("tcp", vec!["tcp proxy".to_string()]),
+            crate::config::build::ListenerKind::Http(r) => {
+                let mut v: Vec<String> = r.sites().iter().map(|s| s.label.clone()).collect();
+                v.sort();
+                v.dedup();
+                (if l.tls { "https" } else { "http" }, v)
+            }
+        };
+        sites.push_str(&format!(
+            "<tr><td>{kind}://{addr}</td><td>{}</td></tr>",
+            esc(&labels.join("<br>"))
+        ));
+    }
+    let mut ups = String::new();
+    for u in crate::proxy::upstream::status_all() {
+        let ok = u.healthy && !u.passive_down;
+        ups.push_str(&format!(
+            "<tr><td>{}</td><td class={}>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{:.1} ms</td></tr>",
+            esc(&u.address),
+            if ok { "ok" } else { "bad" },
+            if ok { "healthy" } else { "down" },
+            u.num_requests,
+            u.total_requests,
+            u.fails,
+            u.last_latency_ms
+        ));
+    }
+    if ups.is_empty() {
+        ups = "<tr><td colspan=7>no upstreams</td></tr>".into();
+    }
+    let status: Vec<String> = (1..6)
+        .map(|i| format!("{i}xx: {}", STATUS[i].get()))
+        .collect();
+    format!(
+        r#"<!DOCTYPE html><html><head><meta charset="utf-8"><meta http-equiv="refresh" content="5"><title>nginr status</title>
+<style>body{{font:14px/1.5 system-ui,sans-serif;max-width:60rem;margin:2rem auto;padding:0 1rem;color:#1a1a1a}}
+h1{{font-size:1.4rem}}h2{{font-size:1rem;margin-top:2rem}}table{{border-collapse:collapse;width:100%}}
+td,th{{text-align:left;padding:.3rem .6rem;border-bottom:1px solid #e5e5e5;vertical-align:top}}
+.grid{{display:grid;grid-template-columns:repeat(auto-fit,minmax(10rem,1fr));gap:.75rem}}
+.card{{border:1px solid #e5e5e5;border-radius:8px;padding:.75rem}}.card b{{display:block;font-size:1.3rem}}
+.ok{{color:#0a7d32}}.bad{{color:#c62828;font-weight:600}}
+@media(prefers-color-scheme:dark){{body{{background:#121212;color:#e6e6e6}}td,th,.card{{border-color:#2c2c2c}}}}</style></head>
+<body><h1>nginr {ver}</h1>
+<div class=grid>
+<div class=card>Active connections<b>{active}</b></div>
+<div class=card>Requests<b>{reqs}</b></div>
+<div class=card>Upstream errors<b>{uerr}</b></div>
+<div class=card>Cache hit / miss<b>{ch} / {cm}</b></div>
+<div class=card>Rate limited<b>{rl}</b></div>
+<div class=card>Reloads<b>{rel}</b></div>
+</div>
+<p>{status}</p>
+<h2>Listeners</h2><table><tr><th>Address</th><th>Sites</th></tr>{sites}</table>
+<h2>Upstreams</h2><table><tr><th>Address</th><th>Health</th><th>In flight</th><th>Requests</th><th>Fails</th><th>Latency</th></tr>{ups}</table>
+<h2>Certificates</h2><p>{certs}</p>
+</body></html>"#,
+        ver = env!("CARGO_PKG_VERSION"),
+        active = server.active_connections(),
+        reqs = REQUESTS.get(),
+        uerr = UPSTREAM_ERRORS.get(),
+        ch = CACHE_HITS.get(),
+        cm = CACHE_MISSES.get(),
+        rl = RATE_LIMITED.get(),
+        rel = CONFIG_RELOADS.get(),
+        status = status.join(" · "),
+        certs = esc(&crate::tls::STORE.names().join(", ")),
+    )
+}
