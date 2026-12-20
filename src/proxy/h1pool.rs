@@ -5,6 +5,7 @@
 //! Each worker thread keeps idle connections in its own list (nginx `keepalive` is per
 //! worker too), so checkout and checkin never touch memory another core writes.
 
+use super::watch::{Mark, WatchIo};
 use crate::http::Body;
 use hyper::client::conn::http1::{self, SendRequest};
 use hyper_util::rt::TokioIo;
@@ -15,7 +16,7 @@ use std::time::{Duration, Instant};
 type Sender = SendRequest<Body>;
 
 thread_local! {
-    static IDLE: RefCell<HashMap<Box<str>, Vec<(Sender, Instant)>, ahash::RandomState>> = RefCell::new(HashMap::default());
+    static IDLE: RefCell<HashMap<Box<str>, Vec<(Sender, Mark, Instant)>, ahash::RandomState>> = RefCell::new(HashMap::default());
 }
 
 pub enum PoolError {
@@ -35,21 +36,21 @@ impl std::fmt::Display for PoolError {
 }
 
 /// An idle connection that is still open, or None.
-fn take_idle(hostport: &str, idle_timeout: Duration) -> Option<Sender> {
+fn take_idle(hostport: &str, idle_timeout: Duration) -> Option<(Sender, Mark)> {
     IDLE.with(|m| {
         let mut m = m.borrow_mut();
         let list = m.get_mut(hostport)?;
         let now = Instant::now();
-        while let Some((s, t)) = list.pop() {
+        while let Some((s, m, t)) = list.pop() {
             if !s.is_closed() && now.duration_since(t) < idle_timeout {
-                return Some(s);
+                return Some((s, m));
             }
         }
         None
     })
 }
 
-pub fn put_idle(hostport: &str, s: Sender, max_idle: usize) {
+pub fn put_idle(hostport: &str, s: Sender, mark: Mark, max_idle: usize) {
     if s.is_closed() || max_idle == 0 {
         return;
     }
@@ -57,15 +58,15 @@ pub fn put_idle(hostport: &str, s: Sender, max_idle: usize) {
         let mut m = m.borrow_mut();
         if let Some(list) = m.get_mut(hostport) {
             if list.len() < max_idle {
-                list.push((s, Instant::now()));
+                list.push((s, mark, Instant::now()));
             }
             return;
         }
-        m.insert(hostport.into(), vec![(s, Instant::now())]);
+        m.insert(hostport.into(), vec![(s, mark, Instant::now())]);
     });
 }
 
-async fn connect(hostport: &str, dial_timeout: Duration) -> Result<Sender, PoolError> {
+async fn connect(hostport: &str, dial_timeout: Duration) -> Result<(Sender, Mark), PoolError> {
     let stream =
         match tokio::time::timeout(dial_timeout, tokio::net::TcpStream::connect(hostport)).await {
             Ok(Ok(s)) => s,
@@ -73,18 +74,24 @@ async fn connect(hostport: &str, dial_timeout: Duration) -> Result<Sender, PoolE
             Err(_) => return Err(PoolError::Timeout),
         };
     let _ = stream.set_nodelay(true);
+    let io = WatchIo::new(TokioIo::new(stream));
+    let mark = io.mark();
     let (sender, conn) = http1::Builder::new()
         .preserve_header_case(false)
         .max_buf_size(256 * 1024)
-        .handshake(TokioIo::new(stream))
+        .handshake(io)
         .await
         .map_err(|e| PoolError::Connect(e.to_string()))?;
     // runs on the current worker, next to the requests that use it
     tokio::spawn(async move {
         let _ = conn.await;
     });
-    Ok(sender)
+    Ok((sender, mark))
 }
+
+/// The connection a request is on, for whoever waits for its answer: None while one is
+/// still being set up.
+pub type InUse = parking_lot::Mutex<Option<Mark>>;
 
 /// Send a request, reusing an idle connection when there is one. A request that never left
 /// because the idle connection had just closed is resent once on a fresh connection.
@@ -93,25 +100,29 @@ pub async fn send(
     req: http::Request<Body>,
     dial_timeout: Duration,
     idle_timeout: Duration,
-) -> Result<(http::Response<hyper::body::Incoming>, Sender), PoolError> {
+    in_use: &InUse,
+) -> Result<(http::Response<hyper::body::Incoming>, Sender, Mark), PoolError> {
     let mut req = req;
-    if let Some(mut s) = take_idle(hostport, idle_timeout)
+    if let Some((mut s, mark)) = take_idle(hostport, idle_timeout)
         && s.ready().await.is_ok()
     {
+        *in_use.lock() = Some(mark.clone());
         match s.try_send_request(req).await {
-            Ok(resp) => return Ok((resp, s)),
+            Ok(resp) => return Ok((resp, s, mark)),
             Err(mut e) => match e.take_message() {
                 Some(back) => req = back,
                 None => return Err(PoolError::Upstream(e.into_error())),
             },
         }
+        *in_use.lock() = None;
     }
-    let mut s = connect(hostport, dial_timeout).await?;
+    let (mut s, mark) = connect(hostport, dial_timeout).await?;
+    *in_use.lock() = Some(mark.clone());
     s.ready()
         .await
         .map_err(|e| PoolError::Connect(e.to_string()))?;
     match s.send_request(req).await {
-        Ok(resp) => Ok((resp, s)),
+        Ok(resp) => Ok((resp, s, mark)),
         Err(e) => Err(PoolError::Upstream(e)),
     }
 }

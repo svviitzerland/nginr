@@ -8,6 +8,7 @@ pub mod ketama;
 pub mod stream;
 pub mod transport;
 pub mod upstream;
+pub mod watch;
 
 use crate::config::build::BuildCtx;
 use crate::config::parser::Node;
@@ -513,20 +514,13 @@ impl Handler for ReverseProxy {
                 let t0_body = Instant::now();
                 // The upstream may be silent while the request body is still on its way
                 // to it, but not after: the body reports its progress to the wait below.
-                let progress = Arc::new(std::sync::atomic::AtomicU64::new(0));
+                let progress = Arc::new(std::sync::atomic::AtomicU64::new(watch::now_ms()));
                 let b = Tracked {
                     inner: b,
                     at: progress.clone(),
-                    t0: t0_body,
                 }
                 .boxed_unsync();
-                let out_req = Request::from_parts(p, b);
-                let wait = HeadWait {
-                    hard: self.resp_header_timeout,
-                    idle: self.read_idle,
-                    progress,
-                    t0: t0_body,
-                };
+                let mut out_req = Request::from_parts(p, b);
                 let st = up.state.clone();
                 st.inflight.inc();
                 st.requests.inc();
@@ -534,22 +528,57 @@ impl Handler for ReverseProxy {
                 let t0 = Instant::now();
                 let mut pooled_sender = None;
                 let res: Result<http::Response<hyper::body::Incoming>, Option<UpErr>> = if pooled {
+                    let in_use = h1pool::InUse::new(None);
                     let fut = h1pool::send(
                         &up.hostport,
                         out_req,
                         self.tcfg.dial_timeout,
                         self.tcfg.idle_timeout,
+                        &in_use,
                     );
+                    let wait = HeadWait {
+                        hard: self.resp_header_timeout,
+                        idle: self.read_idle,
+                        dial: self.tcfg.dial_timeout,
+                        progress,
+                        t0: t0_body,
+                        probe: || match in_use.lock().as_ref() {
+                            None => Probe::Dialing,
+                            Some(m) => Probe::Conn(Some(m.get())),
+                        },
+                    };
                     let r = match wait.run(fut).await {
                         Some(r) => r.map_err(|e| Some(UpErr::Pool(e))),
                         None => Err(None),
                     };
-                    r.map(|(resp, s)| {
-                        pooled_sender = Some(s);
+                    r.map(|(resp, s, mark)| {
+                        pooled_sender = Some((s, mark));
                         resp
                     })
                 } else {
+                    // the client picks the connection, and reports it here once it has one
+                    let picked =
+                        hyper_util::client::legacy::connect::capture_connection(&mut out_req);
+                    let h2c = self.h2c;
                     let fut = transport::client(&self.tcfg).request(out_req);
+                    let wait = HeadWait {
+                        hard: self.resp_header_timeout,
+                        idle: self.read_idle,
+                        dial: self.tcfg.dial_timeout,
+                        progress,
+                        t0: t0_body,
+                        probe: || match &*picked.connection_metadata() {
+                            None => Probe::Dialing,
+                            // other streams share an HTTP/2 connection: its reads say
+                            // nothing about this request
+                            Some(c) if h2c || c.is_negotiated_h2() => Probe::Conn(None),
+                            Some(c) => {
+                                let mut e = http::Extensions::new();
+                                c.get_extras(&mut e);
+                                Probe::Conn(e.get::<watch::Mark>().map(|m| m.get()))
+                            }
+                        },
+                    };
                     match wait.run(fut).await {
                         Some(r) => r.map_err(|e| Some(UpErr::Client(e))),
                         None => Err(None),
@@ -595,8 +624,9 @@ impl Handler for ReverseProxy {
                         if !self.header_down.is_empty() {
                             apply(&self.header_down, &mut rparts.headers, &snapshot, ctx);
                         }
-                        let pool = pooled_sender
-                            .map(|s| (s, up.hostport.clone(), self.tcfg.max_idle_per_host));
+                        let pool = pooled_sender.map(|(s, mark)| {
+                            (s, mark, up.hostport.clone(), self.tcfg.max_idle_per_host)
+                        });
                         let guarded = GuardedBody {
                             inner: rbody,
                             state: Some(st),
@@ -672,8 +702,8 @@ enum UpErr {
 /// A request body that notes when it last moved.
 struct Tracked {
     inner: crate::http::Body,
+    /// When the body last moved, on the clock of [`watch::now_ms`].
     at: Arc<std::sync::atomic::AtomicU64>,
-    t0: Instant,
 }
 
 impl HttpBody for Tracked {
@@ -685,8 +715,7 @@ impl HttpBody for Tracked {
     ) -> Poll<Option<Result<Frame<Bytes>, Self::Error>>> {
         let r = Pin::new(&mut self.inner).poll_frame(cx);
         if r.is_ready() {
-            self.at
-                .store(self.t0.elapsed().as_millis() as u64, Ordering::Relaxed);
+            self.at.store(watch::now_ms(), Ordering::Relaxed);
         }
         r
     }
@@ -698,32 +727,65 @@ impl HttpBody for Tracked {
     }
 }
 
-/// Waits for an upstream's response head: at most `hard` in total when configured, and
-/// never longer than `idle` without the request body moving either.
-struct HeadWait {
-    hard: Option<Duration>,
-    idle: Duration,
-    progress: Arc<std::sync::atomic::AtomicU64>,
-    t0: Instant,
+/// What the connection a request went out on is doing.
+enum Probe {
+    /// Still being set up.
+    Dialing,
+    /// In use. When it last delivered bytes, where that can be told for this request.
+    Conn(Option<u64>),
 }
 
-impl HeadWait {
+/// Waits for an upstream's response head: at most `hard` in total when configured, and
+/// never longer than `idle` with nothing moving. The request body moving counts, and so
+/// do bytes arriving from the upstream, so a head that comes in pieces is not silence.
+/// Setting up the connection is not silence either: it has its own limit, `dial`.
+struct HeadWait<P> {
+    hard: Option<Duration>,
+    idle: Duration,
+    dial: Duration,
+    /// When the request body last moved, on the clock of [`watch::now_ms`].
+    progress: Arc<std::sync::atomic::AtomicU64>,
+    t0: Instant,
+    probe: P,
+}
+
+impl<P: Fn() -> Probe> HeadWait<P> {
+    /// When the wait gives up unless something moves first, and whether the connection is
+    /// still being set up.
+    fn due(&self) -> (u64, bool) {
+        let ms = |d: Duration| d.as_millis().min(u64::MAX as u128) as u64;
+        let moved = self.progress.load(Ordering::Relaxed);
+        let (last, dialing) = match (self.probe)() {
+            Probe::Dialing => (moved.saturating_add(ms(self.dial)), true),
+            Probe::Conn(seen) => (moved.max(seen.unwrap_or(0)), false),
+        };
+        (last.saturating_add(ms(self.idle)), dialing)
+    }
+
     async fn run<F: Future>(&self, fut: F) -> Option<F::Output> {
+        /// How often to look whether a connection being set up is ready, so the idle
+        /// limit starts from that moment.
+        const LOOK: Duration = Duration::from_millis(50);
         let mut fut = std::pin::pin!(fut);
+        // start the request first: a pooled connection is picked right away
+        if let Poll::Ready(r) = std::future::poll_fn(|cx| Poll::Ready(fut.as_mut().poll(cx))).await
+        {
+            return Some(r);
+        }
         let end = self.hard.map(|h| self.t0 + h);
         loop {
-            let moved = self.t0 + Duration::from_millis(self.progress.load(Ordering::Relaxed));
-            let mut until = moved + self.idle;
+            let (due, dialing) = self.due();
+            let mut until = watch::at(due);
+            if dialing {
+                until = until.min(Instant::now() + LOOK);
+            }
             if let Some(end) = end {
                 until = until.min(end);
             }
             match tokio::time::timeout_at(until.into(), fut.as_mut()).await {
                 Ok(r) => return Some(r),
                 Err(_) => {
-                    let moved =
-                        self.t0 + Duration::from_millis(self.progress.load(Ordering::Relaxed));
-                    let now = Instant::now();
-                    if end.is_some_and(|e| now >= e) || now >= moved + self.idle {
+                    if end.is_some_and(|e| Instant::now() >= e) || watch::now_ms() >= self.due().0 {
                         return None;
                     }
                 }
@@ -737,6 +799,7 @@ struct GuardedBody {
     state: Option<Arc<UpstreamState>>,
     pool: Option<(
         hyper::client::conn::http1::SendRequest<crate::http::Body>,
+        watch::Mark,
         Arc<str>,
         usize,
     )>,
@@ -754,9 +817,9 @@ impl Drop for GuardedBody {
         }
         // an empty body (204, 304, HEAD) is never polled, but its connection is reusable
         if self.inner.is_end_stream()
-            && let Some((sender, key, max)) = self.pool.take()
+            && let Some((sender, mark, key, max)) = self.pool.take()
         {
-            h1pool::put_idle(&key, sender, max);
+            h1pool::put_idle(&key, sender, mark, max);
         }
     }
 }
@@ -792,8 +855,8 @@ impl HttpBody for GuardedBody {
                 if let Some(s) = self.state.take() {
                     s.inflight.dec();
                 }
-                if let Some((sender, key, max)) = self.pool.take() {
-                    h1pool::put_idle(&key, sender, max);
+                if let Some((sender, mark, key, max)) = self.pool.take() {
+                    h1pool::put_idle(&key, sender, mark, max);
                 }
                 Poll::Ready(None)
             }

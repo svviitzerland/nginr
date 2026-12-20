@@ -1022,6 +1022,23 @@ impl<S: FastIo> Future for Write<'_, S> {
 }
 
 impl<S> Write<'_, S> {
+    /// How many bytes have been handed to the transport so far.
+    pub(crate) fn written(&self) -> usize {
+        self.done
+    }
+
+    /// When the wait in progress gives up, if the write is waiting.
+    pub(crate) fn deadline(&self) -> Option<tokio::time::Instant> {
+        self.until
+    }
+
+    /// Carry on a wait that an earlier write of the same bytes began, so that splitting a
+    /// write in two does not give a stalled peer more time.
+    pub(crate) fn resume(mut self, until: Option<tokio::time::Instant>) -> Self {
+        self.until = until;
+        self
+    }
+
     fn wait(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         if self.w.pace.expired(cx, &mut self.until, self.w.stall) {
             return Poll::Ready(Err(io::ErrorKind::TimedOut.into()));

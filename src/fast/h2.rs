@@ -1371,6 +1371,8 @@ pub async fn serve<S: FastIo>(io: &mut S, cx: ConnCx<'_>, local: SocketAddr) {
     let mut stall: Option<Instant> = None;
     // wakes the connection when a held request's body is overdue
     let mut body_timer: Option<Pin<Box<tokio::time::Sleep>>> = None;
+    // the deadline of a write that was interrupted to reset an overdue request
+    let mut write_until: Option<tokio::time::Instant> = None;
     loop {
         if preface && rbuf.len() >= PREFACE.len() {
             if &rbuf[..PREFACE.len()] != PREFACE {
@@ -1445,8 +1447,34 @@ pub async fn serve<S: FastIo>(io: &mut S, cx: ConnCx<'_>, local: SocketAddr) {
         if !c.wbuf.is_empty() {
             // bounded by the write timeout alone, not by the idle deadline set earlier
             cx.st.park();
-            if super::write_all(io, w, &c.wbuf).await.is_err() {
-                return;
+            // A client that reads slowly must not keep a held request past its body
+            // deadline, so the write also watches that timer. When it fires the bytes
+            // already sent are dropped from the buffer and the loop runs again: the reset
+            // goes after the frames still queued, and the write keeps its own deadline.
+            let mut wr = super::write_all(io, w, &c.wbuf).resume(write_until.take());
+            let done = poll_fn(|pcx| {
+                if let Poll::Ready(r) = Pin::new(&mut wr).poll(pcx) {
+                    return Poll::Ready(Some(r));
+                }
+                if body_due.is_some()
+                    && let Some(t) = &mut body_timer
+                    && t.as_mut().poll(pcx).is_ready()
+                {
+                    return Poll::Ready(None);
+                }
+                Poll::Pending
+            })
+            .await;
+            match done {
+                Some(Ok(())) => {}
+                Some(Err(_)) => return,
+                None => {
+                    let sent = wr.written();
+                    write_until = wr.deadline();
+                    c.wbuf.drain(..sent);
+                    c.now = Instant::now();
+                    continue;
+                }
             }
             c.wbuf.clear();
             if c.wbuf.capacity() > 2 * WBUF_HIGH {
