@@ -347,13 +347,36 @@ async fn a_body_that_never_arrives_is_given_up_on() {
             let len = u32::from_be_bytes([0, got[at], got[at + 1], got[at + 2]]) as usize;
             let stream = u32::from_be_bytes([got[at + 5], got[at + 6], got[at + 7], got[at + 8]]);
             assert_ne!(got[at + 3], 7, "the connection was shut down");
+            if at + 9 + len > got.len() {
+                break;
+            }
             if got[at + 3] == 3 && stream == 1 {
+                assert_eq!(&got[at + 9..at + 9 + len], &[0, 0, 0, 8], "not CANCEL");
                 reset = true;
             }
             at += 9 + len;
         }
     }
     assert!(reset, "the stalled request was never reset");
+    // only the stream is gone: the connection still answers a ping
+    let mut ping = Vec::new();
+    frame(&mut ping, 6, 0, 0, b"survives");
+    s.write_all(&ping).await.unwrap();
+    s.flush().await.unwrap();
+    let mut tail = Vec::new();
+    let alive = tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            match s.read(&mut buf).await {
+                Ok(n) if n > 0 => tail.extend_from_slice(&buf[..n]),
+                _ => return false,
+            }
+            if tail.windows(8).any(|w| w == b"survives") {
+                return true;
+            }
+        }
+    })
+    .await;
+    assert_eq!(alive, Ok(true), "the connection did not survive the reset");
     assert!(
         started.elapsed() >= Duration::from_millis(900),
         "reset before the limit"

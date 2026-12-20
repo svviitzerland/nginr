@@ -619,7 +619,8 @@ impl<'a> Conn<'a> {
                 s.recv_win += refill as i64;
                 s.recv_unacked = 0;
             }
-            if s.held.is_some() {
+            // only real body bytes count as progress, not empty or padded frames
+            if s.held.is_some() && !data.is_empty() {
                 s.body_at = Some(self.now);
             }
             if !data.is_empty()
