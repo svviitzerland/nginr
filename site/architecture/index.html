@@ -1,0 +1,238 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Architecture · nginr</title>
+<meta name="description" content="How nginr works inside: one worker per CPU core, two request paths, per worker caches and reloads that swap a pointer.">
+<meta name="theme-color" content="#ffffff">
+<meta property="og:title" content="Architecture · nginr">
+<meta property="og:description" content="How nginr works inside: one worker per CPU core, two request paths, per worker caches and reloads that swap a pointer.">
+<meta property="og:type" content="website">
+<link rel="icon" href="../favicon.svg" type="image/svg+xml">
+<link rel="preload" href="../assets/fonts/archivo.woff2" as="font" type="font/woff2" crossorigin>
+<link rel="stylesheet" href="../assets/style.css">
+<link rel="stylesheet" href="../assets/arch.css">
+</head>
+<body>
+<a class="skip" href="#main">Skip to content</a>
+<header class="nav">
+  <div class="wrap">
+    <a class="brand" href="../"><img src="../assets/logo.svg" alt="" width="24" height="26">nginr</a>
+    <nav aria-label="Main">
+      <a href="../docs/">Docs</a>
+      <a href="./" aria-current="page">Architecture</a>
+      <a class="wide" href="../#benchmarks">Benchmarks</a>
+      <a class="wide" href="../#security">Security</a>
+      <a href="https://github.com/svviitzerland/nginr">GitHub</a>
+    </nav>
+  </div>
+</header>
+
+<main id="main" class="wrap">
+  <button class="btn plain doc-menu" type="button" aria-expanded="false" style="margin-top:20px">Sections</button>
+  <div class="docs arch">
+    <aside class="side" aria-label="Architecture">
+      <h2>Architecture</h2>
+      <a href="#overview">Overview</a>
+      <a href="#workers">One worker per core</a>
+      <a href="#request">Life of a request</a>
+      <a href="#owned">What a worker owns</a>
+      <a href="#reload">Reload</a>
+      <a href="#nginx">Compared with nginx</a>
+      <a href="#limits">What it does not do</a>
+      <h2>More</h2>
+      <a href="../docs/">Docs</a>
+      <a href="../docs/#benchmarks">Benchmarks</a>
+    </aside>
+    <article class="prose">
+
+<section id="overview">
+<h1>How nginr works</h1>
+<p class="lead">nginr is one process with one worker thread per CPU core. A worker has its own listening socket, its own event loop, its own file cache and its own connections to your backends. A request is handled from start to finish by one worker, on one core, without waiting on any other.</p>
+<p>This page follows the code as it is today. Where something is slower, missing or works on Linux only, it says so.</p>
+</section>
+
+<section id="workers">
+<h2>One worker per core</h2>
+<p>At start nginr counts the CPUs it may use and starts that many workers. Each one opens its own socket on every address you serve. On Linux each worker is pinned to one CPU, and the kernel is told to hand a new connection to the worker on the CPU where its packets arrive. The packet, the socket and the code that answers all stay on one core.</p>
+
+<figure class="fig cores" aria-labelledby="cores-cap">
+  <div class="stage">
+    <div class="who clients">Clients</div>
+    <div class="who kernel">Kernel</div>
+    <div class="lane" style="--i:0"><i></i><i></i><i></i></div>
+    <div class="worker"><b>Worker 0</b><span>CPU 0</span><ul><li>socket</li><li>event loop</li><li>file cache</li><li>upstream pool</li><li>log buffer</li></ul></div>
+    <div class="lane" style="--i:1"><i></i><i></i><i></i></div>
+    <div class="worker"><b>Worker 1</b><span>CPU 1</span><ul><li>socket</li><li>event loop</li><li>file cache</li><li>upstream pool</li><li>log buffer</li></ul></div>
+    <div class="lane" style="--i:2"><i></i><i></i><i></i></div>
+    <div class="worker"><b>Worker 2</b><span>CPU 2</span><ul><li>socket</li><li>event loop</li><li>file cache</li><li>upstream pool</li><li>log buffer</li></ul></div>
+    <div class="lane" style="--i:3"><i></i><i></i><i></i></div>
+    <div class="worker"><b>Worker 3</b><span>CPU 3</span><ul><li>socket</li><li>event loop</li><li>file cache</li><li>upstream pool</li><li>log buffer</li></ul></div>
+  </div>
+  <div class="beside">
+    <div><b>Main thread</b><span>Reads the config, handles signals, serves the admin API and renews certificates. It never touches a request.</span></div>
+    <div><b>Log writer</b><span>One thread that collects every worker's log lines and writes them to disk every 100 ms.</span></div>
+  </div>
+  <figcaption id="cores-cap">A machine with four cores. Each dot is a connection. It enters on one core and never leaves it.</figcaption>
+</figure>
+
+<h3>Why this is fast</h3>
+<ul>
+<li><b>No waiting on other cores.</b> Workers do not share a queue, a cache or a connection pool, so they never wait for each other.</li>
+<li><b>Warm memory.</b> The data for a connection stays in the cache of the core that handles it.</li>
+<li><b>Nothing blocks.</b> A worker runs an event loop. It serves thousands of connections by doing a little work for whichever one is ready, the same idea nginx is built on.</li>
+</ul>
+<h3>The fine print</h3>
+<ul>
+<li>Pinning and steering need Linux on x86_64, ARM64 or RISC-V. On macOS the kernel spreads connections its own way.</li>
+<li>Pinning is skipped when nginr does not own CPUs 0 to n, which is common in containers with a CPU set.</li>
+<li>If a worker ends up with less than a quarter of its fair share of connections, for example because one core handles all network interrupts, nginr turns steering off and lets the kernel spread connections evenly. It logs when it does.</li>
+<li>Turn the whole thing off with <code>cpu_affinity off</code>.</li>
+</ul>
+</section>
+
+<section id="request">
+<h2>Life of a request</h2>
+<p>nginr has two ways to answer. The <b>fast lane</b> is its own HTTP/1.1 and HTTP/2 code, written for the two things most sites do: send a file and pass a request to a backend. The <b>full pipeline</b> runs everything else through a chain of handlers on top of the hyper library. Which one a site gets is decided once, when the config is loaded.</p>
+<p>Pick a request and follow it.</p>
+
+<div class="player" data-player>
+  <div class="pick" role="group" aria-label="Request to follow">
+    <button type="button" class="on" data-case="file" aria-pressed="true">A static file</button>
+    <button type="button" data-case="proxy" aria-pressed="false">A proxied request</button>
+    <button type="button" data-case="odd" aria-pressed="false">Something unusual</button>
+  </div>
+  <div class="route" data-lane="fast">
+    <i class="pkt" aria-hidden="true"></i>
+    <ol class="trunk">
+      <li data-step="accept"><b>Accept</b><p>The connection arrives on this worker's own socket. Nothing is handed between threads.</p></li>
+      <li data-step="tls"><b>TLS</b><p>For HTTPS the handshake runs here with rustls. It also settles whether the client speaks HTTP/2 or HTTP/1.1.</p></li>
+      <li data-step="parse"><b>Read the request</b><p>The request line and headers are parsed in place, without copying them.</p></li>
+      <li data-step="route"><b>Find the site</b><p>The Host header picks the site. Its plan was made when the config loaded: this site only serves files, so it runs on the fast lane.</p></li>
+    </ol>
+    <div class="fork">
+      <ol class="branch fast"><li class="head">Fast lane</li>
+        <li data-step="work"><b>File cache</b><p>This worker keeps the file with its headers already written out as bytes, and its gzip, zstd or brotli form once a client has asked for one. The file on disk is checked at most once a second.</p></li>
+      </ol>
+      <ol class="branch full"><li class="head">Full pipeline</li>
+        <li data-step="chain"><b>Handler chain</b><p>Not used for this request.</p></li>
+      </ol>
+    </div>
+    <ol class="trunk end">
+      <li data-step="write"><b>Answer</b><p>Headers and body leave in one write. If the client sent several requests at once, their answers leave together.</p></li>
+    </ol>
+  </div>
+  <p class="playbar"><button type="button" class="btn plain" data-replay>Play again</button><span data-status aria-live="polite"></span></p>
+</div>
+
+<h3>When the fast lane steps aside</h3>
+<p>The fast lane only handles what it is sure about. It hands the connection to the full pipeline when it meets any of these:</p>
+<ul>
+<li>A site that uses matchers, rewrites, redirects, auth, rate limits, the response cache, templates, <code>handle_errors</code> or headers built from placeholders.</li>
+<li>A file larger than 1 MB, a <code>Range</code> request, a directory listing or a missing file.</li>
+<li>A WebSocket upgrade, a chunked request body or an <code>Expect</code> header.</li>
+<li>A request over HTTP/2 that is not a plain file hit. Proxying over HTTP/2 uses the full pipeline.</li>
+<li>Anything malformed or ambiguous. The stricter parser judges it.</li>
+</ul>
+<p>The handover happens before a single byte of the answer is written. The bytes already read are replayed, the connection stays open and the client can not tell. Both paths are tested against each other on every commit: same requests, and the responses and access logs must match.</p>
+</section>
+
+<section id="owned">
+<h2>What a worker owns</h2>
+<p>Most of what a request needs lives inside its worker and is never locked.</p>
+<div class="tscroll"><table>
+<tr><th>Thing</th><th>How it works</th><th>Limit</th></tr>
+<tr><td>File cache</td><td>Files with ready made header bytes and compressed forms</td><td>Files up to 1 MB. 64 MB and 16,384 files per worker. Rechecked on disk once a second</td></tr>
+<tr><td>Upstream pool</td><td>Idle connections to backends, reused for the next request</td><td>Dropped after 90 s idle, or just before the backend's own keep alive limit</td></tr>
+<tr><td>Log buffer</td><td>Finished log lines waiting for the writer thread</td><td>4 MB per worker. Beyond that lines are dropped, never requests</td></tr>
+<tr><td>Config snapshot</td><td>A private reference to the current config</td><td>Refreshed after a reload</td></tr>
+</table></div>
+<h3>What is shared on purpose</h3>
+<p>Some things are only correct when every worker sees the same value. These are shared and built to be cheap to share: rate limit counters, upstream health and load, the response cache, metrics and the count of open connections per address.</p>
+<h3>What this costs</h3>
+<p>Each worker fills its own file cache, so a hot file is held once per worker. With 8 workers the file caches can use up to 512 MB in the worst case. A worker that serves few files uses little.</p>
+</section>
+
+<section id="reload">
+<h2>Reload</h2>
+<p>Changing the config does not start new processes and does not close anything. nginr reads the new file completely, checks it, and only then swaps one pointer. Sockets stay bound. Requests in flight finish under the config they started with.</p>
+
+<figure class="fig swap" data-swap aria-labelledby="swap-cap">
+  <div class="cfgs">
+    <div class="cfg" data-v="1"><b>Nginrfile v1</b><span>in use</span></div>
+    <div class="cfg" data-v="2"><b>Nginrfile v2</b><span>on disk</span></div>
+  </div>
+  <ol class="wk">
+    <li>Worker 0<em>v1</em></li>
+    <li>Worker 1<em>v1</em></li>
+    <li>Worker 2<em>v1</em></li>
+    <li>Worker 3<em>v1</em></li>
+  </ol>
+  <p class="conns"><b>3,208</b> open connections</p>
+  <p class="status" data-status aria-live="polite">Serving with v1.</p>
+  <p class="playbar"><button type="button" class="btn plain" data-run="ok">Reload</button><button type="button" class="btn plain" data-run="bad">Reload a broken file</button></p>
+  <figcaption id="swap-cap">Press a button. The number of open connections does not move in either case.</figcaption>
+</figure>
+
+<ul>
+<li><b>A broken file changes nothing.</b> It is rejected with the file and line of the error, and the old config keeps serving.</li>
+<li><b>Listeners persist.</b> Only addresses you added or removed are bound or closed.</li>
+<li><b>Long connections survive.</b> A WebSocket opened before a reload is still open after it.</li>
+<li><b>It is tested.</b> A test reloads 150 times while clients keep connecting and sending. Not one request may fail.</li>
+</ul>
+<p>Replacing the binary itself is a different step. <code>nginr upgrade</code> starts the new binary, passes it the listening sockets, and the old process finishes its connections and exits.</p>
+</section>
+
+<section id="nginx">
+<h2>Compared with nginx</h2>
+<p>nginr borrows the core idea of nginx: a few workers, each running a loop that never blocks. The differences are in what surrounds that loop.</p>
+<div class="tscroll"><table>
+<tr><th></th><th>nginx</th><th>nginr</th></tr>
+<tr><td>Shape</td><td>A master process and worker processes, plus cache helper processes</td><td>One process with worker threads and one log writer thread</td></tr>
+<tr><td>Spreading connections</td><td>Workers accept from shared sockets, or one socket each with <code>reuseport</code></td><td>One socket per worker, chosen by the CPU the packet arrived on</td></tr>
+<tr><td>Reload</td><td>Starts new workers. Old ones stay until their connections end</td><td>Swaps a pointer inside the same workers</td></tr>
+<tr><td>Simple requests</td><td>One code path for everything</td><td>A short path for files and plain proxying, the full one for the rest</td></tr>
+<tr><td>Memory safety</td><td>C</td><td>Rust</td></tr>
+<tr><td>A crash</td><td>The master starts a new worker. Other workers keep serving</td><td>A failed request ends only its own connection. If the whole process dies, all workers go with it and the service manager must restart it</td></tr>
+</table></div>
+<p>That last row is a real trade. One process is simpler and reloads cleanly, but it has no second process watching over it. Run nginr under systemd or a container runtime so it is restarted if it ever goes down.</p>
+</section>
+
+<section id="limits">
+<h2>What it does not do</h2>
+<p>Things you might assume from the rest of this page, and should not.</p>
+<ul>
+<li><b>No HTTP/3.</b> nginr speaks HTTP/1.1 and HTTP/2.</li>
+<li><b>No <code>sendfile</code> and no <code>io_uring</code>.</b> Files larger than 1 MB are read and written in user space by the full pipeline.</li>
+<li><b>A cache miss reads the disk on the worker.</b> The first request for a file reads it right there. Files in the cache are at most 1 MB so the pause is short, but on a slow disk it is real.</li>
+<li><b>Edits show up within a second, not at once.</b> The file cache checks the disk at most once a second per file.</li>
+<li><b>The response cache is in memory only.</b> It is empty after a restart.</li>
+<li><b>Log lines can be out of order.</b> Workers buffer on their own, so lines from different workers may be up to 100 ms apart. Every line carries a timestamp.</li>
+<li><b>The fast lane is not the whole server.</b> The benchmark numbers for static files and plain proxying come from the fast lane. A site that needs the full pipeline is served correctly, but not at those numbers.</li>
+</ul>
+<div class="next"><a href="../docs/#benchmarks">Benchmarks and how they were run</a><a href="../docs/">Docs</a><a href="https://github.com/svviitzerland/nginr/tree/main/src">Read the source</a></div>
+</section>
+
+    </article>
+  </div>
+</main>
+
+<footer>
+  <div class="wrap">
+    <a class="brand" href="../"><img src="../assets/logo.svg" alt="" width="20" height="22">nginr</a>
+    <nav aria-label="Footer">
+      <a href="../docs/">Docs</a>
+      <a href="./">Architecture</a>
+      <a href="https://github.com/svviitzerland/nginr">GitHub</a>
+      <a href="https://github.com/svviitzerland/nginr/releases">Releases</a>
+      <a href="https://github.com/svviitzerland/nginr/blob/main/SECURITY.md">Security policy</a>
+      <a href="https://github.com/svviitzerland/nginr/blob/main/LICENSE">Apache 2.0</a>
+    </nav>
+    <p>Open source, written in Rust. Inspired by nginx, Caddy and Pingora.</p>
+  </div>
+</footer>
+<script src="../assets/site.js" defer></script>
+<script src="../assets/arch.js" defer></script>
+</body>
+</html>
