@@ -1,0 +1,786 @@
+//! Turns a parsed Nginrfile into a runnable configuration generation.
+
+use super::parser::{Document, Node, SiteBlock};
+use crate::http::matcher::{HostPattern, MatcherSet};
+use crate::http::route::{Entry, compile_block};
+use crate::logging::AccessLog;
+use crate::proxy::stream::StreamProxy;
+use crate::util::{Cidr, parse_duration};
+use parking_lot::Mutex;
+use std::collections::{BTreeMap, HashMap};
+use std::future::Future;
+use std::net::{IpAddr, Ipv6Addr, SocketAddr};
+use std::path::PathBuf;
+use std::pin::Pin;
+use std::sync::Arc;
+use std::time::Duration;
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum AutoHttps {
+    On,
+    Off,
+    DisableRedirects,
+}
+
+#[derive(Clone, Debug)]
+pub struct GlobalOptions {
+    pub admin: Option<String>,
+    pub email: Option<String>,
+    pub acme_ca: String,
+    pub storage: PathBuf,
+    pub http_port: u16,
+    pub https_port: u16,
+    pub auto_https: AutoHttps,
+    pub grace_period: Duration,
+    pub trusted_proxies: Vec<Cidr>,
+    pub debug: bool,
+    pub max_connections: usize,
+    pub read_header_timeout: Duration,
+    pub idle_timeout: Duration,
+    pub workers: Option<usize>,
+    pub default_bind: Option<IpAddr>,
+    pub h2: bool,
+    /// HTTP/2 over cleartext on plain listeners (`protocols h1 h2c`). Off by default, so
+    /// plain HTTP skips protocol sniffing.
+    pub h2c: bool,
+    pub server_header: bool,
+}
+
+pub const LETS_ENCRYPT: &str = "https://acme-v02.api.letsencrypt.org/directory";
+pub const LETS_ENCRYPT_STAGING: &str = "https://acme-staging-v02.api.letsencrypt.org/directory";
+
+pub fn default_storage() -> PathBuf {
+    if let Ok(p) = std::env::var("NGINR_DATA") {
+        return p.into();
+    }
+    if let Ok(x) = std::env::var("XDG_DATA_HOME") {
+        return PathBuf::from(x).join("nginr");
+    }
+    match std::env::var("HOME") {
+        Ok(h) if cfg!(target_os = "macos") => {
+            PathBuf::from(h).join("Library/Application Support/nginr")
+        }
+        Ok(h) => PathBuf::from(h).join(".local/share/nginr"),
+        Err(_) => PathBuf::from("./nginr-data"),
+    }
+}
+
+impl Default for GlobalOptions {
+    fn default() -> Self {
+        GlobalOptions {
+            admin: Some("localhost:2019".into()),
+            email: None,
+            acme_ca: LETS_ENCRYPT.into(),
+            storage: default_storage(),
+            http_port: 80,
+            https_port: 443,
+            auto_https: AutoHttps::On,
+            grace_period: Duration::from_secs(10),
+            trusted_proxies: vec![],
+            debug: false,
+            max_connections: 0,
+            read_header_timeout: Duration::from_secs(30),
+            idle_timeout: Duration::from_secs(120),
+            workers: None,
+            default_bind: None,
+            h2: true,
+            h2c: false,
+            server_header: true,
+        }
+    }
+}
+
+fn parse_global(nodes: &[Node]) -> Result<GlobalOptions, String> {
+    let mut g = GlobalOptions::default();
+    for n in nodes {
+        let a0 = n.args.first().map(String::as_str);
+        let need = || a0.ok_or_else(|| format!("{}: {} needs a value", n.loc(), n.name));
+        match n.name.as_str() {
+            "admin" => {
+                g.admin = if a0 == Some("off") {
+                    None
+                } else {
+                    Some(need()?.to_string())
+                }
+            }
+            "email" => g.email = Some(need()?.to_string()),
+            "acme_ca" => g.acme_ca = need()?.to_string(),
+            "acme_staging" => g.acme_ca = LETS_ENCRYPT_STAGING.into(),
+            "storage" => g.storage = need()?.into(),
+            "http_port" => {
+                g.http_port = need()?
+                    .parse()
+                    .map_err(|_| format!("{}: bad port", n.loc()))?
+            }
+            "https_port" => {
+                g.https_port = need()?
+                    .parse()
+                    .map_err(|_| format!("{}: bad port", n.loc()))?
+            }
+            "auto_https" => {
+                g.auto_https = match need()? {
+                    "off" => AutoHttps::Off,
+                    "disable_redirects" => AutoHttps::DisableRedirects,
+                    "on" => AutoHttps::On,
+                    o => return Err(format!("{}: unknown auto_https value '{o}'", n.loc())),
+                }
+            }
+            "grace_period" | "shutdown_timeout" => {
+                g.grace_period =
+                    parse_duration(need()?).ok_or_else(|| format!("{}: bad duration", n.loc()))?
+            }
+            "trusted_proxies" => {
+                for a in &n.args {
+                    if a == "static" {
+                        continue;
+                    }
+                    if a == "private_ranges" {
+                        g.trusted_proxies.extend(Cidr::private_ranges());
+                    } else {
+                        g.trusted_proxies.push(
+                            Cidr::parse(a).ok_or_else(|| format!("{}: bad CIDR {a}", n.loc()))?,
+                        );
+                    }
+                }
+            }
+            "debug" => g.debug = true,
+            "workers" => {
+                g.workers = Some(
+                    need()?
+                        .parse()
+                        .map_err(|_| format!("{}: bad worker count", n.loc()))?,
+                )
+            }
+            "default_bind" => {
+                g.default_bind = Some(
+                    need()?
+                        .parse()
+                        .map_err(|_| format!("{}: bad bind address", n.loc()))?,
+                )
+            }
+            "max_connections" => {
+                g.max_connections = need()?
+                    .parse()
+                    .map_err(|_| format!("{}: bad number", n.loc()))?
+            }
+            "server_header" => g.server_header = a0 != Some("off"),
+            "servers" => {
+                for c in n.children() {
+                    match c.name.as_str() {
+                        "max_connections" => {
+                            g.max_connections =
+                                c.args.first().and_then(|v| v.parse().ok()).unwrap_or(0)
+                        }
+                        "protocols" => {
+                            g.h2 = c.args.iter().any(|p| p == "h2");
+                            g.h2c = c.args.iter().any(|p| p == "h2c");
+                        }
+                        "timeouts" => {
+                            for t in c.children() {
+                                let d = t
+                                    .args
+                                    .first()
+                                    .and_then(|v| parse_duration(v))
+                                    .ok_or_else(|| format!("{}: bad duration", t.loc()))?;
+                                match t.name.as_str() {
+                                    "read_header" => g.read_header_timeout = d,
+                                    "idle" => g.idle_timeout = d,
+                                    "read_body" | "write" => {}
+                                    o => return Err(format!("{}: unknown timeout '{o}'", t.loc())),
+                                }
+                            }
+                        }
+                        "trusted_proxies" => {
+                            for a in &c.args {
+                                if let Some(ci) = Cidr::parse(a) {
+                                    g.trusted_proxies.push(ci);
+                                } else if a == "private_ranges" {
+                                    g.trusted_proxies.extend(Cidr::private_ranges());
+                                }
+                            }
+                        }
+                        o => return Err(format!("{}: unknown servers option '{o}'", c.loc())),
+                    }
+                }
+            }
+            "log" | "order" => {} // accepted for Caddyfile compatibility
+            o => return Err(format!("{}: unknown global option '{o}'", n.loc())),
+        }
+    }
+    Ok(g)
+}
+
+type Task = Pin<Box<dyn Future<Output = ()> + Send>>;
+
+pub struct BuildCtx {
+    pub global: GlobalOptions,
+    pub matchers: HashMap<String, Arc<MatcherSet>>,
+    pub tasks: Vec<Task>,
+}
+
+impl BuildCtx {
+    pub fn new(global: GlobalOptions) -> Self {
+        BuildCtx {
+            global,
+            matchers: HashMap::new(),
+            tasks: vec![],
+        }
+    }
+    pub fn detached() -> Self {
+        Self::new(GlobalOptions::default())
+    }
+    /// Register a background task owned by this configuration generation.
+    pub fn spawn(&mut self, f: impl Future<Output = ()> + Send + 'static) {
+        self.tasks.push(Box::pin(f));
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum TlsMode {
+    None,
+    /// ACME-managed public certificate
+    Acme,
+    /// locally-trusted internal CA
+    Internal,
+    Manual {
+        cert: PathBuf,
+        key: PathBuf,
+    },
+}
+
+pub struct Site {
+    pub hosts: Vec<HostPattern>,
+    pub entries: Vec<Entry>,
+    pub errors: Option<Vec<Entry>>,
+    pub log: Option<Arc<AccessLog>>,
+    pub label: String,
+}
+
+pub enum ListenerKind {
+    Http(HostRouter),
+    Tcp(Arc<StreamProxy>),
+}
+
+pub struct ListenerCfg {
+    pub addr: SocketAddr,
+    pub tls: bool,
+    pub kind: ListenerKind,
+}
+
+#[derive(Default)]
+pub struct HostRouter {
+    exact: HashMap<String, Arc<Site>>,
+    wildcard: Vec<(HostPattern, Arc<Site>)>,
+    catch_all: Option<Arc<Site>>,
+}
+
+impl HostRouter {
+    pub fn add(&mut self, site: Arc<Site>) {
+        if site.hosts.is_empty() {
+            if self.catch_all.is_none() {
+                self.catch_all = Some(site);
+            }
+            return;
+        }
+        for h in &site.hosts {
+            match h {
+                HostPattern::Exact(e) => {
+                    self.exact.entry(e.clone()).or_insert_with(|| site.clone());
+                }
+                HostPattern::Wildcard(_) => self.wildcard.push((h.clone(), site.clone())),
+            }
+        }
+    }
+    pub fn route(&self, host: &str) -> Option<&Arc<Site>> {
+        if let Some(s) = self.exact.get(host) {
+            return Some(s);
+        }
+        if let Some((_, s)) = self.wildcard.iter().find(|(p, _)| p.matches(host)) {
+            return Some(s);
+        }
+        self.catch_all.as_ref()
+    }
+    pub fn sites(&self) -> Vec<Arc<Site>> {
+        let mut v: Vec<Arc<Site>> = self.exact.values().cloned().collect();
+        v.extend(self.wildcard.iter().map(|(_, s)| s.clone()));
+        v.extend(self.catch_all.iter().cloned());
+        v
+    }
+}
+
+/// Certificates the TLS layer must provide for this generation.
+#[derive(Default, Clone, Debug)]
+pub struct CertPlan {
+    pub acme: Vec<String>,
+    pub internal: Vec<String>,
+    pub manual: Vec<(Vec<String>, PathBuf, PathBuf)>,
+}
+
+pub struct Runtime {
+    pub global: GlobalOptions,
+    pub listeners: BTreeMap<SocketAddr, ListenerCfg>,
+    pub certs: CertPlan,
+    pub tasks: Mutex<Vec<Task>>,
+    pub source: String,
+    pub doc: Document,
+}
+
+#[derive(Debug, Clone)]
+pub struct Address {
+    pub scheme: Option<String>,
+    pub host: String,
+    pub port: Option<u16>,
+    pub tcp: bool,
+}
+
+pub fn parse_address(a: &str) -> Result<Address, String> {
+    if let Some(rest) = a.strip_prefix("tcp/").or_else(|| a.strip_prefix("tcp://")) {
+        let (h, p) = rest
+            .rsplit_once(':')
+            .ok_or_else(|| format!("tcp address '{a}' needs a port"))?;
+        return Ok(Address {
+            scheme: None,
+            host: h.to_string(),
+            port: Some(p.parse().map_err(|_| format!("bad port in '{a}'"))?),
+            tcp: true,
+        });
+    }
+    let (scheme, rest) = match a.split_once("://") {
+        Some((s, r)) => {
+            if s != "http" && s != "https" {
+                return Err(format!("unsupported scheme in site address '{a}'"));
+            }
+            (Some(s.to_string()), r)
+        }
+        None => (None, a),
+    };
+    let rest = rest.split('/').next().unwrap_or("");
+    let (host, port) = if rest.starts_with('[') {
+        match rest.find("]:") {
+            Some(i) => (rest[..=i].to_string(), Some(&rest[i + 2..])),
+            None => (rest.to_string(), None),
+        }
+    } else {
+        match rest.rsplit_once(':') {
+            Some((h, p)) => (h.to_string(), Some(p)),
+            None => (rest.to_string(), None),
+        }
+    };
+    let port = match port {
+        Some(p) => Some(
+            p.parse::<u16>()
+                .map_err(|_| format!("bad port in site address '{a}'"))?,
+        ),
+        None => None,
+    };
+    Ok(Address {
+        scheme,
+        host: host.to_ascii_lowercase(),
+        port,
+        tcp: false,
+    })
+}
+
+fn is_ip(h: &str) -> bool {
+    h.trim_start_matches('[')
+        .trim_end_matches(']')
+        .parse::<IpAddr>()
+        .is_ok()
+}
+
+fn is_local_name(h: &str) -> bool {
+    h == "localhost"
+        || h.ends_with(".localhost")
+        || h.ends_with(".local")
+        || h.ends_with(".internal")
+        || h.ends_with(".test")
+        || !h.contains('.')
+}
+
+struct SiteTls {
+    mode: TlsMode,
+}
+
+fn site_tls(site: &SiteBlock) -> Result<Option<SiteTls>, String> {
+    for d in &site.directives {
+        if d.name != "tls" {
+            continue;
+        }
+        let mode = match d.args.as_slice() {
+            [m] if m == "internal" => TlsMode::Internal,
+            [m] if m == "off" => TlsMode::None,
+            [email] if email.contains('@') => TlsMode::Acme,
+            [cert, key] => TlsMode::Manual {
+                cert: cert.into(),
+                key: key.into(),
+            },
+            [] => {
+                let mut m = TlsMode::Acme;
+                for c in d.children() {
+                    if c.name == "issuer" && c.args.first().map(String::as_str) == Some("internal")
+                    {
+                        m = TlsMode::Internal;
+                    }
+                }
+                m
+            }
+            _ => {
+                return Err(format!(
+                    "{}: usage: tls internal | tls <email> | tls <cert> <key>",
+                    d.loc()
+                ));
+            }
+        };
+        return Ok(Some(SiteTls { mode }));
+    }
+    Ok(None)
+}
+
+pub fn build(doc: Document, source: String) -> Result<Runtime, String> {
+    let global = parse_global(&doc.global)?;
+    let mut b = BuildCtx::new(global.clone());
+    let mut listeners: BTreeMap<SocketAddr, ListenerCfg> = BTreeMap::new();
+    let mut certs = CertPlan::default();
+    let mut redirect_hosts: Vec<(String, u16)> = Vec::new();
+    let mut explicit_http_hosts: Vec<String> = Vec::new();
+    let unspecified =
+        |g: &GlobalOptions| g.default_bind.unwrap_or(IpAddr::V6(Ipv6Addr::UNSPECIFIED));
+
+    for site in &doc.sites {
+        if site.addresses.is_empty() {
+            return Err(format!(
+                "{}:{}: site block without an address",
+                site.file, site.line
+            ));
+        }
+        let addrs: Vec<Address> = site
+            .addresses
+            .iter()
+            .map(|a| parse_address(a))
+            .collect::<Result<_, _>>()
+            .map_err(|e| format!("{}:{}: {e}", site.file, site.line))?;
+
+        // L4 servers
+        if addrs.iter().any(|a| a.tcp) {
+            if !addrs.iter().all(|a| a.tcp) {
+                return Err(format!(
+                    "{}:{}: tcp/ addresses can't be mixed with HTTP addresses",
+                    site.file, site.line
+                ));
+            }
+            let sp = Arc::new(
+                StreamProxy::build(&site.directives)
+                    .map_err(|e| format!("{}:{}: {e}", site.file, site.line))?,
+            );
+            for a in &addrs {
+                let ip = if a.host.is_empty() {
+                    unspecified(&global)
+                } else {
+                    a.host
+                        .trim_matches(|c| c == '[' || c == ']')
+                        .parse()
+                        .map_err(|_| format!("tcp bind must be an IP: {}", a.host))?
+                };
+                let sa = SocketAddr::new(ip, a.port.unwrap());
+                if listeners.contains_key(&sa) {
+                    return Err(format!(
+                        "{}:{}: address {sa} already in use by another server",
+                        site.file, site.line
+                    ));
+                }
+                listeners.insert(
+                    sa,
+                    ListenerCfg {
+                        addr: sa,
+                        tls: false,
+                        kind: ListenerKind::Tcp(sp.clone()),
+                    },
+                );
+            }
+            continue;
+        }
+
+        let tls_dir = site_tls(site)?;
+        let bind_ips: Vec<IpAddr> = {
+            let mut v = Vec::new();
+            for d in site.directives.iter().filter(|d| d.name == "bind") {
+                for a in &d.args {
+                    v.push(
+                        a.trim_matches(|c| c == '[' || c == ']')
+                            .parse::<IpAddr>()
+                            .map_err(|_| format!("{}: bad bind address '{a}'", d.loc()))?,
+                    );
+                }
+            }
+            if v.is_empty() {
+                v.push(unspecified(&global));
+            }
+            v
+        };
+
+        // Compile the route once per site block.
+        b.matchers.clear();
+        let entries = compile_block(&site.directives, &mut b, true)?;
+        let errors = match site.directives.iter().find(|d| d.name == "handle_errors") {
+            Some(d) => Some(compile_block(d.children(), &mut b, true)?),
+            None => None,
+        };
+        let log = match site.directives.iter().find(|d| d.name == "log") {
+            Some(d) => Some(Arc::new(AccessLog::build(d)?)),
+            None => None,
+        };
+
+        // Group addresses into (port, tls) listeners.
+        let mut per_listener: BTreeMap<(u16, bool), Vec<HostPattern>> = BTreeMap::new();
+        for a in &addrs {
+            let host = a.host.clone();
+            let has_host = !host.is_empty() && host != "*";
+            let mode = if let Some(t) = &tls_dir {
+                t.mode.clone()
+            } else if a.scheme.as_deref() == Some("http")
+                || global.auto_https == AutoHttps::Off
+                || !has_host
+            {
+                if a.scheme.as_deref() == Some("https") {
+                    TlsMode::Internal
+                } else {
+                    TlsMode::None
+                }
+            } else if a.port == Some(global.http_port) {
+                TlsMode::None
+            } else if is_ip(&host) {
+                if a.scheme.as_deref() == Some("https") || a.port.is_none() {
+                    TlsMode::Internal
+                } else {
+                    TlsMode::None
+                }
+            } else if is_local_name(&host) || host.starts_with("*.") {
+                TlsMode::Internal
+            } else {
+                TlsMode::Acme
+            };
+            let mode = if a.scheme.as_deref() == Some("http") {
+                TlsMode::None
+            } else {
+                mode
+            };
+            let tls = mode != TlsMode::None;
+            let port = a.port.unwrap_or(if tls {
+                global.https_port
+            } else {
+                global.http_port
+            });
+            if has_host {
+                match &mode {
+                    TlsMode::Acme => {
+                        if !certs.acme.contains(&host) {
+                            certs.acme.push(host.clone());
+                        }
+                    }
+                    TlsMode::Internal => {
+                        if !certs.internal.contains(&host) {
+                            certs.internal.push(host.clone());
+                        }
+                    }
+                    TlsMode::Manual { cert, key } => {
+                        certs
+                            .manual
+                            .push((vec![host.clone()], cert.clone(), key.clone()))
+                    }
+                    TlsMode::None => explicit_http_hosts.push(host.clone()),
+                }
+                if tls
+                    && a.scheme.is_none()
+                    && a.port.is_none()
+                    && global.auto_https == AutoHttps::On
+                {
+                    redirect_hosts.push((host.clone(), port));
+                }
+            } else if tls {
+                // TLS without a hostname: serve an internal cert for whatever SNI arrives
+                certs.internal.push("localhost".into());
+            }
+            let e = per_listener.entry((port, tls)).or_default();
+            if has_host {
+                e.push(HostPattern::parse(&host));
+            }
+        }
+
+        // One Site object per listener so host lists match what each listener serves.
+        let entries = Arc::new(entries);
+        let errors = errors.map(Arc::new);
+        for ((port, tls), hosts) in per_listener {
+            let site_obj = Arc::new(Site {
+                hosts: hosts.clone(),
+                entries: vec![Entry {
+                    matcher: None,
+                    handler: Arc::new(SharedRoute(entries.clone())),
+                }],
+                errors: errors.as_ref().map(|e| {
+                    vec![Entry {
+                        matcher: None,
+                        handler: Arc::new(SharedRoute(e.clone())),
+                    }]
+                }),
+                log: log.clone(),
+                label: site.addresses.join(", "),
+            });
+            for ip in &bind_ips {
+                let sa = SocketAddr::new(*ip, port);
+                let l = listeners.entry(sa).or_insert_with(|| ListenerCfg {
+                    addr: sa,
+                    tls,
+                    kind: ListenerKind::Http(HostRouter::default()),
+                });
+                if l.tls != tls {
+                    return Err(format!(
+                        "{}:{}: port {port} is used for both HTTP and HTTPS sites; use a different port or scheme",
+                        site.file, site.line
+                    ));
+                }
+                match &mut l.kind {
+                    ListenerKind::Http(r) => r.add(site_obj.clone()),
+                    ListenerKind::Tcp(_) => {
+                        return Err(format!(
+                            "{}:{}: port {port} already used by a tcp server",
+                            site.file, site.line
+                        ));
+                    }
+                }
+            }
+        }
+    }
+
+    // Automatic HTTP→HTTPS redirects (+ ACME HTTP-01 challenges, answered before routing).
+    if !redirect_hosts.is_empty() || !certs.acme.is_empty() {
+        let sa = SocketAddr::new(unspecified(&global), global.http_port);
+        let l = listeners.entry(sa).or_insert_with(|| ListenerCfg {
+            addr: sa,
+            tls: false,
+            kind: ListenerKind::Http(HostRouter::default()),
+        });
+        if let ListenerKind::Http(r) = &mut l.kind {
+            for (host, port) in &redirect_hosts {
+                if explicit_http_hosts.contains(host) {
+                    continue;
+                }
+                let target = if *port == 443 {
+                    "https://{host}{uri}".to_string()
+                } else {
+                    format!("https://{{host}}:{port}{{uri}}")
+                };
+                let src = format!("redir {target} permanent\n");
+                let doc = super::parser::parse_str(
+                    &format!("x {{\n{src}}}"),
+                    "<auto-https>",
+                    std::path::Path::new("."),
+                )
+                .map_err(|e| e.0)?;
+                let entries = compile_block(&doc.sites[0].directives, &mut b, true)?;
+                r.add(Arc::new(Site {
+                    hosts: vec![HostPattern::parse(host)],
+                    entries,
+                    errors: None,
+                    log: None,
+                    label: format!("redirect {host}"),
+                }));
+            }
+        }
+    }
+
+    Ok(Runtime {
+        global,
+        listeners,
+        certs,
+        tasks: Mutex::new(std::mem::take(&mut b.tasks)),
+        source,
+        doc,
+    })
+}
+
+/// Lets several listeners share one compiled chain.
+struct SharedRoute(Arc<Vec<Entry>>);
+
+impl crate::http::Handler for SharedRoute {
+    fn handle<'a>(
+        &'a self,
+        req: crate::http::Req,
+        ctx: &'a mut crate::http::Ctx,
+        next: crate::http::Next<'a>,
+    ) -> crate::http::BoxFut<'a, crate::http::HandlerResult> {
+        Box::pin(async move {
+            let parent = next;
+            let n = crate::http::Next {
+                chain: &self.0,
+                parent: Some(&parent),
+            };
+            n.run(req, ctx).await
+        })
+    }
+}
+
+pub fn load_str(src: &str, file: &str) -> Result<Runtime, String> {
+    let base = std::path::Path::new(file)
+        .parent()
+        .map(|p| p.to_path_buf())
+        .unwrap_or_else(|| PathBuf::from("."));
+    let doc = super::parser::parse_str(src, file, &base).map_err(|e| e.0)?;
+    build(doc, src.to_string())
+}
+
+pub fn load_file(path: &std::path::Path) -> Result<Runtime, String> {
+    let src =
+        std::fs::read_to_string(path).map_err(|e| format!("reading {}: {e}", path.display()))?;
+    load_str(&src, &path.display().to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn addresses() {
+        let a = parse_address("https://example.com:8443").unwrap();
+        assert_eq!(
+            (a.scheme.as_deref(), a.host.as_str(), a.port),
+            (Some("https"), "example.com", Some(8443))
+        );
+        let a = parse_address(":8080").unwrap();
+        assert_eq!((a.host.as_str(), a.port), ("", Some(8080)));
+        let a = parse_address("[::1]:9000").unwrap();
+        assert_eq!((a.host.as_str(), a.port), ("[::1]", Some(9000)));
+        assert!(parse_address("tcp/:5432").unwrap().tcp);
+    }
+
+    #[test]
+    fn auto_https_plan() {
+        let rt = load_str(
+            "example.com {\n respond hi\n}\nlocalhost {\n respond lo\n}\n:8080 {\n respond x\n}\n",
+            "t",
+        )
+        .unwrap();
+        assert_eq!(rt.certs.acme, vec!["example.com"]);
+        assert_eq!(rt.certs.internal, vec!["localhost"]);
+        let ports: Vec<u16> = rt.listeners.keys().map(|a| a.port()).collect();
+        assert!(ports.contains(&443) && ports.contains(&80) && ports.contains(&8080));
+    }
+
+    #[test]
+    fn mixed_port_conflict() {
+        let e = load_str(
+            "http://a.com:9000 {\n respond a\n}\nhttps://b.com:9000 {\n respond b\n}\n",
+            "t",
+        )
+        .err()
+        .unwrap();
+        assert!(e.contains("both HTTP and HTTPS"), "{e}");
+    }
+
+    #[test]
+    fn unknown_directive_errors_with_line() {
+        let e = load_str(":8080 {\n respnd hi\n}\n", "Nginrfile")
+            .err()
+            .unwrap();
+        assert!(e.contains("Nginrfile:2") && e.contains("respnd"), "{e}");
+    }
+}
