@@ -1,0 +1,193 @@
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/banner-dark.svg">
+    <source media="(prefers-color-scheme: light)" srcset="assets/banner-light.svg">
+    <img alt="nginr" src="assets/banner-light.svg" width="560">
+  </picture>
+</p>
+
+<h3 align="center">Fast as nginx. Easy as Caddy. Secure by default.</h3>
+
+<p align="center">
+  <a href="#install">Install</a> ·
+  <a href="#quick-start">Quick start</a> ·
+  <a href="#security">Security</a> ·
+  <a href="#benchmarks">Benchmarks</a> ·
+  <a href="#coming-from-nginx">Coming from nginx</a>
+</p>
+
+<p align="center">
+  <img alt="License" src="https://img.shields.io/badge/license-Apache--2.0-B7410E">
+  <a href="https://github.com/svviitzerland/nginr/releases"><img alt="Release" src="https://img.shields.io/github/v/release/svviitzerland/nginr?color=B7410E"></a>
+  <a href="https://github.com/svviitzerland/nginr/actions/workflows/ci.yml"><img alt="CI" src="https://github.com/svviitzerland/nginr/actions/workflows/ci.yml/badge.svg?branch=main"></a>
+  <img alt="Rust" src="https://img.shields.io/badge/rust-2024-B7410E?logo=rust">
+  <img alt="Status" src="https://img.shields.io/badge/status-early-555">
+</p>
+
+nginr (say "engine rust") is a web server, reverse proxy and load balancer written in Rust.
+
+It takes the best ideas in web serving and puts them in one small binary.
+
+* **Fast, from nginx:** the worker model. One worker per CPU core, each with its own sockets, caches and upstream pool. Nothing on the request path is shared between cores.
+* **Easy, from Caddy:** HTTPS is automatic. The config is a few readable lines. Errors tell you the file and line.
+* **Secure, from Pingora:** Cloudflare moved off nginx to a Rust proxy to get memory safety at the edge. nginr brings that same Rust foundation to everyone, with safe defaults on top.
+
+## Why nginr
+
+You should not have to choose between fast, easy and secure.
+
+| | nginx | Caddy | Pingora | **nginr** |
+|---|:---:|:---:|:---:|:---:|
+| Thread per core, shared nothing | ✅ | | | ✅ |
+| Automatic HTTPS | | ✅ | | ✅ |
+| Simple config file | | ✅ | | ✅ |
+| Memory safe | | ✅ | ✅ | ✅ |
+| No garbage collector pauses | ✅ | | ✅ | ✅ |
+| Active health checks for free | paid | ✅ | ✅ | ✅ |
+| Built in rate limiting | ✅ | plugin | ✅ | ✅ |
+| Built in response cache | ✅ | plugin | ✅ | ✅ |
+| TCP (L4) proxy | ✅ | plugin | ✅ | ✅ |
+| Zero downtime binary upgrade | ✅ | | ✅ | ✅ |
+| Reload without restarting workers | | ✅ | | ✅ |
+| Converts your nginx.conf | | | | ✅ |
+
+## Security
+
+Most web server CVEs are memory bugs in C code. nginr is written in safe Rust, so that whole class of bugs is gone. The few lines of `unsafe` only hand sockets to a new process during upgrades.
+
+Safe defaults, with nothing to turn on:
+
+* **HTTPS everywhere.** Certificates are issued and renewed for you. HTTP redirects to HTTPS.
+* **Modern TLS only.** TLS 1.2 and 1.3 through rustls and AWS-LC, with post-quantum key exchange (X25519MLKEM768) preferred.
+* **No path traversal.** File paths are resolved inside the site root and can not escape it.
+* **No spoofed client IPs.** `X-Forwarded-For` from clients is replaced unless they are a trusted proxy.
+* **Slowloris resistant.** Header read timeouts, TLS handshake timeouts, size limits and connection load shedding.
+* **Locked admin API.** It listens on localhost only and blocks DNS rebinding and cross-site requests.
+* **Safe passwords.** Basic auth only accepts bcrypt hashes, checked off the request path.
+* **Built in protection.** Rate limiting, IP allow and deny lists and request body limits, with no plugins.
+
+Releases are built in GitHub Actions with signed build provenance and SHA-256 checksums. The installer verifies the checksum before it installs anything. Found a problem? See [SECURITY.md](SECURITY.md).
+
+## Benchmarks
+
+BENCHMARKS_PLACEHOLDER
+
+## Install
+
+Linux and macOS, x86_64 and ARM64.
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/svviitzerland/nginr/main/install.sh | sh
+```
+
+The script picks the right binary, checks its SHA-256 checksum and installs it to `/usr/local/bin`. On Linux it also lets nginr bind ports 80 and 443 without running as root.
+
+Prefer to do it by hand? Download a binary from [Releases](https://github.com/svviitzerland/nginr/releases), check it and put it on your `PATH`.
+
+```sh
+tar xzf nginr-v0.1.0-x86_64-unknown-linux-gnu.tar.gz
+sudo install -m 755 nginr-v0.1.0-x86_64-unknown-linux-gnu/nginr /usr/local/bin/
+```
+
+Building from source works too: `cargo build --release`.
+
+## Quick start
+
+Serve a folder.
+
+```sh
+nginr file-server --root ./public --browse
+```
+
+Put an app behind HTTPS. nginr gets the certificate for you.
+
+```sh
+nginr reverse-proxy --from example.com --to localhost:3000
+```
+
+Or write a `Nginrfile`.
+
+```
+example.com {
+	encode zstd gzip
+	root * /srv/www
+	file_server
+}
+
+api.example.com {
+	rate_limit 100r/s
+	reverse_proxy app1:8080 app2:8080 {
+		lb_policy least_conn
+		health_uri /health
+	}
+}
+```
+
+Then run it.
+
+```sh
+nginr run
+```
+
+That is a full production setup. Both sites get certificates from Let's Encrypt, renew them on time, redirect HTTP to HTTPS and speak HTTP/2.
+
+## What you get
+
+**Serving**
+* Static files with ETag, ranges, precompressed `.br` `.zst` `.gz` files and directory listings
+* zstd, Brotli and gzip compression on the fly
+* `try_files` for single page apps
+
+**Proxying**
+* HTTP/1.1, HTTP/2, h2c and WebSocket
+* Round robin, weighted, least connections, power of two choices, IP hash, URI hash, header hash, cookie hash and Ketama consistent hashing
+* Active and passive health checks, retries and failover
+* Response cache with a cache lock, so a burst of misses hits your app once
+* TCP proxy with `tcp/` site addresses
+
+**Security**
+* Automatic HTTPS with ACME, plus a local CA for `localhost` and `*.test`
+* TLS 1.3 with post-quantum key exchange (X25519MLKEM768)
+* Basic auth, IP allow and deny lists, rate limiting and request size limits
+
+**Operations**
+* Hot reload with `nginr reload`, applied to open connections at once
+* Binary upgrade with `nginr upgrade`, no dropped connections
+* Admin API, Prometheus metrics and a status page
+* JSON access logs written off the request path
+
+## Coming from nginx
+
+```sh
+nginr adapt --nginx /etc/nginx/nginx.conf --out Nginrfile
+```
+
+nginr reads your `server`, `location`, `upstream`, `proxy_pass`, `try_files`, `return`, `rewrite`, `gzip` and more. Anything it can not convert is kept as a `TODO` comment so nothing is lost silently.
+
+Location matching follows the nginx rules exactly. `=` first, then the longest prefix, then `^~`, then regex in order.
+
+## Coming from Caddy
+
+Your `Caddyfile` mostly works as it is. nginr looks for a `Nginrfile` first and then a `Caddyfile`. Directives, matchers, snippets, `import` and placeholders work the way you know them.
+
+## Commands
+
+| Command | What it does |
+|---|---|
+| `nginr run` | Run the server |
+| `nginr validate` | Check a config for errors |
+| `nginr fmt` | Format a config |
+| `nginr reload` | Load a new config with zero downtime |
+| `nginr upgrade` | Swap the binary with zero downtime |
+| `nginr stop` | Stop gracefully |
+| `nginr adapt` | Convert an nginx config |
+| `nginr hash-password` | Make a bcrypt hash for basic auth |
+| `nginr trust` | Trust the local CA |
+
+## Credits
+
+nginr stands on the shoulders of [nginx](https://nginx.org), [Caddy](https://caddyserver.com) and [Pingora](https://github.com/cloudflare/pingora). Their code and their users taught us what to build. Thank you.
+
+## License
+
+[Apache 2.0](LICENSE), the same license as Caddy and Pingora.
