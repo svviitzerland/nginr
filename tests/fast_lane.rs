@@ -686,6 +686,66 @@ async fn silence_after_an_interim_response_is_a_504() {
     assert!(head.starts_with("HTTP/1.1 504"), "{head}");
 }
 
+/// A response head that arrives in pieces is a slow upstream, not a silent one: each
+/// piece comes well inside the idle limit, though the whole head takes longer than it.
+/// True on both lanes. And an upstream that says nothing at all is still given up on.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_head_that_trickles_in_is_not_silence() {
+    let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let up = l.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        loop {
+            let Ok((mut s, _)) = l.accept().await else {
+                continue;
+            };
+            tokio::spawn(async move {
+                let mut buf = [0u8; 4096];
+                if s.read(&mut buf).await.unwrap_or(0) == 0 {
+                    return;
+                }
+                for part in [
+                    &b"HTTP/1.1 200 OK\r\n"[..],
+                    b"X-One: 1\r\n",
+                    b"X-Two: 2\r\n",
+                    b"Content-Length: 2\r\n\r\nok",
+                ] {
+                    tokio::time::sleep(Duration::from_millis(250)).await;
+                    let _ = s.write_all(part).await;
+                }
+            });
+        }
+    });
+    let silent = stalling_backend(b"").await;
+    for global in ["\tfast_lane off\n", ""] {
+        let p = free_port();
+        let _s = start_with(global, &idle_proxy(p, up, "")).await;
+        let mut c = TcpStream::connect(("127.0.0.1", p)).await.unwrap();
+        c.write_all(b"GET / HTTP/1.1\r\nHost: x\r\n\r\n")
+            .await
+            .unwrap();
+        let got = read_response(&mut c).await.unwrap();
+        assert!(
+            got.starts_with("HTTP/1.1 200") && got.ends_with("ok"),
+            "with {global:?}: {got}"
+        );
+
+        let p = free_port();
+        let _s = start_with(global, &idle_proxy(p, silent, "")).await;
+        let mut c = TcpStream::connect(("127.0.0.1", p)).await.unwrap();
+        c.write_all(b"GET / HTTP/1.1\r\nHost: x\r\n\r\n")
+            .await
+            .unwrap();
+        let started = std::time::Instant::now();
+        let got = read_response(&mut c).await.unwrap();
+        assert!(got.starts_with("HTTP/1.1 504"), "with {global:?}: {got}");
+        assert!(
+            started.elapsed() < Duration::from_secs(3),
+            "with {global:?}: gave up after {:?}",
+            started.elapsed()
+        );
+    }
+}
+
 /// A response that stops halfway is still in the access log, with the status the client
 /// was sent.
 #[tokio::test(flavor = "multi_thread")]

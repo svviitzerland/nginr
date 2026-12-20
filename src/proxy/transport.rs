@@ -8,8 +8,10 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
 
-pub type Client =
-    hyper_util::client::legacy::Client<hyper_rustls::HttpsConnector<HttpConnector>, Body>;
+pub type Client = hyper_util::client::legacy::Client<
+    super::watch::Watch<hyper_rustls::HttpsConnector<HttpConnector>>,
+    Body,
+>;
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct TransportCfg {
@@ -76,7 +78,7 @@ fn build(cfg: &TransportCfg) -> Client {
     if cfg.h2c {
         b.http2_only(true);
     }
-    b.build(conn)
+    b.build(super::watch::Watch(conn))
 }
 
 pub fn tls_client_config(insecure: bool) -> rustls::ClientConfig {

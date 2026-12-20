@@ -33,6 +33,7 @@ mimalloc = "0.1.52"
 mime_guess = "2.0.5"
 moka = { version = "0.12.16", features = ["sync"] }
 parking_lot = "0.13.0"
+tower-service = "0.3"
 percent-encoding = "2.3.2"
 rcgen = { version = "0.14.12", default-features = false, features = ["aws_lc_rs", "crypto", "pem", "x509-parser"] }
 regex = "1.13.2"
