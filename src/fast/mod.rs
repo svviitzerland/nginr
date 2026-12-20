@@ -664,7 +664,7 @@ fn step<'r>(buf: &[u8], rt: &'r Runtime, cx: &ConnCx<'_>, s: &mut Scratch<'_>) -
             let start = Instant::now();
             match files::serve(p, &head, s.wbuf, rt.global.server_header) {
                 Some(files::Served { status, size, big }) => {
-                    crate::metrics::observe(status, start.elapsed().as_secs_f64());
+                    site.stats.observe(status, start.elapsed().as_secs_f64());
                     if let Some(l) = &site.log {
                         log(
                             l,
@@ -732,6 +732,7 @@ fn step<'r>(buf: &[u8], rt: &'r Runtime, cx: &ConnCx<'_>, s: &mut Scratch<'_>) -
                 rp,
                 log: site.log.as_deref(),
                 job: crate::proxy::fast::Job {
+                    stats: &site.stats,
                     extra,
                     server_header: rt.global.server_header,
                     head_len: head.len,

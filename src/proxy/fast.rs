@@ -25,6 +25,7 @@ const RELAY_CHUNK: usize = 64 * 1024;
 
 /// The request being proxied, reduced to what the relay needs.
 pub struct Job<'a> {
+    pub stats: &'a crate::metrics::SiteStats,
     /// Fixed response fields from `header` directives.
     pub extra: &'a crate::fast::Extra,
     pub server_header: bool,
@@ -627,7 +628,7 @@ impl ReverseProxy {
                     {
                         st.record_failure(self.max_fails, self.fail_duration);
                     }
-                    crate::metrics::observe(status, took.as_secs_f64());
+                    job.stats.observe(status, took.as_secs_f64());
                     return Ok(keep);
                 }
                 Err(Fail::Client) => return Err(()),
@@ -680,7 +681,7 @@ impl ReverseProxy {
             seen.size = Some(0);
         }
         wbuf.clear();
-        crate::metrics::observe(status, started.elapsed().as_secs_f64());
+        job.stats.observe(status, started.elapsed().as_secs_f64());
         match r {
             Ok(()) => Ok(!close),
             Err(_) => Err(()),

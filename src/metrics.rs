@@ -107,6 +107,55 @@ pub fn observe(status: u16, secs: f64) {
     LATENCY_SUM_US.add((secs * 1e6) as u64);
 }
 
+/// Request counts for one site. Kept by name, so a reload does not reset them.
+pub struct SiteStats {
+    name: String,
+    status: [Counter; 6],
+    micros: Counter,
+}
+
+/// More sites than this share one set of counters: the scrape stays bounded.
+const MAX_SITES: usize = 2048;
+static SITES: std::sync::LazyLock<parking_lot::Mutex<Vec<std::sync::Arc<SiteStats>>>> =
+    std::sync::LazyLock::new(|| parking_lot::Mutex::new(Vec::new()));
+
+/// The counters for the site called `name`.
+pub fn site(name: &str) -> std::sync::Arc<SiteStats> {
+    let mut sites = SITES.lock();
+    let name = if sites.len() >= MAX_SITES && !sites.iter().any(|s| s.name == name) {
+        "other"
+    } else {
+        name
+    };
+    if let Some(s) = sites.iter().find(|s| s.name == name) {
+        return s.clone();
+    }
+    let s = std::sync::Arc::new(SiteStats {
+        name: name.to_string(),
+        status: [const { Counter::new() }; 6],
+        micros: Counter::new(),
+    });
+    sites.push(s.clone());
+    s
+}
+
+impl SiteStats {
+    /// Count one answered request, here and in the server-wide totals.
+    #[inline]
+    pub fn observe(&self, status: u16, secs: f64) {
+        observe(status, secs);
+        self.status[((status / 100) as usize).min(5)].inc();
+        self.micros.add((secs * 1e6) as u64);
+    }
+}
+
+/// A label value as the exposition format wants it.
+fn label(v: &str) -> String {
+    v.replace('\\', "\\\\")
+        .replace('"', "\\\"")
+        .replace('\n', "\\n")
+}
+
 pub fn render() -> String {
     let mut s = String::with_capacity(4096);
     let mut c = |name: &str, help: &str, kind: &str, v: u64| {
@@ -204,20 +253,118 @@ pub fn render() -> String {
     let _ = writeln!(s, "nginr_request_duration_seconds_count {cum}");
     let _ = writeln!(
         s,
-        "# HELP nginr_upstream_healthy Upstream health (1 = healthy)\n# TYPE nginr_upstream_healthy gauge"
+        "# HELP nginr_site_requests_total Requests by site and status class\n# TYPE nginr_site_requests_total counter"
     );
-    for u in crate::proxy::upstream::status_all() {
+    let sites = SITES.lock().clone();
+    for site in &sites {
+        for (i, cnt) in site.status.iter().enumerate().skip(1) {
+            let n = cnt.get();
+            if n > 0 {
+                let _ = writeln!(
+                    s,
+                    "nginr_site_requests_total{{site=\"{}\",code=\"{i}xx\"}} {n}",
+                    label(&site.name)
+                );
+            }
+        }
+    }
+    let _ = writeln!(
+        s,
+        "# HELP nginr_site_request_duration_seconds_sum Time spent answering, by site\n# TYPE nginr_site_request_duration_seconds_sum counter"
+    );
+    for site in &sites {
         let _ = writeln!(
             s,
-            "nginr_upstream_healthy{{upstream=\"{}\"}} {}",
-            u.address,
-            (u.healthy && !u.passive_down) as u8
-        );
-        let _ = writeln!(
-            s,
-            "nginr_upstream_inflight{{upstream=\"{}\"}} {}",
-            u.address, u.num_requests
+            "nginr_site_request_duration_seconds_sum{{site=\"{}\"}} {}",
+            label(&site.name),
+            site.micros.get() as f64 / 1e6
         );
     }
+    let ups = crate::proxy::upstream::status_all();
+    let mut family =
+        |name: &str,
+         help: &str,
+         kind: &str,
+         value: &dyn Fn(&crate::proxy::upstream::UpstreamStatus) -> String| {
+            let _ = writeln!(s, "# HELP {name} {help}\n# TYPE {name} {kind}");
+            for u in &ups {
+                let _ = writeln!(
+                    s,
+                    "{name}{{upstream=\"{}\"}} {}",
+                    label(&u.address),
+                    value(u)
+                );
+            }
+        };
+    family(
+        "nginr_upstream_healthy",
+        "Upstream health (1 = healthy)",
+        "gauge",
+        &|u| ((u.healthy && !u.passive_down) as u8).to_string(),
+    );
+    family(
+        "nginr_upstream_inflight",
+        "Requests in flight to the upstream",
+        "gauge",
+        &|u| u.num_requests.to_string(),
+    );
+    family(
+        "nginr_upstream_attempts_total",
+        "Requests sent to the upstream",
+        "counter",
+        &|u| u.total_requests.to_string(),
+    );
+    family(
+        "nginr_upstream_failures_total",
+        "Failed attempts against the upstream",
+        "counter",
+        &|u| u.fails.to_string(),
+    );
+    family(
+        "nginr_upstream_last_latency_seconds",
+        "Time the upstream took to answer its latest request",
+        "gauge",
+        &|u| (u.last_latency_ms / 1000.0).to_string(),
+    );
     s
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn sites_are_counted_by_name() {
+        let a = super::site("example.test, \"quoted\"");
+        a.observe(200, 0.5);
+        a.observe(404, 0.25);
+        // the same name is the same site, as after a reload
+        super::site("example.test, \"quoted\"").observe(204, 0.25);
+        let text = super::render();
+        let line = |code: &str| {
+            format!(
+                "nginr_site_requests_total{{site=\"example.test, \\\"quoted\\\"\",code=\"{code}\"}}"
+            )
+        };
+        assert!(text.contains(&format!("{} 2\n", line("2xx"))), "{text}");
+        assert!(text.contains(&format!("{} 1\n", line("4xx"))), "{text}");
+        assert!(!text.contains(&line("5xx")), "{text}");
+        assert!(text.contains(
+            "nginr_site_request_duration_seconds_sum{site=\"example.test, \\\"quoted\\\"\"} 1\n"
+        ));
+        // every sample line belongs to a declared family
+        for l in text
+            .lines()
+            .filter(|l| !l.starts_with('#') && !l.is_empty())
+        {
+            let name = l.split(['{', ' ']).next().unwrap();
+            let family = name
+                .trim_end_matches("_bucket")
+                .trim_end_matches("_sum")
+                .trim_end_matches("_count");
+            assert!(
+                text.contains(&format!("# TYPE {name} "))
+                    || text.contains(&format!("# TYPE {family} ")),
+                "no TYPE for {l}"
+            );
+        }
+    }
 }

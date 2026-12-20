@@ -278,6 +278,8 @@ pub struct Site {
     pub errors: Option<Vec<Entry>>,
     pub log: Option<Arc<AccessLog>>,
     pub label: String,
+    /// Request counters, shared with earlier generations of the same site.
+    pub stats: Arc<crate::metrics::SiteStats>,
     /// Set when the fast lane can serve this site without the handler chain.
     pub fast: Option<crate::fast::Plan>,
 }
@@ -656,6 +658,7 @@ pub fn build(doc: Document, source: String) -> Result<Runtime, String> {
                     }]
                 }),
                 log: log.clone(),
+                stats: crate::metrics::site(&site.addresses.join(", ")),
                 label: site.addresses.join(", "),
             });
             for ip in &bind_ips {
@@ -716,6 +719,7 @@ pub fn build(doc: Document, source: String) -> Result<Runtime, String> {
                     errors: None,
                     log: None,
                     fast: None,
+                    stats: crate::metrics::site(&format!("redirect {host}")),
                     label: format!("redirect {host}"),
                 }));
             }

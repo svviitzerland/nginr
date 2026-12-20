@@ -831,7 +831,7 @@ impl<'a> Conn<'a> {
                 self.file_response(id, hit, server_header);
                 seen
             }) {
-                crate::metrics::observe(status, start.elapsed().as_secs_f64());
+                site.stats.observe(status, start.elapsed().as_secs_f64());
                 if let Some(l) = &site.log {
                     super::log(
                         l,

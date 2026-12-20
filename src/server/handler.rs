@@ -91,7 +91,8 @@ where
     }
     resp.extensions_mut().remove::<ErrorMarker>();
 
-    metrics_observe(&resp, &ctx);
+    site.stats
+        .observe(resp.status().as_u16(), ctx.start.elapsed().as_secs_f64());
     if let (Some(log), Some(s)) = (&site.log, &snapshot) {
         let hdr = |h: header::HeaderName| {
             s.headers()
