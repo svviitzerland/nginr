@@ -176,12 +176,12 @@ impl Server {
                     fds,
                 },
             );
-            for (l, h) in group.into_iter().zip(workers::handles()) {
+            for (i, (l, h)) in group.into_iter().zip(workers::handles()).enumerate() {
                 let me = self.clone();
                 let cancel = cancel.clone();
                 h.spawn(async move {
                     match tokio::net::TcpListener::from_std(l) {
-                        Ok(l) => me.accept_loop(addr, l, cancel).await,
+                        Ok(l) => me.accept_loop(addr, l, i, cancel).await,
                         Err(e) => tracing::error!(%addr, "registering listener: {e}"),
                     }
                 });
@@ -194,8 +194,10 @@ impl Server {
         self: Arc<Self>,
         addr: SocketAddr,
         l: tokio::net::TcpListener,
+        worker: usize,
         cancel: CancellationToken,
     ) {
+        let mut steered = cfg!(target_os = "linux") && workers::pinned();
         loop {
             let accepted = tokio::select! {
                 _ = cancel.cancelled() => return,
@@ -204,6 +206,11 @@ impl Server {
             };
             match accepted {
                 Ok((stream, remote)) => {
+                    if steered && workers::accepted(worker) {
+                        steered = false;
+                        #[cfg(target_os = "linux")]
+                        listener::unsteer(&l);
+                    }
                     // dual-stack sockets report IPv4 clients as ::ffff:a.b.c.d
                     let remote = SocketAddr::new(remote.ip().to_canonical(), remote.port());
                     let rt = self.local_runtime();

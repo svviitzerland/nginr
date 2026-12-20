@@ -356,6 +356,7 @@ fn run(
     // Requests are served by thread-per-core workers. This runtime only runs control work:
     // admin API, signals, ACME and health checks.
     nginr::server::workers::configure(rt.global.workers.unwrap_or(0));
+    nginr::server::workers::set_affinity(rt.global.cpu_affinity);
     let mut builder = tokio::runtime::Builder::new_multi_thread();
     builder
         .enable_all()

@@ -7,15 +7,90 @@
 //! and health checks run on a separate small control runtime.
 
 use std::sync::OnceLock;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use tokio::runtime::Handle;
 
 static WANTED: AtomicUsize = AtomicUsize::new(0);
+static AFFINITY: AtomicBool = AtomicBool::new(true);
+static PINNED: AtomicBool = AtomicBool::new(false);
 static POOL: OnceLock<Vec<Handle>> = OnceLock::new();
 
 /// Set the worker count before the pool starts (0 means one per CPU).
 pub fn configure(n: usize) {
     WANTED.store(n, Ordering::Relaxed);
+}
+
+/// Allow or forbid CPU pinning (`cpu_affinity off`). Call before the pool starts.
+pub fn set_affinity(on: bool) {
+    AFFINITY.store(on, Ordering::Relaxed);
+}
+
+/// True when worker `i` is pinned to CPU `i` for every worker. Listeners then steer each
+/// new connection to the worker on the CPU that received it.
+pub fn pinned() -> bool {
+    handles();
+    PINNED.load(Ordering::Relaxed)
+}
+
+/// Pin the calling thread to one CPU.
+#[cfg(target_os = "linux")]
+fn pin(cpu: usize) -> bool {
+    // SAFETY: cpu_set_t is plain data, and the set passed to the kernel is fully
+    // initialised and lives on this stack frame for the whole call.
+    unsafe {
+        let mut set: libc::cpu_set_t = std::mem::zeroed();
+        libc::CPU_SET(cpu, &mut set);
+        libc::sched_setaffinity(0, std::mem::size_of::<libc::cpu_set_t>(), &set) == 0
+    }
+}
+
+/// Whether this process may run on exactly CPUs 0..n.
+#[cfg(target_os = "linux")]
+fn owns_cpus(n: usize) -> bool {
+    // SAFETY: the kernel fills the zeroed set, which lives on this stack frame.
+    unsafe {
+        let mut set: libc::cpu_set_t = std::mem::zeroed();
+        if libc::sched_getaffinity(0, std::mem::size_of::<libc::cpu_set_t>(), &mut set) != 0 {
+            return false;
+        }
+        libc::CPU_COUNT(&set) as usize == n && (0..n).all(|c| libc::CPU_ISSET(c, &set))
+    }
+}
+
+#[repr(align(128))]
+struct Slot(AtomicU64);
+static ACCEPTS: OnceLock<Vec<Slot>> = OnceLock::new();
+static UNEVEN: AtomicBool = AtomicBool::new(false);
+
+/// Count a connection accepted by worker `i`. Returns true once connection steering has
+/// to be switched off because it starves some workers. That happens when the network
+/// card delivers packets to fewer CPUs than there are workers.
+pub fn accepted(i: usize) -> bool {
+    if UNEVEN.load(Ordering::Relaxed) {
+        return true;
+    }
+    let slots = ACCEPTS.get_or_init(|| (0..count()).map(|_| Slot(AtomicU64::new(0))).collect());
+    let Some(slot) = slots.get(i) else {
+        return false;
+    };
+    let mine = slot.0.fetch_add(1, Ordering::Relaxed) + 1;
+    if mine % 64 != 0 {
+        return false;
+    }
+    let n = slots.len() as u64;
+    let total: u64 = slots.iter().map(|s| s.0.load(Ordering::Relaxed)).sum();
+    let least = slots
+        .iter()
+        .map(|s| s.0.load(Ordering::Relaxed))
+        .min()
+        .unwrap_or(0);
+    // some worker gets under a quarter of its fair share
+    if total >= 64 * n && least * 4 * n < total {
+        UNEVEN.store(true, Ordering::Relaxed);
+        tracing::info!("connections arrive on few CPUs, spreading them over all workers");
+        return true;
+    }
+    false
 }
 
 pub fn count() -> usize {
@@ -30,15 +105,29 @@ pub fn handles() -> &'static [Handle] {
                 .map(|n| n.get())
                 .unwrap_or(1);
         }
-        (0..n).map(spawn_worker).collect()
+        // One worker per CPU, each on its own: pin them, so a connection's packets, its
+        // socket and its worker stay on one core.
+        #[cfg(target_os = "linux")]
+        let pin_all = AFFINITY.load(Ordering::Relaxed) && n > 1 && owns_cpus(n);
+        #[cfg(not(target_os = "linux"))]
+        let pin_all = false;
+        let handles: Vec<Handle> = (0..n).map(|i| spawn_worker(i, pin_all)).collect();
+        PINNED.store(pin_all, Ordering::Relaxed);
+        handles
     })
 }
 
-fn spawn_worker(i: usize) -> Handle {
+fn spawn_worker(i: usize, pin_cpu: bool) -> Handle {
     let (tx, rx) = std::sync::mpsc::channel();
     std::thread::Builder::new()
         .name(format!("nginr-w{i}"))
         .spawn(move || {
+            #[cfg(target_os = "linux")]
+            if pin_cpu && !pin(i) {
+                tracing::warn!(worker = i, "could not pin worker to its CPU");
+            }
+            #[cfg(not(target_os = "linux"))]
+            let _ = pin_cpu;
             let rt = tokio::runtime::Builder::new_current_thread()
                 .enable_all()
                 // timers are checked every tick; a short interval keeps idle wakeups cheap

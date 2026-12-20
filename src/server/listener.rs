@@ -5,6 +5,14 @@ use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::sync::LazyLock;
 
+/// Socket option numbers differ on a few rare architectures, so steering stays off there.
+#[cfg(target_os = "linux")]
+const STEERABLE: bool = cfg!(any(
+    target_arch = "x86_64",
+    target_arch = "aarch64",
+    target_arch = "riscv64"
+));
+
 pub const INHERIT_ENV: &str = "NGINR_INHERIT_FDS";
 pub const PARENT_ENV: &str = "NGINR_PARENT_PID";
 
@@ -55,7 +63,87 @@ pub fn bind_group(addr: SocketAddr, n: usize) -> std::io::Result<Vec<std::net::T
         };
         out.push(extra);
     }
+    #[cfg(target_os = "linux")]
+    if STEERABLE && reuseport && out.len() == n && super::workers::pinned() {
+        steer_by_cpu(&out[0], n);
+    }
     Ok(out)
+}
+
+/// Same value on every architecture this is compiled for.
+#[cfg(target_os = "linux")]
+const SO_DETACH_REUSEPORT_BPF: libc::c_int = 68;
+
+/// Undo [`steer_by_cpu`] for the whole group this listener belongs to.
+#[cfg(target_os = "linux")]
+pub fn unsteer(l: &impl std::os::fd::AsRawFd) {
+    let zero: libc::c_int = 0;
+    // SAFETY: plain setsockopt with a valid int argument on a live fd. Fails harmlessly
+    // when no program is attached.
+    unsafe {
+        libc::setsockopt(
+            l.as_raw_fd(),
+            libc::SOL_SOCKET,
+            SO_DETACH_REUSEPORT_BPF,
+            &zero as *const _ as *const libc::c_void,
+            std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+        );
+    }
+}
+
+/// Make the kernel hand each new connection to the listening socket whose index is the
+/// CPU that received the SYN. With worker i pinned to CPU i, packets, socket and worker
+/// then share a core for the life of the connection. Without this the kernel hashes
+/// connections across the sockets and most are served from a different core than the one
+/// their packets arrive on.
+#[cfg(target_os = "linux")]
+fn steer_by_cpu(first: &std::net::TcpListener, n: usize) {
+    use std::os::fd::AsRawFd;
+    const LD_W_ABS: u16 = 0x20; // BPF_LD | BPF_W | BPF_ABS
+    const MOD_K: u16 = 0x94; // BPF_ALU | BPF_MOD | BPF_K
+    const RET_A: u16 = 0x16; // BPF_RET | BPF_A
+    const AD_CPU: u32 = (libc::SKF_AD_OFF + libc::SKF_AD_CPU) as u32;
+    let mut code = [
+        libc::sock_filter {
+            code: LD_W_ABS,
+            jt: 0,
+            jf: 0,
+            k: AD_CPU,
+        },
+        libc::sock_filter {
+            code: MOD_K,
+            jt: 0,
+            jf: 0,
+            k: n as u32,
+        },
+        libc::sock_filter {
+            code: RET_A,
+            jt: 0,
+            jf: 0,
+            k: 0,
+        },
+    ];
+    let prog = libc::sock_fprog {
+        len: code.len() as u16,
+        filter: code.as_mut_ptr(),
+    };
+    // SAFETY: `prog` points at `code`, which outlives the call. The kernel copies the
+    // program before setsockopt returns.
+    let r = unsafe {
+        libc::setsockopt(
+            first.as_raw_fd(),
+            libc::SOL_SOCKET,
+            libc::SO_ATTACH_REUSEPORT_CBPF,
+            &prog as *const _ as *const libc::c_void,
+            std::mem::size_of::<libc::sock_fprog>() as libc::socklen_t,
+        )
+    };
+    if r != 0 {
+        tracing::debug!(
+            "connection steering unavailable: {}",
+            std::io::Error::last_os_error()
+        );
+    }
 }
 
 fn bind_one(addr: SocketAddr, reuseport: bool) -> std::io::Result<std::net::TcpListener> {
