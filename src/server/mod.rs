@@ -68,6 +68,9 @@ pub struct Server {
     listeners: Mutex<HashMap<SocketAddr, ListenerHandle>>,
     pub config_path: Option<PathBuf>,
     shutdown: CancellationToken,
+    /// True once shutdown has started. Connections ask this on every poll, so it is a
+    /// plain flag: asking the token takes a lock that every worker would share.
+    stopping: std::sync::atomic::AtomicBool,
     generation: Mutex<CancellationToken>,
     conns: TaskTracker,
     active: AtomicUsize,
@@ -84,6 +87,7 @@ impl Server {
             listeners: Mutex::new(HashMap::new()),
             config_path,
             shutdown: CancellationToken::new(),
+            stopping: std::sync::atomic::AtomicBool::new(false),
             generation: Mutex::new(CancellationToken::new()),
             conns: TaskTracker::new(),
             active: AtomicUsize::new(0),
@@ -219,11 +223,17 @@ impl Server {
         cancel: CancellationToken,
     ) {
         let mut steered = cfg!(target_os = "linux") && workers::pinned();
+        // registered once: doing it per connection would take the tokens' shared locks
+        // on every accept
+        let closed = cancel.cancelled();
+        let stopped = self.shutdown.cancelled();
+        tokio::pin!(closed, stopped);
         loop {
             let accepted = tokio::select! {
-                _ = cancel.cancelled() => return,
-                _ = self.shutdown.cancelled() => return,
+                biased;
                 r = l.accept() => r,
+                _ = &mut closed => return,
+                _ = &mut stopped => return,
             };
             match accepted {
                 Ok((stream, remote)) => {
@@ -363,7 +373,7 @@ impl Server {
             let grace = rt.global.grace_period;
             drop(rt);
             let mut fut = Box::pin(crate::fast::h2::serve(&mut s, cx, local));
-            crate::fast::Guard::new(fut.as_mut(), &st, &self.shutdown, grace).await;
+            crate::fast::Guard::new(fut.as_mut(), &st, &self.shutdown, &self.stopping, grace).await;
             return;
         }
         let pre = if fast && !h2 {
@@ -424,6 +434,7 @@ impl Server {
         if !(ShutdownAware {
             fut: conn.as_mut(),
             token: &self.shutdown,
+            stop: &self.stopping,
             wait: None,
         })
         .await
@@ -455,8 +466,13 @@ impl Server {
         };
         let fut = crate::fast::serve(io, &cx);
         tokio::pin!(fut);
-        let guard =
-            crate::fast::Guard::new(fut.as_mut(), &st, &self.shutdown, rt.global.grace_period);
+        let guard = crate::fast::Guard::new(
+            fut.as_mut(),
+            &st,
+            &self.shutdown,
+            &self.stopping,
+            rt.global.grace_period,
+        );
         match guard.await {
             Some(crate::fast::Outcome::Handoff(pre)) => Some(pre),
             _ => None,
@@ -479,6 +495,7 @@ impl Server {
         if (ShutdownAware {
             fut: conn.as_mut(),
             token: &self.shutdown,
+            stop: &self.stopping,
             wait: None,
         })
         .await
@@ -520,6 +537,8 @@ impl Server {
     }
 
     pub fn trigger_shutdown(&self) {
+        // the flag first: the token wakes the connections, which then read the flag
+        self.stopping.store(true, Ordering::Release);
         self.shutdown.cancel();
     }
 
@@ -585,6 +604,7 @@ impl Server {
 struct ShutdownAware<'a, F> {
     fut: Pin<&'a mut F>,
     token: &'a CancellationToken,
+    stop: &'a std::sync::atomic::AtomicBool,
     wait: Option<Pin<Box<tokio_util::sync::WaitForCancellationFuture<'a>>>>,
 }
 
@@ -604,7 +624,7 @@ where
             if self.wait.as_mut().unwrap().as_mut().poll(cx).is_ready() {
                 return std::task::Poll::Ready(false);
             }
-        } else if self.token.is_cancelled() {
+        } else if self.stop.load(Ordering::Relaxed) {
             return std::task::Poll::Ready(false);
         }
         std::task::Poll::Pending

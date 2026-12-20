@@ -307,6 +307,9 @@ pub struct Guard<'a, F> {
     pub fut: Pin<&'a mut F>,
     pub st: &'a ConnState,
     pub token: &'a CancellationToken,
+    /// Set when shutdown starts. The token only wakes the task: asking the token itself
+    /// takes a lock every worker shares, and this is asked on every poll.
+    pub stop: &'a AtomicBool,
     pub grace: Duration,
     sleep: Option<Pin<Box<tokio::time::Sleep>>>,
     wait: Option<Pin<Box<tokio_util::sync::WaitForCancellationFuture<'a>>>>,
@@ -331,12 +334,14 @@ impl<'a, F> Guard<'a, F> {
         fut: Pin<&'a mut F>,
         st: &'a ConnState,
         token: &'a CancellationToken,
+        stop: &'a AtomicBool,
         grace: Duration,
     ) -> Self {
         Guard {
             fut,
             st,
             token,
+            stop,
             grace,
             sleep: None,
             wait: None,
@@ -355,12 +360,12 @@ impl<F: Future> Future for Guard<'_, F> {
         }
         if !me.draining {
             let cancelled = match &mut me.wait {
-                Some(_) => me.token.is_cancelled(),
+                Some(_) => me.stop.load(Ordering::Relaxed),
                 None => {
                     let mut w = Box::pin(me.token.cancelled());
                     let ready = w.as_mut().poll(cx).is_ready();
                     me.wait = Some(w);
-                    ready
+                    ready || me.stop.load(Ordering::Relaxed)
                 }
             };
             if cancelled {
@@ -375,13 +380,18 @@ impl<F: Future> Future for Guard<'_, F> {
         }
         loop {
             let Some(dl) = me.deadline() else {
-                // parked: check again later, cheaply
-                let at = tokio::time::Instant::now() + Duration::from_secs(30);
-                match &mut me.sleep {
-                    Some(s) => s.as_mut().reset(at),
-                    None => me.sleep = Some(Box::pin(tokio::time::sleep_until(at))),
+                // Parked: look again later. Whatever the timer is set to will do for
+                // that, so it is left alone until it has fired.
+                let later = || tokio::time::Instant::now() + Duration::from_secs(30);
+                let s = match &mut me.sleep {
+                    Some(s) => s,
+                    None => me.sleep.insert(Box::pin(tokio::time::sleep_until(later()))),
+                };
+                if s.as_mut().poll(cx).is_pending() {
+                    return Poll::Pending;
                 }
-                if me.sleep.as_mut().unwrap().as_mut().poll(cx).is_pending() {
+                s.as_mut().reset(later());
+                if s.as_mut().poll(cx).is_pending() {
                     return Poll::Pending;
                 }
                 continue;
@@ -601,6 +611,8 @@ struct Scratch<'a> {
     ip: &'a mut String,
     /// Request facts kept for the access log of a proxied request.
     kept: &'a mut Kept,
+    /// The clock as last read while answering, for whoever needs the time next.
+    now: &'a mut Option<Instant>,
 }
 
 /// What the access log says about a request, copied out of the read buffer because the
@@ -708,7 +720,10 @@ fn step<'r>(buf: &[u8], rt: &'r Runtime, cx: &ConnCx<'_>, s: &mut Scratch<'_>) -
             let start = Instant::now();
             match files::serve(p, &head, s.wbuf, rt.global.server_header) {
                 Some(files::Served { status, size, big }) => {
-                    site.stats.observe(status, start.elapsed().as_secs_f64());
+                    let end = Instant::now();
+                    *s.now = Some(end);
+                    site.stats
+                        .observe(status, end.duration_since(start).as_secs_f64());
                     if let Some(l) = &site.log {
                         log(
                             l,
@@ -767,6 +782,7 @@ fn step<'r>(buf: &[u8], rt: &'r Runtime, cx: &ConnCx<'_>, s: &mut Scratch<'_>) -
                 rp,
                 log: site.log.as_deref(),
                 job: crate::proxy::fast::Job {
+                    started: Instant::now(),
                     stats: &site.stats,
                     extra,
                     server_header: rt.global.server_header,
@@ -825,6 +841,8 @@ impl<S: FastIo> Future for Idle<'_, S> {
 #[derive(Default)]
 pub struct Pace {
     sleep: parking_lot::Mutex<Option<std::pin::Pin<Box<tokio::time::Sleep>>>>,
+    /// Whether any step had to wait since this was last asked.
+    waited: AtomicBool,
 }
 
 impl Pace {
@@ -837,7 +855,10 @@ impl Pace {
         until: &mut Option<tokio::time::Instant>,
         limit: Duration,
     ) -> bool {
-        let at = *until.get_or_insert_with(|| tokio::time::Instant::now() + limit);
+        let at = *until.get_or_insert_with(|| {
+            self.waited.store(true, Ordering::Relaxed);
+            tokio::time::Instant::now() + limit
+        });
         let mut slot = self.sleep.lock();
         let s = slot.get_or_insert_with(|| Box::pin(tokio::time::sleep_until(at)));
         if s.deadline() > at {
@@ -853,6 +874,12 @@ impl Pace {
             // it fired for an earlier wait
             s.as_mut().reset(at);
         }
+    }
+
+    /// True when a step waited for the peer since the last call: time has passed that
+    /// nobody measured.
+    pub(crate) fn take_waited(&self) -> bool {
+        self.waited.load(Ordering::Relaxed) && self.waited.swap(false, Ordering::Relaxed)
     }
 
     /// Run one step. It may wait for the peer for as long as `limit` allows. A step that
@@ -1013,11 +1040,8 @@ pub async fn serve<S: FastIo>(io: &mut S, cx: &ConnCx<'_>) -> Outcome {
             _ => return Outcome::Closed,
         }
         match burst(io, cx, &mut ip, first).await {
-            None => {
-                first = false;
-                let rt = cx.server.local_runtime();
-                cx.st.set(Instant::now() + rt.global.idle_timeout);
-            }
+            // the burst set the idle deadline on its way out
+            None => first = false,
             Some(out) => return out,
         }
     }
@@ -1069,6 +1093,9 @@ async fn burst<S: FastIo>(
     let mut w = cx.w;
     // nothing was read yet: the bytes that woke this burst are still in the socket
     let mut fresh = true;
+    // for the idle deadline set when the burst ends
+    let mut idle = Duration::ZERO;
+    let mut now: Option<Instant> = None;
     loop {
         if rbuf.is_empty() || partial {
             if !wbuf.is_empty() {
@@ -1086,7 +1113,13 @@ async fn burst<S: FastIo>(
                 }
             }
             if rbuf.is_empty() && !fresh {
-                // idle between requests: give everything back and wait
+                // Idle between requests: give everything back and wait. The clock was
+                // read a moment ago unless something had to wait in between.
+                let now = match now {
+                    Some(t) if !w.pace.take_waited() => t,
+                    _ => Instant::now(),
+                };
+                cx.st.set(now + idle);
                 return None;
             }
             fresh = false;
@@ -1094,17 +1127,15 @@ async fn burst<S: FastIo>(
                 Ok(n) if n > 0 => {}
                 _ => return Some(Outcome::Closed),
             }
-            if !armed {
-                // a request has started: it must complete within the header timeout
-                let rt = cx.server.local_runtime();
-                cx.st.set(Instant::now() + rt.global.read_header_timeout);
-                armed = true;
-            }
             partial = false;
         }
+        // The header deadline is set when a request turns out to be incomplete (below):
+        // one that is whole when it arrives never needs it.
         let rt = cx.server.local_runtime();
         w.stall = rt.global.write_timeout;
         w.body_idle = rt.global.read_body_timeout;
+        idle = rt.global.idle_timeout;
+        now = None;
         let action = step(
             rbuf,
             &rt,
@@ -1114,6 +1145,7 @@ async fn burst<S: FastIo>(
                 ureq: &mut *ureq,
                 ip: &mut *ip,
                 kept: &mut *kept,
+                now: &mut now,
             },
         );
         match action {
@@ -1181,7 +1213,7 @@ async fn burst<S: FastIo>(
                     wbuf.clear();
                 }
                 let close = job.close;
-                let started = Instant::now();
+                let started = job.started;
                 let mut seen = crate::proxy::fast::Seen::default();
                 // The proxy's state machine is several times the size of everything else
                 // here. It gets its own allocation for the length of the request, so a
@@ -1216,8 +1248,8 @@ async fn burst<S: FastIo>(
                     // the client is gone or stopped reading: nothing more to send it
                     Err(()) => return Some(Outcome::Closed),
                 }
-                cx.st
-                    .set(Instant::now() + cx.server.local_runtime().global.idle_timeout);
+                // The deadline stays parked: going idle sets the idle timeout, and a
+                // request already in the buffer sets its own.
             }
         }
     }

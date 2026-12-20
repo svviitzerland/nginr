@@ -25,6 +25,9 @@ const RELAY_CHUNK: usize = 64 * 1024;
 
 /// The request being proxied, reduced to what the relay needs.
 pub struct Job<'a> {
+    /// When the request was taken up. Read once and used for everything that needs to
+    /// know the time at the start.
+    pub started: Instant,
     pub stats: &'a crate::metrics::SiteStats,
     /// Fixed response fields from `header` directives.
     pub extra: &'a crate::fast::Extra,
@@ -79,13 +82,13 @@ thread_local! {
     static POOL: RefCell<Vec<HostPool>> = const { RefCell::new(Vec::new()) };
 }
 
-fn pool_take(host: &Arc<str>, idle_timeout: Duration) -> Option<UpConn> {
+/// `now` is the caller's reading of the clock: one per request is enough.
+fn pool_take(host: &Arc<str>, idle_timeout: Duration, now: Instant) -> Option<UpConn> {
     POOL.with(|p| {
         let mut p = p.borrow_mut();
         let hp = p
             .iter_mut()
             .find(|h| Arc::ptr_eq(&h.host, host) || h.host == *host)?;
-        let now = Instant::now();
         while let Some(c) = hp.idle.pop() {
             // An upstream that announces its own idle timeout closes at that moment. Using
             // the connection close to it races with that close: retire it a second early.
@@ -108,11 +111,10 @@ fn pool_take(host: &Arc<str>, idle_timeout: Duration) -> Option<UpConn> {
     })
 }
 
-fn pool_put(host: &Arc<str>, mut c: UpConn, max_idle: usize) {
+fn pool_put(host: &Arc<str>, c: UpConn, max_idle: usize) {
     if max_idle == 0 {
         return;
     }
-    c.since = Instant::now();
     POOL.with(|p| {
         let mut p = p.borrow_mut();
         let i = match p
@@ -595,7 +597,7 @@ impl ReverseProxy {
         job: Job<'_>,
         seen: &mut Seen,
     ) -> Result<bool, ()> {
-        let started = Instant::now();
+        let started = job.started;
         // a body that is already here travels with the head, in the same write
         let inline = (job.body.min(rbuf.len() as u64)) as usize;
         if inline > 0 {
@@ -620,11 +622,15 @@ impl ReverseProxy {
                 .await;
             st.inflight.dec();
             match r {
-                Ok((keep, status)) => {
+                Ok((keep, status, done)) => {
                     seen.upstream = Some(idx);
-                    let took = started.elapsed();
-                    st.last_latency_us
-                        .store(took.as_micros() as u64, Ordering::Relaxed);
+                    let took = done.duration_since(started);
+                    // shown by the admin API only: a sample is enough, and writing a
+                    // shared value on every request costs every worker a cache miss
+                    if fastrand::u8(..) < 4 {
+                        st.last_latency_us
+                            .store(took.as_micros() as u64, Ordering::Relaxed);
+                    }
                     if !self.unhealthy_status.is_empty()
                         && let Ok(s) = StatusCode::from_u16(status)
                         && self.unhealthy_status.iter().any(|p| status_matches(p, s))
@@ -740,19 +746,20 @@ impl ReverseProxy {
         rest: u64,
         up: &Upstream,
         seen: &mut Seen,
-    ) -> Result<(bool, u16), Fail> {
+    ) -> Result<(bool, u16, Instant), Fail> {
         // One deadline covers connecting, sending the request and reading the response
         // head, as it does on the full pipeline.
         let deadline = self
             .resp_header_timeout
             .map(|t| tokio::time::Instant::now() + t);
-        let (mut conn, mut reused) = match pool_take(&up.hostport, self.tcfg.idle_timeout) {
-            Some(c) => (c, true),
-            None => (
-                within(deadline, self.dial(up)).await.ok_or(TIMED_OUT)??,
-                false,
-            ),
-        };
+        let (mut conn, mut reused) =
+            match pool_take(&up.hostport, self.tcfg.idle_timeout, job.started) {
+                Some(c) => (c, true),
+                None => (
+                    within(deadline, self.dial(up)).await.ok_or(TIMED_OUT)??,
+                    false,
+                ),
+            };
         // the client stopped sending its body because the upstream answered early
         let mut early = false;
         // An idle connection may have been closed by the upstream a moment ago. If the
@@ -959,18 +966,22 @@ impl ReverseProxy {
             }
         }
         wbuf.clear();
+        // the one reading of the clock at the end: latency, and when the connection went idle
+        let done = Instant::now();
         // anything left over is not part of this response: do not reuse the connection
         if clean && !early && head.keep && conn.buf.is_empty() {
             if conn.buf.capacity() > 2 * RELAY_CHUNK {
                 conn.buf = BytesMut::with_capacity(8 * 1024);
             }
             conn.keep_for = head.keep_for.map(|s| Duration::from_secs(s as u64));
+            conn.since = done;
             pool_put(&up.hostport, conn, self.tcfg.max_idle_per_host);
         }
         // after an early answer part of the request body is still unread: close
         Ok((
             !job.close && !early && head.framing != Framing::UntilClose,
             head.status,
+            done,
         ))
     }
 
