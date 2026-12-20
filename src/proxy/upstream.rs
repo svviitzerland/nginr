@@ -1,0 +1,420 @@
+//! Upstream state (shared across reloads, like Caddy's usage pool) and load balancing.
+
+use super::ketama::Continuum;
+use crate::http::placeholder::Template;
+use crate::http::{Ctx, Req};
+use parking_lot::Mutex;
+use serde::Serialize;
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, LazyLock, Weak};
+use std::time::{Duration, Instant};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize)]
+pub enum Scheme {
+    Http,
+    Https,
+    H2c,
+}
+
+impl Scheme {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Scheme::Http | Scheme::H2c => "http",
+            Scheme::Https => "https",
+        }
+    }
+}
+
+/// Runtime health/load state of one upstream address. One instance per address process-wide,
+/// so health status and in-flight counts survive config reloads.
+pub struct UpstreamState {
+    pub addr: String,
+    pub inflight: AtomicUsize,
+    pub requests: AtomicU64,
+    pub failures_total: AtomicU64,
+    /// active health check verdict
+    pub healthy: AtomicBool,
+    /// passive health: recent failures and down-until (ms since process start)
+    fails: Mutex<Vec<Instant>>,
+    down_until_ms: AtomicU64,
+    pub last_latency_us: AtomicU64,
+    pub consecutive_ok: AtomicU32,
+}
+
+static START: LazyLock<Instant> = LazyLock::new(Instant::now);
+static REGISTRY: LazyLock<Mutex<HashMap<String, Weak<UpstreamState>>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+
+fn now_ms() -> u64 {
+    START.elapsed().as_millis() as u64
+}
+
+impl UpstreamState {
+    pub fn get(addr: &str) -> Arc<UpstreamState> {
+        let mut reg = REGISTRY.lock();
+        if let Some(s) = reg.get(addr).and_then(|w| w.upgrade()) {
+            return s;
+        }
+        let s = Arc::new(UpstreamState {
+            addr: addr.to_string(),
+            inflight: AtomicUsize::new(0),
+            requests: AtomicU64::new(0),
+            failures_total: AtomicU64::new(0),
+            healthy: AtomicBool::new(true),
+            fails: Mutex::new(Vec::new()),
+            down_until_ms: AtomicU64::new(0),
+            last_latency_us: AtomicU64::new(0),
+            consecutive_ok: AtomicU32::new(0),
+        });
+        reg.retain(|_, w| w.strong_count() > 0);
+        reg.insert(addr.to_string(), Arc::downgrade(&s));
+        s
+    }
+
+    pub fn all() -> Vec<Arc<UpstreamState>> {
+        REGISTRY
+            .lock()
+            .values()
+            .filter_map(|w| w.upgrade())
+            .collect()
+    }
+
+    pub fn passive_down(&self) -> bool {
+        self.down_until_ms.load(Ordering::Relaxed) > now_ms()
+    }
+
+    pub fn available(&self) -> bool {
+        self.healthy.load(Ordering::Relaxed) && !self.passive_down()
+    }
+
+    /// nginx `max_fails` / `fail_timeout` semantics.
+    pub fn record_failure(&self, max_fails: u32, window: Duration) {
+        self.failures_total.fetch_add(1, Ordering::Relaxed);
+        if max_fails == 0 || window.is_zero() {
+            return;
+        }
+        let mut f = self.fails.lock();
+        let now = Instant::now();
+        f.retain(|t| now.duration_since(*t) < window);
+        f.push(now);
+        if f.len() as u32 >= max_fails {
+            self.down_until_ms
+                .store(now_ms() + window.as_millis() as u64, Ordering::Relaxed);
+            f.clear();
+            tracing::warn!(upstream = %self.addr, "upstream marked down for {:?} after {} failure(s)", window, max_fails);
+        }
+    }
+}
+
+#[derive(Serialize)]
+pub struct UpstreamStatus {
+    pub address: String,
+    pub healthy: bool,
+    pub passive_down: bool,
+    pub num_requests: usize,
+    pub total_requests: u64,
+    pub fails: u64,
+    pub last_latency_ms: f64,
+}
+
+pub fn status_all() -> Vec<UpstreamStatus> {
+    let mut v: Vec<UpstreamStatus> = UpstreamState::all()
+        .iter()
+        .map(|s| UpstreamStatus {
+            address: s.addr.clone(),
+            healthy: s.healthy.load(Ordering::Relaxed),
+            passive_down: s.passive_down(),
+            num_requests: s.inflight.load(Ordering::Relaxed),
+            total_requests: s.requests.load(Ordering::Relaxed),
+            fails: s.failures_total.load(Ordering::Relaxed),
+            last_latency_ms: s.last_latency_us.load(Ordering::Relaxed) as f64 / 1000.0,
+        })
+        .collect();
+    v.sort_by(|a, b| a.address.cmp(&b.address));
+    v
+}
+
+pub struct Upstream {
+    pub scheme: Scheme,
+    /// host:port as dialed
+    pub hostport: Arc<str>,
+    pub host: String,
+    pub weight: u32,
+    pub max_conns: usize,
+    pub state: Arc<UpstreamState>,
+}
+
+impl Upstream {
+    pub fn parse(s: &str, default_https: bool) -> Result<Upstream, String> {
+        let (scheme, rest) = if let Some(r) = s.strip_prefix("https://") {
+            (Scheme::Https, r)
+        } else if let Some(r) = s.strip_prefix("http://") {
+            (Scheme::Http, r)
+        } else if let Some(r) = s.strip_prefix("h2c://") {
+            (Scheme::H2c, r)
+        } else if s.contains("://") {
+            return Err(format!("unsupported upstream scheme in '{s}'"));
+        } else {
+            (
+                if default_https {
+                    Scheme::Https
+                } else {
+                    Scheme::Http
+                },
+                s,
+            )
+        };
+        let rest = rest.trim_end_matches('/');
+        if rest.contains('/') {
+            return Err(format!(
+                "upstream '{s}' must not contain a path (use rewrite/uri to change paths)"
+            ));
+        }
+        let rest = if rest.starts_with(':') {
+            format!("localhost{rest}")
+        } else {
+            rest.to_string()
+        };
+        let has_port = if rest.starts_with('[') {
+            rest.contains("]:")
+        } else {
+            rest.contains(':')
+        };
+        let hostport = if has_port {
+            rest.clone()
+        } else {
+            format!("{rest}:{}", if scheme == Scheme::Https { 443 } else { 80 })
+        };
+        let host = crate::http::strip_port(&hostport)
+            .trim_start_matches('[')
+            .trim_end_matches(']')
+            .to_string();
+        if host.is_empty() {
+            return Err(format!("invalid upstream '{s}'"));
+        }
+        let state = UpstreamState::get(&format!("{}://{hostport}", scheme.as_str()));
+        Ok(Upstream {
+            scheme,
+            hostport: hostport.into(),
+            host,
+            weight: 1,
+            max_conns: 0,
+            state,
+        })
+    }
+
+    pub fn saturated(&self) -> bool {
+        self.max_conns > 0 && self.state.inflight.load(Ordering::Relaxed) >= self.max_conns
+    }
+
+    pub fn usable(&self) -> bool {
+        self.state.available() && !self.saturated()
+    }
+}
+
+pub enum Policy {
+    Random,
+    /// nginx smooth weighted round robin
+    RoundRobin(Mutex<Vec<i64>>),
+    LeastConn,
+    PowerOfTwo,
+    First,
+    /// consistent hash on a key template (ip_hash, uri_hash, header, cookie, ketama)
+    Hash(Template, Continuum),
+}
+
+impl Policy {
+    pub fn parse(args: &[String], ups: &[Upstream]) -> Result<Policy, String> {
+        let ring = || {
+            Continuum::new(
+                &ups.iter()
+                    .map(|u| (u.hostport.to_string(), u.weight))
+                    .collect::<Vec<_>>(),
+            )
+        };
+        Ok(match args.first().map(String::as_str) {
+            None | Some("random") => Policy::Random,
+            Some("round_robin") | Some("weighted_round_robin") => {
+                Policy::RoundRobin(Mutex::new(vec![0; ups.len()]))
+            }
+            Some("least_conn") => Policy::LeastConn,
+            Some("random_choose") | Some("p2c") => Policy::PowerOfTwo,
+            Some("first") => Policy::First,
+            Some("ip_hash") | Some("client_ip_hash") => {
+                Policy::Hash(Template::parse("{remote_host}"), ring())
+            }
+            Some("uri_hash") => Policy::Hash(Template::parse("{uri}"), ring()),
+            Some("header") => {
+                let h = args.get(1).ok_or("lb_policy header needs a header name")?;
+                Policy::Hash(Template::parse(&format!("{{header.{h}}}")), ring())
+            }
+            Some("cookie") => {
+                let c = args.get(1).ok_or("lb_policy cookie needs a cookie name")?;
+                Policy::Hash(Template::parse(&format!("{{cookie.{c}}}")), ring())
+            }
+            Some("ketama") | Some("hash") => {
+                let k = args
+                    .get(1)
+                    .ok_or("lb_policy ketama needs a key, e.g. {uri}")?;
+                Policy::Hash(Template::parse(k), ring())
+            }
+            Some(o) => return Err(format!("unknown lb_policy '{o}'")),
+        })
+    }
+
+    /// Pick an upstream, skipping `exclude` (already tried). Falls back to unavailable
+    /// upstreams when every one is down (nginx behaviour) so a flapping health check
+    /// can't take the whole site offline.
+    pub fn select(
+        &self,
+        ups: &[Upstream],
+        req: &Req,
+        ctx: &Ctx,
+        exclude: &[usize],
+    ) -> Option<usize> {
+        if ups.is_empty() {
+            return None;
+        }
+        let ok = |i: usize| !exclude.contains(&i) && ups[i].usable();
+        let any_ok = (0..ups.len()).any(ok);
+        let cand = |i: usize| {
+            if any_ok {
+                ok(i)
+            } else {
+                !exclude.contains(&i) && !ups[i].saturated()
+            }
+        };
+        match self {
+            Policy::First => (0..ups.len()).find(|&i| cand(i)),
+            Policy::Random => {
+                let c: Vec<usize> = (0..ups.len()).filter(|&i| cand(i)).collect();
+                weighted_random(&c, ups)
+            }
+            Policy::PowerOfTwo => {
+                let c: Vec<usize> = (0..ups.len()).filter(|&i| cand(i)).collect();
+                match c.len() {
+                    0 => None,
+                    1 => Some(c[0]),
+                    n => {
+                        let a = c[fastrand::usize(..n)];
+                        let mut b = c[fastrand::usize(..n)];
+                        if a == b {
+                            b = c[(c.iter().position(|&x| x == a).unwrap() + 1) % n];
+                        }
+                        let la = ups[a].state.inflight.load(Ordering::Relaxed);
+                        let lb = ups[b].state.inflight.load(Ordering::Relaxed);
+                        Some(if la <= lb { a } else { b })
+                    }
+                }
+            }
+            Policy::LeastConn => {
+                let mut best: Vec<usize> = Vec::new();
+                let mut best_load = f64::MAX;
+                for i in (0..ups.len()).filter(|&i| cand(i)) {
+                    let load =
+                        ups[i].state.inflight.load(Ordering::Relaxed) as f64 / ups[i].weight as f64;
+                    if load < best_load {
+                        best_load = load;
+                        best.clear();
+                        best.push(i);
+                    } else if load == best_load {
+                        best.push(i);
+                    }
+                }
+                (!best.is_empty()).then(|| best[fastrand::usize(..best.len())])
+            }
+            Policy::RoundRobin(cw) => {
+                // smooth weighted round-robin (nginx ngx_http_upstream_get_peer)
+                let mut cw = cw.lock();
+                if cw.len() != ups.len() {
+                    *cw = vec![0; ups.len()];
+                }
+                let mut total = 0i64;
+                let mut best: Option<usize> = None;
+                for i in (0..ups.len()).filter(|&i| cand(i)) {
+                    let w = ups[i].weight as i64;
+                    cw[i] += w;
+                    total += w;
+                    if best.is_none_or(|b| cw[i] > cw[b]) {
+                        best = Some(i);
+                    }
+                }
+                if let Some(b) = best {
+                    cw[b] -= total;
+                }
+                best
+            }
+            Policy::Hash(t, ring) => {
+                let key = t.render(req, ctx);
+                ring.iter(key.as_bytes()).find(|&i| cand(i))
+            }
+        }
+    }
+}
+
+fn weighted_random(c: &[usize], ups: &[Upstream]) -> Option<usize> {
+    if c.is_empty() {
+        return None;
+    }
+    let total: u64 = c.iter().map(|&i| ups[i].weight as u64).sum();
+    let mut r = fastrand::u64(..total.max(1));
+    for &i in c {
+        let w = ups[i].weight as u64;
+        if r < w {
+            return Some(i);
+        }
+        r -= w;
+    }
+    c.last().copied()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn ups(weights: &[u32]) -> Vec<Upstream> {
+        weights
+            .iter()
+            .enumerate()
+            .map(|(i, w)| {
+                let mut u = Upstream::parse(
+                    &format!("127.0.0.{}:9{:03}", i + 1, fastrand::u16(..999)),
+                    false,
+                )
+                .unwrap();
+                u.weight = *w;
+                u
+            })
+            .collect()
+    }
+
+    #[test]
+    fn parse_upstreams() {
+        let u = Upstream::parse("https://api.example.com", false).unwrap();
+        assert_eq!(&*u.hostport, "api.example.com:443");
+        assert_eq!(
+            Upstream::parse(":3000", false).unwrap().hostport.as_ref(),
+            "localhost:3000"
+        );
+        assert!(Upstream::parse("http://a/b", false).is_err());
+    }
+
+    #[test]
+    fn smooth_wrr() {
+        let u = ups(&[5, 1, 1]);
+        let p = Policy::parse(&["round_robin".into()], &u).unwrap();
+        let req = http::Request::new(crate::http::empty_body());
+        let ctx = Ctx::new(
+            "1.1.1.1:1".parse().unwrap(),
+            "0.0.0.0:0".parse().unwrap(),
+            false,
+            "/".parse().unwrap(),
+        );
+        let seq: Vec<usize> = (0..7)
+            .map(|_| p.select(&u, &req, &ctx, &[]).unwrap())
+            .collect();
+        // nginx sequence for 5,1,1: a a b a c a a
+        assert_eq!(seq, vec![0, 0, 1, 0, 2, 0, 0]);
+    }
+}

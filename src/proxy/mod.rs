@@ -1,0 +1,781 @@
+//! `reverse_proxy` — HTTP/1.1, HTTP/2, h2c and WebSocket proxying with load balancing,
+//! active + passive health checks and retries. Plain HTTP/1.1 backends use nginr's own
+//! per-worker connection pool (see h1pool), the rest go through hyper's client.
+
+pub mod h1pool;
+pub mod ketama;
+pub mod stream;
+pub mod transport;
+pub mod upstream;
+
+use crate::config::build::BuildCtx;
+use crate::config::parser::Node;
+use crate::http::handlers::headers::{Op, apply, parse_op};
+use crate::http::{BoxFut, Ctx, Handler, HandlerResult, Next, Req, error_response};
+use crate::util::Cidr;
+use bytes::Bytes;
+use http::{HeaderMap, HeaderName, HeaderValue, Request, StatusCode, Version, header};
+use http_body::{Body as HttpBody, Frame, SizeHint};
+use http_body_util::BodyExt;
+use std::pin::Pin;
+use std::sync::Arc;
+use std::sync::atomic::Ordering;
+use std::task::{Context, Poll};
+use std::time::{Duration, Instant};
+use transport::{Client, TransportCfg};
+use upstream::{Policy, Scheme, Upstream, UpstreamState};
+
+static XFF: HeaderName = HeaderName::from_static("x-forwarded-for");
+static XFP: HeaderName = HeaderName::from_static("x-forwarded-proto");
+static XFH: HeaderName = HeaderName::from_static("x-forwarded-host");
+
+pub struct HealthCfg {
+    pub uri: Option<String>,
+    pub interval: Duration,
+    pub timeout: Duration,
+    pub status: Option<String>,
+    pub port: Option<u16>,
+    pub body_contains: Option<String>,
+}
+
+pub struct ReverseProxy {
+    ups: Arc<Vec<Upstream>>,
+    policy: Policy,
+    retries: usize,
+    try_duration: Duration,
+    max_fails: u32,
+    fail_duration: Duration,
+    unhealthy_status: Vec<String>,
+    header_up: Vec<Op>,
+    header_down: Vec<Op>,
+    trusted: Vec<Cidr>,
+    tcfg: TransportCfg,
+    resp_header_timeout: Option<Duration>,
+    h2c: bool,
+    needs_request: bool,
+}
+
+/// hop-by-hop headers (RFC 9110 §7.6.1)
+const HOP: &[HeaderName] = &[
+    header::CONNECTION,
+    header::PROXY_AUTHENTICATE,
+    header::PROXY_AUTHORIZATION,
+    header::TE,
+    header::TRAILER,
+    header::TRANSFER_ENCODING,
+    header::UPGRADE,
+];
+
+fn strip_hop(h: &mut HeaderMap, keep_upgrade: bool) {
+    let listed: Vec<HeaderName> = h
+        .get_all(header::CONNECTION)
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .flat_map(|v| {
+            v.split(',')
+                .map(|s| s.trim().to_string())
+                .collect::<Vec<_>>()
+        })
+        .filter_map(|s| HeaderName::from_bytes(s.as_bytes()).ok())
+        .collect();
+    for n in listed {
+        if keep_upgrade && n == header::UPGRADE {
+            continue;
+        }
+        h.remove(n);
+    }
+    for n in HOP {
+        if keep_upgrade && (n == header::UPGRADE || n == header::CONNECTION) {
+            continue;
+        }
+        if n == header::TE {
+            // "TE: trailers" must survive for gRPC over h2
+            if h.get(header::TE)
+                .and_then(|v| v.to_str().ok())
+                .is_some_and(|v| v.eq_ignore_ascii_case("trailers"))
+            {
+                continue;
+            }
+        }
+        h.remove(n);
+    }
+    h.remove("keep-alive");
+    h.remove("proxy-connection");
+}
+
+fn is_upgrade(req: &Req) -> bool {
+    req.headers().contains_key(header::UPGRADE)
+        && req
+            .headers()
+            .get_all(header::CONNECTION)
+            .iter()
+            .filter_map(|v| v.to_str().ok())
+            .any(|v| {
+                v.split(',')
+                    .any(|t| t.trim().eq_ignore_ascii_case("upgrade"))
+            })
+}
+
+fn status_matches(pat: &str, s: StatusCode) -> bool {
+    let code = s.as_u16().to_string();
+    if pat.len() == 3 && pat.ends_with("xx") {
+        return code.starts_with(&pat[..1]);
+    }
+    pat == code
+}
+
+impl ReverseProxy {
+    pub fn build(n: &Node, b: &mut BuildCtx) -> Result<ReverseProxy, String> {
+        let loc = n.loc();
+        let e = |m: String| format!("{loc}: {m}");
+        let mut specs: Vec<String> = n.args.clone();
+        let mut policy_args: Vec<String> = vec![];
+        let mut retries: Option<usize> = None;
+        let mut try_duration = Duration::ZERO;
+        let mut max_fails = 1u32;
+        let mut fail_duration = Duration::from_secs(10);
+        let mut unhealthy_status = vec![];
+        let mut header_up = vec![];
+        let mut header_down = vec![];
+        let mut trusted = b.global.trusted_proxies.clone();
+        let mut health = HealthCfg {
+            uri: None,
+            interval: Duration::from_secs(10),
+            timeout: Duration::from_secs(5),
+            status: None,
+            port: None,
+            body_contains: None,
+        };
+        let mut tcfg = TransportCfg::default();
+        let mut resp_header_timeout = None;
+        let mut tls_upstream = false;
+        let dur = |c: &Node| {
+            c.args
+                .first()
+                .and_then(|v| crate::util::parse_duration(v))
+                .ok_or_else(|| format!("{}: {} needs a duration", c.loc(), c.name))
+        };
+        for c in n.children() {
+            match c.name.as_str() {
+                "to" => specs.extend(c.args.iter().cloned()),
+                "lb_policy" => policy_args = c.args.clone(),
+                "lb_retries" => retries = c.args.first().and_then(|v| v.parse().ok()),
+                "lb_try_duration" => try_duration = dur(c)?,
+                "lb_try_interval" => {}
+                "health_uri" | "health_path" => health.uri = c.args.first().cloned(),
+                "health_interval" => health.interval = dur(c)?,
+                "health_timeout" => health.timeout = dur(c)?,
+                "health_status" => health.status = c.args.first().cloned(),
+                "health_port" => health.port = c.args.first().and_then(|v| v.parse().ok()),
+                "health_body" => health.body_contains = c.args.first().cloned(),
+                "max_fails" => {
+                    max_fails = c
+                        .args
+                        .first()
+                        .and_then(|v| v.parse().ok())
+                        .ok_or_else(|| format!("{}: bad max_fails", c.loc()))?
+                }
+                "fail_duration" | "fail_timeout" => fail_duration = dur(c)?,
+                "unhealthy_status" => unhealthy_status = c.args.clone(),
+                "header_up" => header_up.push(parse_op(
+                    c.args
+                        .first()
+                        .ok_or_else(|| format!("{}: header_up needs a field", c.loc()))?,
+                    &c.args[1..],
+                    c,
+                )?),
+                "header_down" => header_down.push(parse_op(
+                    c.args
+                        .first()
+                        .ok_or_else(|| format!("{}: header_down needs a field", c.loc()))?,
+                    &c.args[1..],
+                    c,
+                )?),
+                "trusted_proxies" => {
+                    for a in &c.args {
+                        if a == "private_ranges" {
+                            trusted.extend(Cidr::private_ranges());
+                        } else {
+                            trusted.push(
+                                Cidr::parse(a)
+                                    .ok_or_else(|| format!("{}: bad CIDR {a}", c.loc()))?,
+                            );
+                        }
+                    }
+                }
+                "flush_interval" | "buffer_requests" | "buffer_responses" => {} // always streaming
+                "transport" => {
+                    if c.args.first().map(String::as_str) != Some("http") {
+                        return Err(format!("{}: only 'transport http' is supported", c.loc()));
+                    }
+                    for t in c.children() {
+                        match t.name.as_str() {
+                            "dial_timeout" => tcfg.dial_timeout = dur(t)?,
+                            "response_header_timeout" | "read_timeout" => {
+                                resp_header_timeout = Some(dur(t)?)
+                            }
+                            "keepalive" => {
+                                if t.args.first().map(String::as_str) == Some("off") {
+                                    tcfg.max_idle_per_host = 0;
+                                } else {
+                                    tcfg.idle_timeout = dur(t)?;
+                                }
+                            }
+                            "keepalive_idle_conns" | "keepalive_idle_conns_per_host" => {
+                                tcfg.max_idle_per_host =
+                                    t.args.first().and_then(|v| v.parse().ok()).unwrap_or(32)
+                            }
+                            "tls" => tls_upstream = true,
+                            "tls_insecure_skip_verify" => {
+                                tls_upstream = true;
+                                tcfg.insecure = true;
+                            }
+                            "versions" => tcfg.h2c = t.args.iter().any(|v| v == "h2c"),
+                            other => {
+                                return Err(format!(
+                                    "{}: unknown transport option '{other}'",
+                                    t.loc()
+                                ));
+                            }
+                        }
+                    }
+                }
+                other => {
+                    return Err(format!(
+                        "{}: unknown reverse_proxy option '{other}'",
+                        c.loc()
+                    ));
+                }
+            }
+        }
+        // Upstream list; `weight=N` / `max_conns=N` modify the preceding upstream (nginx style).
+        let mut ups: Vec<Upstream> = Vec::new();
+        for s in &specs {
+            if let Some((k, v)) = s.split_once('=') {
+                let last = ups
+                    .last_mut()
+                    .ok_or_else(|| e(format!("'{s}' must follow an upstream")))?;
+                let v: u32 = v.parse().map_err(|_| e(format!("bad value in '{s}'")))?;
+                match k {
+                    "weight" => last.weight = v.max(1),
+                    "max_conns" => last.max_conns = v as usize,
+                    _ => return Err(e(format!("unknown upstream parameter '{k}'"))),
+                }
+                continue;
+            }
+            let s = crate::config::lexer::expand_env(s);
+            ups.push(Upstream::parse(&s, tls_upstream).map_err(e)?);
+        }
+        if ups.is_empty() {
+            return Err(e("reverse_proxy needs at least one upstream".into()));
+        }
+        let h2c = tcfg.h2c || ups.iter().any(|u| u.scheme == Scheme::H2c);
+        tcfg.h2c = h2c;
+        let policy = Policy::parse(&policy_args, &ups).map_err(e)?;
+        let client = transport::client(&tcfg);
+        let ups = Arc::new(ups);
+        if health.uri.is_some() {
+            let ups2 = ups.clone();
+            let client2 = client.clone();
+            b.spawn(async move { active_health(ups2, client2, health).await });
+        }
+        // Retry on connect failure by default when there is somewhere else to go.
+        let retries = retries.unwrap_or(if ups.len() > 1 { 1 } else { 0 });
+        let needs_request =
+            matches!(policy, Policy::Hash(..)) || !header_up.is_empty() || !header_down.is_empty();
+        Ok(ReverseProxy {
+            needs_request,
+            ups,
+            policy,
+            retries,
+            try_duration,
+            max_fails,
+            fail_duration,
+            unhealthy_status,
+            header_up,
+            header_down,
+            trusted,
+            tcfg: tcfg.clone(),
+            resp_header_timeout,
+            h2c,
+        })
+    }
+
+    /// Turn client request parts into upstream request parts. Takes ownership so the common
+    /// (no-retry) path moves the header map instead of cloning it.
+    fn prepare(
+        &self,
+        parts: http::request::Parts,
+        up: &Upstream,
+        ctx: &Ctx,
+        upgrade: bool,
+        orig: &Req,
+        origin_form: bool,
+    ) -> Result<http::request::Parts, StatusCode> {
+        let mut p = parts;
+        let parts = &mut p;
+        let new_uri: http::Uri = if origin_form {
+            let mut up_parts = http::uri::Parts::default();
+            up_parts.path_and_query = Some(
+                parts
+                    .uri
+                    .path_and_query()
+                    .cloned()
+                    .unwrap_or_else(|| http::uri::PathAndQuery::from_static("/")),
+            );
+            http::Uri::from_parts(up_parts).map_err(|_| StatusCode::BAD_REQUEST)?
+        } else {
+            let pq = parts
+                .uri
+                .path_and_query()
+                .map(|x| x.as_str())
+                .unwrap_or("/");
+            format!("{}://{}{}", up.scheme.as_str(), up.hostport, pq)
+                .parse()
+                .map_err(|_| StatusCode::BAD_REQUEST)?
+        };
+        let orig_host = parts.headers.get(header::HOST).cloned().or_else(|| {
+            parts
+                .uri
+                .authority()
+                .and_then(|a| HeaderValue::from_str(a.as_str()).ok())
+        });
+        let incoming_xff = parts.headers.get(&XFF).cloned();
+        let incoming_xfp = parts.headers.get(&XFP).cloned();
+        let incoming_xfh = parts.headers.get(&XFH).cloned();
+        let p = parts;
+        p.uri = new_uri;
+        p.version = if self.h2c {
+            Version::HTTP_2
+        } else {
+            Version::HTTP_11
+        };
+        strip_hop(&mut p.headers, upgrade);
+        if upgrade {
+            p.headers
+                .insert(header::CONNECTION, HeaderValue::from_static("upgrade"));
+        }
+        // Host: keep the client's for plain HTTP backends (virtual hosting behind the proxy);
+        // use the upstream's own name for HTTPS backends, where SNI/certs require it.
+        match (&orig_host, up.scheme) {
+            (_, Scheme::Https) => {
+                if let Ok(v) = HeaderValue::from_str(&up.host) {
+                    p.headers.insert(header::HOST, v);
+                }
+            }
+            (Some(h), _) => {
+                p.headers.insert(header::HOST, h.clone());
+            }
+            (None, _) => {
+                if origin_form && let Ok(v) = HeaderValue::from_str(&up.hostport) {
+                    p.headers.insert(header::HOST, v);
+                }
+            }
+        }
+        // X-Forwarded-*: only trust incoming values from trusted proxies.
+        let mut client_ip = String::with_capacity(48);
+        {
+            use std::fmt::Write;
+            let _ = write!(client_ip, "{}", ctx.remote.ip());
+        }
+        let trusted = self.trusted.iter().any(|c| c.contains(ctx.remote.ip()));
+        let xff = match (trusted, incoming_xff.as_ref().and_then(|v| v.to_str().ok())) {
+            (true, Some(prev)) => format!("{prev}, {client_ip}"),
+            _ => client_ip,
+        };
+        if let Ok(v) = HeaderValue::from_str(&xff) {
+            p.headers.insert(XFF.clone(), v);
+        }
+        let proto = if trusted {
+            incoming_xfp.unwrap_or(HeaderValue::from_static(ctx.scheme()))
+        } else {
+            HeaderValue::from_static(ctx.scheme())
+        };
+        p.headers.insert(XFP.clone(), proto);
+        if let Some(h) = orig_host {
+            let fh = if trusted {
+                incoming_xfh.unwrap_or(h)
+            } else {
+                h
+            };
+            p.headers.insert(XFH.clone(), fh);
+        }
+        if !self.header_up.is_empty() {
+            apply(&self.header_up, &mut p.headers, orig, ctx);
+        }
+        Ok(std::mem::replace(p, Request::new(()).into_parts().0))
+    }
+}
+
+trait CloneParts {
+    fn clone_without_extensions(&self) -> http::request::Parts;
+}
+
+impl CloneParts for http::request::Parts {
+    fn clone_without_extensions(&self) -> http::request::Parts {
+        let mut r = Request::new(());
+        *r.method_mut() = self.method.clone();
+        *r.uri_mut() = self.uri.clone();
+        *r.version_mut() = self.version;
+        *r.headers_mut() = self.headers.clone();
+        r.into_parts().0
+    }
+}
+
+fn body_is_empty(req: &Req) -> bool {
+    let h = req.headers();
+    if h.contains_key(header::TRANSFER_ENCODING) {
+        return false;
+    }
+    match h.get(header::CONTENT_LENGTH).and_then(|v| v.to_str().ok()) {
+        Some(v) => v.trim() == "0",
+        None => {
+            req.body().is_end_stream()
+                || req.body().size_hint().exact() == Some(0)
+                || req.version() == Version::HTTP_11
+                || req.version() == Version::HTTP_10
+        }
+    }
+}
+
+impl Handler for ReverseProxy {
+    fn handle<'a>(
+        &'a self,
+        mut req: Req,
+        ctx: &'a mut Ctx,
+        _next: Next<'a>,
+    ) -> BoxFut<'a, HandlerResult> {
+        Box::pin(async move {
+            let upgrade = is_upgrade(&req);
+            let server_upgrade = if upgrade {
+                Some(hyper::upgrade::on(&mut req))
+            } else {
+                None
+            };
+            let replayable = body_is_empty(&req);
+            // A request copy is only needed for hash policies and placeholder header edits.
+            let snapshot = if self.needs_request {
+                crate::http::handlers::headers::snapshot(&req)
+            } else {
+                Request::new(crate::http::empty_body())
+            };
+            let may_retry = replayable
+                && !upgrade
+                && self.ups.len() > 1
+                && (self.retries > 0 || !self.try_duration.is_zero());
+            let (parts, body) = req.into_parts();
+            let mut parts = Some(parts);
+            let mut body = Some(body);
+            let started = Instant::now();
+            let mut tried: Vec<usize> = Vec::new();
+            let mut attempt = 0usize;
+            loop {
+                let Some(idx) = self.policy.select(&self.ups, &snapshot, ctx, &tried) else {
+                    ctx.error_status = Some(StatusCode::SERVICE_UNAVAILABLE);
+                    return Ok(error_response(StatusCode::SERVICE_UNAVAILABLE));
+                };
+                let up = &self.ups[idx];
+                ctx.upstream = Some(up.hostport.clone());
+                let this_parts = if may_retry {
+                    parts.as_ref().map(|p| p.clone_without_extensions())
+                } else {
+                    parts.take()
+                };
+                let Some(this_parts) = this_parts else {
+                    return Ok(error_response(StatusCode::BAD_GATEWAY));
+                };
+                let pooled = up.scheme == Scheme::Http && !self.h2c && !upgrade;
+                let p = match self.prepare(this_parts, up, ctx, upgrade, &snapshot, pooled) {
+                    Ok(p) => p,
+                    Err(s) => return Ok(error_response(s)),
+                };
+                let b = match body.take() {
+                    Some(b) => b,
+                    None => crate::http::empty_body(),
+                };
+                let out_req = Request::from_parts(p, b);
+                let st = up.state.clone();
+                st.inflight.fetch_add(1, Ordering::Relaxed);
+                st.requests.fetch_add(1, Ordering::Relaxed);
+                crate::metrics::UPSTREAM_REQUESTS.inc();
+                let t0 = Instant::now();
+                let mut pooled_sender = None;
+                let res: Result<http::Response<hyper::body::Incoming>, Option<UpErr>> = if pooled {
+                    let fut = h1pool::send(
+                        &up.hostport,
+                        out_req,
+                        self.tcfg.dial_timeout,
+                        self.tcfg.idle_timeout,
+                    );
+                    let r = match self.resp_header_timeout {
+                        Some(t) => tokio::time::timeout(t, fut)
+                            .await
+                            .map_err(|_| None)
+                            .and_then(|r| r.map_err(|e| Some(UpErr::Pool(e)))),
+                        None => fut.await.map_err(|e| Some(UpErr::Pool(e))),
+                    };
+                    r.map(|(resp, s)| {
+                        pooled_sender = Some(s);
+                        resp
+                    })
+                } else {
+                    let fut = transport::client(&self.tcfg).request(out_req);
+                    match self.resp_header_timeout {
+                        Some(t) => match tokio::time::timeout(t, fut).await {
+                            Ok(r) => r.map_err(|e| Some(UpErr::Client(e))),
+                            Err(_) => Err(None),
+                        },
+                        None => fut.await.map_err(|e| Some(UpErr::Client(e))),
+                    }
+                };
+                match res {
+                    Ok(mut resp) => {
+                        st.last_latency_us
+                            .store(t0.elapsed().as_micros() as u64, Ordering::Relaxed);
+                        if self
+                            .unhealthy_status
+                            .iter()
+                            .any(|p| status_matches(p, resp.status()))
+                        {
+                            st.record_failure(self.max_fails, self.fail_duration);
+                        }
+                        if upgrade && resp.status() == StatusCode::SWITCHING_PROTOCOLS {
+                            st.inflight.fetch_sub(1, Ordering::Relaxed);
+                            let up_upgrade = hyper::upgrade::on(&mut resp);
+                            let (rparts, _) = resp.into_parts();
+                            if let Some(su) = server_upgrade {
+                                tokio::spawn(async move {
+                                    match tokio::try_join!(su, up_upgrade) {
+                                        Ok((a, b)) => {
+                                            let mut a = hyper_util::rt::TokioIo::new(a);
+                                            let mut b = hyper_util::rt::TokioIo::new(b);
+                                            let _ =
+                                                tokio::io::copy_bidirectional(&mut a, &mut b).await;
+                                        }
+                                        Err(e) => tracing::debug!("upgrade failed: {e}"),
+                                    }
+                                });
+                            }
+                            return Ok(http::Response::from_parts(
+                                rparts,
+                                crate::http::empty_body(),
+                            ));
+                        }
+                        let (mut rparts, rbody) = resp.into_parts();
+                        strip_hop(&mut rparts.headers, false);
+                        if !self.header_down.is_empty() {
+                            apply(&self.header_down, &mut rparts.headers, &snapshot, ctx);
+                        }
+                        let pool = pooled_sender
+                            .map(|s| (s, up.hostport.clone(), self.tcfg.max_idle_per_host));
+                        let guarded = GuardedBody {
+                            inner: rbody,
+                            state: Some(st),
+                            pool,
+                        };
+                        return Ok(http::Response::from_parts(rparts, guarded.boxed_unsync()));
+                    }
+                    Err(err) => {
+                        st.inflight.fetch_sub(1, Ordering::Relaxed);
+                        st.record_failure(self.max_fails, self.fail_duration);
+                        crate::metrics::UPSTREAM_ERRORS.inc();
+                        let (status, connect) = match &err {
+                            None => (StatusCode::GATEWAY_TIMEOUT, false),
+                            Some(UpErr::Client(e)) if e.is_connect() => {
+                                (StatusCode::BAD_GATEWAY, true)
+                            }
+                            Some(UpErr::Pool(h1pool::PoolError::Connect(_))) => {
+                                (StatusCode::BAD_GATEWAY, true)
+                            }
+                            Some(UpErr::Pool(h1pool::PoolError::Timeout)) => {
+                                (StatusCode::BAD_GATEWAY, true)
+                            }
+                            Some(_) => (StatusCode::BAD_GATEWAY, false),
+                        };
+                        let msg = match err {
+                            Some(UpErr::Client(e)) => format!("{e:?}"),
+                            Some(UpErr::Pool(e)) => e.to_string(),
+                            None => "response header timeout".into(),
+                        };
+                        tracing::warn!(upstream = %up.hostport, "proxy error: {msg}");
+                        // only failures are remembered, so a successful request never allocates
+                        tried.push(idx);
+                        attempt += 1;
+                        let can_retry = connect
+                            && replayable
+                            && !upgrade
+                            && (attempt <= self.retries
+                                || (!self.try_duration.is_zero()
+                                    && started.elapsed() < self.try_duration))
+                            && tried.len() < self.ups.len().max(1) + self.retries;
+                        if can_retry {
+                            if tried.len() >= self.ups.len() {
+                                tried.clear(); // allow cycling during try_duration
+                                tokio::time::sleep(Duration::from_millis(250)).await;
+                            }
+                            continue;
+                        }
+                        ctx.error_status = Some(status);
+                        return Ok(error_response(status));
+                    }
+                }
+            }
+        })
+    }
+    fn is_terminal(&self) -> bool {
+        true
+    }
+}
+
+enum UpErr {
+    Client(hyper_util::client::legacy::Error),
+    Pool(h1pool::PoolError),
+}
+
+/// Response body that releases the upstream's in-flight slot when the transfer ends, and
+/// hands a pooled connection back to its worker's idle list once the body is complete.
+struct GuardedBody {
+    inner: hyper::body::Incoming,
+    state: Option<Arc<UpstreamState>>,
+    pool: Option<(
+        hyper::client::conn::http1::SendRequest<crate::http::Body>,
+        Arc<str>,
+        usize,
+    )>,
+}
+
+impl Drop for GuardedBody {
+    fn drop(&mut self) {
+        if let Some(s) = self.state.take() {
+            s.inflight.fetch_sub(1, Ordering::Relaxed);
+        }
+        // an empty body (204, 304, HEAD) is never polled, but its connection is reusable
+        if self.inner.is_end_stream()
+            && let Some((sender, key, max)) = self.pool.take()
+        {
+            h1pool::put_idle(&key, sender, max);
+        }
+    }
+}
+
+impl HttpBody for GuardedBody {
+    type Data = Bytes;
+    type Error = crate::http::BoxError;
+    fn poll_frame(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<Option<Result<Frame<Bytes>, Self::Error>>> {
+        let r = Pin::new(&mut self.inner).poll_frame(cx);
+        match r {
+            Poll::Ready(None) => {
+                if let Some(s) = self.state.take() {
+                    s.inflight.fetch_sub(1, Ordering::Relaxed);
+                }
+                if let Some((sender, key, max)) = self.pool.take() {
+                    h1pool::put_idle(&key, sender, max);
+                }
+                Poll::Ready(None)
+            }
+            Poll::Ready(Some(Err(e))) => Poll::Ready(Some(Err(Box::new(e)))),
+            Poll::Ready(Some(Ok(f))) => Poll::Ready(Some(Ok(f))),
+            Poll::Pending => Poll::Pending,
+        }
+    }
+    fn is_end_stream(&self) -> bool {
+        self.inner.is_end_stream()
+    }
+    fn size_hint(&self) -> SizeHint {
+        self.inner.size_hint()
+    }
+}
+
+async fn active_health(ups: Arc<Vec<Upstream>>, client: Client, cfg: HealthCfg) {
+    let uri = cfg.uri.clone().unwrap_or_else(|| "/".into());
+    let mut tick = tokio::time::interval(cfg.interval);
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    loop {
+        tick.tick().await;
+        for up in ups.iter() {
+            let hostport = match cfg.port {
+                Some(p) => format!(
+                    "{}:{p}",
+                    if up.host.contains(':') {
+                        format!("[{}]", up.host)
+                    } else {
+                        up.host.clone()
+                    }
+                ),
+                None => up.hostport.to_string(),
+            };
+            let target = format!("{}://{}{}", up.scheme.as_str(), hostport, uri);
+            let req = match Request::get(&target)
+                .header(header::HOST, up.host.as_str())
+                .header(header::USER_AGENT, "nginr-health")
+                .body(crate::http::empty_body())
+            {
+                Ok(r) => r,
+                Err(_) => continue,
+            };
+            let res = tokio::time::timeout(cfg.timeout, async {
+                let resp = client.request(req).await.map_err(|e| e.to_string())?;
+                let status = resp.status();
+                let body = if cfg.body_contains.is_some() {
+                    let b = resp
+                        .into_body()
+                        .collect()
+                        .await
+                        .map_err(|e| e.to_string())?
+                        .to_bytes();
+                    Some(String::from_utf8_lossy(&b).to_string())
+                } else {
+                    None
+                };
+                Ok::<_, String>((status, body))
+            })
+            .await;
+            let ok = match res {
+                Ok(Ok((status, body))) => {
+                    let status_ok = match &cfg.status {
+                        Some(p) => status_matches(p, status),
+                        None => status.is_success(),
+                    };
+                    let body_ok = match (&cfg.body_contains, body) {
+                        (Some(want), Some(b)) => b.contains(want.as_str()),
+                        _ => true,
+                    };
+                    status_ok && body_ok
+                }
+                _ => false,
+            };
+            let was = up.state.healthy.swap(ok, Ordering::Relaxed);
+            if was != ok {
+                if ok {
+                    tracing::info!(upstream = %up.hostport, "health check passed: upstream is healthy");
+                } else {
+                    tracing::warn!(upstream = %up.hostport, "health check failed: upstream is unhealthy");
+                }
+            }
+        }
+    }
+}
+
+/// Build a simple proxy from the command line (`nginr reverse-proxy`).
+pub fn simple(to: &[String], insecure: bool) -> Result<ReverseProxy, String> {
+    let src = format!(
+        "reverse_proxy {} {{\n lb_policy round_robin\n{}}}\n",
+        to.join(" "),
+        if insecure {
+            " transport http {\n  tls_insecure_skip_verify\n }\n"
+        } else {
+            ""
+        }
+    );
+    let doc = crate::config::parser::parse_str(
+        &format!("x {{\n{src}}}"),
+        "cli",
+        std::path::Path::new("."),
+    )
+    .map_err(|e| e.to_string())?;
+    let mut b = BuildCtx::detached();
+    ReverseProxy::build(&doc.sites[0].directives[0], &mut b)
+}
