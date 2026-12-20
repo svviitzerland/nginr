@@ -72,21 +72,34 @@ Releases are built in GitHub Actions with signed build provenance and SHA-256 ch
 
 ## Benchmarks
 
-Same 4 vCPU AWS Graviton3 server, same files, same backend. nginx and Caddy tuned as their own docs suggest. Requests per second unless noted.
+Same 4 vCPU AWS Graviton3 server, same files, same backend. nginx and Caddy tuned as their own docs suggest. Requests per second unless noted, median of three runs.
 
 | Test | **nginr** | nginx 1.31 | Caddy 2 | vs nginx |
 |---|---:|---:|---:|---:|
-| Static file, 1 KB | **670k** | 400k | 61k | 1.7x |
-| Static file, 10k connections | **506k** | 325k | 52k | 1.6x |
-| HTTPS, HTTP/1.1 | **500k** | 295k | 64k | 1.7x |
-| HTTPS, HTTP/2 | **1.30M** | 464k | 30k | 2.8x |
-| New TLS connections | **18.7k** | 9.8k | 7.6k | 1.9x |
-| Reverse proxy | **295k** | 240k | 32k | 1.2x |
-| gzip JSON | **652k** | 46k | 30k | 14x |
-| Memory, idle | **27 MB** | 134 MB | 49 MB | 5x less |
-| Memory, HTTPS load | **56 MB** | 152 MB | 101 MB | 2.7x less |
+| Static file, 1 KB | **668k** | 397k | 58k | 1.7x |
+| Static file with access log | **563k** | 377k | 42k | 1.5x |
+| Static file, 10k connections | **502k** | 322k | 49k | 1.6x |
+| HTTPS, HTTP/1.1 | **492k** | 293k | 62k | 1.7x |
+| HTTPS, HTTP/2 | **1.30M** | 456k | 30k | 2.9x |
+| New TLS connections | **18.3k** | 9.6k | 7.5k | 1.9x |
+| Reverse proxy | **284k** | 242k | 31k | 1.2x |
+| gzip JSON | **642k** | 48k | 29k | 13x |
+| Memory, idle | **27 MB** | 134 MB | 48 MB | 5x less |
+| Memory, HTTPS load | **68 MB** | 154 MB | 102 MB | 2.3x less |
 
 nginr is ahead of nginx in every test and far ahead of Caddy. Two results need context. nginr compresses a file once and reuses the result, while nginx and Caddy compress on every request, and that is the whole gzip gap. In the HTTP/2 test nginr filled the 12.5 Gbit network link, so its real ceiling is higher. Full method in the [docs](https://svviitzerland.github.io/nginr/docs/#benchmarks).
+
+### Under rising load
+
+Three identical 2 vCPU machines, one server on each, loaded at the same moment while open connections grow from 2 to 1,024. No request failed on any of them.
+
+Plain HTTP, 1 KB file. Peak 353k requests per second for nginr, 213k for nginx, 33k for Caddy.
+
+![Requests per second, p99 latency, CPU and memory over HTTP](assets/bench-static.png)
+
+HTTPS, same file. Peak 259k for nginr, 155k for nginx, 34k for Caddy.
+
+![Requests per second, p99 latency, CPU and memory over HTTPS](assets/bench-tls.png)
 
 ## Install
 
