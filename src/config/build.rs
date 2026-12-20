@@ -35,6 +35,13 @@ pub struct GlobalOptions {
     pub trusted_proxies: Vec<Cidr>,
     pub debug: bool,
     pub max_connections: usize,
+    /// Connections one client address may hold at once (0: no limit). IPv6 clients are
+    /// counted per /64.
+    pub max_connections_per_ip: usize,
+    /// How long a write to a client may make no progress.
+    pub write_timeout: Duration,
+    /// How long a client may pause in the middle of a request body.
+    pub read_body_timeout: Duration,
     pub read_header_timeout: Duration,
     pub idle_timeout: Duration,
     pub workers: Option<usize>,
@@ -83,6 +90,9 @@ impl Default for GlobalOptions {
             trusted_proxies: vec![],
             debug: false,
             max_connections: 0,
+            max_connections_per_ip: 0,
+            write_timeout: Duration::from_secs(30),
+            read_body_timeout: Duration::from_secs(60),
             read_header_timeout: Duration::from_secs(30),
             idle_timeout: Duration::from_secs(120),
             workers: None,
@@ -169,6 +179,11 @@ fn parse_global(nodes: &[Node]) -> Result<GlobalOptions, String> {
                     .parse()
                     .map_err(|_| format!("{}: bad number", n.loc()))?
             }
+            "max_connections_per_ip" => {
+                g.max_connections_per_ip = need()?
+                    .parse()
+                    .map_err(|_| format!("{}: bad number", n.loc()))?
+            }
             "server_header" => g.server_header = a0 != Some("off"),
             "fast_lane" => g.fast_lane = a0 != Some("off"),
             "cpu_affinity" => g.cpu_affinity = a0 != Some("off"),
@@ -193,7 +208,8 @@ fn parse_global(nodes: &[Node]) -> Result<GlobalOptions, String> {
                                 match t.name.as_str() {
                                     "read_header" => g.read_header_timeout = d,
                                     "idle" => g.idle_timeout = d,
-                                    "read_body" | "write" => {}
+                                    "read_body" => g.read_body_timeout = d,
+                                    "write" => g.write_timeout = d,
                                     o => return Err(format!("{}: unknown timeout '{o}'", t.loc())),
                                 }
                             }

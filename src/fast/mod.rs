@@ -442,6 +442,7 @@ pub struct ConnCx<'a> {
     pub key: SocketAddr,
     pub remote: SocketAddr,
     pub tls: bool,
+    pub w: Wr,
     pub st: &'a ConnState,
 }
 
@@ -594,12 +595,70 @@ impl<S: FastIo> Future for Idle<'_, S> {
     }
 }
 
-pub async fn write_all<S: FastIo>(io: &mut S, tls: bool, data: &[u8]) -> io::Result<()> {
-    io.write_all(data).await?;
-    if tls {
-        io.flush().await?;
+/// How writes to one client behave: whether TLS needs a flush, and the `timeouts` that
+/// bound a client that stops reading or stops sending its body.
+#[derive(Clone, Copy)]
+pub struct Wr {
+    pub tls: bool,
+    pub stall: Duration,
+    pub body_idle: Duration,
+}
+
+impl Wr {
+    pub fn new(tls: bool, g: &crate::config::build::GlobalOptions) -> Wr {
+        Wr {
+            tls,
+            stall: g.write_timeout,
+            body_idle: g.read_body_timeout,
+        }
+    }
+}
+
+/// Run one write step. It may wait for the client for as long as `timeouts write` allows,
+/// so a client that stops reading does not hold the connection (and whatever upstream is
+/// behind it) forever. Nearly every write completes at once and never touches a timer.
+async fn paced<T>(limit: Duration, f: impl Future<Output = io::Result<T>>) -> io::Result<T> {
+    let mut f = std::pin::pin!(f);
+    if let Some(r) = futures_util::FutureExt::now_or_never(f.as_mut()) {
+        return r;
+    }
+    match tokio::time::timeout(limit, f).await {
+        Ok(r) => r,
+        Err(_) => Err(io::ErrorKind::TimedOut.into()),
+    }
+}
+
+/// Write `data`, flushing TLS.
+pub async fn write_all<S: FastIo>(io: &mut S, w: Wr, data: &[u8]) -> io::Result<()> {
+    let mut done = 0;
+    while done < data.len() {
+        match paced(w.stall, io.write(&data[done..])).await? {
+            0 => return Err(io::ErrorKind::WriteZero.into()),
+            n => done += n,
+        }
+    }
+    if w.tls {
+        paced(w.stall, io.flush()).await?;
     }
     Ok(())
+}
+
+/// Write a response head and its body with one system call where the transport allows it.
+pub async fn write_pair<S: FastIo>(io: &mut S, w: Wr, head: &[u8], body: &[u8]) -> io::Result<()> {
+    if w.tls || !io.is_write_vectored() {
+        // TLS copies into records anyway
+        write_all(io, w, head).await?;
+        return write_all(io, w, body).await;
+    }
+    let mut done = 0;
+    while done < head.len() {
+        let bufs = [io::IoSlice::new(&head[done..]), io::IoSlice::new(body)];
+        match paced(w.stall, io.write_vectored(&bufs)).await? {
+            0 => return Err(io::ErrorKind::WriteZero.into()),
+            n => done += n,
+        }
+    }
+    write_all(io, w, &body[done - head.len()..]).await
 }
 
 /// Serve requests until the connection ends or needs the full pipeline.
@@ -635,7 +694,7 @@ async fn run<S: FastIo>(
     loop {
         if rbuf.is_empty() || partial {
             if !wbuf.is_empty() {
-                if write_all(io, cx.tls, wbuf).await.is_err() {
+                if write_all(io, cx.w, wbuf).await.is_err() {
                     return Outcome::Closed;
                 }
                 wbuf.clear();
@@ -703,12 +762,12 @@ async fn run<S: FastIo>(
                 armed = false;
                 rbuf.advance(consumed);
                 if close || cx.st.closing() {
-                    let _ = write_all(io, cx.tls, wbuf).await;
+                    let _ = write_all(io, cx.w, wbuf).await;
                     let _ = io.shutdown().await;
                     return Outcome::Closed;
                 }
                 if wbuf.len() >= FLUSH_AT {
-                    if write_all(io, cx.tls, wbuf).await.is_err() {
+                    if write_all(io, cx.w, wbuf).await.is_err() {
                         return Outcome::Closed;
                     }
                     wbuf.clear();
@@ -722,8 +781,7 @@ async fn run<S: FastIo>(
                 armed = false;
                 rbuf.advance(consumed);
                 cx.st.park();
-                let ok = write_all(io, cx.tls, wbuf).await.is_ok()
-                    && write_all(io, cx.tls, &body).await.is_ok();
+                let ok = write_pair(io, cx.w, wbuf, &body).await.is_ok();
                 wbuf.clear();
                 if !ok {
                     return Outcome::Closed;
@@ -735,7 +793,7 @@ async fn run<S: FastIo>(
             }
             Action::Proxy { rp, job } => {
                 if !wbuf.is_empty() {
-                    if write_all(io, cx.tls, wbuf).await.is_err() {
+                    if write_all(io, cx.w, wbuf).await.is_err() {
                         return Outcome::Closed;
                     }
                     wbuf.clear();
@@ -746,7 +804,7 @@ async fn run<S: FastIo>(
                 let close = job.close;
                 let server_header = rt.global.server_header;
                 match rp
-                    .fast_run(io, cx.tls, rbuf, ureq, wbuf, job, server_header)
+                    .fast_run(io, cx.w, rbuf, ureq, wbuf, job, server_header)
                     .await
                 {
                     Ok(true) if !close && !cx.st.closing() => {}
@@ -769,7 +827,7 @@ async fn handoff<S: FastIo>(
     wbuf: &mut Vec<u8>,
 ) -> Outcome {
     if !wbuf.is_empty() {
-        if write_all(io, cx.tls, wbuf).await.is_err() {
+        if write_all(io, cx.w, wbuf).await.is_err() {
             return Outcome::Closed;
         }
         wbuf.clear();

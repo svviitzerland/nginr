@@ -479,3 +479,72 @@ async fn h1_slow_second_request_times_out() {
     assert!(total > 100_000, "first response incomplete: {total}");
     assert!(closed, "half a request kept the connection open");
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn client_that_stops_reading_is_cut_off() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("big.bin"), vec![b'x'; 1_000_000]).unwrap();
+    let p = free_port();
+    let _s = start_with(
+        "\tservers {\n\t\ttimeouts {\n\t\t\twrite 1s\n\t\t}\n\t}\n",
+        &format!(
+            ":{p} {{\n\troot * {}\n\tfile_server\n}}\n",
+            dir.path().display()
+        ),
+    )
+    .await;
+    // ask for far more than any socket buffer holds, and read none of it
+    let mut s = TcpStream::connect(("127.0.0.1", p)).await.unwrap();
+    let req = b"GET /big.bin HTTP/1.1\r\nHost: x\r\n\r\n".repeat(40);
+    s.write_all(&req).await.unwrap();
+    tokio::time::sleep(Duration::from_secs(4)).await;
+    let mut total = 0usize;
+    let mut buf = vec![0u8; 1 << 16];
+    let closed = loop {
+        match tokio::time::timeout(Duration::from_secs(3), s.read(&mut buf)).await {
+            Ok(Ok(0)) | Ok(Err(_)) => break true,
+            Ok(Ok(n)) => total += n,
+            Err(_) => break false,
+        }
+    };
+    assert!(closed, "the stalled connection is still open");
+    assert!(total < 40_000_000, "everything was sent: {total}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn connections_per_address_are_limited() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("a.txt"), "alpha").unwrap();
+    let p = free_port();
+    let _s = start_with(
+        "\tmax_connections_per_ip 2\n",
+        &format!(
+            ":{p} {{\n\troot * {}\n\tfile_server\n}}\n",
+            dir.path().display()
+        ),
+    )
+    .await;
+    async fn get(s: &mut TcpStream) -> bool {
+        if s.write_all(b"GET /a.txt HTTP/1.1\r\nHost: x\r\n\r\n")
+            .await
+            .is_err()
+        {
+            return false;
+        }
+        let mut buf = [0u8; 1024];
+        matches!(
+            tokio::time::timeout(Duration::from_secs(2), s.read(&mut buf)).await,
+            Ok(Ok(n)) if n > 0
+        )
+    }
+    let mut a = TcpStream::connect(("127.0.0.1", p)).await.unwrap();
+    let mut b = TcpStream::connect(("127.0.0.1", p)).await.unwrap();
+    assert!(get(&mut a).await && get(&mut b).await);
+    let mut c = TcpStream::connect(("127.0.0.1", p)).await.unwrap();
+    assert!(!get(&mut c).await, "a third connection was served");
+    // a slot frees up when a connection closes
+    drop(a);
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let mut d = TcpStream::connect(("127.0.0.1", p)).await.unwrap();
+    assert!(get(&mut d).await);
+}

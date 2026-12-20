@@ -1282,7 +1282,7 @@ pub async fn serve<S: FastIo>(io: &mut S, cx: ConnCx<'_>, local: SocketAddr) {
                     Ok(false) => break,
                     Err(code) => {
                         c.goaway(code);
-                        let _ = super::write_all(io, true, &c.wbuf).await;
+                        let _ = super::write_all(io, cx.w, &c.wbuf).await;
                         let _ = tokio::io::AsyncWriteExt::shutdown(io).await;
                         return;
                     }
@@ -1302,7 +1302,7 @@ pub async fn serve<S: FastIo>(io: &mut S, cx: ConnCx<'_>, local: SocketAddr) {
             c.goaway(NO_ERROR);
         }
         if !c.wbuf.is_empty() {
-            if super::write_all(io, true, &c.wbuf).await.is_err() {
+            if super::write_all(io, cx.w, &c.wbuf).await.is_err() {
                 return;
             }
             c.wbuf.clear();

@@ -52,6 +52,7 @@ pub struct Server {
     generation: Mutex<CancellationToken>,
     conns: TaskTracker,
     active: AtomicUsize,
+    per_ip: crate::limits::PerIp,
     reload_lock: tokio::sync::Mutex<()>,
     id: u64,
     cfg_gen: std::sync::atomic::AtomicU64,
@@ -67,6 +68,7 @@ impl Server {
             generation: Mutex::new(CancellationToken::new()),
             conns: TaskTracker::new(),
             active: AtomicUsize::new(0),
+            per_ip: Default::default(),
             reload_lock: tokio::sync::Mutex::new(()),
             id: SERVER_IDS.fetch_add(1, Ordering::Relaxed),
             cfg_gen: std::sync::atomic::AtomicU64::new(0),
@@ -221,6 +223,12 @@ impl Server {
                         drop(stream);
                         continue;
                     }
+                    let per_ip = rt.global.max_connections_per_ip;
+                    if per_ip > 0 && !self.per_ip.enter(remote.ip(), per_ip) {
+                        metrics::CONNECTIONS_SHED.inc();
+                        drop(stream);
+                        continue;
+                    }
                     let _ = stream.set_nodelay(true);
                     let local = stream
                         .local_addr()
@@ -232,6 +240,9 @@ impl Server {
                     metrics::CONNECTIONS_TOTAL.inc();
                     self.conns.spawn(async move {
                         me.connection(stream, addr, remote, local, rt).await;
+                        if per_ip > 0 {
+                            me.per_ip.leave(remote.ip());
+                        }
                         me.active.fetch_sub(1, Ordering::Relaxed);
                         metrics::CONNECTIONS_ACTIVE.dec();
                     });
@@ -303,6 +314,7 @@ impl Server {
                             key,
                             remote,
                             tls: true,
+                            w: crate::fast::Wr::new(true, &rt.global),
                             st: &st,
                         };
                         let fut = crate::fast::h2::serve(&mut s, cx, local);
@@ -375,6 +387,7 @@ impl Server {
                 key,
                 remote,
                 tls,
+                w: crate::fast::Wr::new(tls, &rt.global),
                 st: &st,
             },
         );

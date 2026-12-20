@@ -33,8 +33,6 @@ pub struct Job {
     pub idempotent: bool,
 }
 
-/// How long a client may pause in the middle of a request body.
-const CLIENT_BODY_IDLE: Duration = Duration::from_secs(60);
 /// Interim (1xx) responses forwarded for one request.
 const MAX_INTERIM: usize = 8;
 
@@ -534,7 +532,7 @@ impl ReverseProxy {
     pub async fn fast_run<S: FastIo>(
         &self,
         io: &mut S,
-        tls: bool,
+        w: crate::fast::Wr,
         rbuf: &mut BytesMut,
         ureq: &mut Vec<u8>,
         wbuf: &mut Vec<u8>,
@@ -555,7 +553,7 @@ impl ReverseProxy {
         loop {
             let Some(idx) = self.policy.pick(&self.ups, &tried, |_| String::new()) else {
                 return self
-                    .fast_fail(io, tls, wbuf, 503, &job, server_header, started)
+                    .fast_fail(io, w, wbuf, 503, &job, server_header, started)
                     .await;
             };
             let up = &self.ups[idx];
@@ -564,7 +562,7 @@ impl ReverseProxy {
             st.requests.inc();
             crate::metrics::UPSTREAM_REQUESTS.inc();
             let r = self
-                .attempt(io, tls, rbuf, ureq, wbuf, &job, rest, up, server_header)
+                .attempt(io, w, rbuf, ureq, wbuf, &job, rest, up, server_header)
                 .await;
             st.inflight.dec();
             match r {
@@ -602,7 +600,7 @@ impl ReverseProxy {
                         continue;
                     }
                     return self
-                        .fast_fail(io, tls, wbuf, status, &job, server_header, started)
+                        .fast_fail(io, w, wbuf, status, &job, server_header, started)
                         .await;
                 }
             }
@@ -613,7 +611,7 @@ impl ReverseProxy {
     async fn fast_fail<S: FastIo>(
         &self,
         io: &mut S,
-        tls: bool,
+        w: crate::fast::Wr,
         wbuf: &mut Vec<u8>,
         status: u16,
         job: &Job,
@@ -624,7 +622,7 @@ impl ReverseProxy {
         // an unread request body would be taken for the next request: close instead
         let close = job.close || job.body > 0;
         push_error(wbuf, status, server_header, close);
-        let r = write_all(io, tls, wbuf).await;
+        let r = write_all(io, w, wbuf).await;
         wbuf.clear();
         crate::metrics::observe(status, started.elapsed().as_secs_f64());
         match r {
@@ -656,7 +654,7 @@ impl ReverseProxy {
     async fn attempt<S: FastIo>(
         &self,
         io: &mut S,
-        tls: bool,
+        w: crate::fast::Wr,
         rbuf: &mut BytesMut,
         ureq: &[u8],
         wbuf: &mut Vec<u8>,
@@ -728,7 +726,7 @@ impl ReverseProxy {
                                     Err(_) => return Err(upstream_err()),
                                 }
                             }
-                            r = tokio::time::timeout(CLIENT_BODY_IDLE, io.read_buf(rbuf)) => {
+                            r = tokio::time::timeout(w.body_idle, io.read_buf(rbuf)) => {
                                 match r {
                                     Ok(Ok(n)) if n > 0 => break,
                                     _ => return Err(Fail::Client),
@@ -769,7 +767,7 @@ impl ReverseProxy {
         let mut clean = true;
         match head.framing {
             Framing::None => {
-                write_all(io, tls, wbuf).await.map_err(|_| Fail::Client)?;
+                write_all(io, w, wbuf).await.map_err(|_| Fail::Client)?;
             }
             Framing::Len(n) => {
                 let mut left = n;
@@ -777,10 +775,10 @@ impl ReverseProxy {
                     let take = (left.min(conn.buf.len() as u64)) as usize;
                     left -= take as u64;
                     if wbuf.is_empty() {
-                        write_all(io, tls, &conn.buf[..take]).await
+                        write_all(io, w, &conn.buf[..take]).await
                     } else {
                         wbuf.extend_from_slice(&conn.buf[..take]);
-                        write_all(io, tls, wbuf).await
+                        write_all(io, w, wbuf).await
                     }
                     .map_err(|_| Fail::Client)?;
                     wbuf.clear();
@@ -801,10 +799,10 @@ impl ReverseProxy {
                 loop {
                     let take = ck.feed(&conn.buf).map_err(|_| Fail::Client)?;
                     if wbuf.is_empty() {
-                        write_all(io, tls, &conn.buf[..take]).await
+                        write_all(io, w, &conn.buf[..take]).await
                     } else {
                         wbuf.extend_from_slice(&conn.buf[..take]);
-                        write_all(io, tls, wbuf).await
+                        write_all(io, w, wbuf).await
                     }
                     .map_err(|_| Fail::Client)?;
                     wbuf.clear();
@@ -824,10 +822,10 @@ impl ReverseProxy {
                 clean = false;
                 loop {
                     if wbuf.is_empty() {
-                        write_all(io, tls, &conn.buf).await
+                        write_all(io, w, &conn.buf).await
                     } else {
                         wbuf.extend_from_slice(&conn.buf);
-                        write_all(io, tls, wbuf).await
+                        write_all(io, w, wbuf).await
                     }
                     .map_err(|_| Fail::Client)?;
                     wbuf.clear();
