@@ -1,0 +1,164 @@
+//! TLS: SNI certificate store, local CA for internal names, and ACME automation.
+
+pub mod acme;
+pub mod internal;
+
+use arc_swap::ArcSwap;
+use rustls::server::{ClientHello, ResolvesServerCert};
+use rustls::sign::CertifiedKey;
+use std::collections::HashMap;
+use std::path::Path;
+use std::sync::{Arc, LazyLock};
+
+#[derive(Default, Clone)]
+struct Certs {
+    exact: HashMap<String, Arc<CertifiedKey>>,
+    wildcard: HashMap<String, Arc<CertifiedKey>>, // key: "example.com" for *.example.com
+    default: Option<Arc<CertifiedKey>>,
+}
+
+/// Process-wide SNI store. Certificates can be swapped in at any time (ACME renewals)
+/// without touching listeners or dropping connections.
+pub struct CertStore {
+    certs: ArcSwap<Certs>,
+}
+
+pub static STORE: LazyLock<Arc<CertStore>> = LazyLock::new(|| {
+    Arc::new(CertStore {
+        certs: ArcSwap::from_pointee(Certs::default()),
+    })
+});
+
+impl std::fmt::Debug for CertStore {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("CertStore")
+    }
+}
+
+impl CertStore {
+    pub fn insert(&self, names: &[String], ck: Arc<CertifiedKey>) {
+        self.certs.rcu(|cur| {
+            let mut c = (**cur).clone();
+            for n in names {
+                let n = n.to_ascii_lowercase();
+                if let Some(base) = n.strip_prefix("*.") {
+                    c.wildcard.insert(base.to_string(), ck.clone());
+                } else {
+                    c.exact.insert(n, ck.clone());
+                }
+            }
+            if c.default.is_none() {
+                c.default = Some(ck.clone());
+            }
+            c
+        });
+    }
+
+    pub fn has(&self, name: &str) -> bool {
+        self.lookup(name).is_some()
+    }
+
+    fn lookup(&self, name: &str) -> Option<Arc<CertifiedKey>> {
+        let c = self.certs.load();
+        let name = name.to_ascii_lowercase();
+        if let Some(k) = c.exact.get(&name) {
+            return Some(k.clone());
+        }
+        if let Some((_, base)) = name.split_once('.')
+            && let Some(k) = c.wildcard.get(base)
+        {
+            return Some(k.clone());
+        }
+        None
+    }
+
+    pub fn names(&self) -> Vec<String> {
+        let c = self.certs.load();
+        let mut v: Vec<String> = c.exact.keys().cloned().collect();
+        v.extend(c.wildcard.keys().map(|k| format!("*.{k}")));
+        v.sort();
+        v
+    }
+}
+
+impl ResolvesServerCert for CertStore {
+    fn resolve(&self, hello: ClientHello<'_>) -> Option<Arc<CertifiedKey>> {
+        match hello.server_name() {
+            Some(n) => self.lookup(n).or_else(|| {
+                // Unknown name on an internal-CA host: mint one on the fly (local dev convenience)
+                if internal::allowed_on_demand(n) {
+                    internal::issue(&[n.to_string()])
+                        .ok()
+                        .inspect(|ck| self.insert(&[n.to_string()], ck.clone()))
+                } else {
+                    self.certs.load().default.clone()
+                }
+            }),
+            None => self.certs.load().default.clone(),
+        }
+    }
+}
+
+static TLS_H2: LazyLock<Arc<rustls::ServerConfig>> = LazyLock::new(|| build_server_config(true));
+static TLS_H1: LazyLock<Arc<rustls::ServerConfig>> = LazyLock::new(|| build_server_config(false));
+
+/// Shared server config (one session cache for resumption across all connections).
+pub fn server_config(h2: bool) -> Arc<rustls::ServerConfig> {
+    if h2 { TLS_H2.clone() } else { TLS_H1.clone() }
+}
+
+fn build_server_config(h2: bool) -> Arc<rustls::ServerConfig> {
+    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+    let mut cfg = rustls::ServerConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .expect("default TLS versions")
+        .with_no_client_auth()
+        .with_cert_resolver(STORE.clone());
+    cfg.alpn_protocols = if h2 {
+        vec![b"h2".to_vec(), b"http/1.1".to_vec()]
+    } else {
+        vec![b"http/1.1".to_vec()]
+    };
+    cfg.max_early_data_size = 0;
+    cfg.session_storage = rustls::server::ServerSessionMemoryCache::new(64 * 1024);
+    Arc::new(cfg)
+}
+
+pub fn certified_key_from_pem(
+    cert_pem: &[u8],
+    key_pem: &[u8],
+) -> Result<Arc<CertifiedKey>, String> {
+    let certs: Vec<_> = rustls_pemfile::certs(&mut &cert_pem[..])
+        .collect::<Result<_, _>>()
+        .map_err(|e| format!("parsing certificate: {e}"))?;
+    if certs.is_empty() {
+        return Err("no certificates found in PEM".into());
+    }
+    let key = rustls_pemfile::private_key(&mut &key_pem[..])
+        .map_err(|e| format!("parsing key: {e}"))?
+        .ok_or("no private key found in PEM")?;
+    let provider = rustls::crypto::aws_lc_rs::default_provider();
+    let signing = provider
+        .key_provider
+        .load_private_key(key)
+        .map_err(|e| format!("unsupported key: {e}"))?;
+    Ok(Arc::new(CertifiedKey::new(certs, signing)))
+}
+
+pub fn load_manual(cert: &Path, key: &Path) -> Result<Arc<CertifiedKey>, String> {
+    let c = std::fs::read(cert).map_err(|e| format!("reading {}: {e}", cert.display()))?;
+    let k = std::fs::read(key).map_err(|e| format!("reading {}: {e}", key.display()))?;
+    certified_key_from_pem(&c, &k)
+}
+
+/// Seconds until the leaf certificate in `pem` expires (negative if expired).
+pub fn seconds_until_expiry(pem: &[u8]) -> Option<i64> {
+    let der = rustls_pemfile::certs(&mut &pem[..]).next()?.ok()?;
+    let (_, cert) = x509_parser::parse_x509_certificate(der.as_ref()).ok()?;
+    let not_after = cert.validity().not_after.timestamp();
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .ok()?
+        .as_secs() as i64;
+    Some(not_after - now)
+}
