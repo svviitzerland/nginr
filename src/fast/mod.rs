@@ -1142,4 +1142,63 @@ mod tests {
             assert!(head(bad).is_none(), "{}", String::from_utf8_lossy(bad));
         }
     }
+
+    /// Damage `seed` in a few random places: flip, insert, drop, repeat or cut.
+    fn mutate(rng: &mut fastrand::Rng, seed: &[u8]) -> Vec<u8> {
+        let mut b = seed.to_vec();
+        for _ in 0..rng.usize(1..6) {
+            if b.is_empty() {
+                b.push(rng.u8(..));
+                continue;
+            }
+            let at = rng.usize(..b.len());
+            match rng.u8(..6) {
+                0 => b[at] = rng.u8(..),
+                1 => b.insert(at, *rng.choice(b"\r\n :,;\0\t0aZ\xff").unwrap()),
+                2 => {
+                    b.remove(at);
+                }
+                3 => {
+                    let end = (at + rng.usize(1..12)).min(b.len());
+                    let part = b[at..end].to_vec();
+                    b.splice(at..at, part);
+                }
+                4 => b.truncate(at),
+                _ => b[at] ^= 1 << rng.u8(..8),
+            }
+        }
+        b
+    }
+
+    /// Damaged and random requests never panic the parser, and whatever it accepts is
+    /// consistent: the head ends inside the buffer, and a request the fast lane takes has
+    /// exactly one way to be framed.
+    #[test]
+    fn fuzz_request_parser() {
+        let seeds: [&[u8]; 5] = [
+            b"GET /a/b?c=d HTTP/1.1\r\nHost: example.test\r\nUser-Agent: x\r\nAccept-Encoding: gzip, br\r\nIf-None-Match: \"abc\"\r\n\r\n",
+            b"POST /api HTTP/1.1\r\nHost: h\r\nContent-Length: 11\r\nConnection: keep-alive\r\n\r\nhello world",
+            b"HEAD / HTTP/1.1\r\nhost: h:8080\r\nconnection: close\r\nrange: bytes=0-1\r\n\r\n",
+            b"PUT /x HTTP/1.1\r\nHost: h\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n",
+            b"GET / HTTP/1.1\r\nHost: h\r\nContent-Length: 3\r\nContent-Length: 4\r\n\r\n",
+        ];
+        let mut rng = fastrand::Rng::with_seed(0x6e67696e72);
+        for round in 0..60_000 {
+            let buf = if round % 10 == 0 {
+                (0..rng.usize(..200)).map(|_| rng.u8(..)).collect()
+            } else {
+                mutate(&mut rng, seeds[round % seeds.len()])
+            };
+            let mut slots = [MaybeUninit::<httparse::Header>::uninit(); MAX_HEADERS];
+            if let Parsed::Head(h) = parse(&buf, &mut slots) {
+                assert!(h.len <= buf.len());
+                assert!(h.target.starts_with('/'));
+                let lower = String::from_utf8_lossy(&buf[..h.len]).to_ascii_lowercase();
+                assert!(!lower.contains("\ntransfer-encoding:"), "{lower:?}");
+                assert!(lower.matches("\ncontent-length:").count() <= 1, "{lower:?}");
+                assert!(lower.matches("\nhost:").count() <= 1, "{lower:?}");
+                assert!(!h.target.bytes().any(|b| b <= b' ' || b == 0x7f));
+            }
+        }
+    }
 }

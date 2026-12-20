@@ -1022,4 +1022,135 @@ mod tests {
             assert!(Chunked::new().feed(bad).is_err());
         }
     }
+
+    /// Damage `seed` in a few random places: flip, insert, drop, repeat or cut.
+    fn mutate(rng: &mut fastrand::Rng, seed: &[u8]) -> Vec<u8> {
+        let mut b = seed.to_vec();
+        for _ in 0..rng.usize(1..6) {
+            if b.is_empty() {
+                b.push(rng.u8(..));
+                continue;
+            }
+            let at = rng.usize(..b.len());
+            match rng.u8(..6) {
+                0 => b[at] = rng.u8(..),
+                1 => b.insert(at, *rng.choice(b"\r\n :,;\0\t0aZ\xff").unwrap()),
+                2 => {
+                    b.remove(at);
+                }
+                3 => {
+                    let end = (at + rng.usize(1..12)).min(b.len());
+                    let part = b[at..end].to_vec();
+                    b.splice(at..at, part);
+                }
+                4 => b.truncate(at),
+                _ => b[at] ^= 1 << rng.u8(..8),
+            }
+        }
+        b
+    }
+
+    /// Damaged and random upstream responses never panic the parser. What it accepts has
+    /// one framing: a head sent to the client never carries both a length and chunking,
+    /// never two lengths, and never a field the upstream marked hop-by-hop.
+    #[test]
+    fn fuzz_response_parser() {
+        let seeds: [&[u8]; 5] = [
+            b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\nContent-Type: text/plain\r\nServer: up\r\n\r\nhello",
+            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n5\r\nhello\r\n0\r\n\r\n",
+            b"HTTP/1.0 404 Not Found\r\nDate: x\r\nConnection: keep-alive, X-Hop\r\nX-Hop: 1\r\n\r\n",
+            b"HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 204 No Content\r\n\r\n",
+            b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\nContent-Length: 6\r\nTransfer-Encoding: chunked\r\n\r\n",
+        ];
+        let mut rng = fastrand::Rng::with_seed(0x70726f7879);
+        for round in 0..60_000 {
+            let buf = if round % 10 == 0 {
+                (0..rng.usize(..200)).map(|_| rng.u8(..)).collect()
+            } else {
+                mutate(&mut rng, seeds[round % seeds.len()])
+            };
+            let mut out = Vec::new();
+            let head_only = rng.bool();
+            let extra = Default::default();
+            match response_head(&buf, &mut out, head_only, rng.bool(), rng.bool(), &extra) {
+                RespParse::Head(h) => {
+                    assert!(h.len <= buf.len());
+                    assert!(out.ends_with(b"\r\n\r\n"));
+                    let text = String::from_utf8_lossy(&out).to_ascii_lowercase();
+                    let lengths = text.matches("\ncontent-length:").count();
+                    let chunked = text.matches("\ntransfer-encoding:").count();
+                    assert!(lengths + chunked <= 1, "{text:?}");
+                    assert_eq!(
+                        h.framing == Framing::Chunked,
+                        chunked == 1
+                            && !head_only
+                            && h.status >= 200
+                            && h.status != 204
+                            && h.status != 304,
+                        "{text:?}"
+                    );
+                    if let Framing::Len(_) = h.framing {
+                        assert_eq!(lengths, 1, "{text:?}");
+                    }
+                    assert!(!text.contains("\nkeep-alive:"), "{text:?}");
+                    // exactly one head: no blank line before the end
+                    assert_eq!(text.matches("\r\n\r\n").count(), 1, "{text:?}");
+                }
+                RespParse::Bad | RespParse::Partial => assert!(out.is_empty()),
+            }
+        }
+    }
+
+    /// The chunk follower finds the same end however the bytes arrive, and never reads
+    /// past it or panics on garbage.
+    #[test]
+    fn fuzz_chunk_follower() {
+        let mut rng = fastrand::Rng::with_seed(0x6368756e6b);
+        for round in 0..20_000 {
+            // a valid body, followed by bytes that belong to the next response
+            let mut body = Vec::new();
+            for _ in 0..rng.usize(..5) {
+                let n = rng.usize(1..40);
+                body.extend_from_slice(format!("{n:x}").as_bytes());
+                if rng.bool() {
+                    body.extend_from_slice(b";ext=\"v\"");
+                }
+                body.extend_from_slice(b"\r\n");
+                body.extend((0..n).map(|_| rng.u8(..)));
+                body.extend_from_slice(b"\r\n");
+            }
+            body.extend_from_slice(b"0\r\n");
+            if rng.bool() {
+                body.extend_from_slice(b"X-Trailer: 1\r\n");
+            }
+            body.extend_from_slice(b"\r\n");
+            let end = body.len();
+            body.extend_from_slice(b"HTTP/1.1 200 OK\r\n");
+            let damaged = round % 4 == 0;
+            if damaged {
+                body = mutate(&mut rng, &body);
+            }
+            let mut ck = Chunked::new();
+            let mut at = 0;
+            let mut failed = false;
+            while at < body.len() && !ck.done() {
+                let step = rng.usize(1..=(body.len() - at).min(17));
+                match ck.feed(&body[at..at + step]) {
+                    Ok(n) => {
+                        assert!(n <= step);
+                        assert!(n == step || ck.done());
+                        at += n;
+                    }
+                    Err(()) => {
+                        failed = true;
+                        break;
+                    }
+                }
+            }
+            if !damaged {
+                assert!(!failed && ck.done());
+                assert_eq!(at, end);
+            }
+        }
+    }
 }

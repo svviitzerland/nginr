@@ -481,4 +481,57 @@ mod tests {
             assert!(!clean(bad.as_bytes()), "{bad}");
         }
     }
+
+    /// Whatever path the fast lane takes as plain resolves inside the root, has no hidden
+    /// or relative component, and means the same thing to the full pipeline.
+    #[test]
+    fn fuzz_plain_paths() {
+        let mut rng = fastrand::Rng::with_seed(0x70617468);
+        let parts: [&str; 16] = [
+            "/",
+            "..",
+            ".",
+            "a",
+            "b.txt",
+            "%2e",
+            "%2F",
+            "\\",
+            "\0",
+            ".env",
+            "//",
+            "/./",
+            "/../",
+            "é",
+            "%",
+            "index.html",
+        ];
+        let root = std::path::Path::new("/srv/www");
+        let mut plain = 0;
+        for _ in 0..200_000 {
+            let mut p = String::from("/");
+            for _ in 0..rng.usize(..6) {
+                p.push_str(parts[rng.usize(..parts.len())]);
+                if rng.bool() {
+                    p.push('/');
+                }
+            }
+            if !clean(p.as_bytes()) {
+                continue;
+            }
+            plain += 1;
+            let joined = crate::http::handlers::file_server::safe_join(root, &p)
+                .unwrap_or_else(|| panic!("pipeline refuses {p:?}"));
+            assert!(joined.starts_with(root), "{p:?} -> {joined:?}");
+            for comp in p.split('/') {
+                assert!(!comp.starts_with('.'), "{p:?}");
+            }
+            assert!(
+                !p.contains('%') && !p.contains('\\') && !p.contains("//"),
+                "{p:?}"
+            );
+            // nothing to normalize: the path names the file as written
+            assert_eq!(joined, root.join(p.trim_start_matches('/')), "{p:?}");
+        }
+        assert!(plain > 1000, "the generator made {plain} plain paths");
+    }
 }
