@@ -9,6 +9,8 @@
 <h3 align="center">Fast as nginx. Easy as Caddy. Secure by default.</h3>
 
 <p align="center">
+  <a href="https://svviitzerland.github.io/nginr/">Website</a> ·
+  <a href="https://svviitzerland.github.io/nginr/docs/">Docs</a> ·
   <a href="#install">Install</a> ·
   <a href="#quick-start">Quick start</a> ·
   <a href="#security">Security</a> ·
@@ -70,7 +72,21 @@ Releases are built in GitHub Actions with signed build provenance and SHA-256 ch
 
 ## Benchmarks
 
-BENCHMARKS_PLACEHOLDER
+Same 4 vCPU AWS Graviton3 server, same files, same backend. Each server tuned as its own docs suggest. Requests per second unless noted.
+
+| Test | **nginr** | nginx 1.31 | Caddy 2 |
+|---|---:|---:|---:|
+| TLS handshakes | **17.2k** | 9.8k | 7.6k |
+| HTTPS, HTTP/1.1 | **320k** | 297k | 66k |
+| HTTPS, HTTP/2 | 364k | **467k** | 31k |
+| Static file, 1 KB | 393k | **406k** | 62k |
+| Static file, 10k connections | 298k | **334k** | 53k |
+| Reverse proxy | 178k | **240k** | 33k |
+| gzip JSON | 46.2k | 46.6k | 30.4k |
+| Memory, idle | **30 MB** | 134 MB | 52 MB |
+| Memory, HTTPS load | **53 MB** | 154 MB | 101 MB |
+
+nginr is 1.75x faster than nginx at new TLS connections, uses a third of its memory and is 5x to 12x faster than Caddy. nginx still leads on HTTP/2 and proxying, and closing that gap is next on the roadmap. Full method in the [docs](https://svviitzerland.github.io/nginr/docs/#benchmarks).
 
 ## Install
 
