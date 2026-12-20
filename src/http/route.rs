@@ -1,0 +1,420 @@
+//! Compiles directive blocks into handler chains, including Caddy's directive ordering,
+//! mutually-exclusive `handle` groups and nginx's `location` selection algorithm.
+
+use super::matcher::{MatcherSet, PathPattern};
+use super::{BoxFut, Ctx, Handler, HandlerResult, Next, Req, SharedHandler};
+use crate::config::build::BuildCtx;
+use crate::config::parser::Node;
+use regex::{Regex, RegexBuilder};
+use std::collections::HashMap;
+use std::sync::Arc;
+
+pub struct Entry {
+    pub matcher: Option<Arc<MatcherSet>>,
+    pub handler: SharedHandler,
+}
+
+/// Directive execution order inside a site (or handle) block. Mirrors Caddy so existing
+/// Caddyfile intuition carries over; nginx-inspired directives slot in sensibly.
+pub const ORDER: &[&str] = &[
+    "root",
+    "vars",
+    "allow",
+    "deny",
+    "header",
+    "request_body",
+    "redir",
+    "rewrite",
+    "uri",
+    "try_files",
+    "basic_auth",
+    "rate_limit",
+    "request_header",
+    "encode",
+    "cache",
+    "handle",
+    "location",
+    "route",
+    "abort",
+    "error",
+    "respond",
+    "metrics",
+    "reverse_proxy",
+    "file_server",
+];
+
+/// Directives handled elsewhere (site-level) and skipped in routes.
+const SITE_LEVEL: &[&str] = &["tls", "log", "handle_errors", "bind"];
+
+fn order_of(name: &str) -> usize {
+    let n = match name {
+        "handle_path" => "handle",
+        "basicauth" => "basic_auth",
+        other => other,
+    };
+    ORDER.iter().position(|o| *o == n).unwrap_or(ORDER.len())
+}
+
+/// Whether args[0] should be read as a matcher for this directive.
+fn first_arg_is_matcher(n: &Node) -> bool {
+    let Some(a) = n.args.first() else {
+        return false;
+    };
+    if a.starts_with('@') || a == "*" {
+        return true;
+    }
+    if !a.starts_with('/') {
+        return false;
+    }
+    // Directives whose single positional argument is itself a path.
+    match n.name.as_str() {
+        "redir" | "rewrite" | "try_files" | "root" => n.args.len() > 1,
+        "location" => false,
+        _ => true,
+    }
+}
+
+/// Split off an inline matcher token, returning (matcher, remaining node).
+pub fn take_matcher(n: &Node, b: &BuildCtx) -> Result<(Option<Arc<MatcherSet>>, Node), String> {
+    if !first_arg_is_matcher(n) {
+        return Ok((None, n.clone()));
+    }
+    let tok = &n.args[0];
+    let m = if tok == "*" {
+        None
+    } else if let Some(name) = tok.strip_prefix('@') {
+        Some(
+            b.matchers
+                .get(name)
+                .cloned()
+                .ok_or_else(|| format!("{}: undefined matcher @{name}", n.loc()))?,
+        )
+    } else {
+        Some(Arc::new(MatcherSet::path(tok)))
+    };
+    let mut rest = n.clone();
+    rest.args.remove(0);
+    Ok((m, rest))
+}
+
+/// Compile a block of directives. `sorted` applies the directive ORDER (site/handle blocks);
+/// `route` blocks keep the written order.
+pub fn compile_block(nodes: &[Node], b: &mut BuildCtx, sorted: bool) -> Result<Vec<Entry>, String> {
+    // Named matchers are scoped to the block they are defined in (and children).
+    let saved = b.matchers.clone();
+    for n in nodes.iter().filter(|n| n.name.starts_with('@')) {
+        let set = MatcherSet::from_def(n)?;
+        b.matchers.insert(n.name[1..].to_string(), Arc::new(set));
+    }
+
+    let mut items: Vec<&Node> = nodes
+        .iter()
+        .filter(|n| !n.name.starts_with('@') && !SITE_LEVEL.contains(&n.name.as_str()))
+        .collect();
+    if sorted {
+        for n in &items {
+            if order_of(&n.name) == ORDER.len() && !crate::http::handlers::is_known(&n.name) {
+                b.matchers = saved;
+                return Err(format!("{}: unknown directive '{}'", n.loc(), n.name));
+            }
+        }
+        items.sort_by_key(|n| order_of(&n.name)); // stable: keeps relative order
+    }
+
+    let mut out = Vec::new();
+    let mut i = 0;
+    let res: Result<(), String> = (|| {
+        while i < items.len() {
+            let n = items[i];
+            match n.name.as_str() {
+                "handle" | "handle_path" => {
+                    let mut group = Vec::new();
+                    while i < items.len()
+                        && matches!(items[i].name.as_str(), "handle" | "handle_path")
+                    {
+                        group.push(items[i]);
+                        i += 1;
+                    }
+                    out.push(Entry {
+                        matcher: None,
+                        handler: Arc::new(HandleGroup::build(&group, b)?),
+                    });
+                }
+                "location" => {
+                    let mut group = Vec::new();
+                    while i < items.len() && items[i].name == "location" {
+                        group.push(items[i]);
+                        i += 1;
+                    }
+                    out.push(Entry {
+                        matcher: None,
+                        handler: Arc::new(LocationGroup::build(&group, b)?),
+                    });
+                }
+                "route" => {
+                    let (m, rest) = take_matcher(n, b)?;
+                    let entries = compile_block(rest.children(), b, false)?;
+                    out.push(Entry {
+                        matcher: m,
+                        handler: Arc::new(Subroute {
+                            entries,
+                            strip_prefix: None,
+                        }),
+                    });
+                    i += 1;
+                }
+                _ => {
+                    let (m, rest) = take_matcher(n, b)?;
+                    let h = crate::http::handlers::build(&rest, b)?;
+                    out.push(Entry {
+                        matcher: m,
+                        handler: h,
+                    });
+                    i += 1;
+                }
+            }
+        }
+        Ok(())
+    })();
+    b.matchers = saved;
+    res.map(|_| out)
+}
+
+/// A nested chain; falls through to the parent chain when it ends without a response.
+pub struct Subroute {
+    pub entries: Vec<Entry>,
+    pub strip_prefix: Option<String>,
+}
+
+impl Handler for Subroute {
+    fn handle<'a>(
+        &'a self,
+        mut req: Req,
+        ctx: &'a mut Ctx,
+        next: Next<'a>,
+    ) -> BoxFut<'a, HandlerResult> {
+        Box::pin(async move {
+            if let Some(pre) = &self.strip_prefix {
+                strip_path_prefix(&mut req, pre);
+            }
+            let parent = next;
+            let sub = Next {
+                chain: &self.entries,
+                parent: Some(&parent),
+            };
+            sub.run(req, ctx).await
+        })
+    }
+}
+
+pub fn strip_path_prefix(req: &mut Req, pre: &str) {
+    let path = req.uri().path();
+    if path.len() >= pre.len() && path[..pre.len()].eq_ignore_ascii_case(pre) {
+        let mut np = path[pre.len()..].to_string();
+        if !np.starts_with('/') {
+            np.insert(0, '/');
+        }
+        super::set_path(req, &np, None);
+    }
+}
+
+/// Caddy `handle`: the first matching block (most specific path first) runs, the rest are skipped.
+pub struct HandleGroup {
+    arms: Vec<(Option<Arc<MatcherSet>>, Subroute)>,
+}
+
+impl HandleGroup {
+    fn build(nodes: &[&Node], b: &mut BuildCtx) -> Result<HandleGroup, String> {
+        let mut arms = Vec::new();
+        for n in nodes {
+            let (m, rest) = take_matcher(n, b)?;
+            if !rest.args.is_empty() {
+                return Err(format!(
+                    "{}: unexpected arguments to {}: {:?}",
+                    n.loc(),
+                    n.name,
+                    rest.args
+                ));
+            }
+            let strip_prefix = if n.name == "handle_path" {
+                let tok = n
+                    .args
+                    .first()
+                    .ok_or_else(|| format!("{}: handle_path needs a path", n.loc()))?;
+                if !tok.starts_with('/') {
+                    return Err(format!(
+                        "{}: handle_path needs a path prefix like /api/*",
+                        n.loc()
+                    ));
+                }
+                Some(tok.trim_end_matches('*').trim_end_matches('/').to_string())
+            } else {
+                None
+            };
+            let entries = compile_block(rest.children(), b, true)?;
+            arms.push((
+                m,
+                Subroute {
+                    entries,
+                    strip_prefix,
+                },
+            ));
+        }
+        // Most specific first; arms without matcher last. Stable for equal specificity.
+        arms.sort_by_key(|(m, _)| {
+            std::cmp::Reverse(m.as_ref().map(|m| m.specificity() + 1).unwrap_or(0))
+        });
+        Ok(HandleGroup { arms })
+    }
+}
+
+impl Handler for HandleGroup {
+    fn handle<'a>(
+        &'a self,
+        req: Req,
+        ctx: &'a mut Ctx,
+        next: Next<'a>,
+    ) -> BoxFut<'a, HandlerResult> {
+        Box::pin(async move {
+            for (m, sub) in &self.arms {
+                if m.as_ref().is_none_or(|m| m.matches(&req, ctx)) {
+                    return sub.handle(req, ctx, next).await;
+                }
+            }
+            next.run(req, ctx).await
+        })
+    }
+}
+
+enum LocKind {
+    Exact(String),
+    Prefix { path: String, stop_regex: bool },
+    Regex(Regex),
+}
+
+/// nginx `location` selection: exact `=` → longest prefix (`^~` stops) → first regex → longest prefix.
+pub struct LocationGroup {
+    locs: Vec<(LocKind, Subroute)>,
+    exact: HashMap<String, usize>,
+}
+
+impl LocationGroup {
+    fn build(nodes: &[&Node], b: &mut BuildCtx) -> Result<LocationGroup, String> {
+        let mut locs = Vec::new();
+        let mut exact = HashMap::new();
+        for n in nodes {
+            let (kind, rest_args) = match n.args.as_slice() {
+                [m, p, ..] if m == "=" => (LocKind::Exact(p.clone()), 2),
+                [m, p, ..] if m == "^~" => (
+                    LocKind::Prefix {
+                        path: p.clone(),
+                        stop_regex: true,
+                    },
+                    2,
+                ),
+                [m, p, ..] if m == "~" || m == "~*" => {
+                    let re = RegexBuilder::new(p)
+                        .case_insensitive(m == "~*")
+                        .build()
+                        .map_err(|e| format!("{}: bad location regex: {e}", n.loc()))?;
+                    (LocKind::Regex(re), 2)
+                }
+                [p, ..] => match PathPattern::parse(p) {
+                    // allow Caddy-style `/api/*` too
+                    PathPattern::Prefix(pre) => (
+                        LocKind::Prefix {
+                            path: pre,
+                            stop_regex: false,
+                        },
+                        1,
+                    ),
+                    _ => (
+                        LocKind::Prefix {
+                            path: p.clone(),
+                            stop_regex: false,
+                        },
+                        1,
+                    ),
+                },
+                [] => return Err(format!("{}: location needs a path", n.loc())),
+            };
+            if n.args.len() > rest_args {
+                return Err(format!(
+                    "{}: unexpected arguments after location path",
+                    n.loc()
+                ));
+            }
+            if n.block.is_none() {
+                return Err(format!("{}: location needs a block", n.loc()));
+            }
+            let entries = compile_block(n.children(), b, true)?;
+            if let LocKind::Exact(p) = &kind {
+                exact.insert(p.clone(), locs.len());
+            }
+            locs.push((
+                kind,
+                Subroute {
+                    entries,
+                    strip_prefix: None,
+                },
+            ));
+        }
+        Ok(LocationGroup { locs, exact })
+    }
+
+    fn select(&self, path: &str, ctx: &mut Ctx) -> Option<usize> {
+        if let Some(&i) = self.exact.get(path) {
+            return Some(i);
+        }
+        let mut best: Option<(usize, usize, bool)> = None; // (idx, len, stop)
+        for (i, (k, _)) in self.locs.iter().enumerate() {
+            if let LocKind::Prefix {
+                path: p,
+                stop_regex,
+            } = k
+                && path.starts_with(p.as_str())
+                && best.is_none_or(|(_, l, _)| p.len() > l)
+            {
+                best = Some((i, p.len(), *stop_regex));
+            }
+        }
+        if let Some((i, _, true)) = best {
+            return Some(i);
+        }
+        for (i, (k, _)) in self.locs.iter().enumerate() {
+            if let LocKind::Regex(re) = k
+                && let Some(caps) = re.captures(path)
+            {
+                for (ci, m) in caps.iter().enumerate().skip(1) {
+                    if let Some(m) = m {
+                        ctx.vars.insert(ci.to_string(), m.as_str().to_string());
+                    }
+                }
+                for name in re.capture_names().flatten() {
+                    if let Some(m) = caps.name(name) {
+                        ctx.vars.insert(name.to_string(), m.as_str().to_string());
+                    }
+                }
+                return Some(i);
+            }
+        }
+        best.map(|(i, _, _)| i)
+    }
+}
+
+impl Handler for LocationGroup {
+    fn handle<'a>(
+        &'a self,
+        req: Req,
+        ctx: &'a mut Ctx,
+        next: Next<'a>,
+    ) -> BoxFut<'a, HandlerResult> {
+        Box::pin(async move {
+            let path = req.uri().path().to_string();
+            match self.select(&path, ctx) {
+                Some(i) => self.locs[i].1.handle(req, ctx, next).await,
+                None => next.run(req, ctx).await,
+            }
+        })
+    }
+}

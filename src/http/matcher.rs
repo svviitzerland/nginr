@@ -1,0 +1,382 @@
+//! Request matchers (Caddy-style) — all conditions in a set must match (AND),
+//! multiple values of one condition are OR-ed.
+
+use super::{Ctx, Req};
+use crate::config::parser::Node;
+use crate::util::Cidr;
+use http::{HeaderName, Method};
+use regex::Regex;
+
+#[derive(Debug, Clone)]
+pub enum PathPattern {
+    Any,
+    Exact(String),
+    Prefix(String),
+    Suffix(String),
+    /// prefix*suffix (or more stars: falls back to glob regex)
+    Glob(Regex),
+}
+
+impl PathPattern {
+    pub fn parse(p: &str) -> PathPattern {
+        if p == "*" || p == "/*" {
+            return PathPattern::Any;
+        }
+        let stars = p.matches('*').count();
+        if stars == 0 {
+            return PathPattern::Exact(p.to_string());
+        }
+        if stars == 1 && p.ends_with('*') {
+            return PathPattern::Prefix(p[..p.len() - 1].to_string());
+        }
+        if stars == 1 && p.starts_with('*') {
+            return PathPattern::Suffix(p[1..].to_string());
+        }
+        let re = format!("^{}$", regex::escape(p).replace("\\*", ".*"));
+        PathPattern::Glob(Regex::new(&re).expect("escaped glob is valid regex"))
+    }
+
+    pub fn matches(&self, path: &str) -> bool {
+        match self {
+            PathPattern::Any => true,
+            PathPattern::Exact(e) => eq_path(path, e),
+            PathPattern::Prefix(pre) => starts_with_ci(path, pre),
+            PathPattern::Suffix(s) => {
+                path.len() >= s.len() && path[path.len() - s.len()..].eq_ignore_ascii_case(s)
+            }
+            PathPattern::Glob(r) => r.is_match(&path.to_ascii_lowercase()) || r.is_match(path),
+        }
+    }
+
+    /// Specificity used to order `handle` blocks: longer literal paths first.
+    pub fn specificity(&self) -> usize {
+        match self {
+            PathPattern::Any => 0,
+            PathPattern::Exact(e) => 10_000 + e.len(),
+            PathPattern::Prefix(p) => p.len() * 2,
+            PathPattern::Suffix(s) => s.len(),
+            PathPattern::Glob(r) => r.as_str().len() / 2,
+        }
+    }
+}
+
+fn eq_path(a: &str, b: &str) -> bool {
+    a.eq_ignore_ascii_case(b)
+}
+
+fn starts_with_ci(s: &str, pre: &str) -> bool {
+    s.len() >= pre.len() && s.as_bytes()[..pre.len()].eq_ignore_ascii_case(pre.as_bytes())
+}
+
+#[derive(Debug, Clone)]
+pub enum HostPattern {
+    Exact(String),
+    /// `*.example.com` stored as `.example.com`
+    Wildcard(String),
+}
+
+impl HostPattern {
+    pub fn parse(h: &str) -> HostPattern {
+        let h = h.to_ascii_lowercase();
+        match h.strip_prefix('*') {
+            Some(rest) => HostPattern::Wildcard(rest.to_string()),
+            None => HostPattern::Exact(h),
+        }
+    }
+    pub fn matches(&self, host: &str) -> bool {
+        match self {
+            HostPattern::Exact(e) => e == host,
+            HostPattern::Wildcard(suf) => {
+                host.ends_with(suf.as_str())
+                    && !host[..host.len() - suf.len()].contains('.')
+                    && host.len() > suf.len()
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub enum Cond {
+    Path(Vec<PathPattern>),
+    PathRegexp(Option<String>, Regex),
+    Host(Vec<HostPattern>),
+    Method(Vec<Method>),
+    /// header must be present (value None) or equal one of values (`*` globs allowed)
+    Header(HeaderName, Vec<String>),
+    HeaderRegexp(HeaderName, Regex),
+    Query(Vec<(String, String)>),
+    RemoteIp(Vec<Cidr>),
+    Protocol(String),
+    Not(Box<MatcherSet>),
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct MatcherSet {
+    pub conds: Vec<Cond>,
+}
+
+impl MatcherSet {
+    pub fn path(p: &str) -> MatcherSet {
+        MatcherSet {
+            conds: vec![Cond::Path(vec![PathPattern::parse(p)])],
+        }
+    }
+
+    pub fn matches(&self, req: &Req, ctx: &mut Ctx) -> bool {
+        self.conds.iter().all(|c| cond_matches(c, req, ctx))
+    }
+
+    pub fn specificity(&self) -> usize {
+        self.conds
+            .iter()
+            .map(|c| match c {
+                Cond::Path(ps) => ps.iter().map(|p| p.specificity()).max().unwrap_or(0),
+                _ => 1,
+            })
+            .sum()
+    }
+
+    /// Parse matcher conditions from `@name` definition lines.
+    /// Either `@name <cond> <args...>` or `@name { <cond> <args> ... }`.
+    pub fn from_def(n: &Node) -> Result<MatcherSet, String> {
+        let mut set = MatcherSet::default();
+        if !n.args.is_empty() {
+            set.conds.push(parse_cond(&n.args[0], &n.args[1..], n)?);
+        }
+        for c in n.children() {
+            set.conds.push(parse_cond(&c.name, &c.args, c)?);
+        }
+        if set.conds.is_empty() {
+            return Err(format!("{}: matcher {} has no conditions", n.loc(), n.name));
+        }
+        Ok(set)
+    }
+}
+
+fn parse_cond(name: &str, args: &[String], n: &Node) -> Result<Cond, String> {
+    let need = |k: usize| -> Result<(), String> {
+        if args.len() < k {
+            Err(format!(
+                "{}: matcher '{}' needs at least {} argument(s)",
+                n.loc(),
+                name,
+                k
+            ))
+        } else {
+            Ok(())
+        }
+    };
+    Ok(match name {
+        "path" => {
+            need(1)?;
+            Cond::Path(args.iter().map(|a| PathPattern::parse(a)).collect())
+        }
+        "path_regexp" => {
+            need(1)?;
+            let (cap, re) = if args.len() >= 2 {
+                (Some(args[0].clone()), &args[1])
+            } else {
+                (None, &args[0])
+            };
+            Cond::PathRegexp(
+                cap,
+                Regex::new(re).map_err(|e| format!("{}: bad regex: {e}", n.loc()))?,
+            )
+        }
+        "host" => {
+            need(1)?;
+            Cond::Host(args.iter().map(|a| HostPattern::parse(a)).collect())
+        }
+        "method" => {
+            need(1)?;
+            let mut ms = Vec::new();
+            for a in args {
+                ms.push(
+                    Method::from_bytes(a.to_ascii_uppercase().as_bytes())
+                        .map_err(|_| format!("{}: bad method {a}", n.loc()))?,
+                );
+            }
+            Cond::Method(ms)
+        }
+        "header" => {
+            need(1)?;
+            let h = HeaderName::from_bytes(args[0].as_bytes())
+                .map_err(|_| format!("{}: bad header name", n.loc()))?;
+            Cond::Header(h, args[1..].to_vec())
+        }
+        "header_regexp" => {
+            need(2)?;
+            let (h, re) = if args.len() >= 3 {
+                (&args[1], &args[2])
+            } else {
+                (&args[0], &args[1])
+            };
+            let h = HeaderName::from_bytes(h.as_bytes())
+                .map_err(|_| format!("{}: bad header name", n.loc()))?;
+            Cond::HeaderRegexp(
+                h,
+                Regex::new(re).map_err(|e| format!("{}: bad regex: {e}", n.loc()))?,
+            )
+        }
+        "query" => {
+            need(1)?;
+            Cond::Query(
+                args.iter()
+                    .map(|a| {
+                        let (k, v) = a.split_once('=').unwrap_or((a, "*"));
+                        (k.to_string(), v.to_string())
+                    })
+                    .collect(),
+            )
+        }
+        "remote_ip" | "client_ip" => {
+            need(1)?;
+            let mut cs = Vec::new();
+            for a in args {
+                if a == "private_ranges" {
+                    cs.extend(Cidr::private_ranges());
+                } else {
+                    cs.push(Cidr::parse(a).ok_or_else(|| format!("{}: bad CIDR {a}", n.loc()))?);
+                }
+            }
+            Cond::RemoteIp(cs)
+        }
+        "protocol" => {
+            need(1)?;
+            Cond::Protocol(args[0].to_ascii_lowercase())
+        }
+        "not" => {
+            let mut inner = MatcherSet::default();
+            if !args.is_empty() {
+                inner.conds.push(parse_cond(&args[0], &args[1..], n)?);
+            }
+            for c in n.children() {
+                inner.conds.push(parse_cond(&c.name, &c.args, c)?);
+            }
+            Cond::Not(Box::new(inner))
+        }
+        other => return Err(format!("{}: unknown matcher '{other}'", n.loc())),
+    })
+}
+
+fn glob_eq(pat: &str, v: &str) -> bool {
+    if pat == "*" {
+        return true;
+    }
+    match (pat.strip_prefix('*'), pat.strip_suffix('*')) {
+        (Some(s), _) if !s.ends_with('*') => v.ends_with(s),
+        (_, Some(p)) if !p.starts_with('*') => v.starts_with(p),
+        _ if pat.starts_with('*') && pat.ends_with('*') && pat.len() >= 2 => {
+            v.contains(&pat[1..pat.len() - 1])
+        }
+        _ => pat == v,
+    }
+}
+
+fn cond_matches(c: &Cond, req: &Req, ctx: &mut Ctx) -> bool {
+    match c {
+        Cond::Path(ps) => {
+            let path = req.uri().path();
+            ps.iter().any(|p| p.matches(path))
+        }
+        Cond::PathRegexp(cap, re) => match re.captures(req.uri().path()) {
+            Some(caps) => {
+                let prefix = cap.as_deref().unwrap_or("0");
+                for (i, m) in caps.iter().enumerate() {
+                    if let Some(m) = m {
+                        ctx.vars
+                            .insert(format!("re.{prefix}.{i}"), m.as_str().to_string());
+                    }
+                }
+                for name in re.capture_names().flatten() {
+                    if let Some(m) = caps.name(name) {
+                        ctx.vars
+                            .insert(format!("re.{prefix}.{name}"), m.as_str().to_string());
+                    }
+                }
+                true
+            }
+            None => false,
+        },
+        Cond::Host(hs) => {
+            let host = super::request_host(req);
+            hs.iter().any(|h| h.matches(&host))
+        }
+        Cond::Method(ms) => ms.iter().any(|m| m == req.method()),
+        Cond::Header(h, vals) => {
+            let present: Vec<&str> = req
+                .headers()
+                .get_all(h)
+                .iter()
+                .filter_map(|v| v.to_str().ok())
+                .collect();
+            if vals.is_empty() {
+                return !present.is_empty();
+            }
+            vals.iter().any(|want| {
+                if let Some(neg) = want.strip_prefix('!') {
+                    return present.is_empty() || present.iter().all(|p| !glob_eq(neg, p));
+                }
+                present.iter().any(|p| glob_eq(want, p))
+            })
+        }
+        Cond::HeaderRegexp(h, re) => req
+            .headers()
+            .get_all(h)
+            .iter()
+            .filter_map(|v| v.to_str().ok())
+            .any(|v| re.is_match(v)),
+        Cond::Query(kvs) => {
+            let q = req.uri().query().unwrap_or("");
+            kvs.iter()
+                .any(|(k, v)| match super::placeholder::query_param(q, k) {
+                    Some(val) => glob_eq(v, &val),
+                    None => false,
+                })
+        }
+        Cond::RemoteIp(cs) => cs.iter().any(|c| c.contains(ctx.remote.ip())),
+        Cond::Protocol(p) => match p.as_str() {
+            "https" => ctx.tls,
+            "http" => !ctx.tls,
+            "http/2" | "h2" => req.version() == http::Version::HTTP_2,
+            "http/1.1" => req.version() == http::Version::HTTP_11,
+            "grpc" => req
+                .headers()
+                .get(http::header::CONTENT_TYPE)
+                .and_then(|v| v.to_str().ok())
+                .is_some_and(|v| v.starts_with("application/grpc")),
+            _ => false,
+        },
+        Cond::Not(inner) => !inner.matches(req, ctx),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn paths() {
+        assert!(PathPattern::parse("/api/*").matches("/api/v1"));
+        assert!(PathPattern::parse("/api*").matches("/api"));
+        assert!(!PathPattern::parse("/api/*").matches("/apix"));
+        assert!(PathPattern::parse("*.php").matches("/x/index.PHP"));
+        assert!(PathPattern::parse("/a/*/c").matches("/a/b/c"));
+        assert!(PathPattern::parse("/exact").matches("/exact"));
+        assert!(!PathPattern::parse("/exact").matches("/exact/"));
+    }
+
+    #[test]
+    fn hosts() {
+        assert!(HostPattern::parse("*.example.com").matches("a.example.com"));
+        assert!(!HostPattern::parse("*.example.com").matches("a.b.example.com"));
+        assert!(!HostPattern::parse("*.example.com").matches("example.com"));
+    }
+
+    #[test]
+    fn globs() {
+        assert!(glob_eq("*json", "application/json"));
+        assert!(glob_eq("text/*", "text/html"));
+        assert!(glob_eq("*gzip*", "br, gzip, x"));
+    }
+}

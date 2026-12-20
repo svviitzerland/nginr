@@ -1,0 +1,209 @@
+//! Request pipeline: a Caddy-style chain of matcher-guarded handlers.
+//!
+//! Every handler receives the request, a per-request context and `Next`, the rest of the
+//! chain. Middleware calls `next.run(req, ctx)` and post-processes the response; terminal
+//! handlers (reverse_proxy, file_server, respond) produce the response themselves.
+
+pub mod handlers;
+pub mod matcher;
+pub mod placeholder;
+pub mod route;
+
+use bytes::Bytes;
+use http::{HeaderValue, Request, Response, StatusCode};
+use http_body_util::{BodyExt, Empty, Full, combinators::UnsyncBoxBody};
+use std::collections::HashMap;
+use std::future::Future;
+use std::net::SocketAddr;
+use std::path::PathBuf;
+use std::pin::Pin;
+use std::sync::Arc;
+use std::time::Instant;
+
+pub type BoxError = Box<dyn std::error::Error + Send + Sync>;
+pub type Body = UnsyncBoxBody<Bytes, BoxError>;
+pub type Req = Request<Body>;
+pub type Resp = Response<Body>;
+pub type BoxFut<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
+
+/// Returned by handlers that want the connection dropped without a response (`abort`).
+#[derive(Debug, thiserror::Error)]
+#[error("request aborted")]
+pub struct Abort;
+
+pub type HandlerResult = Result<Resp, Abort>;
+
+pub trait Handler: Send + Sync {
+    fn handle<'a>(
+        &'a self,
+        req: Req,
+        ctx: &'a mut Ctx,
+        next: Next<'a>,
+    ) -> BoxFut<'a, HandlerResult>;
+    /// Terminal handlers never call `next`; used for config warnings.
+    fn is_terminal(&self) -> bool {
+        false
+    }
+}
+
+/// A response produced by an error path; `handle_errors` routes react to it.
+#[derive(Clone, Copy, Debug)]
+pub struct ErrorMarker(pub StatusCode);
+
+pub struct Ctx {
+    pub remote: SocketAddr,
+    pub local: SocketAddr,
+    pub tls: bool,
+    pub start: Instant,
+    pub root: Option<PathBuf>,
+    pub vars: HashMap<String, String>,
+    /// URI as received, before rewrites.
+    pub original_uri: http::Uri,
+    pub request_id: u64,
+    pub error_status: Option<StatusCode>,
+    pub upstream: Option<std::sync::Arc<str>>,
+    pub cache_status: Option<&'static str>,
+    pub user: Option<String>,
+}
+
+impl Ctx {
+    pub fn new(remote: SocketAddr, local: SocketAddr, tls: bool, uri: http::Uri) -> Self {
+        Ctx {
+            remote,
+            local,
+            tls,
+            start: Instant::now(),
+            root: None,
+            vars: HashMap::new(),
+            original_uri: uri,
+            request_id: fastrand::u64(..),
+            error_status: None,
+            upstream: None,
+            cache_status: None,
+            user: None,
+        }
+    }
+    pub fn scheme(&self) -> &'static str {
+        if self.tls { "https" } else { "http" }
+    }
+}
+
+/// The remainder of a handler chain. Cheap to copy.
+#[derive(Clone, Copy)]
+pub struct Next<'a> {
+    pub(crate) chain: &'a [route::Entry],
+    pub(crate) parent: Option<&'a Next<'a>>,
+}
+
+impl<'a> Next<'a> {
+    pub fn empty() -> Next<'static> {
+        Next {
+            chain: &[],
+            parent: None,
+        }
+    }
+
+    pub fn run<'b>(self, req: Req, ctx: &'b mut Ctx) -> BoxFut<'b, HandlerResult>
+    where
+        'a: 'b,
+    {
+        Box::pin(async move {
+            let mut idx = 0;
+            while idx < self.chain.len() {
+                let e = &self.chain[idx];
+                idx += 1;
+                if e.matcher.as_ref().is_none_or(|m| m.matches(&req, ctx)) {
+                    let next = Next {
+                        chain: &self.chain[idx..],
+                        parent: self.parent,
+                    };
+                    return e.handler.handle(req, ctx, next).await;
+                }
+            }
+            match self.parent {
+                Some(p) => (*p).run(req, ctx).await,
+                None => Ok(not_found()),
+            }
+        })
+    }
+}
+
+pub fn empty_body() -> Body {
+    Empty::<Bytes>::new()
+        .map_err(|never| match never {})
+        .boxed_unsync()
+}
+
+pub fn full_body(b: impl Into<Bytes>) -> Body {
+    Full::new(b.into())
+        .map_err(|never| match never {})
+        .boxed_unsync()
+}
+
+pub fn text_response(status: StatusCode, body: impl Into<Bytes>) -> Resp {
+    let mut r = Response::new(full_body(body));
+    *r.status_mut() = status;
+    r.headers_mut().insert(
+        http::header::CONTENT_TYPE,
+        HeaderValue::from_static("text/plain; charset=utf-8"),
+    );
+    r
+}
+
+pub fn error_response(status: StatusCode) -> Resp {
+    let mut r = Response::new(empty_body());
+    *r.status_mut() = status;
+    r.extensions_mut().insert(ErrorMarker(status));
+    r
+}
+
+pub fn not_found() -> Resp {
+    error_response(StatusCode::NOT_FOUND)
+}
+
+/// Host of the request, lowercased, without port.
+pub fn request_host(req: &Req) -> String {
+    let raw = req
+        .headers()
+        .get(http::header::HOST)
+        .and_then(|h| h.to_str().ok())
+        .map(|s| s.to_string())
+        .or_else(|| req.uri().authority().map(|a| a.as_str().to_string()))
+        .unwrap_or_default();
+    strip_port(&raw).to_ascii_lowercase()
+}
+
+pub fn strip_port(hostport: &str) -> &str {
+    if hostport.starts_with('[') {
+        // [v6]:port
+        return match hostport.find(']') {
+            Some(i) => &hostport[..=i],
+            None => hostport,
+        };
+    }
+    match hostport.rsplit_once(':') {
+        Some((h, p)) if p.chars().all(|c| c.is_ascii_digit()) && !h.contains(':') => h,
+        _ => hostport,
+    }
+}
+
+/// Replace the path (keeping the query) of a request URI.
+pub fn set_path(req: &mut Req, new_path: &str, new_query: Option<&str>) {
+    let q = match new_query {
+        Some(q) => Some(q.to_string()),
+        None => req.uri().query().map(|q| q.to_string()),
+    };
+    let pq = match q {
+        Some(q) if !q.is_empty() => format!("{new_path}?{q}"),
+        _ => new_path.to_string(),
+    };
+    let mut parts = req.uri().clone().into_parts();
+    if let Ok(p) = pq.parse() {
+        parts.path_and_query = Some(p);
+        if let Ok(u) = http::Uri::from_parts(parts) {
+            *req.uri_mut() = u;
+        }
+    }
+}
+
+pub type SharedHandler = Arc<dyn Handler>;

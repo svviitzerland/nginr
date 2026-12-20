@@ -1,0 +1,764 @@
+//! Static file server: index files, precompressed sidecars (.br/.zst/.gz), ETag/Last-Modified
+//! conditional requests, byte ranges, directory listing and an nginx-style open file cache
+//! that keeps small hot files in memory.
+
+use crate::config::parser::Node;
+use crate::http::{BoxFut, Ctx, Handler, HandlerResult, Next, Req, Resp, error_response};
+use bytes::Bytes;
+use futures_util::TryStreamExt;
+use http::{HeaderValue, Method, Response, StatusCode, header};
+use http_body_util::{BodyExt, StreamBody};
+use std::cell::RefCell;
+use std::collections::HashMap;
+use std::path::{Component, Path, PathBuf};
+use std::time::{Duration, Instant, SystemTime};
+use tokio::io::{AsyncReadExt, AsyncSeekExt};
+
+/// Files up to this size are served from memory once read (open file cache).
+const SMALL_FILE: u64 = 1024 * 1024;
+const CHUNK: usize = 128 * 1024;
+
+#[derive(Clone)]
+pub struct Meta {
+    pub is_dir: bool,
+    pub is_file: bool,
+    pub len: u64,
+    pub mtime: SystemTime,
+}
+
+/// How long a stat() result or cached file stays valid before it is checked again
+/// (nginx `open_file_cache_valid`).
+const VALID: Duration = Duration::from_secs(1);
+/// Per-thread entry limit. Each worker keeps its own cache, like an nginx worker process,
+/// so the hot path takes no lock and touches no cache line another core writes.
+const MAX_ENTRIES: usize = 16 * 1024;
+/// Per-thread byte budget for cached file bodies.
+const MAX_BYTES: usize = 64 * 1024 * 1024;
+
+/// Ready-made response pieces for one file version.
+#[derive(Clone)]
+struct Hot {
+    size: u64,
+    mtime: SystemTime,
+    data: Option<Bytes>,
+    etag: HeaderValue,
+    etag_str: Box<str>,
+    last_modified: HeaderValue,
+    content_type: HeaderValue,
+    content_length: HeaderValue,
+}
+
+struct TlCache {
+    meta: HashMap<PathBuf, (Option<Meta>, Instant), ahash::RandomState>,
+    hot: HashMap<PathBuf, (Hot, Instant), ahash::RandomState>,
+    bytes: usize,
+}
+
+thread_local! {
+    static TL: RefCell<TlCache> = RefCell::new(TlCache {
+        meta: HashMap::default(),
+        hot: HashMap::default(),
+        bytes: 0,
+    });
+}
+
+pub fn stat(p: &Path) -> Option<Meta> {
+    let now = Instant::now();
+    let hit = TL.with(|c| {
+        c.borrow()
+            .meta
+            .get(p)
+            .filter(|(_, t)| now.duration_since(*t) < VALID)
+            .map(|(m, _)| m.clone())
+    });
+    if let Some(m) = hit {
+        return m;
+    }
+    let m = std::fs::metadata(p).ok().map(|m| Meta {
+        is_dir: m.is_dir(),
+        is_file: m.is_file(),
+        len: m.len(),
+        mtime: m.modified().unwrap_or(SystemTime::UNIX_EPOCH),
+    });
+    TL.with(|c| {
+        let mut c = c.borrow_mut();
+        if c.meta.len() >= MAX_ENTRIES {
+            c.meta.clear();
+        }
+        c.meta.insert(p.to_path_buf(), (m.clone(), now));
+    });
+    m
+}
+
+fn hot(
+    path: &Path,
+    size: u64,
+    mtime: SystemTime,
+    encoding: Option<&str>,
+    ctype_path: &Path,
+) -> Option<Hot> {
+    let now = Instant::now();
+    let found = TL.with(|c| {
+        c.borrow()
+            .hot
+            .get(path)
+            .filter(|(h, t)| {
+                h.size == size && h.mtime == mtime && now.duration_since(*t) < VALID * 60
+            })
+            .map(|(h, _)| h.clone())
+    });
+    if found.is_some() {
+        return found;
+    }
+    let etag = etag_for(mtime, size, encoding);
+    let data = if size <= SMALL_FILE {
+        // a cold read of a small file is cheap; avoid the blocking-pool hop
+        Some(Bytes::from(std::fs::read(path).ok()?))
+    } else {
+        None
+    };
+    let h = Hot {
+        size,
+        mtime,
+        etag: HeaderValue::from_str(&etag).ok()?,
+        etag_str: etag.into_boxed_str(),
+        last_modified: HeaderValue::from_str(&httpdate::fmt_http_date(mtime)).ok()?,
+        content_type: content_type(ctype_path),
+        content_length: HeaderValue::from(size),
+        data,
+    };
+    TL.with(|c| {
+        let mut c = c.borrow_mut();
+        let add = h.data.as_ref().map_or(0, |d| d.len());
+        if c.hot.len() >= MAX_ENTRIES || c.bytes + add > MAX_BYTES {
+            c.hot.clear();
+            c.bytes = 0;
+        }
+        if let Some((old, _)) = c.hot.insert(path.to_path_buf(), (h.clone(), now)) {
+            c.bytes -= old.data.as_ref().map_or(0, |d| d.len());
+        }
+        c.bytes += add;
+    });
+    Some(h)
+}
+
+/// Join a URL path onto root, refusing traversal outside it.
+pub fn safe_join(root: &Path, url_path: &str) -> Option<PathBuf> {
+    let decoded = percent_encoding::percent_decode_str(url_path)
+        .decode_utf8()
+        .ok()?;
+    if decoded.contains('\0') {
+        return None;
+    }
+    let mut out = root.to_path_buf();
+    for comp in Path::new(decoded.as_ref()).components() {
+        match comp {
+            Component::Normal(c) => {
+                let s = c.to_string_lossy();
+                if s.contains('\\') && cfg!(windows) {
+                    return None;
+                }
+                out.push(c)
+            }
+            Component::RootDir | Component::CurDir => {}
+            Component::ParentDir | Component::Prefix(_) => return None,
+        }
+    }
+    Some(out)
+}
+
+pub struct FileServer {
+    root: Option<PathBuf>,
+    index: Vec<String>,
+    browse: bool,
+    hide: Vec<String>,
+    precompressed: Vec<(&'static str, &'static str)>, // (encoding, extension)
+    pass_thru: bool,
+    status: Option<StatusCode>,
+}
+
+impl FileServer {
+    pub fn build(n: &Node) -> Result<FileServer, String> {
+        let mut fs = FileServer {
+            root: None,
+            index: vec!["index.html".into(), "index.htm".into()],
+            browse: false,
+            hide: vec![],
+            precompressed: vec![],
+            pass_thru: false,
+            status: None,
+        };
+        for a in &n.args {
+            match a.as_str() {
+                "browse" => fs.browse = true,
+                other => {
+                    return Err(format!(
+                        "{}: unknown file_server argument '{other}'",
+                        n.loc()
+                    ));
+                }
+            }
+        }
+        for c in n.children() {
+            match c.name.as_str() {
+                "root" => {
+                    fs.root = Some(
+                        c.args
+                            .first()
+                            .ok_or_else(|| format!("{}: root needs a path", c.loc()))?
+                            .into(),
+                    )
+                }
+                "index" => fs.index = c.args.clone(),
+                "browse" => fs.browse = true,
+                "hide" => fs.hide = c.args.clone(),
+                "pass_thru" => fs.pass_thru = true,
+                "status" => {
+                    fs.status = Some(super::parse_status(
+                        c.args.first().map(String::as_str).unwrap_or(""),
+                        c,
+                    )?)
+                }
+                "precompressed" => {
+                    let list: Vec<&str> = if c.args.is_empty() {
+                        vec!["br", "zstd", "gzip"]
+                    } else {
+                        c.args.iter().map(String::as_str).collect()
+                    };
+                    for e in list {
+                        fs.precompressed.push(match e {
+                            "br" => ("br", "br"),
+                            "zstd" => ("zstd", "zst"),
+                            "gzip" => ("gzip", "gz"),
+                            other => {
+                                return Err(format!(
+                                    "{}: unknown precompressed format '{other}'",
+                                    c.loc()
+                                ));
+                            }
+                        });
+                    }
+                }
+                other => return Err(format!("{}: unknown file_server option '{other}'", c.loc())),
+            }
+        }
+        Ok(fs)
+    }
+
+    pub fn simple(root: PathBuf, browse: bool) -> FileServer {
+        FileServer {
+            root: Some(root),
+            index: vec!["index.html".into(), "index.htm".into()],
+            browse,
+            hide: vec![],
+            precompressed: vec![("br", "br"), ("zstd", "zst"), ("gzip", "gz")],
+            pass_thru: false,
+            status: None,
+        }
+    }
+
+    fn hidden(&self, p: &Path) -> bool {
+        if self.hide.is_empty() {
+            return false;
+        }
+        let name = p
+            .file_name()
+            .map(|f| f.to_string_lossy().to_string())
+            .unwrap_or_default();
+        self.hide.iter().any(|h| {
+            if let Some(suf) = h.strip_prefix('*') {
+                name.ends_with(suf)
+            } else if h.contains('/') {
+                p.to_string_lossy().contains(h.as_str())
+            } else {
+                name == *h
+            }
+        })
+    }
+
+    async fn serve(&self, req: &http::request::Parts, ctx: &mut Ctx) -> Option<Resp> {
+        if req.method != Method::GET && req.method != Method::HEAD {
+            let mut r = error_response(StatusCode::METHOD_NOT_ALLOWED);
+            r.headers_mut()
+                .insert(header::ALLOW, HeaderValue::from_static("GET, HEAD"));
+            return Some(r);
+        }
+        let root = self
+            .root
+            .clone()
+            .or_else(|| ctx.root.clone())
+            .unwrap_or_else(|| PathBuf::from("."));
+        let url_path = req.uri.path();
+        let Some(mut path) = safe_join(&root, url_path) else {
+            return Some(error_response(StatusCode::NOT_FOUND));
+        };
+        if self.hidden(&path) {
+            return None;
+        }
+        let mut meta = stat(&path)?;
+        if meta.is_dir {
+            if !url_path.ends_with('/') {
+                // canonical directory URL
+                let mut loc = format!("{url_path}/");
+                if let Some(q) = req.uri.query() {
+                    loc.push('?');
+                    loc.push_str(q);
+                }
+                let mut r = Response::new(crate::http::empty_body());
+                *r.status_mut() = StatusCode::PERMANENT_REDIRECT;
+                r.headers_mut()
+                    .insert(header::LOCATION, HeaderValue::from_str(&loc).ok()?);
+                return Some(r);
+            }
+            let mut found = None;
+            for idx in &self.index {
+                let p = path.join(idx);
+                if let Some(m) = stat(&p)
+                    && m.is_file
+                {
+                    found = Some((p, m));
+                    break;
+                }
+            }
+            match found {
+                Some((p, m)) => {
+                    path = p;
+                    meta = m;
+                }
+                None if self.browse => return Some(browse(&path, url_path, req).await),
+                None => return None,
+            }
+        }
+        if !meta.is_file || self.hidden(&path) {
+            return None;
+        }
+        Some(self.serve_file(req, &path, meta).await)
+    }
+
+    async fn serve_file(&self, req: &http::request::Parts, path: &Path, meta: Meta) -> Resp {
+        let ctype = ();
+        // Precompressed sidecar?
+        let mut encoding = None;
+        let mut file_path = path.to_path_buf();
+        let mut file_meta = meta.clone();
+        if !self.precompressed.is_empty() {
+            let accept = req
+                .headers
+                .get(header::ACCEPT_ENCODING)
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or("");
+            for (enc, ext) in &self.precompressed {
+                if accepts(accept, enc) {
+                    let mut p = path.as_os_str().to_owned();
+                    p.push(".");
+                    p.push(ext);
+                    let p = PathBuf::from(p);
+                    if let Some(m) = stat(&p)
+                        && m.is_file
+                    {
+                        encoding = Some(*enc);
+                        file_path = p;
+                        file_meta = m;
+                        break;
+                    }
+                }
+            }
+        }
+        let size = file_meta.len;
+        let mtime = file_meta.mtime;
+        ctype;
+        let Some(hot) = hot(&file_path, size, mtime, encoding, path) else {
+            return error_response(StatusCode::NOT_FOUND);
+        };
+        let etag: &str = &hot.etag_str;
+
+        let mut resp = Response::new(crate::http::empty_body());
+        {
+            let h = resp.headers_mut();
+            h.reserve(8);
+            h.insert(header::CONTENT_TYPE, hot.content_type.clone());
+            h.insert(header::ETAG, hot.etag.clone());
+            h.insert(header::LAST_MODIFIED, hot.last_modified.clone());
+            h.insert(header::ACCEPT_RANGES, HeaderValue::from_static("bytes"));
+            if !self.precompressed.is_empty() {
+                h.insert(header::VARY, HeaderValue::from_static("Accept-Encoding"));
+            }
+            if let Some(e) = encoding {
+                h.insert(header::CONTENT_ENCODING, HeaderValue::from_static(e));
+            }
+        }
+        let not_modified = |mut r: Resp| {
+            *r.status_mut() = StatusCode::NOT_MODIFIED;
+            r
+        };
+
+        // Conditional requests (RFC 9110 precedence: If-None-Match over If-Modified-Since)
+        if let Some(inm) = req
+            .headers
+            .get(header::IF_NONE_MATCH)
+            .and_then(|v| v.to_str().ok())
+        {
+            if inm.split(',').any(|t| {
+                let t = t.trim();
+                t == "*" || t.trim_start_matches("W/") == etag
+            }) {
+                return not_modified(resp);
+            }
+        } else if let Some(ims) = req
+            .headers
+            .get(header::IF_MODIFIED_SINCE)
+            .and_then(|v| v.to_str().ok())
+            && let Ok(t) = httpdate::parse_http_date(ims)
+        {
+            let mt = mtime
+                .duration_since(SystemTime::UNIX_EPOCH)
+                .map(|d| d.as_secs())
+                .unwrap_or(0);
+            let it = t
+                .duration_since(SystemTime::UNIX_EPOCH)
+                .map(|d| d.as_secs())
+                .unwrap_or(0);
+            if mt <= it {
+                return not_modified(resp);
+            }
+        }
+
+        // Range (single range only; multi-range falls back to full content)
+        let mut range: Option<(u64, u64)> = None;
+        if let Some(rh) = req.headers.get(header::RANGE).and_then(|v| v.to_str().ok()) {
+            let if_range_ok = match req
+                .headers
+                .get(header::IF_RANGE)
+                .and_then(|v| v.to_str().ok())
+            {
+                None => true,
+                Some(v) => v == etag,
+            };
+            if if_range_ok {
+                match parse_range(rh, size) {
+                    RangeResult::Ok(s, e) => range = Some((s, e)),
+                    RangeResult::Unsatisfiable => {
+                        *resp.status_mut() = StatusCode::RANGE_NOT_SATISFIABLE;
+                        resp.headers_mut().insert(
+                            header::CONTENT_RANGE,
+                            HeaderValue::from_str(&format!("bytes */{size}")).unwrap(),
+                        );
+                        return resp;
+                    }
+                    RangeResult::Ignore => {}
+                }
+            }
+        }
+        let status = self.status.unwrap_or(if range.is_some() {
+            StatusCode::PARTIAL_CONTENT
+        } else {
+            StatusCode::OK
+        });
+        let (start, end) = range.unwrap_or((0, size.saturating_sub(1)));
+        let len = if size == 0 { 0 } else { end - start + 1 };
+        *resp.status_mut() = status;
+        if let Some((s, e)) = range {
+            resp.headers_mut().insert(
+                header::CONTENT_RANGE,
+                HeaderValue::from_str(&format!("bytes {s}-{e}/{size}")).unwrap(),
+            );
+            resp.headers_mut()
+                .insert(header::CONTENT_LENGTH, HeaderValue::from(len));
+        } else {
+            resp.headers_mut()
+                .insert(header::CONTENT_LENGTH, hot.content_length.clone());
+        }
+
+        if req.method == Method::HEAD || len == 0 {
+            return resp;
+        }
+
+        // Small files: serve from memory (open file cache).
+        if let Some(data) = &hot.data {
+            let body = if range.is_some() {
+                data.slice(start as usize..(start + len) as usize)
+            } else {
+                data.clone()
+            };
+            *resp.body_mut() = crate::http::full_body(body);
+            return resp;
+        }
+        let builder = resp;
+
+        let mut f = match tokio::fs::File::open(&file_path).await {
+            Ok(f) => f,
+            Err(_) => return error_response(StatusCode::NOT_FOUND),
+        };
+        if start > 0 && f.seek(std::io::SeekFrom::Start(start)).await.is_err() {
+            return error_response(StatusCode::INTERNAL_SERVER_ERROR);
+        }
+        let reader = f.take(len);
+        let stream = tokio_util::io::ReaderStream::with_capacity(reader, CHUNK)
+            .map_ok(http_body::Frame::data)
+            .map_err(|e| Box::new(e) as crate::http::BoxError);
+        let mut resp = builder;
+        *resp.body_mut() = StreamBody::new(stream).boxed_unsync();
+        resp
+    }
+}
+
+impl Handler for FileServer {
+    fn handle<'a>(
+        &'a self,
+        req: Req,
+        ctx: &'a mut Ctx,
+        next: Next<'a>,
+    ) -> BoxFut<'a, HandlerResult> {
+        Box::pin(async move {
+            let (parts, body) = req.into_parts();
+            match self.serve(&parts, ctx).await {
+                Some(r) => Ok(r),
+                None if self.pass_thru => {
+                    next.run(http::Request::from_parts(parts, body), ctx).await
+                }
+                None => Ok(error_response(StatusCode::NOT_FOUND)),
+            }
+        })
+    }
+    fn is_terminal(&self) -> bool {
+        !self.pass_thru
+    }
+}
+
+pub fn accepts(accept_encoding: &str, enc: &str) -> bool {
+    accept_encoding.split(',').any(|part| {
+        let mut it = part.split(';');
+        let name = it.next().unwrap_or("").trim();
+        let q_zero = it.any(|p| {
+            let p = p.trim();
+            p == "q=0" || p == "q=0.0" || p == "q=0.00" || p == "q=0.000"
+        });
+        (name.eq_ignore_ascii_case(enc) || name == "*") && !q_zero
+    })
+}
+
+fn etag_for(mtime: SystemTime, size: u64, enc: Option<&str>) -> String {
+    let secs = mtime
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    match enc {
+        Some(e) => format!("\"{secs:x}-{size:x}-{e}\""),
+        None => format!("\"{secs:x}-{size:x}\""),
+    }
+}
+
+pub fn content_type(path: &Path) -> HeaderValue {
+    let m = mime_guess::from_path(path).first_or_octet_stream();
+    let s = m.essence_str();
+    let needs_charset = m.type_() == mime_guess::mime::TEXT
+        || s == "application/javascript"
+        || s == "application/json"
+        || s == "image/svg+xml"
+        || s == "application/xml";
+    let v = if needs_charset {
+        format!("{s}; charset=utf-8")
+    } else {
+        s.to_string()
+    };
+    HeaderValue::from_str(&v).unwrap_or(HeaderValue::from_static("application/octet-stream"))
+}
+
+enum RangeResult {
+    Ok(u64, u64),
+    Unsatisfiable,
+    Ignore,
+}
+
+fn parse_range(h: &str, size: u64) -> RangeResult {
+    let Some(spec) = h.strip_prefix("bytes=") else {
+        return RangeResult::Ignore;
+    };
+    if spec.contains(',') {
+        return RangeResult::Ignore;
+    }
+    let Some((a, b)) = spec.trim().split_once('-') else {
+        return RangeResult::Ignore;
+    };
+    if size == 0 {
+        return RangeResult::Unsatisfiable;
+    }
+    if a.is_empty() {
+        // suffix: last N bytes
+        let Ok(n) = b.parse::<u64>() else {
+            return RangeResult::Ignore;
+        };
+        if n == 0 {
+            return RangeResult::Unsatisfiable;
+        }
+        let n = n.min(size);
+        return RangeResult::Ok(size - n, size - 1);
+    }
+    let Ok(start) = a.parse::<u64>() else {
+        return RangeResult::Ignore;
+    };
+    if start >= size {
+        return RangeResult::Unsatisfiable;
+    }
+    let end = if b.is_empty() {
+        size - 1
+    } else {
+        match b.parse::<u64>() {
+            Ok(e) if e >= start => e.min(size - 1),
+            _ => return RangeResult::Ignore,
+        }
+    };
+    RangeResult::Ok(start, end)
+}
+
+fn html_escape(s: &str) -> String {
+    s.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
+}
+
+async fn browse(dir: &Path, url_path: &str, req: &http::request::Parts) -> Resp {
+    let mut entries = Vec::new();
+    if let Ok(mut rd) = tokio::fs::read_dir(dir).await {
+        while let Ok(Some(e)) = rd.next_entry().await {
+            let name = e.file_name().to_string_lossy().to_string();
+            if name.starts_with('.') {
+                continue;
+            }
+            let meta = e.metadata().await.ok();
+            let is_dir = meta.as_ref().is_some_and(|m| m.is_dir());
+            let size = meta.as_ref().map(|m| m.len()).unwrap_or(0);
+            let mtime = meta
+                .and_then(|m| m.modified().ok())
+                .unwrap_or(SystemTime::UNIX_EPOCH);
+            entries.push((name, is_dir, size, mtime));
+        }
+    }
+    entries.sort_by(|a, b| {
+        b.1.cmp(&a.1)
+            .then_with(|| a.0.to_lowercase().cmp(&b.0.to_lowercase()))
+    });
+    let wants_json = req
+        .headers
+        .get(header::ACCEPT)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|a| a.contains("application/json"));
+    if wants_json {
+        let items: Vec<serde_json::Value> = entries
+            .iter()
+            .map(|(n, d, s, m)| {
+                serde_json::json!({
+                    "name": n, "is_dir": d, "size": s,
+                    "mod_time": httpdate::fmt_http_date(*m),
+                    "url": format!("{}{}", n, if *d { "/" } else { "" }),
+                })
+            })
+            .collect();
+        let mut r = Response::new(crate::http::full_body(
+            serde_json::to_vec(&items).unwrap_or_default(),
+        ));
+        r.headers_mut().insert(
+            header::CONTENT_TYPE,
+            HeaderValue::from_static("application/json"),
+        );
+        return r;
+    }
+    let title = html_escape(&percent_encoding::percent_decode_str(url_path).decode_utf8_lossy());
+    let mut html = format!(
+        "<!DOCTYPE html><html><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width\"><title>{title}</title>\
+<style>body{{font:14px/1.5 system-ui,sans-serif;margin:2rem auto;max-width:56rem;padding:0 1rem;color:#222}}\
+table{{width:100%;border-collapse:collapse}}td,th{{padding:.35rem .5rem;text-align:left;border-bottom:1px solid #eee}}\
+th{{font-weight:600}}a{{color:#0550ae;text-decoration:none}}a:hover{{text-decoration:underline}}.s,.t{{color:#666;white-space:nowrap}}\
+@media(prefers-color-scheme:dark){{body{{background:#111;color:#ddd}}a{{color:#6cb6ff}}td,th{{border-color:#2a2a2a}}}}</style></head>\
+<body><h1>{title}</h1><table><tr><th>Name</th><th class=s>Size</th><th class=t>Modified</th></tr>"
+    );
+    if url_path != "/" {
+        html.push_str("<tr><td><a href=\"../\">../</a></td><td></td><td></td></tr>");
+    }
+    for (name, is_dir, size, mtime) in &entries {
+        let href = percent_encoding::utf8_percent_encode(name, percent_encoding::NON_ALPHANUMERIC)
+            .to_string();
+        let slash = if *is_dir { "/" } else { "" };
+        let sz = if *is_dir {
+            "—".to_string()
+        } else {
+            human_size(*size)
+        };
+        html.push_str(&format!(
+            "<tr><td><a href=\"{href}{slash}\">{}{slash}</a></td><td class=s>{sz}</td><td class=t>{}</td></tr>",
+            html_escape(name),
+            httpdate::fmt_http_date(*mtime)
+        ));
+    }
+    html.push_str("</table><p class=t>nginr</p></body></html>");
+    let mut r = Response::new(crate::http::full_body(html));
+    r.headers_mut().insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("text/html; charset=utf-8"),
+    );
+    r
+}
+
+fn human_size(n: u64) -> String {
+    const U: [&str; 5] = ["B", "KiB", "MiB", "GiB", "TiB"];
+    let mut v = n as f64;
+    let mut i = 0;
+    while v >= 1024.0 && i < U.len() - 1 {
+        v /= 1024.0;
+        i += 1;
+    }
+    if i == 0 {
+        format!("{n} B")
+    } else {
+        format!("{v:.1} {}", U[i])
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn traversal_blocked() {
+        let r = Path::new("/srv");
+        assert_eq!(
+            safe_join(r, "/a/b.txt"),
+            Some(PathBuf::from("/srv/a/b.txt"))
+        );
+        assert_eq!(safe_join(r, "/../etc/passwd"), None);
+        assert_eq!(safe_join(r, "/%2e%2e/etc/passwd"), None);
+        assert_eq!(safe_join(r, "/a/%00"), None);
+    }
+
+    #[test]
+    fn ranges() {
+        assert!(matches!(
+            parse_range("bytes=0-9", 100),
+            RangeResult::Ok(0, 9)
+        ));
+        assert!(matches!(
+            parse_range("bytes=-10", 100),
+            RangeResult::Ok(90, 99)
+        ));
+        assert!(matches!(
+            parse_range("bytes=50-", 100),
+            RangeResult::Ok(50, 99)
+        ));
+        assert!(matches!(
+            parse_range("bytes=100-", 100),
+            RangeResult::Unsatisfiable
+        ));
+        assert!(matches!(
+            parse_range("bytes=0-1,3-4", 100),
+            RangeResult::Ignore
+        ));
+    }
+
+    #[test]
+    fn accept_encoding() {
+        assert!(accepts("gzip, br;q=0.9", "br"));
+        assert!(!accepts("gzip, br;q=0", "br"));
+        assert!(accepts("*", "zstd"));
+    }
+}

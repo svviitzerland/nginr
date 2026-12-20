@@ -1,0 +1,362 @@
+//! Directive registry and the small built-in handlers.
+
+pub mod auth;
+pub mod cache;
+pub mod encode;
+pub mod file_server;
+pub mod headers;
+pub mod limits;
+pub mod rewrite;
+
+use super::placeholder::Template;
+use super::{BoxFut, Ctx, Handler, HandlerResult, Next, Req, SharedHandler, error_response};
+use crate::config::build::BuildCtx;
+use crate::config::parser::Node;
+use http::{HeaderValue, Response, StatusCode};
+use std::sync::Arc;
+
+const KNOWN: &[&str] = &[
+    "root",
+    "vars",
+    "allow",
+    "deny",
+    "header",
+    "request_header",
+    "request_body",
+    "redir",
+    "rewrite",
+    "uri",
+    "try_files",
+    "basic_auth",
+    "basicauth",
+    "rate_limit",
+    "encode",
+    "cache",
+    "handle",
+    "handle_path",
+    "location",
+    "route",
+    "abort",
+    "error",
+    "respond",
+    "metrics",
+    "reverse_proxy",
+    "file_server",
+];
+
+pub fn is_known(name: &str) -> bool {
+    KNOWN.contains(&name)
+}
+
+pub fn build(n: &Node, b: &mut BuildCtx) -> Result<SharedHandler, String> {
+    Ok(match n.name.as_str() {
+        "respond" => Arc::new(Respond::build(n)?),
+        "redir" => Arc::new(Redir::build(n)?),
+        "abort" => Arc::new(AbortH),
+        "error" => Arc::new(ErrorH::build(n)?),
+        "root" => Arc::new(Root::build(n)?),
+        "vars" => Arc::new(Vars::build(n)?),
+        "header" => Arc::new(headers::Header::build(n, false)?),
+        "request_header" => Arc::new(headers::Header::build(n, true)?),
+        "rewrite" => Arc::new(rewrite::Rewrite::build(n)?),
+        "uri" => Arc::new(rewrite::Uri::build(n)?),
+        "try_files" => Arc::new(rewrite::TryFiles::build(n)?),
+        "allow" | "deny" => Arc::new(limits::Access::build(n)?),
+        "request_body" => Arc::new(limits::RequestBody::build(n)?),
+        "rate_limit" => Arc::new(limits::RateLimit::build(n)?),
+        "basic_auth" | "basicauth" => Arc::new(auth::BasicAuth::build(n)?),
+        "encode" => Arc::new(encode::Encode::build(n)?),
+        "cache" => Arc::new(cache::Cache::build(n, b)?),
+        "file_server" => Arc::new(file_server::FileServer::build(n)?),
+        "reverse_proxy" => Arc::new(crate::proxy::ReverseProxy::build(n, b)?),
+        "metrics" => Arc::new(MetricsH),
+        other => return Err(format!("{}: unknown directive '{other}'", n.loc())),
+    })
+}
+
+fn parse_status(s: &str, n: &Node) -> Result<StatusCode, String> {
+    s.parse::<u16>()
+        .ok()
+        .and_then(|c| StatusCode::from_u16(c).ok())
+        .ok_or_else(|| format!("{}: invalid status code '{s}'", n.loc()))
+}
+
+/// `respond [<matcher>] [<body>|<status>] [<status>] { body ..; close }`
+pub struct Respond {
+    status: StatusCode,
+    body: Option<Template>,
+    close: bool,
+}
+
+impl Respond {
+    fn build(n: &Node) -> Result<Respond, String> {
+        let mut status = StatusCode::OK;
+        let mut body = None;
+        match n.args.as_slice() {
+            [] => {}
+            [one] => {
+                if one.len() == 3 && one.chars().all(|c| c.is_ascii_digit()) {
+                    status = parse_status(one, n)?;
+                } else {
+                    body = Some(Template::parse(one));
+                }
+            }
+            [b, s] => {
+                body = Some(Template::parse(b));
+                status = parse_status(s, n)?;
+            }
+            _ => {
+                return Err(format!(
+                    "{}: respond takes at most a body and a status",
+                    n.loc()
+                ));
+            }
+        }
+        let mut close = false;
+        for c in n.children() {
+            match c.name.as_str() {
+                "body" => body = Some(Template::parse(&c.args.join(" "))),
+                "close" => close = true,
+                other => return Err(format!("{}: unknown respond option '{other}'", c.loc())),
+            }
+        }
+        Ok(Respond {
+            status,
+            body,
+            close,
+        })
+    }
+}
+
+impl Handler for Respond {
+    fn handle<'a>(
+        &'a self,
+        req: Req,
+        ctx: &'a mut Ctx,
+        _next: Next<'a>,
+    ) -> BoxFut<'a, HandlerResult> {
+        let body = self
+            .body
+            .as_ref()
+            .map(|t| t.render(&req, ctx))
+            .unwrap_or_default();
+        let mut r = Response::new(super::full_body(body.clone()));
+        *r.status_mut() = self.status;
+        if !body.is_empty() {
+            let ct = if body.trim_start().starts_with('<') {
+                "text/html; charset=utf-8"
+            } else if body.trim_start().starts_with('{') || body.trim_start().starts_with('[') {
+                "application/json"
+            } else {
+                "text/plain; charset=utf-8"
+            };
+            r.headers_mut()
+                .insert(http::header::CONTENT_TYPE, HeaderValue::from_static(ct));
+        }
+        if self.close {
+            r.headers_mut()
+                .insert(http::header::CONNECTION, HeaderValue::from_static("close"));
+        }
+        Box::pin(async move { Ok(r) })
+    }
+    fn is_terminal(&self) -> bool {
+        true
+    }
+}
+
+/// `redir [<matcher>] <to> [<code>|permanent|temporary|html]`
+pub struct Redir {
+    to: Template,
+    status: StatusCode,
+}
+
+impl Redir {
+    fn build(n: &Node) -> Result<Redir, String> {
+        let to = n
+            .args
+            .first()
+            .ok_or_else(|| format!("{}: redir needs a target", n.loc()))?;
+        let status = match n.args.get(1).map(String::as_str) {
+            None | Some("temporary") => StatusCode::FOUND,
+            Some("permanent") => StatusCode::PERMANENT_REDIRECT,
+            Some("html") => StatusCode::OK,
+            Some(s) => parse_status(s, n)?,
+        };
+        Ok(Redir {
+            to: Template::parse(to),
+            status,
+        })
+    }
+}
+
+impl Handler for Redir {
+    fn handle<'a>(
+        &'a self,
+        req: Req,
+        ctx: &'a mut Ctx,
+        _next: Next<'a>,
+    ) -> BoxFut<'a, HandlerResult> {
+        let to = self.to.render(&req, ctx);
+        let r = if self.status == StatusCode::OK {
+            let esc = to
+                .replace('&', "&amp;")
+                .replace('"', "&quot;")
+                .replace('<', "&lt;");
+            let mut r = Response::new(super::full_body(format!(
+                "<!DOCTYPE html><html><head><title>Redirecting...</title><meta http-equiv=\"refresh\" content=\"0; URL='{esc}'\"></head><body>Redirecting to <a href=\"{esc}\">{esc}</a>...</body></html>"
+            )));
+            r.headers_mut().insert(
+                http::header::CONTENT_TYPE,
+                HeaderValue::from_static("text/html; charset=utf-8"),
+            );
+            r
+        } else {
+            let mut r = Response::new(super::empty_body());
+            *r.status_mut() = self.status;
+            if let Ok(v) = HeaderValue::from_str(&to) {
+                r.headers_mut().insert(http::header::LOCATION, v);
+            }
+            r
+        };
+        Box::pin(async move { Ok(r) })
+    }
+    fn is_terminal(&self) -> bool {
+        true
+    }
+}
+
+pub struct AbortH;
+impl Handler for AbortH {
+    fn handle<'a>(
+        &'a self,
+        _req: Req,
+        _ctx: &'a mut Ctx,
+        _next: Next<'a>,
+    ) -> BoxFut<'a, HandlerResult> {
+        Box::pin(async { Err(super::Abort) })
+    }
+    fn is_terminal(&self) -> bool {
+        true
+    }
+}
+
+/// `error [<matcher>] [<message>] <status>` — triggers handle_errors.
+pub struct ErrorH {
+    status: StatusCode,
+    msg: Option<String>,
+}
+impl ErrorH {
+    fn build(n: &Node) -> Result<ErrorH, String> {
+        match n.args.as_slice() {
+            [s] if s.chars().all(|c| c.is_ascii_digit()) => Ok(ErrorH {
+                status: parse_status(s, n)?,
+                msg: None,
+            }),
+            [m] => Ok(ErrorH {
+                status: StatusCode::INTERNAL_SERVER_ERROR,
+                msg: Some(m.clone()),
+            }),
+            [m, s] => Ok(ErrorH {
+                status: parse_status(s, n)?,
+                msg: Some(m.clone()),
+            }),
+            _ => Err(format!("{}: usage: error [<message>] <status>", n.loc())),
+        }
+    }
+}
+impl Handler for ErrorH {
+    fn handle<'a>(
+        &'a self,
+        _req: Req,
+        ctx: &'a mut Ctx,
+        _next: Next<'a>,
+    ) -> BoxFut<'a, HandlerResult> {
+        if let Some(m) = &self.msg {
+            ctx.vars.insert("err.message".into(), m.clone());
+        }
+        let r = error_response(self.status);
+        Box::pin(async move { Ok(r) })
+    }
+    fn is_terminal(&self) -> bool {
+        true
+    }
+}
+
+/// `root [<matcher>] <path>`
+pub struct Root {
+    path: Template,
+}
+impl Root {
+    fn build(n: &Node) -> Result<Root, String> {
+        let p = n
+            .args
+            .first()
+            .ok_or_else(|| format!("{}: root needs a path", n.loc()))?;
+        Ok(Root {
+            path: Template::parse(p),
+        })
+    }
+}
+impl Handler for Root {
+    fn handle<'a>(
+        &'a self,
+        req: Req,
+        ctx: &'a mut Ctx,
+        next: Next<'a>,
+    ) -> BoxFut<'a, HandlerResult> {
+        ctx.root = Some(self.path.render(&req, ctx).into());
+        next.run(req, ctx)
+    }
+}
+
+/// `vars [<matcher>] <name> <value>` or a block of pairs.
+pub struct Vars {
+    pairs: Vec<(String, Template)>,
+}
+impl Vars {
+    fn build(n: &Node) -> Result<Vars, String> {
+        let mut pairs = Vec::new();
+        if n.args.len() >= 2 {
+            pairs.push((n.args[0].clone(), Template::parse(&n.args[1..].join(" "))));
+        }
+        for c in n.children() {
+            pairs.push((c.name.clone(), Template::parse(&c.args.join(" "))));
+        }
+        Ok(Vars { pairs })
+    }
+}
+impl Handler for Vars {
+    fn handle<'a>(
+        &'a self,
+        req: Req,
+        ctx: &'a mut Ctx,
+        next: Next<'a>,
+    ) -> BoxFut<'a, HandlerResult> {
+        for (k, t) in &self.pairs {
+            let v = t.render(&req, ctx);
+            ctx.vars.insert(k.clone(), v);
+        }
+        next.run(req, ctx)
+    }
+}
+
+/// `metrics` — Prometheus exposition at the matched path.
+pub struct MetricsH;
+impl Handler for MetricsH {
+    fn handle<'a>(
+        &'a self,
+        _req: Req,
+        _ctx: &'a mut Ctx,
+        _next: Next<'a>,
+    ) -> BoxFut<'a, HandlerResult> {
+        let mut r = Response::new(super::full_body(crate::metrics::render()));
+        r.headers_mut().insert(
+            http::header::CONTENT_TYPE,
+            HeaderValue::from_static("text/plain; version=0.0.4"),
+        );
+        Box::pin(async move { Ok(r) })
+    }
+    fn is_terminal(&self) -> bool {
+        true
+    }
+}

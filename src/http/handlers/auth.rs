@@ -1,0 +1,135 @@
+//! `basic_auth [<matcher>] [bcrypt] [<realm>] { <user> <hash> }`
+//! Hashes are bcrypt (create with `nginr hash-password`). Successful verifications are
+//! memoized so bcrypt's deliberate slowness isn't paid on every request.
+
+use crate::config::parser::Node;
+use crate::http::{BoxFut, Ctx, Handler, HandlerResult, Next, Req};
+use base64::Engine;
+use http::{HeaderValue, Response, StatusCode, header};
+use moka::sync::Cache;
+use std::collections::HashMap;
+use std::time::Duration;
+
+pub struct BasicAuth {
+    realm: String,
+    users: HashMap<String, String>,
+    ok_cache: Cache<String, ()>,
+}
+
+impl BasicAuth {
+    pub fn build(n: &Node) -> Result<BasicAuth, String> {
+        let mut realm = "restricted".to_string();
+        for a in &n.args {
+            if a != "bcrypt" {
+                realm = a.clone();
+            }
+        }
+        let mut users = HashMap::new();
+        for c in n.children() {
+            let hash = c
+                .args
+                .first()
+                .ok_or_else(|| format!("{}: user '{}' needs a bcrypt hash", c.loc(), c.name))?;
+            if !hash.starts_with("$2") {
+                return Err(format!(
+                    "{}: password for '{}' must be a bcrypt hash (use `nginr hash-password`)",
+                    c.loc(),
+                    c.name
+                ));
+            }
+            users.insert(c.name.clone(), hash.clone());
+        }
+        if users.is_empty() {
+            return Err(format!("{}: basic_auth needs at least one user", n.loc()));
+        }
+        Ok(BasicAuth {
+            realm,
+            users,
+            ok_cache: Cache::builder()
+                .max_capacity(10_000)
+                .time_to_live(Duration::from_secs(300))
+                .build(),
+        })
+    }
+
+    /// Returns the user when the credentials are valid. A memo hit answers inline. A miss runs
+    /// bcrypt on the blocking pool so a worker never stalls for the ~50ms it costs.
+    async fn check(&self, auth: Option<HeaderValue>) -> Option<String> {
+        let auth = auth?;
+        let h = auth.to_str().ok()?;
+        let b64 = h
+            .strip_prefix("Basic ")
+            .or_else(|| h.strip_prefix("basic "))?;
+        let decoded = base64::engine::general_purpose::STANDARD
+            .decode(b64.trim())
+            .ok()?;
+        let s = String::from_utf8(decoded).ok()?;
+        let (user, pass) = s.split_once(':')?;
+        let hash = self.users.get(user)?.clone();
+        let key = cache_key(user, pass);
+        if self.ok_cache.contains_key(&key) {
+            return Some(user.to_string());
+        }
+        let pass = pass.to_string();
+        let ok = tokio::task::spawn_blocking(move || bcrypt::verify(pass, &hash).unwrap_or(false))
+            .await
+            .unwrap_or(false);
+        if ok {
+            self.ok_cache.insert(key, ());
+            return Some(user.to_string());
+        }
+        None
+    }
+}
+
+impl Handler for BasicAuth {
+    fn handle<'a>(
+        &'a self,
+        req: Req,
+        ctx: &'a mut Ctx,
+        next: Next<'a>,
+    ) -> BoxFut<'a, HandlerResult> {
+        Box::pin(async move {
+            // bcrypt is CPU heavy: keep it off the async workers.
+            let user = if req.headers().contains_key(header::AUTHORIZATION) {
+                self.check(req.headers().get(header::AUTHORIZATION).cloned())
+                    .await
+            } else {
+                None
+            };
+            match user {
+                Some(u) => {
+                    ctx.user = Some(u);
+                    next.run(req, ctx).await
+                }
+                None => {
+                    let mut r = Response::new(crate::http::empty_body());
+                    *r.status_mut() = StatusCode::UNAUTHORIZED;
+                    let v = format!(
+                        "Basic realm=\"{}\", charset=\"UTF-8\"",
+                        self.realm.replace('"', "")
+                    );
+                    if let Ok(v) = HeaderValue::from_str(&v) {
+                        r.headers_mut().insert(header::WWW_AUTHENTICATE, v);
+                    }
+                    r.extensions_mut()
+                        .insert(crate::http::ErrorMarker(StatusCode::UNAUTHORIZED));
+                    Ok(r)
+                }
+            }
+        })
+    }
+}
+
+/// The memo key is a SHA-256 digest so plaintext passwords are never kept in memory.
+fn cache_key(user: &str, pass: &str) -> String {
+    let mut ctx = aws_lc_rs::digest::Context::new(&aws_lc_rs::digest::SHA256);
+    ctx.update(user.as_bytes());
+    ctx.update(b"\0");
+    ctx.update(pass.as_bytes());
+    ctx.finish()
+        .as_ref()
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
+}

@@ -1,0 +1,175 @@
+//! `header` / `request_header`.
+//!
+//! Unlike nginx's `add_header` (where a child block silently discards the parent's headers),
+//! header directives here compose: every matching `header` along the chain applies, and
+//! response header edits run after the response is produced, so the config always wins.
+
+use crate::config::parser::Node;
+use crate::http::placeholder::Template;
+use crate::http::{BoxFut, Ctx, Handler, HandlerResult, Next, Req};
+use http::{HeaderMap, HeaderName, HeaderValue};
+
+#[derive(Debug, Clone)]
+pub enum Op {
+    Set(HeaderName, Template),
+    Add(HeaderName, Template),
+    Default(HeaderName, Template),
+    Delete(HeaderName),
+    DeletePrefix(String),
+    Replace(HeaderName, String, String),
+}
+
+pub fn parse_op(field: &str, vals: &[String], n: &Node) -> Result<Op, String> {
+    let hn = |s: &str| {
+        HeaderName::from_bytes(s.as_bytes())
+            .map_err(|_| format!("{}: invalid header name '{s}'", n.loc()))
+    };
+    let field = field.strip_prefix('>').unwrap_or(field);
+    if let Some(f) = field.strip_prefix('-') {
+        if let Some(pre) = f.strip_suffix('*') {
+            return Ok(Op::DeletePrefix(pre.to_ascii_lowercase()));
+        }
+        return Ok(Op::Delete(hn(f)?));
+    }
+    if let Some(f) = field.strip_prefix('+') {
+        return Ok(Op::Add(hn(f)?, Template::parse(&vals.join(" "))));
+    }
+    if let Some(f) = field.strip_prefix('?') {
+        return Ok(Op::Default(hn(f)?, Template::parse(&vals.join(" "))));
+    }
+    match vals {
+        [] => Err(format!(
+            "{}: header '{field}' needs a value (use -{field} to delete)",
+            n.loc()
+        )),
+        [find, repl] => Ok(Op::Replace(hn(field)?, find.clone(), repl.clone())),
+        _ => Ok(Op::Set(hn(field)?, Template::parse(&vals.join(" ")))),
+    }
+}
+
+pub fn apply(ops: &[Op], h: &mut HeaderMap, req: &Req, ctx: &Ctx) {
+    for op in ops {
+        match op {
+            Op::Set(k, t) => {
+                if let Ok(v) = HeaderValue::from_str(&t.render(req, ctx)) {
+                    h.insert(k.clone(), v);
+                }
+            }
+            Op::Add(k, t) => {
+                if let Ok(v) = HeaderValue::from_str(&t.render(req, ctx)) {
+                    h.append(k.clone(), v);
+                }
+            }
+            Op::Default(k, t) => {
+                if !h.contains_key(k)
+                    && let Ok(v) = HeaderValue::from_str(&t.render(req, ctx))
+                {
+                    h.insert(k.clone(), v);
+                }
+            }
+            Op::Delete(k) => {
+                h.remove(k);
+            }
+            Op::DeletePrefix(p) => {
+                let keys: Vec<HeaderName> = h
+                    .keys()
+                    .filter(|k| k.as_str().starts_with(p.as_str()))
+                    .cloned()
+                    .collect();
+                for k in keys {
+                    h.remove(k);
+                }
+            }
+            Op::Replace(k, find, repl) => {
+                let new: Vec<HeaderValue> = h
+                    .get_all(k)
+                    .iter()
+                    .filter_map(|v| v.to_str().ok())
+                    .filter_map(|v| HeaderValue::from_str(&v.replace(find.as_str(), repl)).ok())
+                    .collect();
+                h.remove(k);
+                for v in new {
+                    h.append(k.clone(), v);
+                }
+            }
+        }
+    }
+}
+
+/// Response extension: the config removed the Server header on purpose.
+#[derive(Clone, Copy)]
+pub struct NoServerHeader;
+
+pub struct Header {
+    ops: Vec<Op>,
+    request: bool,
+    dynamic: bool,
+}
+
+impl Header {
+    pub fn build(n: &Node, request: bool) -> Result<Header, String> {
+        let mut ops = Vec::new();
+        if let Some(field) = n.args.first() {
+            ops.push(parse_op(field, &n.args[1..], n)?);
+        }
+        for c in n.children() {
+            ops.push(parse_op(&c.name, &c.args, c)?);
+        }
+        if ops.is_empty() {
+            return Err(format!("{}: {} needs at least one field", n.loc(), n.name));
+        }
+        let dynamic = ops.iter().any(|o| match o {
+            Op::Set(_, t) | Op::Add(_, t) | Op::Default(_, t) => !t.is_static(),
+            _ => false,
+        });
+        Ok(Header {
+            ops,
+            request,
+            dynamic,
+        })
+    }
+}
+
+/// Copy of the request line + headers (no body) for rendering placeholders later.
+pub fn snapshot(req: &Req) -> Req {
+    let mut s = http::Request::new(crate::http::empty_body());
+    *s.method_mut() = req.method().clone();
+    *s.uri_mut() = req.uri().clone();
+    *s.version_mut() = req.version();
+    *s.headers_mut() = req.headers().clone();
+    s
+}
+
+impl Handler for Header {
+    fn handle<'a>(
+        &'a self,
+        mut req: Req,
+        ctx: &'a mut Ctx,
+        next: Next<'a>,
+    ) -> BoxFut<'a, HandlerResult> {
+        Box::pin(async move {
+            if self.request {
+                let mut h = std::mem::take(req.headers_mut());
+                apply(&self.ops, &mut h, &req, ctx);
+                *req.headers_mut() = h;
+                return next.run(req, ctx).await;
+            }
+            // Snapshot what placeholders might need from the request before handing it on.
+            let snapshot = if self.dynamic {
+                snapshot(&req)
+            } else {
+                http::Request::new(crate::http::empty_body())
+            };
+            let mut resp = next.run(req, ctx).await?;
+            apply(&self.ops, resp.headers_mut(), &snapshot, ctx);
+            if self
+                .ops
+                .iter()
+                .any(|o| matches!(o, Op::Delete(h) if h == http::header::SERVER))
+            {
+                resp.extensions_mut().insert(NoServerHeader);
+            }
+            Ok(resp)
+        })
+    }
+}
