@@ -571,7 +571,8 @@ async fn upstream_keep_alive_timeout_is_honored() {
                         Ok(Ok(n)) if n > 0 => {}
                         _ => return,
                     }
-                    let reply = "HTTP/1.1 200 OK\r\nKeep-Alive: timeout=2\r\nContent-Length: 2\r\n\r\nok";
+                    let reply =
+                        "HTTP/1.1 200 OK\r\nKeep-Alive: timeout=2\r\nContent-Length: 2\r\n\r\nok";
                     if s.write_all(reply.as_bytes()).await.is_err() {
                         return;
                     }

@@ -741,3 +741,159 @@ async fn virtual_hosts_on_one_port() {
     assert_eq!(get("x.b.test").await, "B");
     assert_eq!(get("zzz.test").await, "default");
 }
+
+/// Reloading is not allowed to cost a single request: clients keep opening connections and
+/// sending requests on idle ones while the config is swapped over and over, and a tunnel
+/// opened before the first reload still carries data after the last.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn reloads_under_load_lose_nothing() {
+    // upstream: answers plain requests, and echoes bytes after an Upgrade
+    let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let up = l.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        loop {
+            let Ok((mut s, _)) = l.accept().await else {
+                continue;
+            };
+            tokio::spawn(async move {
+                let mut buf = vec![0u8; 4096];
+                let mut tunnel = false;
+                loop {
+                    let n = match s.read(&mut buf).await {
+                        Ok(n) if n > 0 => n,
+                        _ => return,
+                    };
+                    if tunnel {
+                        if s.write_all(&buf[..n]).await.is_err() {
+                            return;
+                        }
+                        continue;
+                    }
+                    let req = String::from_utf8_lossy(&buf[..n]).to_ascii_lowercase();
+                    let reply: &[u8] = if req.contains("upgrade: echo") {
+                        tunnel = true;
+                        b"HTTP/1.1 101 Switching Protocols\r\nConnection: upgrade\r\nUpgrade: echo\r\n\r\n"
+                    } else {
+                        b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nup"
+                    };
+                    if s.write_all(reply).await.is_err() {
+                        return;
+                    }
+                }
+            });
+        }
+    });
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("a.txt"), "alpha").unwrap();
+    let (p, q) = (free_port(), free_port());
+    let config = |n: usize| {
+        format!(
+            ":{p} {{\n\theader X-Gen {n}\n\troot * {}\n\tfile_server\n}}\n:{q} {{\n\treverse_proxy 127.0.0.1:{up}\n}}\n",
+            dir.path().display()
+        )
+    };
+    let s = start(&config(0)).await;
+
+    let mut tunnel = tokio::net::TcpStream::connect(("127.0.0.1", q))
+        .await
+        .unwrap();
+    tunnel
+        .write_all(b"GET /ws HTTP/1.1\r\nHost: x\r\nConnection: Upgrade\r\nUpgrade: echo\r\n\r\n")
+        .await
+        .unwrap();
+    let mut buf = vec![0u8; 1024];
+    let n = tunnel.read(&mut buf).await.unwrap();
+    assert!(String::from_utf8_lossy(&buf[..n]).starts_with("HTTP/1.1 101"));
+
+    let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let done = Arc::new(AtomicUsize::new(0));
+    let mut jobs = Vec::new();
+    for worker in 0..8 {
+        let (stop, done) = (stop.clone(), done.clone());
+        jobs.push(tokio::spawn(async move {
+            let (port, want) = if worker % 2 == 0 {
+                (p, "alpha")
+            } else {
+                (q, "up")
+            };
+            let mut failures = Vec::new();
+            while !stop.load(Ordering::Relaxed) {
+                // a new connection, then a few requests on it with pauses in between
+                let Ok(mut c) = tokio::net::TcpStream::connect(("127.0.0.1", port)).await else {
+                    failures.push("connect refused".to_string());
+                    continue;
+                };
+                let mut buf = vec![0u8; 2048];
+                for _ in 0..4 {
+                    if c.write_all(b"GET /a.txt HTTP/1.1\r\nHost: x\r\n\r\n")
+                        .await
+                        .is_err()
+                    {
+                        failures.push("write failed".into());
+                        break;
+                    }
+                    match tokio::time::timeout(Duration::from_secs(5), c.read(&mut buf)).await {
+                        Ok(Ok(n)) if n > 0 => {
+                            let text = String::from_utf8_lossy(&buf[..n]);
+                            if !text.starts_with("HTTP/1.1 200") || !text.ends_with(want) {
+                                failures.push(format!("bad answer: {text}"));
+                            }
+                            done.fetch_add(1, Ordering::Relaxed);
+                        }
+                        other => {
+                            failures.push(format!("no answer: {other:?}"));
+                            break;
+                        }
+                    }
+                    tokio::time::sleep(Duration::from_millis(2)).await;
+                }
+            }
+            failures
+        }));
+    }
+    for n in 1..=150 {
+        let src = format!("{{\n\tadmin off\n}}\n{}", config(n));
+        let rt = nginr::config::build::load_str(&src, "t").unwrap();
+        s.apply(rt).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    stop.store(true, Ordering::Relaxed);
+    let mut failures = Vec::new();
+    for j in jobs {
+        failures.extend(j.await.unwrap());
+    }
+    assert!(
+        failures.is_empty(),
+        "{} failures, first: {}",
+        failures.len(),
+        failures[0]
+    );
+    assert!(
+        done.load(Ordering::Relaxed) > 500,
+        "{} requests",
+        done.load(Ordering::Relaxed)
+    );
+
+    // the last config is the one serving
+    let text = raw_get(p, "/a.txt").await;
+    assert!(text.to_ascii_lowercase().contains("x-gen: 150"), "{text}");
+    // and the tunnel from before the first reload is still open
+    tunnel.write_all(b"still-here").await.unwrap();
+    let n = tokio::time::timeout(Duration::from_secs(5), tunnel.read(&mut buf))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(&buf[..n], b"still-here");
+}
+
+async fn raw_get(port: u16, path: &str) -> String {
+    let mut c = tokio::net::TcpStream::connect(("127.0.0.1", port))
+        .await
+        .unwrap();
+    c.write_all(format!("GET {path} HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n").as_bytes())
+        .await
+        .unwrap();
+    let mut out = Vec::new();
+    let _ = tokio::time::timeout(Duration::from_secs(5), c.read_to_end(&mut out)).await;
+    String::from_utf8_lossy(&out).into_owned()
+}
