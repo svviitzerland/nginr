@@ -138,6 +138,150 @@ fn script(rng: &mut fastrand::Rng) -> Vec<u8> {
     out
 }
 
+fn connector() -> tokio_rustls::TlsConnector {
+    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+    let mut cfg = rustls::ClientConfig::builder_with_provider(provider.clone())
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .dangerous()
+        .with_custom_certificate_verifier(Arc::new(AnyCert(provider)))
+        .with_no_client_auth();
+    cfg.alpn_protocols = vec![b"h2".to_vec()];
+    tokio_rustls::TlsConnector::from(Arc::new(cfg))
+}
+
+/// Send one request (a prepared header block) on stream 1 and collect the frames that
+/// come back for it: (type, payload).
+async fn exchange(port: u16, block: &[u8]) -> Vec<(u8, Vec<u8>)> {
+    let tcp = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+    let name = ServerName::try_from("localhost").unwrap();
+    let mut s = connector().connect(name, tcp).await.unwrap();
+    let mut out = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n".to_vec();
+    frame(&mut out, 4, 0, 0, &[]);
+    frame(&mut out, 1, 0x05, 1, block);
+    s.write_all(&out).await.unwrap();
+    s.flush().await.unwrap();
+    let mut got = Vec::new();
+    let mut buf = vec![0u8; 1 << 16];
+    loop {
+        match tokio::time::timeout(Duration::from_millis(500), s.read(&mut buf)).await {
+            Ok(Ok(n)) if n > 0 => got.extend_from_slice(&buf[..n]),
+            _ => break,
+        }
+    }
+    let mut frames = Vec::new();
+    let mut at = 0;
+    while at + 9 <= got.len() {
+        let len = u32::from_be_bytes([0, got[at], got[at + 1], got[at + 2]]) as usize;
+        let stream = u32::from_be_bytes([got[at + 5], got[at + 6], got[at + 7], got[at + 8]]);
+        if at + 9 + len > got.len() {
+            break;
+        }
+        if stream == 1 {
+            frames.push((got[at + 3], got[at + 9..at + 9 + len].to_vec()));
+        }
+        at += 9 + len;
+    }
+    frames
+}
+
+/// A literal header field, never indexed.
+fn field(name: &str, value: &str) -> Vec<u8> {
+    let mut b = vec![0x10, name.len() as u8];
+    b.extend_from_slice(name.as_bytes());
+    b.push(value.len() as u8);
+    b.extend_from_slice(value.as_bytes());
+    b
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn one_request_names_one_host() {
+    nginr::init_crypto();
+    // a backend that sends the request head back as the body
+    let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let up = l.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        loop {
+            let Ok((mut s, _)) = l.accept().await else {
+                continue;
+            };
+            tokio::spawn(async move {
+                let mut buf = vec![0u8; 8192];
+                let n = s.read(&mut buf).await.unwrap_or(0);
+                let reply =
+                    format!("HTTP/1.1 200 OK\r\nContent-Length: {n}\r\nConnection: close\r\n\r\n");
+                let _ = s.write_all(reply.as_bytes()).await;
+                let _ = s.write_all(&buf[..n]).await;
+            });
+        }
+    });
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("a.txt"), "alpha").unwrap();
+    let store = tempfile::tempdir().unwrap();
+    let port = std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
+    let src = format!(
+        "{{\n\tadmin off\n\tstorage {}\n}}\nhttps://localhost:{port} {{\n\treverse_proxy 127.0.0.1:{up}\n}}\n",
+        store.path().display(),
+    );
+    let rt = nginr::config::build::load_str(&src, "test").unwrap();
+    let server = Server::new(rt, None);
+    server.start().await.unwrap();
+
+    const HEADERS: u8 = 1;
+    const DATA: u8 = 0;
+    const RST_STREAM: u8 = 3;
+    // the plain request is answered, and split cookies reach the backend as one line
+    let cookies = [field("cookie", "a=1"), field("cookie", "b=2")].concat();
+    let frames = exchange(port, &request("/x", &cookies)).await;
+    assert!(frames.iter().any(|(t, _)| *t == HEADERS), "{frames:?}");
+    let body: Vec<u8> = frames
+        .iter()
+        .filter(|(t, _)| *t == DATA)
+        .flat_map(|(_, p)| p.clone())
+        .collect();
+    let body = String::from_utf8_lossy(&body).to_ascii_lowercase();
+    assert!(body.contains("cookie: a=1; b=2\r\n"), "{body}");
+    assert_eq!(body.matches("cookie:").count(), 1, "{body}");
+
+    for (what, extra) in [
+        (
+            "a Host that disagrees with :authority",
+            field("host", "other.test"),
+        ),
+        (
+            "two Host fields",
+            [field("host", "localhost"), field("host", "localhost")].concat(),
+        ),
+    ] {
+        let frames = exchange(port, &request("/x", &extra)).await;
+        assert!(
+            frames.iter().any(|(t, _)| *t == RST_STREAM),
+            "{what}: {frames:?}"
+        );
+        assert!(
+            !frames.iter().any(|(t, _)| *t == HEADERS),
+            "{what}: {frames:?}"
+        );
+    }
+    // userinfo in :authority
+    let mut block = vec![0x82, 0x87, 0x41, 14];
+    block.extend_from_slice(b"user@localhost");
+    block.extend_from_slice(&[0x04, 2]);
+    block.extend_from_slice(b"/x");
+    let frames = exchange(port, &block).await;
+    assert!(
+        frames.iter().any(|(t, _)| *t == RST_STREAM),
+        "userinfo: {frames:?}"
+    );
+    // an agreeing Host is fine
+    let frames = exchange(port, &request("/x", &field("host", "LOCALHOST"))).await;
+    assert!(frames.iter().any(|(t, _)| *t == HEADERS), "{frames:?}");
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn hostile_frames_do_not_break_the_server() {
     let hook = std::panic::take_hook();
@@ -165,15 +309,7 @@ async fn hostile_frames_do_not_break_the_server() {
     let server = Server::new(rt, None);
     server.start().await.unwrap();
 
-    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
-    let mut cfg = rustls::ClientConfig::builder_with_provider(provider.clone())
-        .with_safe_default_protocol_versions()
-        .unwrap()
-        .dangerous()
-        .with_custom_certificate_verifier(Arc::new(AnyCert(provider)))
-        .with_no_client_auth();
-    cfg.alpn_protocols = vec![b"h2".to_vec()];
-    let tls = tokio_rustls::TlsConnector::from(Arc::new(cfg));
+    let tls = connector();
 
     let answered = Arc::new(AtomicUsize::new(0));
     let mut jobs = Vec::new();

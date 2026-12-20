@@ -184,6 +184,8 @@ struct Conn<'a> {
     ev_tx: mpsc::UnboundedSender<Ev>,
     control_at: Instant,
     control_n: u32,
+    /// Resets sent since the last frame was handled.
+    provoked: u32,
     /// Streams opened lately, and streams we reset lately. Finished streams keep no
     /// state, so these tell a frame for a closed stream from one for a stream that never
     /// existed, and frames that were already in flight when we reset from misbehaviour.
@@ -198,6 +200,9 @@ type Fatal = u32;
 
 impl<'a> Conn<'a> {
     fn rst(&mut self, id: u32, code: u32) {
+        // A reset the client provoked frees its stream slot like one it sent, so it draws
+        // on the same budget (the frame loop checks it).
+        self.provoked += 1;
         self.resets[self.resets_at % 16] = id;
         self.resets_at += 1;
         frame_head(&mut self.wbuf, 4, RST_STREAM, 0, id);
@@ -305,7 +310,12 @@ impl<'a> Conn<'a> {
         {
             return Err(PROTOCOL_ERROR);
         }
-        let r = self.frame(ty, flags, id, &rbuf[9..9 + len]);
+        let mut r = self.frame(ty, flags, id, &rbuf[9..9 + len]);
+        while self.provoked > 0 && r.is_ok() {
+            self.provoked -= 1;
+            r = self.control();
+        }
+        self.provoked = 0;
         rbuf.advance(9 + len);
         r.map(|_| true)
     }
@@ -745,7 +755,12 @@ impl<'a> Conn<'a> {
                 malformed = true;
             }
             match n {
-                b"host" => host = Some(v),
+                b"host" => {
+                    if host.is_some() {
+                        malformed = true;
+                    }
+                    host = Some(v);
+                }
                 b"connection" | b"keep-alive" | b"proxy-connection" | b"transfer-encoding"
                 | b"upgrade" => malformed = true,
                 b"te" if v != b"trailers" => malformed = true,
@@ -780,7 +795,19 @@ impl<'a> Conn<'a> {
             self.rst(id, PROTOCOL_ERROR);
             return Ok(());
         }
+        // One name per request. A Host that disagrees with :authority would let routing and
+        // the upstream see different sites, and userinfo has no business here.
+        if let (Some(a), Some(h)) = (authority, host)
+            && !a.eq_ignore_ascii_case(h)
+        {
+            self.rst(id, PROTOCOL_ERROR);
+            return Ok(());
+        }
         let authority = authority.or(host).unwrap_or(b"");
+        if authority.contains(&b'@') {
+            self.rst(id, PROTOCOL_ERROR);
+            return Ok(());
+        }
 
         let rt = self.cx.server.local_runtime();
         // cached files are answered right here
@@ -903,8 +930,20 @@ impl<'a> Conn<'a> {
             .method(method)
             .uri(uri.as_slice())
             .version(http::Version::HTTP_2);
+        // HTTP/2 may split Cookie into one field per pair. HTTP/1 backends expect one line.
+        let mut cookie: Vec<u8> = Vec::new();
         for (n, v) in fields.iter().filter(|(n, _)| n.first() != Some(&b':')) {
+            if n == b"cookie" {
+                if !cookie.is_empty() {
+                    cookie.extend_from_slice(b"; ");
+                }
+                cookie.extend_from_slice(v);
+                continue;
+            }
             b = b.header(n, v);
+        }
+        if !cookie.is_empty() {
+            b = b.header(http::header::COOKIE, cookie.as_slice());
         }
         let (body_tx, body_rx) = if end_stream {
             (None, None)
@@ -1271,6 +1310,7 @@ pub async fn serve<S: FastIo>(io: &mut S, cx: ConnCx<'_>, local: SocketAddr) {
         ev_tx,
         control_at: Instant::now(),
         control_n: 0,
+        provoked: 0,
         opened: [0; 32],
         opened_at: 0,
         resets: [0; 16],
