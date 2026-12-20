@@ -6,7 +6,7 @@ use crate::http::{Ctx, Req};
 use parking_lot::Mutex;
 use serde::Serialize;
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock, Weak};
 use std::time::{Duration, Instant};
 
@@ -30,8 +30,8 @@ impl Scheme {
 /// so health status and in-flight counts survive config reloads.
 pub struct UpstreamState {
     pub addr: String,
-    pub inflight: AtomicUsize,
-    pub requests: AtomicU64,
+    pub inflight: crate::metrics::Counter,
+    pub requests: crate::metrics::Counter,
     pub failures_total: AtomicU64,
     /// active health check verdict
     pub healthy: AtomicBool,
@@ -58,8 +58,8 @@ impl UpstreamState {
         }
         let s = Arc::new(UpstreamState {
             addr: addr.to_string(),
-            inflight: AtomicUsize::new(0),
-            requests: AtomicU64::new(0),
+            inflight: crate::metrics::Counter::new(),
+            requests: crate::metrics::Counter::new(),
             failures_total: AtomicU64::new(0),
             healthy: AtomicBool::new(true),
             fails: Mutex::new(Vec::new()),
@@ -125,8 +125,8 @@ pub fn status_all() -> Vec<UpstreamStatus> {
             address: s.addr.clone(),
             healthy: s.healthy.load(Ordering::Relaxed),
             passive_down: s.passive_down(),
-            num_requests: s.inflight.load(Ordering::Relaxed),
-            total_requests: s.requests.load(Ordering::Relaxed),
+            num_requests: s.inflight.get() as usize,
+            total_requests: s.requests.get(),
             fails: s.failures_total.load(Ordering::Relaxed),
             last_latency_ms: s.last_latency_us.load(Ordering::Relaxed) as f64 / 1000.0,
         })
@@ -205,7 +205,7 @@ impl Upstream {
     }
 
     pub fn saturated(&self) -> bool {
-        self.max_conns > 0 && self.state.inflight.load(Ordering::Relaxed) >= self.max_conns
+        self.max_conns > 0 && self.state.inflight.get() as usize >= self.max_conns
     }
 
     pub fn usable(&self) -> bool {
@@ -273,8 +273,23 @@ impl Policy {
         ctx: &Ctx,
         exclude: &[usize],
     ) -> Option<usize> {
+        self.pick(ups, exclude, |t| t.render(req, ctx))
+    }
+
+    /// `select` with the hash key supplied lazily, so callers without a full request
+    /// (the fast lane) can use every policy that needs no key.
+    pub fn pick(
+        &self,
+        ups: &[Upstream],
+        exclude: &[usize],
+        key: impl FnOnce(&Template) -> String,
+    ) -> Option<usize> {
         if ups.is_empty() {
             return None;
+        }
+        if ups.len() == 1 && !matches!(self, Policy::RoundRobin(_)) {
+            // one upstream: nothing to choose, skip the candidate list
+            return (!exclude.contains(&0) && !ups[0].saturated()).then_some(0);
         }
         let ok = |i: usize| !exclude.contains(&i) && ups[i].usable();
         let any_ok = (0..ups.len()).any(ok);
@@ -302,8 +317,8 @@ impl Policy {
                         if a == b {
                             b = c[(c.iter().position(|&x| x == a).unwrap() + 1) % n];
                         }
-                        let la = ups[a].state.inflight.load(Ordering::Relaxed);
-                        let lb = ups[b].state.inflight.load(Ordering::Relaxed);
+                        let la = ups[a].state.inflight.get() as usize;
+                        let lb = ups[b].state.inflight.get() as usize;
                         Some(if la <= lb { a } else { b })
                     }
                 }
@@ -312,8 +327,7 @@ impl Policy {
                 let mut best: Vec<usize> = Vec::new();
                 let mut best_load = f64::MAX;
                 for i in (0..ups.len()).filter(|&i| cand(i)) {
-                    let load =
-                        ups[i].state.inflight.load(Ordering::Relaxed) as f64 / ups[i].weight as f64;
+                    let load = ups[i].state.inflight.get() as usize as f64 / ups[i].weight as f64;
                     if load < best_load {
                         best_load = load;
                         best.clear();
@@ -346,7 +360,7 @@ impl Policy {
                 best
             }
             Policy::Hash(t, ring) => {
-                let key = t.render(req, ctx);
+                let key = key(t);
                 ring.iter(key.as_bytes()).find(|&i| cand(i))
             }
         }

@@ -257,6 +257,28 @@ impl FileServer {
         }
     }
 
+    /// The fast lane serves plain file hits itself. Options that change what a hit looks
+    /// like keep the site on the full pipeline.
+    pub fn fast_plan(
+        &self,
+        outer_root: Option<PathBuf>,
+        enc: Option<crate::fast::files::EncPlan>,
+    ) -> Option<crate::fast::files::FilesPlan> {
+        if !self.hide.is_empty() || !self.precompressed.is_empty() || self.status.is_some() {
+            return None;
+        }
+        let root = self
+            .root
+            .clone()
+            .or(outer_root)
+            .unwrap_or_else(|| PathBuf::from("."));
+        Some(crate::fast::files::FilesPlan::new(
+            root,
+            self.index.clone(),
+            enc,
+        ))
+    }
+
     fn hidden(&self, p: &Path) -> bool {
         if self.hide.is_empty() {
             return false;
@@ -521,6 +543,9 @@ impl Handler for FileServer {
     fn is_terminal(&self) -> bool {
         !self.pass_thru
     }
+    fn fast(&self) -> Option<crate::http::FastKind<'_>> {
+        Some(crate::http::FastKind::Files(self))
+    }
 }
 
 pub fn accepts(accept_encoding: &str, enc: &str) -> bool {
@@ -535,7 +560,7 @@ pub fn accepts(accept_encoding: &str, enc: &str) -> bool {
     })
 }
 
-fn etag_for(mtime: SystemTime, size: u64, enc: Option<&str>) -> String {
+pub(crate) fn etag_for(mtime: SystemTime, size: u64, enc: Option<&str>) -> String {
     let secs = mtime
         .duration_since(SystemTime::UNIX_EPOCH)
         .map(|d| d.as_nanos())

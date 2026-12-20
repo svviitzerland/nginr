@@ -1,3 +1,8 @@
 /target
 /reference
 .DS_Store
+
+# design tooling
+PRODUCT.md
+DESIGN.md
+.impeccable/

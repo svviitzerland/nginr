@@ -44,6 +44,10 @@ pub struct GlobalOptions {
     /// plain HTTP skips protocol sniffing.
     pub h2c: bool,
     pub server_header: bool,
+    /// Serve simple sites with nginr's own HTTP engines (`fast_lane off` disables it).
+    pub fast_lane: bool,
+    /// Pin each worker to a CPU and keep connections on the CPU their packets arrive on.
+    pub cpu_affinity: bool,
 }
 
 pub const LETS_ENCRYPT: &str = "https://acme-v02.api.letsencrypt.org/directory";
@@ -86,6 +90,8 @@ impl Default for GlobalOptions {
             h2: true,
             h2c: false,
             server_header: true,
+            fast_lane: true,
+            cpu_affinity: true,
         }
     }
 }
@@ -164,6 +170,8 @@ fn parse_global(nodes: &[Node]) -> Result<GlobalOptions, String> {
                     .map_err(|_| format!("{}: bad number", n.loc()))?
             }
             "server_header" => g.server_header = a0 != Some("off"),
+            "fast_lane" => g.fast_lane = a0 != Some("off"),
+            "cpu_affinity" => g.cpu_affinity = a0 != Some("off"),
             "servers" => {
                 for c in n.children() {
                     match c.name.as_str() {
@@ -254,6 +262,8 @@ pub struct Site {
     pub errors: Option<Vec<Entry>>,
     pub log: Option<Arc<AccessLog>>,
     pub label: String,
+    /// Set when the fast lane can serve this site without the handler chain.
+    pub fast: Option<crate::fast::Plan>,
 }
 
 pub enum ListenerKind {
@@ -272,10 +282,13 @@ pub struct HostRouter {
     exact: HashMap<String, Arc<Site>>,
     wildcard: Vec<(HostPattern, Arc<Site>)>,
     catch_all: Option<Arc<Site>>,
+    /// Whether any site here can be served by the fast lane.
+    pub fast: bool,
 }
 
 impl HostRouter {
     pub fn add(&mut self, site: Arc<Site>) {
+        self.fast |= site.fast.is_some();
         if site.hosts.is_empty() {
             if self.catch_all.is_none() {
                 self.catch_all = Some(site);
@@ -611,6 +624,10 @@ pub fn build(doc: Document, source: String) -> Result<Runtime, String> {
         let errors = errors.map(Arc::new);
         for ((port, tls), hosts) in per_listener {
             let site_obj = Arc::new(Site {
+                fast: global
+                    .fast_lane
+                    .then(|| crate::fast::plan(&entries, log.is_some(), errors.is_some()))
+                    .flatten(),
                 hosts: hosts.clone(),
                 entries: vec![Entry {
                     matcher: None,
@@ -682,6 +699,7 @@ pub fn build(doc: Document, source: String) -> Result<Runtime, String> {
                     entries,
                     errors: None,
                     log: None,
+                    fast: None,
                     label: format!("redirect {host}"),
                 }));
             }

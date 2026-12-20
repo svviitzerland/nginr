@@ -19,7 +19,7 @@ pub enum Enc {
 }
 
 impl Enc {
-    fn name(self) -> &'static str {
+    pub fn name(self) -> &'static str {
         match self {
             Enc::Zstd => "zstd",
             Enc::Br => "br",
@@ -79,6 +79,14 @@ impl Encode {
             encs: vec![Enc::Zstd, Enc::Br, Enc::Gzip],
             min_len: 512,
             level: None,
+        }
+    }
+
+    pub fn fast_plan(&self) -> crate::fast::files::EncPlan {
+        crate::fast::files::EncPlan {
+            encs: self.encs.clone(),
+            min_len: self.min_len,
+            level: self.level,
         }
     }
 
@@ -157,6 +165,35 @@ fn should_encode(resp: &Resp, method: &Method, min_len: u64) -> bool {
     true
 }
 
+fn quality(enc: Enc, level: Option<i32>) -> Level {
+    Level::Precise(level.unwrap_or(match enc {
+        Enc::Gzip => 5,
+        Enc::Br => 4,
+        Enc::Zstd => 3,
+    }))
+}
+
+/// Compress a whole in-memory body at once (the fast lane caches the result).
+pub fn compress_bytes(data: &[u8], enc: Enc, level: Option<i32>) -> Option<Vec<u8>> {
+    use futures_util::FutureExt;
+    use tokio::io::AsyncReadExt;
+    let lvl = quality(enc, level);
+    let mut out = Vec::with_capacity(data.len() / 3 + 64);
+    // the source is memory, so the encoder never waits and one poll finishes it
+    let done = match enc {
+        Enc::Gzip => GzipEncoder::with_quality(data, lvl)
+            .read_to_end(&mut out)
+            .now_or_never(),
+        Enc::Br => BrotliEncoder::with_quality(data, lvl)
+            .read_to_end(&mut out)
+            .now_or_never(),
+        Enc::Zstd => ZstdEncoder::with_quality(data, lvl)
+            .read_to_end(&mut out)
+            .now_or_never(),
+    };
+    matches!(done, Some(Ok(_))).then_some(out)
+}
+
 pub fn compress(resp: Resp, enc: Enc, level: Option<i32>) -> Resp {
     let (mut parts, body) = resp.into_parts();
     parts.headers.remove(header::CONTENT_LENGTH);
@@ -190,15 +227,15 @@ pub fn compress(resp: Resp, enc: Enc, level: Option<i32>) -> Resp {
     let reader = StreamReader::new(stream);
     let body = match enc {
         Enc::Gzip => {
-            let lvl = Level::Precise(level.unwrap_or(5));
+            let lvl = quality(enc, level);
             boxed(ReaderStream::new(GzipEncoder::with_quality(reader, lvl)))
         }
         Enc::Br => {
-            let lvl = Level::Precise(level.unwrap_or(4));
+            let lvl = quality(enc, level);
             boxed(ReaderStream::new(BrotliEncoder::with_quality(reader, lvl)))
         }
         Enc::Zstd => {
-            let lvl = Level::Precise(level.unwrap_or(3));
+            let lvl = quality(enc, level);
             boxed(ReaderStream::new(ZstdEncoder::with_quality(reader, lvl)))
         }
     };
@@ -254,5 +291,8 @@ impl Handler for Encode {
             }
             Ok(compress(resp, enc, self.level))
         })
+    }
+    fn fast(&self) -> Option<crate::http::FastKind<'_>> {
+        Some(crate::http::FastKind::Encode(self))
     }
 }

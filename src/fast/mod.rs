@@ -1,0 +1,874 @@
+//! The fast lane: nginr's own HTTP/1.1 engine for the requests that make up almost all
+//! traffic (cached static files and plain reverse proxying).
+//!
+//! It parses requests in place, builds each response in one buffer and writes it with one
+//! syscall, with no per-request allocation, header map or task hop. It only accepts a
+//! strict subset of HTTP/1.1: anything unusual (chunked request bodies, upgrades, ranges,
+//! odd paths, sites with middleware) is handed to the full pipeline, together with the
+//! bytes already read, and that connection stays there. Strictness is the security model:
+//! the fast lane never guesses at ambiguous framing, it declines.
+
+pub mod files;
+pub mod h2;
+pub mod hpack;
+
+use crate::config::build::{ListenerKind, Runtime};
+use crate::http::route::Entry;
+use crate::http::{FastKind, SharedHandler};
+use crate::server::Server;
+use bytes::{Buf, Bytes, BytesMut};
+use std::cell::RefCell;
+use std::future::Future;
+use std::io;
+use std::mem::MaybeUninit;
+use std::net::SocketAddr;
+use std::pin::Pin;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::task::{Context, Poll};
+use std::time::{Duration, Instant, SystemTime};
+use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
+use tokio_util::sync::CancellationToken;
+
+/// Largest request head the fast lane reads before letting the full pipeline judge it.
+const MAX_HEAD: usize = 32 * 1024;
+const MAX_HEADERS: usize = 64;
+/// Bodies up to this size are copied next to their head so the response is one write.
+const INLINE_BODY: usize = 32 * 1024;
+/// Pipelined responses are flushed once this much output is pending.
+const FLUSH_AT: usize = 64 * 1024;
+const READ_CHUNK: usize = 4096;
+
+/// What a site compiles to when the fast lane can serve it.
+pub enum Plan {
+    Files(files::FilesPlan),
+    Proxy(SharedHandler),
+}
+
+/// Decide at config time whether a site is simple enough for the fast lane: a static file
+/// tree (optionally compressed) or a plain reverse proxy, with nothing else in the chain.
+pub fn plan(entries: &[Entry], has_log: bool, has_errors: bool) -> Option<Plan> {
+    if has_log || has_errors || entries.iter().any(|e| e.matcher.is_some()) {
+        return None;
+    }
+    let kinds: Option<Vec<FastKind>> = entries.iter().map(|e| e.handler.fast()).collect();
+    let kinds = kinds?;
+    match kinds.as_slice() {
+        [FastKind::Proxy(p)] if p.fast_ok() => Some(Plan::Proxy(entries[0].handler.clone())),
+        [rest @ .., FastKind::Files(fs)] => {
+            let mut root = None;
+            let mut enc = None;
+            for k in rest {
+                match k {
+                    FastKind::Root(r) if root.is_none() => root = Some(r.to_path_buf()),
+                    FastKind::Encode(e) if enc.is_none() => enc = Some(e.fast_plan()),
+                    _ => return None,
+                }
+            }
+            fs.fast_plan(root, enc).map(Plan::Files)
+        }
+        _ => None,
+    }
+}
+
+/// One parsed request head. Everything borrows the read buffer.
+pub struct Head<'b> {
+    pub method: &'b str,
+    pub target: &'b str,
+    pub headers: &'b [httparse::Header<'b>],
+    pub len: usize,
+    pub host: &'b [u8],
+    pub close: bool,
+    pub body: u64,
+    pub if_none_match: Option<&'b [u8]>,
+    pub if_modified_since: Option<&'b [u8]>,
+    pub accept_encoding: Option<&'b [u8]>,
+    pub range: bool,
+}
+
+enum Parsed<'b> {
+    Partial,
+    /// Not something the fast lane handles: the full pipeline takes the connection.
+    Decline,
+    Head(Head<'b>),
+}
+
+fn parse<'b>(buf: &'b [u8], slots: &'b mut [MaybeUninit<httparse::Header<'b>>]) -> Parsed<'b> {
+    let mut req = httparse::Request::new(&mut []);
+    let len = match req.parse_with_uninit_headers(buf, slots) {
+        Ok(httparse::Status::Complete(n)) => n,
+        Ok(httparse::Status::Partial) => return Parsed::Partial,
+        Err(_) => return Parsed::Decline,
+    };
+    let (Some(method), Some(target), Some(1)) = (req.method, req.path, req.version) else {
+        return Parsed::Decline;
+    };
+    if !target.starts_with('/') {
+        return Parsed::Decline;
+    }
+    let mut h = Head {
+        method,
+        target,
+        headers: &[],
+        len,
+        host: b"",
+        close: false,
+        body: 0,
+        if_none_match: None,
+        if_modified_since: None,
+        accept_encoding: None,
+        range: false,
+    };
+    let mut seen_host = false;
+    let mut seen_len = false;
+    let headers: &'b [httparse::Header<'b>] = req.headers;
+    for hd in headers {
+        let n = hd.name.as_bytes();
+        let v = hd.value;
+        // dispatch on length first: most headers are rejected with one compare
+        match n.len() {
+            4 if n.eq_ignore_ascii_case(b"host") => {
+                if seen_host {
+                    return Parsed::Decline;
+                }
+                seen_host = true;
+                h.host = v;
+            }
+            5 if n.eq_ignore_ascii_case(b"range") => h.range = true,
+            6 if n.eq_ignore_ascii_case(b"expect") => return Parsed::Decline,
+            7 if n.eq_ignore_ascii_case(b"upgrade") || n.eq_ignore_ascii_case(b"trailer") => {
+                return Parsed::Decline;
+            }
+            8 if n.eq_ignore_ascii_case(b"if-range") => h.range = true,
+            10 if n.eq_ignore_ascii_case(b"connection") => {
+                for tok in v.split(|b| *b == b',') {
+                    let tok = tok.trim_ascii();
+                    if tok.eq_ignore_ascii_case(b"close") {
+                        h.close = true;
+                    } else if !tok.eq_ignore_ascii_case(b"keep-alive") && !tok.is_empty() {
+                        return Parsed::Decline;
+                    }
+                }
+            }
+            13 if n.eq_ignore_ascii_case(b"if-none-match") => h.if_none_match = Some(v),
+            14 if n.eq_ignore_ascii_case(b"content-length") => {
+                if seen_len || v.is_empty() || v.len() > 18 {
+                    return Parsed::Decline;
+                }
+                seen_len = true;
+                let mut n = 0u64;
+                for b in v {
+                    if !b.is_ascii_digit() {
+                        return Parsed::Decline;
+                    }
+                    n = n * 10 + (b - b'0') as u64;
+                }
+                h.body = n;
+            }
+            15 if n.eq_ignore_ascii_case(b"accept-encoding") => h.accept_encoding = Some(v),
+            17 if n.eq_ignore_ascii_case(b"transfer-encoding") => return Parsed::Decline,
+            17 if n.eq_ignore_ascii_case(b"if-modified-since") => h.if_modified_since = Some(v),
+            _ => {}
+        }
+    }
+    if !seen_host || h.host.is_empty() {
+        return Parsed::Decline;
+    }
+    h.headers = headers;
+    Parsed::Head(h)
+}
+
+/// Per-connection state shared between the connection future and its guard.
+pub struct ConnState {
+    /// Nanoseconds after `base()` at which the connection is dropped. Moved forward as the
+    /// request makes progress, so the timer itself is touched about once per timeout.
+    deadline: AtomicU64,
+    closing: AtomicBool,
+}
+
+fn base() -> Instant {
+    static BASE: std::sync::LazyLock<Instant> = std::sync::LazyLock::new(Instant::now);
+    *BASE
+}
+
+impl ConnState {
+    pub fn new(first: Duration) -> ConnState {
+        let s = ConnState {
+            deadline: AtomicU64::new(0),
+            closing: AtomicBool::new(false),
+        };
+        s.set(Instant::now() + first);
+        s
+    }
+    #[inline]
+    pub fn set(&self, at: Instant) {
+        let ns = at.saturating_duration_since(base()).as_nanos() as u64;
+        self.deadline.store(ns, Ordering::Relaxed);
+    }
+    /// No deadline (while an upstream is producing a response).
+    #[inline]
+    pub fn park(&self) {
+        self.deadline.store(u64::MAX, Ordering::Relaxed);
+    }
+    fn get(&self) -> Option<Instant> {
+        match self.deadline.load(Ordering::Relaxed) {
+            u64::MAX => None,
+            ns => Some(base() + Duration::from_nanos(ns)),
+        }
+    }
+    #[inline]
+    pub fn closing(&self) -> bool {
+        self.closing.load(Ordering::Relaxed)
+    }
+}
+
+/// Drives a fast-lane connection with a lazy deadline and graceful shutdown. Resolves to
+/// None when the deadline passes.
+pub struct Guard<'a, F> {
+    pub fut: Pin<&'a mut F>,
+    pub st: &'a ConnState,
+    pub token: &'a CancellationToken,
+    pub grace: Duration,
+    sleep: Option<Pin<Box<tokio::time::Sleep>>>,
+    wait: Option<Pin<Box<tokio_util::sync::WaitForCancellationFuture<'a>>>>,
+    draining: bool,
+    /// The end of the shutdown grace period. Kept here so nothing the connection does to
+    /// its own deadline can extend it.
+    drain_until: Option<Instant>,
+}
+
+impl<F> Guard<'_, F> {
+    /// The deadline in force: the connection's own, capped by the shutdown grace period.
+    fn deadline(&self) -> Option<Instant> {
+        match (self.st.get(), self.drain_until) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        }
+    }
+}
+
+impl<'a, F> Guard<'a, F> {
+    pub fn new(
+        fut: Pin<&'a mut F>,
+        st: &'a ConnState,
+        token: &'a CancellationToken,
+        grace: Duration,
+    ) -> Self {
+        Guard {
+            fut,
+            st,
+            token,
+            grace,
+            sleep: None,
+            wait: None,
+            draining: false,
+            drain_until: None,
+        }
+    }
+}
+
+impl<F: Future> Future for Guard<'_, F> {
+    type Output = Option<F::Output>;
+    fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        let me = &mut *self;
+        if let Poll::Ready(o) = me.fut.as_mut().poll(cx) {
+            return Poll::Ready(Some(o));
+        }
+        if !me.draining {
+            let cancelled = match &mut me.wait {
+                Some(_) => me.token.is_cancelled(),
+                None => {
+                    let mut w = Box::pin(me.token.cancelled());
+                    let ready = w.as_mut().poll(cx).is_ready();
+                    me.wait = Some(w);
+                    ready
+                }
+            };
+            if cancelled {
+                // finish what is in flight, close idle connections now
+                me.draining = true;
+                me.st.closing.store(true, Ordering::Relaxed);
+                me.drain_until = Some(Instant::now() + me.grace);
+                if let Poll::Ready(o) = me.fut.as_mut().poll(cx) {
+                    return Poll::Ready(Some(o));
+                }
+            }
+        }
+        loop {
+            let Some(dl) = me.deadline() else {
+                // parked: check again later, cheaply
+                let at = tokio::time::Instant::now() + Duration::from_secs(30);
+                match &mut me.sleep {
+                    Some(s) => s.as_mut().reset(at),
+                    None => me.sleep = Some(Box::pin(tokio::time::sleep_until(at))),
+                }
+                if me.sleep.as_mut().unwrap().as_mut().poll(cx).is_pending() {
+                    return Poll::Pending;
+                }
+                continue;
+            };
+            let at = tokio::time::Instant::from_std(dl);
+            match &mut me.sleep {
+                // A later deadline is picked up when the timer fires. An earlier one
+                // must move the timer, or it would be enforced late.
+                Some(s) if s.deadline() > at => s.as_mut().reset(at),
+                Some(_) => {}
+                None => me.sleep = Some(Box::pin(tokio::time::sleep_until(at))),
+            }
+            if me.sleep.as_mut().unwrap().as_mut().poll(cx).is_pending() {
+                return Poll::Pending;
+            }
+            match me.deadline() {
+                Some(now_dl) if Instant::now() >= now_dl => return Poll::Ready(None),
+                Some(now_dl) => me.sleep.as_mut().unwrap().as_mut().reset(now_dl.into()),
+                None => continue,
+            }
+        }
+    }
+}
+
+/// A stream the fast lane can serve. `poll_idle` lets an idle keep-alive connection wait
+/// for its next request without holding a read buffer.
+pub trait FastIo: AsyncRead + AsyncWrite + Unpin + Send {
+    fn poll_idle(&mut self, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Poll::Ready(Ok(()))
+    }
+}
+
+impl FastIo for tokio::net::TcpStream {
+    fn poll_idle(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        self.poll_read_ready(cx)
+    }
+}
+
+impl FastIo for tokio_rustls::server::TlsStream<tokio::net::TcpStream> {}
+
+thread_local! {
+    /// Read and write buffers are borrowed per burst of requests and returned when the
+    /// connection goes idle, so ten thousand idle connections hold no buffers at all.
+    static RBUFS: RefCell<Vec<BytesMut>> = const { RefCell::new(Vec::new()) };
+    static WBUFS: RefCell<Vec<Vec<u8>>> = const { RefCell::new(Vec::new()) };
+    static DATE: RefCell<(u64, [u8; 29])> = const { RefCell::new((0, [0; 29])) };
+}
+
+fn take_rbuf() -> BytesMut {
+    RBUFS
+        .with(|p| p.borrow_mut().pop())
+        .unwrap_or_else(|| BytesMut::with_capacity(READ_CHUNK * 2))
+}
+
+fn give_rbuf(mut b: BytesMut) {
+    b.clear();
+    if b.capacity() >= READ_CHUNK && b.capacity() <= 64 * 1024 {
+        RBUFS.with(|p| {
+            let mut p = p.borrow_mut();
+            if p.len() < 64 {
+                p.push(b);
+            }
+        });
+    }
+}
+
+fn take_wbuf() -> Vec<u8> {
+    WBUFS.with(|p| p.borrow_mut().pop()).unwrap_or_default()
+}
+
+fn give_wbuf(mut b: Vec<u8>) {
+    b.clear();
+    if b.capacity() <= 256 * 1024 {
+        WBUFS.with(|p| {
+            let mut p = p.borrow_mut();
+            if p.len() < 64 {
+                p.push(b);
+            }
+        });
+    }
+}
+
+/// The current HTTP date. Formatted once per second per thread.
+pub fn date_bytes() -> [u8; 29] {
+    let now = SystemTime::now();
+    let secs = now
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    DATE.with(|d| {
+        let mut d = d.borrow_mut();
+        if d.0 != secs {
+            let s = httpdate::fmt_http_date(now);
+            if s.len() == 29 {
+                d.1.copy_from_slice(s.as_bytes());
+                d.0 = secs;
+            }
+        }
+        d.1
+    })
+}
+
+/// Append `Date: <now>\r\n`.
+pub fn push_date(out: &mut Vec<u8>) {
+    out.extend_from_slice(b"Date: ");
+    out.extend_from_slice(&date_bytes());
+    out.extend_from_slice(b"\r\n");
+}
+
+pub fn status_line(status: u16) -> &'static [u8] {
+    match status {
+        200 => b"HTTP/1.1 200 OK\r\n",
+        304 => b"HTTP/1.1 304 Not Modified\r\n",
+        502 => b"HTTP/1.1 502 Bad Gateway\r\n",
+        503 => b"HTTP/1.1 503 Service Unavailable\r\n",
+        504 => b"HTTP/1.1 504 Gateway Timeout\r\n",
+        _ => b"HTTP/1.1 500 Internal Server Error\r\n",
+    }
+}
+
+/// A bodyless error response (upstream failures).
+pub fn push_error(out: &mut Vec<u8>, status: u16, server_header: bool, close: bool) {
+    out.extend_from_slice(status_line(status));
+    if server_header {
+        out.extend_from_slice(b"Server: nginr\r\n");
+    }
+    push_date(out);
+    if close {
+        out.extend_from_slice(b"Connection: close\r\n");
+    }
+    out.extend_from_slice(b"Content-Length: 0\r\n\r\n");
+}
+
+/// Connection facts the fast lane needs for every request.
+pub struct ConnCx<'a> {
+    pub server: &'a Arc<Server>,
+    pub key: SocketAddr,
+    pub remote: SocketAddr,
+    pub tls: bool,
+    pub st: &'a ConnState,
+}
+
+pub enum Outcome {
+    Closed,
+    /// The full pipeline must take over. Carries the bytes read but not yet served.
+    Handoff(Bytes),
+}
+
+/// What to do with the request at the front of the read buffer.
+enum Action<'r> {
+    Partial,
+    Decline,
+    /// Response is in the write buffer.
+    Done {
+        consumed: usize,
+        close: bool,
+    },
+    /// Head is in the write buffer, the body is too large to copy and follows it.
+    Big {
+        consumed: usize,
+        close: bool,
+        body: Bytes,
+    },
+    Proxy {
+        rp: &'r crate::proxy::ReverseProxy,
+        job: crate::proxy::fast::Job,
+    },
+}
+
+/// The host to route on: port stripped, lowercased (in `buf`, only when needed).
+pub(crate) fn route_host<'a>(raw: &'a [u8], buf: &'a mut [u8; 255]) -> Option<&'a str> {
+    let host = crate::http::strip_port(std::str::from_utf8(raw).ok()?);
+    if !host.bytes().any(|b| b.is_ascii_uppercase()) {
+        return Some(host);
+    }
+    let l = buf.get_mut(..host.len())?;
+    l.copy_from_slice(host.as_bytes());
+    l.make_ascii_lowercase();
+    std::str::from_utf8(l).ok()
+}
+
+struct Scratch<'a> {
+    wbuf: &'a mut Vec<u8>,
+    ureq: &'a mut Vec<u8>,
+    ip: &'a mut String,
+}
+
+fn step<'r>(buf: &[u8], rt: &'r Runtime, cx: &ConnCx<'_>, s: &mut Scratch<'_>) -> Action<'r> {
+    let mut slots = [MaybeUninit::<httparse::Header>::uninit(); MAX_HEADERS];
+    let head = match parse(buf, &mut slots) {
+        Parsed::Head(h) => h,
+        Parsed::Partial => return Action::Partial,
+        Parsed::Decline => return Action::Decline,
+    };
+    if !cx.tls && head.target.starts_with("/.well-known/acme-challenge/") {
+        return Action::Decline;
+    }
+    let Some(ListenerKind::Http(router)) = rt.listeners.get(&cx.key).map(|l| &l.kind) else {
+        return Action::Decline;
+    };
+    let mut lower = [0u8; 255];
+    let Some(host) = route_host(head.host, &mut lower) else {
+        return Action::Decline;
+    };
+    let Some(site) = router.route(host) else {
+        return Action::Decline;
+    };
+    match &site.fast {
+        None => Action::Decline,
+        Some(Plan::Files(p)) => {
+            let start = Instant::now();
+            match files::serve(p, &head, s.wbuf, rt.global.server_header) {
+                Some((status, big)) => {
+                    crate::metrics::observe(status, start.elapsed().as_secs_f64());
+                    match big {
+                        Some(body) => Action::Big {
+                            consumed: head.len,
+                            close: head.close,
+                            body,
+                        },
+                        None => Action::Done {
+                            consumed: head.len,
+                            close: head.close,
+                        },
+                    }
+                }
+                None => Action::Decline,
+            }
+        }
+        Some(Plan::Proxy(h)) => {
+            let Some(FastKind::Proxy(rp)) = h.fast() else {
+                return Action::Decline;
+            };
+            if s.ip.is_empty() {
+                use std::fmt::Write;
+                let _ = write!(s.ip, "{}", cx.remote.ip());
+            }
+            s.ureq.clear();
+            if !rp.fast_build(&head, s.ureq, cx.remote.ip(), s.ip, cx.tls) {
+                return Action::Decline;
+            }
+            Action::Proxy {
+                rp,
+                job: crate::proxy::fast::Job {
+                    head_len: head.len,
+                    body: head.body,
+                    close: head.close,
+                    head_only: head.method == "HEAD",
+                    idempotent: matches!(
+                        head.method,
+                        "GET" | "HEAD" | "OPTIONS" | "PUT" | "DELETE" | "TRACE"
+                    ),
+                },
+            }
+        }
+    }
+}
+
+struct ReadMore<'a, S> {
+    io: &'a mut S,
+    buf: &'a mut BytesMut,
+}
+
+impl<S: FastIo> Future for ReadMore<'_, S> {
+    type Output = io::Result<usize>;
+    fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        let me = &mut *self;
+        if me.buf.capacity() - me.buf.len() < READ_CHUNK / 2 {
+            me.buf.reserve(READ_CHUNK);
+        }
+        tokio_util::io::poll_read_buf(Pin::new(&mut *me.io), cx, me.buf)
+    }
+}
+
+/// Waits for the next request on an idle connection, or for shutdown.
+struct Idle<'a, S> {
+    io: &'a mut S,
+    st: &'a ConnState,
+}
+
+impl<S: FastIo> Future for Idle<'_, S> {
+    /// false: the server is draining, close the connection
+    type Output = io::Result<bool>;
+    fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        if self.st.closing() {
+            return Poll::Ready(Ok(false));
+        }
+        self.io.poll_idle(cx).map(|r| r.map(|_| true))
+    }
+}
+
+pub async fn write_all<S: FastIo>(io: &mut S, tls: bool, data: &[u8]) -> io::Result<()> {
+    io.write_all(data).await?;
+    if tls {
+        io.flush().await?;
+    }
+    Ok(())
+}
+
+/// Serve requests until the connection ends or needs the full pipeline.
+pub async fn serve<S: FastIo>(io: &mut S, cx: ConnCx<'_>) -> Outcome {
+    let mut rbuf = BytesMut::new();
+    let mut wbuf: Vec<u8> = Vec::new();
+    let mut ureq: Vec<u8> = Vec::new();
+    let mut ip = String::new();
+    let out = run(io, &cx, &mut rbuf, &mut wbuf, &mut ureq, &mut ip).await;
+    give_wbuf(wbuf);
+    match out {
+        Outcome::Closed => {
+            give_rbuf(rbuf);
+            Outcome::Closed
+        }
+        h => h,
+    }
+}
+
+async fn run<S: FastIo>(
+    io: &mut S,
+    cx: &ConnCx<'_>,
+    rbuf: &mut BytesMut,
+    wbuf: &mut Vec<u8>,
+    ureq: &mut Vec<u8>,
+    ip: &mut String,
+) -> Outcome {
+    let mut partial = false;
+    let mut first = true;
+    // whether the header deadline of the request being read is set (the caller set the
+    // first one)
+    let mut armed = true;
+    loop {
+        if rbuf.is_empty() || partial {
+            if !wbuf.is_empty() {
+                if write_all(io, cx.tls, wbuf).await.is_err() {
+                    return Outcome::Closed;
+                }
+                wbuf.clear();
+            }
+            let rt = cx.server.local_runtime();
+            if rbuf.is_empty() {
+                if !first {
+                    // idle between requests: give the buffers back and wait
+                    cx.st.set(Instant::now() + rt.global.idle_timeout);
+                    if rbuf.capacity() > 0 {
+                        give_rbuf(std::mem::take(rbuf));
+                        give_wbuf(std::mem::take(wbuf));
+                    }
+                }
+                drop(rt);
+                match (Idle { io, st: cx.st }).await {
+                    Ok(true) => {}
+                    _ => return Outcome::Closed,
+                }
+                if rbuf.capacity() == 0 {
+                    *rbuf = take_rbuf();
+                    *wbuf = take_wbuf();
+                }
+            } else {
+                drop(rt);
+            }
+            match (ReadMore { io, buf: rbuf }).await {
+                Ok(n) if n > 0 => {}
+                _ => return Outcome::Closed,
+            }
+            if !armed {
+                // a request has started: it must complete within the header timeout
+                let rt = cx.server.local_runtime();
+                cx.st.set(Instant::now() + rt.global.read_header_timeout);
+                armed = true;
+            }
+            partial = false;
+        }
+        first = false;
+        let rt = cx.server.local_runtime();
+        let action = step(
+            rbuf,
+            &rt,
+            cx,
+            &mut Scratch {
+                wbuf: &mut *wbuf,
+                ureq: &mut *ureq,
+                ip: &mut *ip,
+            },
+        );
+        match action {
+            Action::Partial => {
+                if rbuf.len() > MAX_HEAD {
+                    return handoff(io, cx, rbuf, wbuf).await;
+                }
+                if !armed {
+                    // its first bytes came in with the request before it
+                    cx.st.set(Instant::now() + rt.global.read_header_timeout);
+                    armed = true;
+                }
+                partial = true;
+            }
+            Action::Decline => return handoff(io, cx, rbuf, wbuf).await,
+            Action::Done { consumed, close } => {
+                armed = false;
+                rbuf.advance(consumed);
+                if close || cx.st.closing() {
+                    let _ = write_all(io, cx.tls, wbuf).await;
+                    let _ = io.shutdown().await;
+                    return Outcome::Closed;
+                }
+                if wbuf.len() >= FLUSH_AT {
+                    if write_all(io, cx.tls, wbuf).await.is_err() {
+                        return Outcome::Closed;
+                    }
+                    wbuf.clear();
+                }
+            }
+            Action::Big {
+                consumed,
+                close,
+                body,
+            } => {
+                armed = false;
+                rbuf.advance(consumed);
+                cx.st.park();
+                let ok = write_all(io, cx.tls, wbuf).await.is_ok()
+                    && write_all(io, cx.tls, &body).await.is_ok();
+                wbuf.clear();
+                if !ok {
+                    return Outcome::Closed;
+                }
+                if close || cx.st.closing() {
+                    let _ = io.shutdown().await;
+                    return Outcome::Closed;
+                }
+            }
+            Action::Proxy { rp, job } => {
+                if !wbuf.is_empty() {
+                    if write_all(io, cx.tls, wbuf).await.is_err() {
+                        return Outcome::Closed;
+                    }
+                    wbuf.clear();
+                }
+                armed = false;
+                rbuf.advance(job.head_len);
+                cx.st.park();
+                let close = job.close;
+                let server_header = rt.global.server_header;
+                match rp
+                    .fast_run(io, cx.tls, rbuf, ureq, wbuf, job, server_header)
+                    .await
+                {
+                    Ok(true) if !close && !cx.st.closing() => {}
+                    _ => {
+                        let _ = io.shutdown().await;
+                        return Outcome::Closed;
+                    }
+                }
+                cx.st
+                    .set(Instant::now() + cx.server.local_runtime().global.idle_timeout);
+            }
+        }
+    }
+}
+
+async fn handoff<S: FastIo>(
+    io: &mut S,
+    cx: &ConnCx<'_>,
+    rbuf: &mut BytesMut,
+    wbuf: &mut Vec<u8>,
+) -> Outcome {
+    if !wbuf.is_empty() {
+        if write_all(io, cx.tls, wbuf).await.is_err() {
+            return Outcome::Closed;
+        }
+        wbuf.clear();
+    }
+    Outcome::Handoff(std::mem::take(rbuf).freeze())
+}
+
+/// Replays bytes the fast lane already read, then continues with the stream.
+pub struct Rewind<S> {
+    pre: Bytes,
+    io: S,
+}
+
+impl<S> Rewind<S> {
+    pub fn new(pre: Bytes, io: S) -> Self {
+        Rewind { pre, io }
+    }
+}
+
+impl<S: AsyncRead + Unpin> AsyncRead for Rewind<S> {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut tokio::io::ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        if !self.pre.is_empty() {
+            let n = self.pre.len().min(buf.remaining());
+            buf.put_slice(&self.pre[..n]);
+            self.pre.advance(n);
+            return Poll::Ready(Ok(()));
+        }
+        Pin::new(&mut self.io).poll_read(cx, buf)
+    }
+}
+
+impl<S: AsyncWrite + Unpin> AsyncWrite for Rewind<S> {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        Pin::new(&mut self.io).poll_write(cx, buf)
+    }
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.io).poll_flush(cx)
+    }
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.io).poll_shutdown(cx)
+    }
+    fn poll_write_vectored(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        bufs: &[io::IoSlice<'_>],
+    ) -> Poll<io::Result<usize>> {
+        Pin::new(&mut self.io).poll_write_vectored(cx, bufs)
+    }
+    fn is_write_vectored(&self) -> bool {
+        self.io.is_write_vectored()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn head(buf: &[u8]) -> Option<(String, String, u64, bool)> {
+        let mut slots = [MaybeUninit::<httparse::Header>::uninit(); MAX_HEADERS];
+        match parse(buf, &mut slots) {
+            Parsed::Head(h) => Some((h.method.into(), h.target.into(), h.body, h.close)),
+            _ => None,
+        }
+    }
+
+    #[test]
+    fn accepts_plain_requests() {
+        let h = head(b"GET /a?b=1 HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n").unwrap();
+        assert_eq!(h, ("GET".into(), "/a?b=1".into(), 0, true));
+        let h = head(b"POST / HTTP/1.1\r\nhost: x\r\nContent-Length: 12\r\n\r\n").unwrap();
+        assert_eq!(h.2, 12);
+    }
+
+    #[test]
+    fn declines_ambiguous_framing() {
+        for bad in [
+            &b"GET / HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\n"[..],
+            b"POST / HTTP/1.1\r\nHost: x\r\nContent-Length: 1\r\nContent-Length: 2\r\n\r\n",
+            b"POST / HTTP/1.1\r\nHost: x\r\nContent-Length: +1\r\n\r\n",
+            b"POST / HTTP/1.1\r\nHost: x\r\nContent-Length: 1, 1\r\n\r\n",
+            b"GET / HTTP/1.1\r\nHost: x\r\nHost: y\r\n\r\n",
+            b"GET / HTTP/1.1\r\n\r\n",
+            b"GET / HTTP/1.0\r\nHost: x\r\n\r\n",
+            b"GET http://x/ HTTP/1.1\r\nHost: x\r\n\r\n",
+            b"GET / HTTP/1.1\r\nHost: x\r\nUpgrade: websocket\r\nConnection: upgrade\r\n\r\n",
+            b"GET / HTTP/1.1\r\nHost: x\r\nConnection: x-secret\r\n\r\n",
+            b"GET / HTTP/1.1\r\nHost : x\r\n\r\n",
+            b"GET / HTTP/1.1\r\nHost: x\r\nX: a\r\n b\r\n\r\n",
+            b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n",
+        ] {
+            assert!(head(bad).is_none(), "{}", String::from_utf8_lossy(bad));
+        }
+    }
+}

@@ -6,19 +6,22 @@ use crate::http::{Abort, Ctx, ErrorMarker, Next, Resp, full_body};
 use crate::logging::Record;
 use http::{HeaderValue, Response, StatusCode, header};
 use http_body_util::BodyExt;
-use hyper::body::Incoming;
 use std::net::SocketAddr;
 
 static SERVER: HeaderValue = HeaderValue::from_static("nginr");
 
-pub async fn handle(
-    req: http::Request<Incoming>,
+pub async fn handle<B>(
+    req: http::Request<B>,
     rt: super::LocalRt,
     key: SocketAddr,
     remote: SocketAddr,
     local: SocketAddr,
     tls: bool,
-) -> Result<Resp, Abort> {
+) -> Result<Resp, Abort>
+where
+    B: http_body::Body<Data = bytes::Bytes> + Send + 'static,
+    B::Error: Into<crate::http::BoxError>,
+{
     // ACME HTTP-01 challenges are answered before any routing.
     if !tls
         && req.uri().path().starts_with("/.well-known/acme-challenge/")
@@ -29,10 +32,7 @@ pub async fn handle(
             .insert(header::CONTENT_TYPE, HeaderValue::from_static("text/plain"));
         return Ok(r);
     }
-    let req = req.map(|b| {
-        b.map_err(|e| Box::new(e) as crate::http::BoxError)
-            .boxed_unsync()
-    });
+    let req = req.map(|b| b.map_err(Into::into).boxed_unsync());
     let host = crate::http::request_host(&req);
     let Some(ListenerKind::Http(router)) = rt.listeners.get(&key).map(|l| &l.kind) else {
         return Ok(crate::http::error_response(StatusCode::MISDIRECTED_REQUEST));
