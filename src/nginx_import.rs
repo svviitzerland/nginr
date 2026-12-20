@@ -1,0 +1,1802 @@
+//! `nginr adapt`: best-effort conversion of an nginx.conf into an Nginrfile.
+//!
+//! The converter tokenizes and parses nginx syntax into a directive tree, collects
+//! `upstream` and `limit_req_zone` definitions, then emits one Nginrfile site per
+//! `server` block (http and stream). Anything it cannot translate becomes a
+//! `# TODO nginx:` comment plus a warning, so nothing is silently lost.
+
+use std::collections::{BTreeSet, HashMap};
+
+pub struct Converted {
+    pub nginrfile: String,
+    pub warnings: Vec<String>,
+}
+
+const HEADER: &str = "# Converted from nginx.conf by nginr adapt — review warnings below";
+
+/// http-level directives copied into every server that does not set them itself.
+const INHERITED: &[&str] = &[
+    "gzip",
+    "client_max_body_size",
+    "ssl_certificate",
+    "ssl_certificate_key",
+    "root",
+    "index",
+    "autoindex",
+    "access_log",
+    "proxy_set_header",
+    "proxy_connect_timeout",
+    "proxy_read_timeout",
+    "add_header",
+    "limit_req",
+];
+
+/// Directives with no Nginrfile equivalent (tuning, TLS details handled automatically).
+const IGNORED: &[&str] = &[
+    "user",
+    "worker_processes",
+    "worker_connections",
+    "worker_rlimit_nofile",
+    "pid",
+    "events",
+    "load_module",
+    "env",
+    "daemon",
+    "master_process",
+    "error_log",
+    "sendfile",
+    "tcp_nopush",
+    "tcp_nodelay",
+    "keepalive_timeout",
+    "keepalive_requests",
+    "types_hash_max_size",
+    "types_hash_bucket_size",
+    "server_names_hash_bucket_size",
+    "server_names_hash_max_size",
+    "server_tokens",
+    "default_type",
+    "types",
+    "charset",
+    "log_format",
+    "ssl_protocols",
+    "ssl_ciphers",
+    "ssl_prefer_server_ciphers",
+    "ssl_session_cache",
+    "ssl_session_timeout",
+    "ssl_session_tickets",
+    "ssl_stapling",
+    "ssl_stapling_verify",
+    "ssl_dhparam",
+    "ssl_trusted_certificate",
+    "ssl_ecdh_curve",
+    "ssl_buffer_size",
+    "http2",
+    "gzip_vary",
+    "gzip_proxied",
+    "gzip_comp_level",
+    "gzip_buffers",
+    "gzip_http_version",
+    "gzip_types",
+    "gzip_min_length",
+    "gzip_disable",
+    "proxy_http_version",
+    "proxy_buffering",
+    "proxy_cache_bypass",
+    "proxy_redirect",
+    "proxy_request_buffering",
+    "proxy_buffers",
+    "proxy_buffer_size",
+    "proxy_busy_buffers_size",
+    "proxy_send_timeout",
+    "client_body_buffer_size",
+    "client_header_buffer_size",
+    "large_client_header_buffers",
+    "client_body_timeout",
+    "client_header_timeout",
+    "send_timeout",
+    "reset_timedout_connection",
+    "resolver",
+    "resolver_timeout",
+    "fastcgi_param",
+    "fastcgi_index",
+    "fastcgi_split_path_info",
+    "fastcgi_buffers",
+    "fastcgi_buffer_size",
+    "fastcgi_read_timeout",
+    "fastcgi_intercept_errors",
+    "absolute_redirect",
+    "port_in_redirect",
+    "server_name_in_redirect",
+    "merge_slashes",
+    "log_not_found",
+    "aio",
+    "directio",
+    "output_buffers",
+    "open_file_cache",
+    "open_file_cache_valid",
+    "open_file_cache_min_uses",
+    "open_file_cache_errors",
+    "ssl_preread",
+    "multi_accept",
+    "use",
+];
+
+// ───────────────────────────── tokenizer ─────────────────────────────
+
+#[derive(Debug, Clone, PartialEq)]
+enum Tok {
+    Word(String),
+    Open,
+    Close,
+    Semi,
+}
+
+fn tokenize(src: &str) -> Result<Vec<(Tok, usize)>, String> {
+    let c: Vec<char> = src.chars().collect();
+    let (mut out, mut i, mut line) = (Vec::new(), 0usize, 1usize);
+    while i < c.len() {
+        match c[i] {
+            '\n' => (line, i) = (line + 1, i + 1),
+            ch if ch.is_whitespace() => i += 1,
+            '#' => {
+                i = c[i..]
+                    .iter()
+                    .position(|&x| x == '\n')
+                    .map_or(c.len(), |p| i + p)
+            }
+            '{' | '}' | ';' => {
+                out.push((
+                    match c[i] {
+                        '{' => Tok::Open,
+                        '}' => Tok::Close,
+                        _ => Tok::Semi,
+                    },
+                    line,
+                ));
+                i += 1;
+            }
+            q @ ('"' | '\'') => {
+                let start = line;
+                let mut s = String::new();
+                i += 1;
+                loop {
+                    let Some(&ch) = c.get(i) else {
+                        return Err(format!("line {start}: unterminated quoted string"));
+                    };
+                    if ch == '\\' && i + 1 < c.len() {
+                        match c[i + 1] {
+                            n @ ('"' | '\'' | '\\') => s.push(n),
+                            'n' => s.push('\n'),
+                            't' => s.push('\t'),
+                            'r' => s.push('\r'),
+                            n => s.extend(['\\', n]),
+                        }
+                        i += 2;
+                        continue;
+                    }
+                    i += 1;
+                    if ch == q {
+                        break;
+                    }
+                    if ch == '\n' {
+                        line += 1;
+                    }
+                    s.push(ch);
+                }
+                out.push((Tok::Word(s), start));
+            }
+            _ => {
+                let mut s = String::new();
+                while i < c.len() {
+                    let ch = c[i];
+                    if ch.is_whitespace() || matches!(ch, ';' | '{' | '}') {
+                        break;
+                    }
+                    if ch == '$' && c.get(i + 1) == Some(&'{') {
+                        // ${var} form: braces belong to the word
+                        let end = c[i..]
+                            .iter()
+                            .position(|&x| x == '}')
+                            .map_or(c.len(), |p| i + p + 1);
+                        s.extend(&c[i..end]);
+                        i = end;
+                        continue;
+                    }
+                    let k = if ch == '\\' && i + 1 < c.len() { 2 } else { 1 };
+                    s.extend(&c[i..i + k]);
+                    i += k;
+                }
+                out.push((Tok::Word(s), line));
+            }
+        }
+    }
+    Ok(out)
+}
+
+// ───────────────────────────── parser ─────────────────────────────
+
+#[derive(Debug, Clone)]
+struct Dir {
+    name: String,
+    args: Vec<String>,
+    block: Option<Vec<Dir>>,
+    line: usize,
+}
+
+fn parse(toks: &[(Tok, usize)], pos: &mut usize, nested: bool) -> Result<Vec<Dir>, String> {
+    let (mut dirs, mut cur, mut cur_line) = (Vec::new(), Vec::<String>::new(), 0);
+    while *pos < toks.len() {
+        let (t, line) = &toks[*pos];
+        *pos += 1;
+        match t {
+            Tok::Word(w) => {
+                if cur.is_empty() {
+                    cur_line = *line;
+                }
+                cur.push(w.clone());
+            }
+            Tok::Semi if cur.is_empty() => {}
+            Tok::Semi | Tok::Open => {
+                if cur.is_empty() {
+                    return Err(format!("line {line}: block without a directive name"));
+                }
+                let block = if *t == Tok::Open {
+                    Some(parse(toks, pos, true)?)
+                } else {
+                    None
+                };
+                let name = cur.remove(0);
+                dirs.push(Dir {
+                    name,
+                    args: std::mem::take(&mut cur),
+                    block,
+                    line: cur_line,
+                });
+            }
+            Tok::Close => {
+                if !nested {
+                    return Err(format!("line {line}: unexpected '}}'"));
+                }
+                if !cur.is_empty() {
+                    return Err(format!("line {cur_line}: missing ';' after `{}`", cur[0]));
+                }
+                return Ok(dirs);
+            }
+        }
+    }
+    if nested {
+        return Err("unexpected end of file: missing '}'".into());
+    }
+    if !cur.is_empty() {
+        return Err(format!("line {cur_line}: missing ';' after `{}`", cur[0]));
+    }
+    Ok(dirs)
+}
+
+// ───────────────────────────── context ─────────────────────────────
+
+#[derive(Default, Clone)]
+struct Upstream {
+    servers: Vec<(String, Vec<String>)>,
+    policy: Option<String>,
+}
+
+#[derive(Default)]
+struct Ctx {
+    warnings: Vec<String>,
+    ignored: BTreeSet<String>,
+    http_ups: HashMap<String, Upstream>,
+    stream_ups: HashMap<String, Upstream>,
+    zones: HashMap<String, String>,
+    matchers: usize,
+    servers_seen: usize,
+}
+
+impl Ctx {
+    fn warn(&mut self, s: impl Into<String>) {
+        let s = s.into();
+        if !self.warnings.contains(&s) {
+            self.warnings.push(s);
+        }
+    }
+    fn unsupported(&mut self, d: &Dir) -> String {
+        self.warn(format!(
+            "line {}: unsupported directive `{}` left as a TODO comment",
+            d.line, d.name
+        ));
+        todo(d)
+    }
+}
+
+/// Inheritable per-block state (server → location → nested location).
+#[derive(Default, Clone)]
+struct Inh {
+    root: Option<String>,
+    index: Option<Vec<String>>,
+    autoindex: bool,
+    headers: Vec<(String, String)>,
+    hide: Vec<String>,
+    connect: Option<String>, // proxy_connect_timeout
+    read: Option<String>,    // proxy_read_timeout
+}
+
+struct Loc {
+    path: String,
+    regex: bool,
+}
+
+/// How regex captures (`$1`) are rendered.
+enum Caps {
+    Vars,
+    Keep,
+    Re(String),
+}
+
+// ───────────────────────────── helpers ─────────────────────────────
+
+fn ind(n: usize, s: &str) -> String {
+    format!("{}{}", "\t".repeat(n), s)
+}
+
+fn needs_quote(s: &str) -> bool {
+    if s.is_empty() || s.chars().any(|c| c.is_whitespace() || c == '#' || c == '"') {
+        return true;
+    }
+    let b = s.as_bytes();
+    let mut i = 0;
+    while i < b.len() {
+        match b[i] {
+            b'{' => {
+                let mut j = i + 1;
+                if j < b.len() && b[j].is_ascii_alphabetic() {
+                    while j < b.len() && (b[j].is_ascii_alphanumeric() || b"_.-".contains(&b[j])) {
+                        j += 1;
+                    }
+                    if j < b.len() && b[j] == b'}' {
+                        i = j + 1;
+                        continue;
+                    }
+                }
+                return true;
+            }
+            b'}' => return true,
+            _ => i += 1,
+        }
+    }
+    false
+}
+
+fn qq(s: &str) -> String {
+    format!("\"{}\"", s.replace('"', "\\\"").replace('\n', "\\n"))
+}
+
+fn q(s: &str) -> String {
+    if needs_quote(s) { qq(s) } else { s.to_string() }
+}
+
+fn title(s: &str) -> String {
+    s.split('_')
+        .map(|p| {
+            let mut c = p.chars();
+            c.next()
+                .map(|f| f.to_ascii_uppercase().to_string() + c.as_str())
+                .unwrap_or_default()
+        })
+        .collect::<Vec<_>>()
+        .join("-")
+}
+
+fn render(d: &Dir) -> String {
+    let head: String = std::iter::once(d.name.clone())
+        .chain(d.args.iter().map(|a| q(a)))
+        .collect::<Vec<_>>()
+        .join(" ");
+    match &d.block {
+        Some(b) => format!(
+            "{head} {{{} }}",
+            b.iter()
+                .map(|x| format!(" {}", render(x)))
+                .collect::<String>()
+        ),
+        None => format!("{head};"),
+    }
+}
+
+fn todo(d: &Dir) -> String {
+    format!("# TODO nginx: {}", render(d).replace('\n', "\\n"))
+}
+
+fn var(ctx: &mut Ctx, name: &str) -> String {
+    match name {
+        "host" | "http_host" | "server_name" => "{host}".into(),
+        "request_uri" => "{uri}".into(),
+        "uri" | "document_uri" => "{path}".into(),
+        "args" | "query_string" => "{query}".into(),
+        "is_args" => "?".into(),
+        "remote_addr" | "binary_remote_addr" => "{remote_host}".into(),
+        "scheme" => "{scheme}".into(),
+        "request_method" => "{method}".into(),
+        n if n.starts_with("http_") => format!("{{header.{}}}", title(&n[5..])),
+        n if n.starts_with("arg_") => format!("{{query.{}}}", &n[4..]),
+        n if n.starts_with("cookie_") => format!("{{cookie.{}}}", &n[7..]),
+        n => {
+            ctx.warn(format!(
+                "nginx variable ${n} has no nginr placeholder; left as-is"
+            ));
+            format!("${n}")
+        }
+    }
+}
+
+/// Replace nginx `$variables` with nginr placeholders.
+fn map_vars(ctx: &mut Ctx, s: &str, caps: &Caps) -> String {
+    let b = s.as_bytes();
+    let (mut out, mut i) = (String::new(), 0);
+    while let Some(off) = s[i..].find('$') {
+        out.push_str(&s[i..i + off]);
+        i += off;
+        let (name, end) = if b.get(i + 1) == Some(&b'{') {
+            match s[i + 2..].find('}') {
+                Some(j) => (&s[i + 2..i + 2 + j], i + 3 + j),
+                None => ("", i + 1),
+            }
+        } else {
+            let mut j = i + 1;
+            let digits = j < b.len() && b[j].is_ascii_digit();
+            while j < b.len()
+                && (if digits {
+                    b[j].is_ascii_digit()
+                } else {
+                    b[j].is_ascii_alphanumeric() || b[j] == b'_'
+                })
+            {
+                j += 1;
+            }
+            (&s[i + 1..j], j)
+        };
+        if name.is_empty() {
+            out.push('$');
+            i += 1;
+            continue;
+        }
+        out.push_str(&match caps {
+            _ if !name.bytes().all(|c| c.is_ascii_digit()) => var(ctx, name),
+            Caps::Keep => format!("${name}"),
+            Caps::Vars => format!("{{vars.{name}}}"),
+            Caps::Re(m) => format!("{{re.{m}.{name}}}"),
+        });
+        i = end;
+    }
+    out.push_str(&s[i..]);
+    out
+}
+
+fn dur(s: &str) -> String {
+    if !s.is_empty() && s.chars().all(|c| c.is_ascii_digit()) {
+        format!("{s}s")
+    } else {
+        s.to_string()
+    }
+}
+
+fn size(s: &str) -> Option<String> {
+    let l = s.to_ascii_lowercase();
+    let (num, unit) = l.split_at(l.find(|c: char| !c.is_ascii_digit()).unwrap_or(l.len()));
+    if !num.is_empty() && num.chars().all(|c| c == '0') {
+        return None; // 0 = unlimited
+    }
+    Some(match unit {
+        "" if !num.is_empty() => format!("{num}B"),
+        "k" | "m" | "g" if !num.is_empty() => format!("{num}{}B", unit.to_ascii_uppercase()),
+        _ => s.to_string(),
+    })
+}
+
+fn secs(s: &str) -> Option<u64> {
+    let mul = match s.chars().last()? {
+        'w' => 604800,
+        'd' => 86400,
+        'h' => 3600,
+        'm' => 60,
+        's' => 1,
+        _ => 0,
+    };
+    let num = if mul == 0 { s } else { &s[..s.len() - 1] };
+    num.parse::<u64>().ok().map(|n| n * mul.max(1))
+}
+
+// ───────────────────────────── collection pass ─────────────────────────────
+
+fn collect_upstream(ctx: &mut Ctx, d: &Dir, stream: bool) {
+    let Some(b) = &d.block else { return };
+    let name = d.args.first().cloned().unwrap_or_default();
+    let mut u = Upstream::default();
+    for x in b {
+        match x.name.as_str() {
+            "server" if !x.args.is_empty() => {
+                u.servers.push((x.args[0].clone(), x.args[1..].to_vec()))
+            }
+            "least_conn" | "ip_hash" | "random" => u.policy = Some(x.name.clone()),
+            "hash" => {
+                let key = x.args.first().map(String::as_str).unwrap_or("");
+                let consistent = x.args.iter().any(|a| a == "consistent");
+                u.policy = Some(match key {
+                    "$remote_addr" | "$binary_remote_addr" => "ip_hash".into(),
+                    "$request_uri" | "$uri" if !consistent => "uri_hash".into(),
+                    k if !consistent && k.starts_with("$http_") => {
+                        format!("header {}", title(&k[6..]))
+                    }
+                    k => {
+                        if !consistent {
+                            ctx.warn(format!(
+                                "line {}: upstream {name}: `hash {k}` approximated with ketama",
+                                x.line
+                            ));
+                        }
+                        format!("ketama {}", q(&map_vars(ctx, k, &Caps::Vars)))
+                    }
+                });
+            }
+            "keepalive" | "keepalive_timeout" | "keepalive_requests" | "zone" => {
+                ctx.ignored.insert(x.name.clone());
+            }
+            _ => ctx.warn(format!(
+                "line {}: upstream {name}: `{}` not supported",
+                x.line, x.name
+            )),
+        }
+    }
+    if stream {
+        ctx.stream_ups.insert(name, u)
+    } else {
+        ctx.http_ups.insert(name, u)
+    };
+}
+
+fn collect_zone(ctx: &mut Ctx, d: &Dir) {
+    let key = d.args.first().map(String::as_str).unwrap_or("");
+    if key != "$binary_remote_addr" && key != "$remote_addr" {
+        ctx.warn(format!(
+            "line {}: limit_req_zone keyed on {key}; nginr rate_limit is per client IP",
+            d.line
+        ));
+    }
+    let zone = d
+        .args
+        .iter()
+        .find_map(|a| a.strip_prefix("zone="))
+        .and_then(|z| z.split(':').next());
+    let rate = d.args.iter().find_map(|a| a.strip_prefix("rate="));
+    if let (Some(z), Some(r)) = (zone, rate) {
+        ctx.zones.insert(z.to_string(), r.to_string());
+    }
+}
+
+/// Expand upstream servers: (addresses incl. `weight=N`, max_fails, fail_timeout).
+fn expand(
+    ctx: &mut Ctx,
+    name: &str,
+    u: &Upstream,
+    prefix: &str,
+) -> (Vec<String>, Option<String>, Option<String>) {
+    let (mut out, mut mf, mut ft) = (Vec::new(), None, None);
+    for (addr, opts) in &u.servers {
+        let mut weight = None;
+        let mut down = false;
+        for o in opts {
+            if let Some(w) = o.strip_prefix("weight=") {
+                weight = Some(w.to_string());
+            } else if let Some(v) = o.strip_prefix("max_fails=") {
+                mf.get_or_insert_with(|| v.to_string());
+            } else if let Some(v) = o.strip_prefix("fail_timeout=") {
+                ft.get_or_insert_with(|| dur(v));
+            } else if o == "down" {
+                down = true;
+            } else {
+                ctx.warn(format!(
+                    "upstream {name}: server option `{o}` on {addr} ignored"
+                ));
+            }
+        }
+        if addr.starts_with("unix:") {
+            ctx.warn(format!(
+                "upstream {name}: unix socket server {addr} not supported"
+            ));
+            continue;
+        }
+        if !down {
+            out.push(format!("{prefix}{addr}"));
+            if let Some(w) = weight.filter(|w| w != "1") {
+                out.push(format!("weight={w}"));
+            }
+        }
+    }
+    (out, mf, ft)
+}
+
+// ───────────────────────────── http servers ─────────────────────────────
+
+struct Listen {
+    ip: Option<String>,
+    port: String,
+    ssl: bool,
+}
+
+fn parse_listen(ctx: &mut Ctx, d: &Dir) -> Option<Listen> {
+    let a0 = d.args.first()?;
+    if a0.starts_with("unix:") {
+        ctx.warn(format!(
+            "line {}: unix socket listen {a0} not supported",
+            d.line
+        ));
+        return None;
+    }
+    let (ip, port) = if let Some(rest) = a0.strip_prefix('[') {
+        match rest.split_once("]:") {
+            Some((h, p)) => (format!("[{h}]"), p.to_string()),
+            None => (format!("[{}", rest), "80".to_string()),
+        }
+    } else if let Some((h, p)) = a0.rsplit_once(':') {
+        (h.to_string(), p.to_string())
+    } else if a0.chars().all(|c| c.is_ascii_digit()) {
+        (String::new(), a0.clone())
+    } else {
+        (a0.clone(), "80".to_string())
+    };
+    let ip = match ip.as_str() {
+        "" | "*" | "0.0.0.0" | "[::]" | "[::0]" => None,
+        _ => Some(ip),
+    };
+    if d.args.iter().any(|a| a == "proxy_protocol") {
+        ctx.warn(format!(
+            "line {}: listen ... proxy_protocol not converted",
+            d.line
+        ));
+    }
+    Some(Listen {
+        ip,
+        port,
+        ssl: d.args.iter().any(|a| a == "ssl"),
+    })
+}
+
+fn push_unique(v: &mut Vec<String>, s: String) {
+    if !v.contains(&s) {
+        v.push(s);
+    }
+}
+
+fn addresses(listens: &[Listen], names: &[String]) -> Vec<String> {
+    let mut out = Vec::new();
+    let any_ssl = listens.iter().any(|l| l.ssl);
+    for l in listens {
+        if names.is_empty() {
+            push_unique(
+                &mut out,
+                format!("{}:{}", l.ip.as_deref().unwrap_or(""), l.port),
+            );
+            continue;
+        }
+        for n in names {
+            let a = if l.ssl {
+                if l.port == "443" {
+                    n.clone()
+                } else {
+                    format!("{n}:{}", l.port)
+                }
+            } else if any_ssl && l.port == "80" {
+                continue; // nginr redirects HTTP→HTTPS itself
+            } else if l.port == "80" {
+                format!("http://{n}")
+            } else {
+                format!("http://{n}:{}", l.port)
+            };
+            push_unique(&mut out, a);
+        }
+    }
+    out
+}
+
+fn https_return(d: &Dir) -> bool {
+    d.name == "return"
+        && d.args.len() == 2
+        && matches!(d.args[0].as_str(), "301" | "302" | "307" | "308")
+        && d.args[1].starts_with("https://")
+}
+
+/// A plain-HTTP server whose only job is redirecting to HTTPS (incl. the certbot pattern).
+fn is_redirect_only(dirs: &[Dir]) -> bool {
+    let mut found = false;
+    for d in dirs {
+        match d.name.as_str() {
+            "listen" | "server_name" | "access_log" | "error_log" | "server_tokens" => {}
+            "return" => found |= https_return(d),
+            "if" | "location" => match &d.block {
+                Some(b)
+                    if !b.is_empty()
+                        && b.iter().all(https_return)
+                        && (d.name == "if" || d.args == ["/"]) =>
+                {
+                    found = true
+                }
+                _ => return false,
+            },
+            _ => return false,
+        }
+    }
+    found
+}
+
+fn http_server(ctx: &mut Ctx, own: &[Dir], inherited: &[Dir]) -> Option<String> {
+    ctx.servers_seen += 1;
+    let mut dirs: Vec<Dir> = inherited
+        .iter()
+        .filter(|i| !own.iter().any(|d| d.name == i.name))
+        .cloned()
+        .collect();
+    dirs.extend(own.iter().cloned());
+    let ssl_on = dirs
+        .iter()
+        .any(|d| d.name == "ssl" && d.args.first().is_some_and(|a| a == "on"));
+    let mut listens = Vec::new();
+    for d in dirs.iter().filter(|d| d.name == "listen") {
+        if let Some(mut l) = parse_listen(ctx, d) {
+            l.ssl |= ssl_on || l.port == "443";
+            listens.push(l);
+        }
+    }
+    let mut names = Vec::new();
+    for d in dirs.iter().filter(|d| d.name == "server_name") {
+        for n in &d.args {
+            if n == "_" || n.is_empty() {
+                continue;
+            }
+            if n.starts_with('~') || n.contains('$') {
+                ctx.warn(format!(
+                    "line {}: regex/variable server_name {n} not supported; skipped",
+                    d.line
+                ));
+                continue;
+            }
+            match n.strip_prefix('.') {
+                Some(r) => {
+                    push_unique(&mut names, r.to_string());
+                    push_unique(&mut names, format!("*.{r}"));
+                }
+                None => push_unique(&mut names, n.clone()),
+            }
+        }
+    }
+    if !listens.iter().any(|l| l.ssl) && is_redirect_only(own) {
+        let label = if names.is_empty() {
+            "(default)".to_string()
+        } else {
+            names.join(" ")
+        };
+        ctx.warn(format!(
+            "dropped HTTP server `{label}` that only redirected to HTTPS — nginr redirects HTTP→HTTPS automatically"
+        ));
+        return None;
+    }
+    if listens.is_empty() {
+        listens.push(Listen {
+            ip: None,
+            port: "80".into(),
+            ssl: ssl_on,
+        });
+    }
+    if !names.is_empty() && listens.iter().any(|l| l.ip.is_some()) {
+        ctx.warn(format!(
+            "server {}: listen IP addresses dropped (nginr binds all interfaces for hostnames)",
+            names[0]
+        ));
+    }
+    let mut body = Vec::new();
+    emit_block(ctx, &dirs, &Inh::default(), None, 1, &mut body);
+    Some(site(&addresses(&listens, &names).join(", "), &body))
+}
+
+fn site(addr: &str, body: &[String]) -> String {
+    if body.is_empty() {
+        format!("{addr} {{\n}}")
+    } else {
+        format!("{addr} {{\n{}\n}}", body.join("\n"))
+    }
+}
+
+fn file_server_lines(inh: &Inh, n: usize) -> Vec<String> {
+    let fs = if inh.autoindex {
+        "file_server browse"
+    } else {
+        "file_server"
+    };
+    match &inh.index {
+        Some(ix) if !(ix == &["index.html"] || ix == &["index.html", "index.htm"]) => vec![
+            ind(n, &format!("{fs} {{")),
+            ind(
+                n + 1,
+                &format!(
+                    "index {}",
+                    ix.iter().map(|s| q(s)).collect::<Vec<_>>().join(" ")
+                ),
+            ),
+            ind(n, "}"),
+        ],
+        _ => vec![ind(n, fs)],
+    }
+}
+
+/// Emit the directives of a server or location block at indent `n`.
+fn emit_block(
+    ctx: &mut Ctx,
+    dirs: &[Dir],
+    parent: &Inh,
+    loc: Option<&Loc>,
+    n: usize,
+    out: &mut Vec<String>,
+) {
+    let mut inh = parent.clone();
+    let (mut hdrs, mut hide) = (None::<Vec<(String, String)>>, Vec::new());
+    for d in dirs {
+        let a0 = d.args.first().cloned().unwrap_or_default();
+        match d.name.as_str() {
+            "root" | "alias" => inh.root = Some(a0),
+            "index" => inh.index = Some(d.args.clone()),
+            "autoindex" => inh.autoindex = a0 == "on",
+            "proxy_set_header" if d.args.len() >= 2 => hdrs
+                .get_or_insert_with(Vec::new)
+                .push((a0, d.args[1].clone())),
+            "proxy_hide_header" => hide.push(a0),
+            "proxy_connect_timeout" => inh.connect = Some(dur(&a0)),
+            "proxy_read_timeout" => inh.read = Some(dur(&a0)),
+            _ => {}
+        }
+    }
+    // nginx: proxy_set_header / proxy_hide_header lists are inherited only if the block sets none.
+    if let Some(h) = hdrs {
+        inh.headers = h;
+    }
+    if !hide.is_empty() {
+        inh.hide = hide;
+    }
+    let (mut strong, mut tried, mut errs) = (false, false, false);
+    for d in dirs {
+        let a = &d.args;
+        let a0 = a.first().map(String::as_str).unwrap_or("");
+        match d.name.as_str() {
+            "listen"
+            | "server_name"
+            | "ssl"
+            | "index"
+            | "autoindex"
+            | "ssl_certificate_key"
+            | "proxy_set_header"
+            | "proxy_hide_header"
+            | "proxy_connect_timeout"
+            | "proxy_read_timeout" => {}
+            "root" => out.push(ind(n, &format!("root * {}", q(a0)))),
+            "alias" => {
+                if let Some(l) = loc.filter(|l| !l.regex) {
+                    let pre = l.path.trim_end_matches('/');
+                    if !pre.is_empty() {
+                        out.push(ind(n, &format!("uri strip_prefix {}", q(pre))));
+                    }
+                }
+                out.push(ind(n, &format!("root * {}", q(a0))));
+                ctx.warn(format!(
+                    "line {}: alias converted to uri strip_prefix + root (verify)",
+                    d.line
+                ));
+            }
+            "location" => emit_location(ctx, d, &inh, n, out),
+            "proxy_pass" => {
+                emit_proxy(ctx, d, &inh, loc, n, out);
+                strong = true;
+            }
+            "return" => {
+                let l = return_line(ctx, d);
+                out.push(ind(n, &l));
+                strong = true;
+            }
+            "try_files" => {
+                let mut args = Vec::new();
+                for x in a {
+                    if x.starts_with('@') {
+                        ctx.warn(format!(
+                            "line {}: try_files fallback to named location {x} not supported",
+                            d.line
+                        ));
+                    }
+                    args.push(q(&map_vars(ctx, x, &Caps::Vars)));
+                }
+                out.push(ind(n, &format!("try_files {}", args.join(" "))));
+                tried = true;
+            }
+            "rewrite" => emit_rewrite(ctx, d, n, out),
+            "add_header" if a.len() >= 2 => {
+                let v = map_vars(ctx, &a[1], &Caps::Vars);
+                out.push(ind(n, &format!("header {} {}", a[0], q(&v))));
+            }
+            "expires" if a0 == "off" => {}
+            "expires" => match secs(a0) {
+                Some(s) => out.push(ind(n, &format!("header Cache-Control \"max-age={s}\""))),
+                None => out.push(ind(n, &ctx.unsupported(d))),
+            },
+            "gzip" => {
+                if a0 == "on" {
+                    out.push(ind(n, "encode gzip zstd"));
+                }
+            }
+            "allow" | "deny" => out.push(ind(n, &format!("{} {}", d.name, q(a0)))),
+            "auth_basic" => {
+                if a0 != "off" && !dirs.iter().any(|x| x.name == "auth_basic_user_file") {
+                    ctx.warn(format!(
+                        "line {}: auth_basic without auth_basic_user_file ignored",
+                        d.line
+                    ));
+                }
+            }
+            "auth_basic_user_file" => {
+                let realm = dirs
+                    .iter()
+                    .find(|x| x.name == "auth_basic")
+                    .and_then(|x| x.args.first())
+                    .cloned();
+                if realm.as_deref() == Some("off") {
+                    continue;
+                }
+                ctx.warn(format!(
+                    "line {}: auth_basic_user_file {a0} not imported (htpasswd apr1/MD5 hashes unsupported); add bcrypt users to the commented basic_auth block",
+                    d.line
+                ));
+                out.push(ind(
+                    n,
+                    &format!(
+                        "# basic_auth {{   # realm {}; users from {a0}",
+                        realm.unwrap_or_default()
+                    ),
+                ));
+                out.push(ind(n, "# \tusername $2a$14$<bcrypt-hash>"));
+                out.push(ind(n, "# }"));
+            }
+            "client_max_body_size" => {
+                if let Some(s) = size(a0) {
+                    out.push(ind(n, &format!("request_body {s}")));
+                }
+            }
+            "limit_req" => {
+                let zone = a.iter().find_map(|x| x.strip_prefix("zone="));
+                let burst = a.iter().find_map(|x| x.strip_prefix("burst="));
+                match zone.and_then(|z| ctx.zones.get(z).cloned()) {
+                    Some(rate) => {
+                        let b = burst.map(|b| format!(" burst {b}")).unwrap_or_default();
+                        out.push(ind(n, &format!("rate_limit {rate}{b}")));
+                    }
+                    None => {
+                        ctx.warn(format!(
+                            "line {}: limit_req zone has no matching limit_req_zone",
+                            d.line
+                        ));
+                        out.push(ind(n, &todo(d)));
+                    }
+                }
+            }
+            "access_log" if a0 == "off" || a0.is_empty() => {}
+            "access_log" if a0.starts_with("syslog:") => out.push(ind(n, &ctx.unsupported(d))),
+            "access_log" => {
+                out.push(ind(n, "log {"));
+                out.push(ind(n + 1, &format!("output file {}", q(a0))));
+                out.push(ind(n, "}"));
+                if let Some(f) = a
+                    .get(1)
+                    .filter(|f| !f.contains('=') && *f != "combined" && *f != "main")
+                {
+                    ctx.warn(format!("line {}: access_log format `{f}` not converted (nginr default format used)", d.line));
+                }
+            }
+            "ssl_certificate" => match dirs
+                .iter()
+                .find(|x| x.name == "ssl_certificate_key")
+                .and_then(|x| x.args.first())
+            {
+                Some(k) => out.push(ind(n, &format!("tls {} {}", q(a0), q(k)))),
+                None => ctx.warn(format!(
+                    "line {}: ssl_certificate without ssl_certificate_key ignored",
+                    d.line
+                )),
+            },
+            "error_page" if errs => {
+                ctx.warn(format!(
+                    "line {}: additional error_page {} ignored (one handle_errors per block)",
+                    d.line,
+                    a.join(" ")
+                ));
+            }
+            "error_page" => {
+                errs = true;
+                emit_error_page(ctx, d, dirs, &inh, n, out);
+            }
+            "if" => {
+                ctx.warn(format!(
+                    "line {}: `if` blocks are not supported; emitted as a comment",
+                    d.line
+                ));
+                out.push(ind(n, &todo(d)));
+            }
+            "fastcgi_pass" | "uwsgi_pass" | "scgi_pass" | "grpc_pass" => {
+                ctx.warn(format!(
+                    "line {}: {} is not supported by nginr; emitted as a comment",
+                    d.line, d.name
+                ));
+                out.push(ind(n, &todo(d)));
+                strong = true;
+            }
+            "include" => include_warn(ctx, d),
+            other if IGNORED.contains(&other) => {
+                ctx.ignored.insert(other.to_string());
+            }
+            _ => out.push(ind(n, &ctx.unsupported(d))),
+        }
+    }
+    let has_files = inh.root.is_some() || inh.autoindex;
+    let handled = match loc {
+        Some(_) => strong || tried,
+        None => strong || dirs.iter().any(|d| d.name == "location" && d.args == ["/"]),
+    };
+    if has_files && !handled {
+        out.extend(file_server_lines(&inh, n));
+    }
+}
+
+fn emit_location(ctx: &mut Ctx, d: &Dir, inh: &Inh, n: usize, out: &mut Vec<String>) {
+    let (modi, path) = match d.args.as_slice() {
+        [p] => ("", p.as_str()),
+        [m, p] => (m.as_str(), p.as_str()),
+        _ => {
+            out.push(ind(n, &ctx.unsupported(d)));
+            return;
+        }
+    };
+    if path.starts_with('@') {
+        ctx.warn(format!(
+            "line {}: named location {path} not supported; emitted as a comment",
+            d.line
+        ));
+        out.push(ind(n, &todo(d)));
+        return;
+    }
+    if !["", "=", "^~", "~", "~*"].contains(&modi) {
+        out.push(ind(n, &ctx.unsupported(d)));
+        return;
+    }
+    let head = if modi.is_empty() {
+        format!("location {} {{", q(path))
+    } else {
+        format!("location {modi} {} {{", q(path))
+    };
+    out.push(ind(n, &head));
+    let loc = Loc {
+        path: path.to_string(),
+        regex: modi.starts_with('~'),
+    };
+    emit_block(
+        ctx,
+        d.block.as_deref().unwrap_or(&[]),
+        inh,
+        Some(&loc),
+        n + 1,
+        out,
+    );
+    out.push(ind(n, "}"));
+}
+
+fn emit_proxy(
+    ctx: &mut Ctx,
+    d: &Dir,
+    inh: &Inh,
+    loc: Option<&Loc>,
+    n: usize,
+    out: &mut Vec<String>,
+) {
+    let target = d.args.first().map(String::as_str).unwrap_or("");
+    let (scheme, rest) = match (
+        target.strip_prefix("http://"),
+        target.strip_prefix("https://"),
+    ) {
+        (Some(r), _) => ("", r),
+        (_, Some(r)) => ("https://", r),
+        _ => ("", target),
+    };
+    if target.contains('$') || rest.starts_with("unix:") || rest.is_empty() {
+        ctx.warn(format!(
+            "line {}: proxy_pass {target} (variables/unix sockets) not supported",
+            d.line
+        ));
+        out.push(ind(n, &todo(d)));
+        return;
+    }
+    let (host, uri) = rest
+        .find('/')
+        .map_or((rest, ""), |i| (&rest[..i], &rest[i..]));
+    let mut sub: Vec<String> = Vec::new();
+    let (ups, mf, ft) = match ctx.http_ups.get(host).cloned() {
+        Some(u) => {
+            if let Some(p) = &u.policy {
+                sub.push(format!("lb_policy {p}"));
+            }
+            expand(ctx, host, &u, scheme)
+        }
+        None => (vec![format!("{scheme}{host}")], None, None),
+    };
+    if !uri.is_empty() {
+        match loc {
+            Some(l) if l.regex => {
+                ctx.warn(format!(
+                    "line {}: URI part of proxy_pass {target} inside a regex location dropped",
+                    d.line
+                ));
+            }
+            _ => {
+                let pre = loc.map(|l| l.path.trim_end_matches('/')).unwrap_or("");
+                let tgt = uri.trim_end_matches('/');
+                if pre != tgt {
+                    if !pre.is_empty() {
+                        out.push(ind(n, &format!("uri strip_prefix {}", q(pre))));
+                    }
+                    if !tgt.is_empty() {
+                        out.push(ind(n, &format!("rewrite {}", q(&format!("{tgt}{{path}}")))));
+                    }
+                    ctx.warn(format!("line {}: proxy_pass URI {uri} converted to strip_prefix/rewrite (best effort, verify)", d.line));
+                }
+            }
+        }
+    }
+    for (k, v) in &inh.headers {
+        let kl = k.to_ascii_lowercase();
+        let drop = v.contains("$proxy_add_x_forwarded_for")
+            || matches!(kl.as_str(), "x-forwarded-for" | "upgrade" | "connection")
+            || (kl == "host"
+                && matches!(v.as_str(), "$host" | "$http_host" | "$host:$server_port"))
+            || (kl == "x-forwarded-proto" && v == "$scheme")
+            || (kl == "x-forwarded-host" && matches!(v.as_str(), "$host" | "$http_host"));
+        if drop {
+            continue;
+        }
+        if v.is_empty() {
+            sub.push(format!("header_up -{k}"));
+        } else {
+            sub.push(format!(
+                "header_up {k} {}",
+                q(&map_vars(ctx, v, &Caps::Vars))
+            ));
+        }
+    }
+    sub.extend(inh.hide.iter().map(|h| format!("header_down -{h}")));
+    if let Some(m) = mf {
+        sub.push(format!("max_fails {m}"));
+    }
+    if let Some(f) = ft {
+        sub.push(format!("fail_duration {f}"));
+    }
+    if inh.connect.is_some() || inh.read.is_some() {
+        sub.push("transport http {".into());
+        if let Some(c) = &inh.connect {
+            sub.push(format!("\tdial_timeout {c}"));
+        }
+        if let Some(r) = &inh.read {
+            sub.push(format!("\tresponse_header_timeout {r}"));
+        }
+        sub.push("}".into());
+    }
+    let head = format!("reverse_proxy {}", ups.join(" "));
+    if sub.is_empty() {
+        out.push(ind(n, &head));
+    } else {
+        out.push(ind(n, &format!("{head} {{")));
+        out.extend(sub.iter().map(|s| ind(n + 1, s)));
+        out.push(ind(n, "}"));
+    }
+}
+
+fn return_line(ctx: &mut Ctx, d: &Dir) -> String {
+    let a = &d.args;
+    let is_code = |s: &str| s.len() == 3 && s.chars().all(|c| c.is_ascii_digit());
+    match a.len() {
+        1 if a[0] == "444" => "abort".into(),
+        1 if is_code(&a[0]) => format!("respond {}", a[0]),
+        1 => format!("redir {} 302", q(&map_vars(ctx, &a[0], &Caps::Vars))),
+        2 if matches!(a[0].as_str(), "301" | "302" | "303" | "307" | "308") => {
+            format!("redir {} {}", q(&map_vars(ctx, &a[1], &Caps::Vars)), a[0])
+        }
+        2 if is_code(&a[0]) => format!(
+            "respond {} {}",
+            qq(&map_vars(ctx, &a[1], &Caps::Vars)),
+            a[0]
+        ),
+        _ => ctx.unsupported(d),
+    }
+}
+
+fn emit_rewrite(ctx: &mut Ctx, d: &Dir, n: usize, out: &mut Vec<String>) {
+    let a = &d.args;
+    if a.len() < 2 {
+        out.push(ind(n, &ctx.unsupported(d)));
+        return;
+    }
+    let (re, rep) = (&a[0], a[1].strip_suffix('?').unwrap_or(&a[1]));
+    let flag = a.get(2).map(String::as_str).unwrap_or("");
+    let redirect = matches!(flag, "redirect" | "permanent")
+        || rep.starts_with("http://")
+        || rep.starts_with("https://")
+        || rep.starts_with("$scheme");
+    if redirect {
+        ctx.matchers += 1;
+        let name = format!("rewrite{}", ctx.matchers);
+        let target = map_vars(ctx, rep, &Caps::Re(name.clone()));
+        let code = if flag == "permanent" { 301 } else { 302 };
+        out.push(ind(n, &format!("@{name} path_regexp {}", q(re))));
+        out.push(ind(n, &format!("redir @{name} {} {code}", q(&target))));
+    } else {
+        if rep.contains('?') {
+            ctx.warn(format!(
+                "line {}: rewrite replacement with query string {rep} may need review",
+                d.line
+            ));
+        }
+        let target = map_vars(ctx, rep, &Caps::Keep);
+        out.push(ind(n, &format!("uri path_regexp {} {}", q(re), q(&target))));
+    }
+}
+
+fn emit_error_page(
+    ctx: &mut Ctx,
+    d: &Dir,
+    dirs: &[Dir],
+    inh: &Inh,
+    n: usize,
+    out: &mut Vec<String>,
+) {
+    let target = d.args.last().map(String::as_str).unwrap_or("");
+    ctx.warn(format!(
+        "line {}: error_page {} approximated with handle_errors (applies to every error status)",
+        d.line,
+        d.args.join(" ")
+    ));
+    out.push(ind(n, "handle_errors {"));
+    if target.starts_with('/') {
+        // Use the root of a matching `location = /50x.html { root ...; }` if present.
+        let root = dirs
+            .iter()
+            .filter(|x| x.name == "location" && x.args.last().is_some_and(|p| p == target))
+            .find_map(|x| {
+                x.block
+                    .as_ref()?
+                    .iter()
+                    .find(|y| y.name == "root")?
+                    .args
+                    .first()
+                    .cloned()
+            });
+        if let Some(r) = &root {
+            out.push(ind(n + 1, &format!("root * {}", q(r))));
+        }
+        out.push(ind(
+            n + 1,
+            &format!("rewrite {}", q(&map_vars(ctx, target, &Caps::Vars))),
+        ));
+        if root.is_some() || inh.root.is_some() {
+            out.push(ind(n + 1, "file_server"));
+        }
+    } else if target.starts_with("http://") || target.starts_with("https://") {
+        out.push(ind(
+            n + 1,
+            &format!("redir {} 302", q(&map_vars(ctx, target, &Caps::Vars))),
+        ));
+    } else {
+        out.push(ind(n + 1, "respond \"{status} error\""));
+    }
+    out.push(ind(n, "}"));
+}
+
+fn include_warn(ctx: &mut Ctx, d: &Dir) {
+    let p = d.args.first().map(String::as_str).unwrap_or("");
+    if p.ends_with("mime.types") || p.contains("fastcgi") {
+        ctx.ignored.insert(format!("include {p}"));
+    } else {
+        ctx.warn(format!(
+            "line {}: include {p} not followed — convert included files separately",
+            d.line
+        ));
+    }
+}
+
+// ───────────────────────────── stream servers ─────────────────────────────
+
+fn stream_server(ctx: &mut Ctx, dirs: &[Dir]) -> Option<String> {
+    ctx.servers_seen += 1;
+    let mut addrs = Vec::new();
+    for d in dirs.iter().filter(|d| d.name == "listen") {
+        let Some(l) = parse_listen(ctx, d) else {
+            continue;
+        };
+        let proto = if d.args.iter().any(|a| a == "udp") {
+            ctx.warn(format!(
+                "line {}: UDP stream server emitted as udp/ address (verify nginr support)",
+                d.line
+            ));
+            "udp"
+        } else {
+            "tcp"
+        };
+        push_unique(
+            &mut addrs,
+            format!("{proto}/{}:{}", l.ip.as_deref().unwrap_or(""), l.port),
+        );
+    }
+    if addrs.is_empty() {
+        ctx.warn("stream server without listen skipped");
+        return None;
+    }
+    let mut body = Vec::new();
+    for d in dirs {
+        match d.name.as_str() {
+            "listen" => {}
+            "proxy_pass" => {
+                let t = d.args.first().map(String::as_str).unwrap_or("");
+                let (ups, policy) = match ctx.stream_ups.get(t).cloned() {
+                    Some(u) => (expand(ctx, t, &u, "").0, u.policy),
+                    None => (vec![t.to_string()], None),
+                };
+                match policy {
+                    Some(p) => {
+                        body.push(ind(1, &format!("proxy {} {{", ups.join(" "))));
+                        body.push(ind(2, &format!("lb_policy {p}")));
+                        body.push(ind(1, "}"));
+                    }
+                    None => body.push(ind(1, &format!("proxy {}", ups.join(" ")))),
+                }
+            }
+            other if IGNORED.contains(&other) => {
+                ctx.ignored.insert(other.to_string());
+            }
+            _ => body.push(ind(1, &ctx.unsupported(d))),
+        }
+    }
+    Some(site(&addrs.join(", "), &body))
+}
+
+// ───────────────────────────── driver ─────────────────────────────
+
+fn other_directive(ctx: &mut Ctx, d: &Dir, scope: &str) {
+    match d.name.as_str() {
+        "include" => include_warn(ctx, d),
+        n if IGNORED.contains(&n) => {
+            ctx.ignored.insert(n.to_string());
+        }
+        _ => ctx.warn(format!(
+            "line {}: {scope}-level directive `{}` not converted",
+            d.line, d.name
+        )),
+    }
+}
+
+pub fn convert(src: &str) -> Result<Converted, String> {
+    let toks = tokenize(src)?;
+    let dirs = parse(&toks, &mut 0, false)?;
+    let mut ctx = Ctx::default();
+    // Pass 1: upstreams and rate-limit zones (may be declared after their use).
+    for d in &dirs {
+        match (d.name.as_str(), &d.block) {
+            ("upstream", Some(_)) => collect_upstream(&mut ctx, d, false),
+            ("limit_req_zone", None) => collect_zone(&mut ctx, d),
+            ("http", Some(b)) => {
+                for x in b {
+                    match x.name.as_str() {
+                        "upstream" => collect_upstream(&mut ctx, x, false),
+                        "limit_req_zone" => collect_zone(&mut ctx, x),
+                        _ => {}
+                    }
+                }
+            }
+            ("stream", Some(b)) => b
+                .iter()
+                .filter(|x| x.name == "upstream")
+                .for_each(|x| collect_upstream(&mut ctx, x, true)),
+            _ => {}
+        }
+    }
+    // Pass 2: sites, in source order.
+    let mut sites = Vec::new();
+    for d in &dirs {
+        let block = d.block.as_deref().unwrap_or(&[]);
+        match d.name.as_str() {
+            "server" => sites.extend(http_server(&mut ctx, block, &[])),
+            "http" => {
+                let inherited: Vec<Dir> = block
+                    .iter()
+                    .filter(|x| INHERITED.contains(&x.name.as_str()))
+                    .cloned()
+                    .collect();
+                for x in block {
+                    match x.name.as_str() {
+                        "server" => sites.extend(http_server(
+                            &mut ctx,
+                            x.block.as_deref().unwrap_or(&[]),
+                            &inherited,
+                        )),
+                        "upstream" | "limit_req_zone" => {}
+                        n if INHERITED.contains(&n) => {}
+                        _ => other_directive(&mut ctx, x, "http"),
+                    }
+                }
+            }
+            "stream" => {
+                for x in block {
+                    match x.name.as_str() {
+                        "server" => {
+                            sites.extend(stream_server(&mut ctx, x.block.as_deref().unwrap_or(&[])))
+                        }
+                        "upstream" => {}
+                        _ => other_directive(&mut ctx, x, "stream"),
+                    }
+                }
+            }
+            "upstream" | "limit_req_zone" => {}
+            _ => other_directive(&mut ctx, d, "main"),
+        }
+    }
+    if ctx.servers_seen == 0 {
+        return Err("no server blocks found (expected http { server { ... } }, stream { ... } or bare server blocks)".into());
+    }
+    if !ctx.ignored.is_empty() {
+        let list = ctx.ignored.iter().cloned().collect::<Vec<_>>().join(", ");
+        ctx.warn(format!("ignored directives with no Nginrfile equivalent (handled automatically or not applicable): {list}"));
+    }
+    let mut s = String::from(HEADER);
+    s.push('\n');
+    for w in &ctx.warnings {
+        s.push_str(&format!("# WARNING: {}\n", w.replace('\n', " ")));
+    }
+    s.push('\n');
+    s.push_str(&sites.join("\n\n"));
+    if !sites.is_empty() {
+        s.push('\n');
+    }
+    Ok(Converted {
+        nginrfile: s,
+        warnings: ctx.warnings,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn conv(src: &str) -> Converted {
+        convert(src).unwrap_or_else(|e| panic!("convert failed: {e}"))
+    }
+
+    #[test]
+    fn simple_proxy_server() {
+        let c = conv(
+            "http { server { listen 80; server_name example.com;
+               location / { proxy_pass http://127.0.0.1:3000;
+                 proxy_set_header Host $host; proxy_set_header X-Real-IP $remote_addr;
+                 proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+                 proxy_set_header X-Forwarded-Proto $scheme; } } }",
+        );
+        let o = &c.nginrfile;
+        assert!(o.starts_with(HEADER), "{o}");
+        assert!(o.contains("http://example.com {\n\tlocation / {\n\t\treverse_proxy 127.0.0.1:3000 {\n\t\t\theader_up X-Real-IP {remote_host}\n\t\t}\n\t}\n}"), "{o}");
+        assert!(!o.contains("Host $") && !o.contains("X-Forwarded"), "{o}");
+    }
+
+    #[test]
+    fn upstream_weights_least_conn_timeouts() {
+        let c = conv(
+            "upstream backend { least_conn; keepalive 16;
+               server 10.0.0.1:8080 weight=3 max_fails=3 fail_timeout=30s;
+               server 10.0.0.2:8080; server 10.0.0.3:8080 down; }
+             server { listen 8080; location /api/ { proxy_pass http://backend;
+               proxy_connect_timeout 5; proxy_read_timeout 60s; proxy_hide_header X-Powered-By; } }",
+        );
+        let o = &c.nginrfile;
+        assert!(o.contains(":8080 {\n\tlocation /api/ {\n\t\treverse_proxy 10.0.0.1:8080 weight=3 10.0.0.2:8080 {\n"), "{o}");
+        for l in [
+            "\t\t\tlb_policy least_conn",
+            "\t\t\theader_down -X-Powered-By",
+            "\t\t\tmax_fails 3",
+            "\t\t\tfail_duration 30s",
+            "\t\t\ttransport http {",
+            "\t\t\t\tdial_timeout 5s",
+            "\t\t\t\tresponse_header_timeout 60s",
+        ] {
+            assert!(o.contains(l), "missing {l:?} in\n{o}");
+        }
+        assert!(!o.contains("10.0.0.3"), "{o}");
+    }
+
+    #[test]
+    fn hash_policies() {
+        let c = conv("upstream a { hash $request_uri consistent; server x:1; } upstream b { hash $request_uri; server y:1; }
+                      upstream h { ip_hash; server z:1; }
+                      server { location /a { proxy_pass http://a; } location /b { proxy_pass https://b; } location /h { proxy_pass http://h; } }");
+        assert!(
+            c.nginrfile.contains("lb_policy ketama {uri}"),
+            "{}",
+            c.nginrfile
+        );
+        assert!(
+            c.nginrfile
+                .contains("reverse_proxy https://y:1 {\n\t\t\tlb_policy uri_hash"),
+            "{}",
+            c.nginrfile
+        );
+        assert!(c.nginrfile.contains("lb_policy ip_hash"));
+    }
+
+    #[test]
+    fn ssl_server_and_dropped_redirect_server() {
+        let c = conv(
+            "http { gzip on;
+               server { listen 80; listen [::]:80; server_name example.com www.example.com; return 301 https://$host$request_uri; }
+               server { listen 443 ssl http2; listen [::]:443 ssl; server_name example.com www.example.com;
+                 ssl_certificate /etc/ssl/a.pem; ssl_certificate_key /etc/ssl/a.key; ssl_protocols TLSv1.2 TLSv1.3;
+                 root /var/www/html; index index.html; client_max_body_size 10m;
+                 add_header X-Frame-Options DENY always; } }",
+        );
+        let o = &c.nginrfile;
+        assert!(o.contains("example.com, www.example.com {\n"), "{o}");
+        for l in [
+            "\ttls /etc/ssl/a.pem /etc/ssl/a.key",
+            "\troot * /var/www/html",
+            "\tencode gzip zstd",
+            "\trequest_body 10MB",
+            "\theader X-Frame-Options DENY\n",
+            "\tfile_server\n}",
+        ] {
+            assert!(o.contains(l), "missing {l:?} in\n{o}");
+        }
+        assert!(!o.contains("http://") && !o.contains("\tredir"), "{o}");
+        assert!(
+            c.warnings
+                .iter()
+                .any(|w| w.contains("only redirected to HTTPS"))
+        );
+        assert!(c.warnings.iter().any(|w| w.contains("ssl_protocols")));
+        assert!(
+            o.contains("# WARNING: dropped HTTP server `example.com www.example.com`"),
+            "{o}"
+        );
+    }
+
+    #[test]
+    fn certbot_redirect_pattern_dropped() {
+        let c = conv(
+            "server { if ($host = example.com) { return 301 https://$host$request_uri; }
+                        listen 80; server_name example.com; return 404; }",
+        );
+        assert!(c.warnings.iter().any(|w| w.contains("only redirected")));
+        assert!(!c.nginrfile.contains("example.com {"));
+    }
+
+    #[test]
+    fn location_modifiers_and_nesting() {
+        let c = conv(
+            r#"server { listen 8080; root /srv;
+                 location = /exact { return 200 "x y"; }
+                 location ^~ /static/ { expires 1d; }
+                 location ~* \.(png|jpg)$ { add_header Cache-Control "max-age=86400"; }
+                 location ~ ^/u/(\d+)$ { return 302 /user?id=$1; }
+                 location /api { location /api/v2 { proxy_pass http://127.0.0.1:9000; } } }"#,
+        );
+        let o = &c.nginrfile;
+        for l in [
+            ":8080 {\n\troot * /srv\n",
+            "\tlocation = /exact {\n\t\trespond \"x y\" 200\n\t}",
+            "\tlocation ^~ /static/ {\n\t\theader Cache-Control \"max-age=86400\"\n\t\tfile_server\n\t}",
+            "\tlocation ~* \\.(png|jpg)$ {\n\t\theader Cache-Control max-age=86400\n\t\tfile_server\n\t}",
+            "\tlocation ~ ^/u/(\\d+)$ {\n\t\tredir /user?id={vars.1} 302\n\t}",
+            "\tlocation /api {\n\t\tlocation /api/v2 {\n\t\t\treverse_proxy 127.0.0.1:9000\n\t\t}\n\t\tfile_server\n\t}",
+        ] {
+            assert!(o.contains(l), "missing {l:?} in\n{o}");
+        }
+        assert!(
+            o.ends_with("\tfile_server\n}\n"),
+            "no catch-all location => site file_server\n{o}"
+        );
+    }
+
+    #[test]
+    fn stream_block() {
+        let c = conv("stream { upstream pg { least_conn; server 10.0.0.1:5432; server 10.0.0.2:5432; }
+                      server { listen 5432; proxy_pass pg; } server { listen 53 udp; proxy_pass 8.8.8.8:53; } }");
+        let o = &c.nginrfile;
+        assert!(o.contains("tcp/:5432 {\n\tproxy 10.0.0.1:5432 10.0.0.2:5432 {\n\t\tlb_policy least_conn\n\t}\n}"), "{o}");
+        assert!(o.contains("udp/:53 {\n\tproxy 8.8.8.8:53\n}"), "{o}");
+    }
+
+    #[test]
+    fn rewrites() {
+        let c = conv("server { listen 80; rewrite ^/old/(.*)$ /new/$1 permanent;
+                       rewrite ^/a/(.*)$ /b/$1 last; rewrite ^/x$ https://other.example/ redirect; }");
+        let o = &c.nginrfile;
+        assert!(
+            o.contains(
+                "\t@rewrite1 path_regexp ^/old/(.*)$\n\tredir @rewrite1 /new/{re.rewrite1.1} 301\n"
+            ),
+            "{o}"
+        );
+        assert!(o.contains("\turi path_regexp ^/a/(.*)$ /b/$1\n"), "{o}");
+        assert!(
+            o.contains("\tredir @rewrite2 https://other.example/ 302"),
+            "{o}"
+        );
+    }
+
+    #[test]
+    fn try_files_and_index() {
+        let c = conv(
+            "server { listen 80; server_name _; root /app; index index.php index.html;
+                       location / { try_files $uri $uri/ /index.html; }
+                       location /php { try_files $uri =404 /index.php$is_args$args; } }",
+        );
+        let o = &c.nginrfile;
+        assert!(o.contains(":80 {\n"), "{o}");
+        assert!(
+            o.contains("\t\ttry_files {path} {path}/ /index.html\n\t}"),
+            "{o}"
+        );
+        assert!(
+            o.contains("try_files {path} =404 /index.php?{query}"),
+            "{o}"
+        );
+        assert!(
+            !o.contains("file_server"),
+            "try_files terminates and location / exists\n{o}"
+        );
+        let c = conv("server { root /app; index index.php; autoindex on; }");
+        assert!(
+            c.nginrfile
+                .contains("\tfile_server browse {\n\t\tindex index.php\n\t}"),
+            "{}",
+            c.nginrfile
+        );
+    }
+
+    #[test]
+    fn unknown_and_unsupported_directives() {
+        let c = conv(
+            "server { listen 80; proxy_cache_valid 200 1h; set $foo \"bar baz\";
+                       location ~ \\.php$ { fastcgi_pass unix:/run/php.sock; fastcgi_param A b; }
+                       location @fallback { proxy_pass http://x; }
+                       if ($http_user_agent ~ bot) { return 403; } include snippets/ssl.conf; }",
+        );
+        let o = &c.nginrfile;
+        assert!(
+            o.contains("\t# TODO nginx: proxy_cache_valid 200 1h;"),
+            "{o}"
+        );
+        assert!(o.contains("\t# TODO nginx: set $foo \"bar baz\";"), "{o}");
+        assert!(
+            o.contains("\t\t# TODO nginx: fastcgi_pass unix:/run/php.sock;"),
+            "{o}"
+        );
+        assert!(
+            o.contains("# TODO nginx: location @fallback { proxy_pass http://x; }"),
+            "{o}"
+        );
+        assert!(
+            o.contains("# TODO nginx: if ($http_user_agent ~ bot) { return 403; }"),
+            "{o}"
+        );
+        for w in [
+            "proxy_cache_valid",
+            "fastcgi_pass",
+            "@fallback",
+            "`if`",
+            "include snippets/ssl.conf",
+        ] {
+            assert!(
+                c.warnings.iter().any(|x| x.contains(w)),
+                "no warning for {w}: {:?}",
+                c.warnings
+            );
+        }
+    }
+
+    #[test]
+    fn tokenizer_comments_quotes_escapes() {
+        let toks = tokenize("a 'b c' \"d \\\"e\\\" # f\" g#h; # comment { ;\n${x}y {}").unwrap();
+        let words: Vec<_> = toks.iter().map(|(t, _)| t.clone()).collect();
+        let w = |s: &str| Tok::Word(s.into());
+        assert_eq!(
+            words,
+            vec![
+                w("a"),
+                w("b c"),
+                w("d \"e\" # f"),
+                w("g#h"),
+                Tok::Semi,
+                w("${x}y"),
+                Tok::Open,
+                Tok::Close
+            ]
+        );
+        let c = conv(
+            "# top comment\nserver { # x\n listen 80; add_header X-T \"a # b \\\"c\\\"\"; add_header X-S '{host} ok'; }",
+        );
+        assert!(
+            c.nginrfile.contains("\theader X-T \"a # b \\\"c\\\"\""),
+            "{}",
+            c.nginrfile
+        );
+        assert!(
+            c.nginrfile.contains("\theader X-S \"{host} ok\""),
+            "{}",
+            c.nginrfile
+        );
+        assert!(convert("server { listen 80; ").is_err());
+        assert!(convert("server { add_header X \"open; }").is_err());
+        assert!(convert("server { listen 80 }").is_err());
+        assert!(convert("events { }").is_err(), "no servers");
+    }
+
+    #[test]
+    fn variables_and_misc_mappings() {
+        let c = conv("limit_req_zone $binary_remote_addr zone=one:10m rate=10r/s;
+            server { listen 127.0.0.1:8081; server_name _;
+              location / { proxy_pass http://b; proxy_set_header X-P $http_x_forwarded_proto;
+                proxy_set_header X-Q $arg_page; proxy_set_header X-C $cookie_sid; proxy_set_header Accept-Encoding \"\"; }
+              location /x/ { proxy_pass http://b/api/; }
+              location /bad { return 444; } location /p { auth_basic \"Admin\"; auth_basic_user_file /etc/nginx/.htpasswd; return 200; }
+              limit_req zone=one burst=20 nodelay; allow 10.0.0.0/8; deny all; access_log /var/log/x.log; access_log off;
+              error_page 500 502 /50x.html; location = /50x.html { root /usr/share/nginx/html; } }");
+        let o = &c.nginrfile;
+        for l in [
+            "127.0.0.1:8081 {",
+            "header_up X-P {header.X-Forwarded-Proto}",
+            "header_up X-Q {query.page}",
+            "header_up X-C {cookie.sid}",
+            "header_up -Accept-Encoding",
+            "\t\turi strip_prefix /x\n\t\trewrite /api{path}\n\t\treverse_proxy b",
+            "\t\tabort",
+            "# basic_auth {   # realm Admin; users from /etc/nginx/.htpasswd",
+            "\trate_limit 10r/s burst 20",
+            "\tallow 10.0.0.0/8\n\tdeny all",
+            "\tlog {\n\t\toutput file /var/log/x.log\n\t}",
+            "\thandle_errors {\n\t\troot * /usr/share/nginx/html\n\t\trewrite /50x.html\n\t\tfile_server\n\t}",
+        ] {
+            assert!(o.contains(l), "missing {l:?} in\n{o}");
+        }
+        assert!(c.warnings.iter().any(|w| w.contains("htpasswd")));
+        assert!(c.warnings.iter().any(|w| w.contains("error_page")));
+    }
+
+    #[test]
+    fn plain_http_hostname_and_deterministic() {
+        let src = "server { listen 80; server_name example.org; location / { return 200 'hi'; } }
+                   server { listen 8443 ssl; server_name a.test; ssl_certificate c; ssl_certificate_key k; }";
+        let a = conv(src).nginrfile;
+        assert!(
+            a.contains("http://example.org {\n\tlocation / {\n\t\trespond \"hi\" 200\n\t}\n}"),
+            "{a}"
+        );
+        assert!(a.contains("a.test:8443 {\n\ttls c k\n}"), "{a}");
+        assert_eq!(a, conv(src).nginrfile);
+        assert_eq!(
+            a.lines().nth(1),
+            Some(""),
+            "no warnings => blank line after header\n{a}"
+        );
+    }
+
+    #[test]
+    fn quoting_rules() {
+        assert_eq!(q("{host}{uri}"), "{host}{uri}");
+        assert_eq!(q("a b"), "\"a b\"");
+        assert_eq!(q("^/a{2}"), "\"^/a{2}\"");
+        assert_eq!(q("x#y"), "\"x#y\"");
+        assert_eq!(q(""), "\"\"");
+    }
+}
