@@ -1,0 +1,387 @@
+<!DOCTYPE html>
+<html lang="en" class="no-js">
+<head>
+<script>document.documentElement.className="js"</script>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Docs · nginr</title>
+<meta name="description" content="nginr documentation: install, Nginrfile, reverse proxy, automatic HTTPS, security and migrating from nginx.">
+<meta name="theme-color" content="#0a0b0d">
+<meta property="og:title" content="Docs · nginr">
+<meta property="og:description" content="nginr documentation: install, Nginrfile, reverse proxy, automatic HTTPS, security and migrating from nginx.">
+<meta property="og:type" content="website">
+<link rel="icon" href="../favicon.svg" type="image/svg+xml">
+<link rel="stylesheet" href="../assets/style.css">
+</head>
+<body>
+<header class="nav">
+  <div class="wrap">
+    <a class="brand" href="../" aria-label="nginr home"><img src="../assets/logo.svg" alt="">nginr</a>
+    <span class="pill">v0.1.0</span>
+    <nav class="nav-links" aria-label="Main">
+      <a href="../docs/" class="active">Docs</a>
+      <a href="../#benchmarks">Benchmarks</a>
+      <a href="../#security">Security</a>
+      <a href="../docs/#migrate">From nginx</a>
+      <a href="https://github.com/svviitzerland/nginr/releases">Releases</a>
+    </nav>
+    <div class="nav-right">
+      <a class="btn sm gh-star" href="https://github.com/svviitzerland/nginr"><svg width="18" height="18" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M12 .5a12 12 0 0 0-3.8 23.4c.6.1.8-.3.8-.6v-2c-3.3.7-4-1.6-4-1.6-.6-1.4-1.4-1.8-1.4-1.8-1.1-.7.1-.7.1-.7 1.2.1 1.8 1.2 1.8 1.2 1.1 1.8 2.8 1.3 3.5 1 .1-.8.4-1.3.8-1.6-2.7-.3-5.5-1.3-5.5-6 0-1.3.5-2.4 1.2-3.2-.1-.3-.5-1.5.1-3.2 0 0 1-.3 3.3 1.2a11.5 11.5 0 0 1 6 0C17.3 4.7 18.3 5 18.3 5c.7 1.7.2 2.9.1 3.2.8.8 1.2 1.9 1.2 3.2 0 4.6-2.8 5.6-5.5 5.9.4.4.8 1.1.8 2.2v3.3c0 .3.2.7.8.6A12 12 0 0 0 12 .5Z"/></svg> Star on GitHub</a>
+      <a class="icon-btn" href="https://github.com/svviitzerland/nginr" aria-label="GitHub"><svg width="18" height="18" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M12 .5a12 12 0 0 0-3.8 23.4c.6.1.8-.3.8-.6v-2c-3.3.7-4-1.6-4-1.6-.6-1.4-1.4-1.8-1.4-1.8-1.1-.7.1-.7.1-.7 1.2.1 1.8 1.2 1.8 1.2 1.1 1.8 2.8 1.3 3.5 1 .1-.8.4-1.3.8-1.6-2.7-.3-5.5-1.3-5.5-6 0-1.3.5-2.4 1.2-3.2-.1-.3-.5-1.5.1-3.2 0 0 1-.3 3.3 1.2a11.5 11.5 0 0 1 6 0C17.3 4.7 18.3 5 18.3 5c.7 1.7.2 2.9.1 3.2.8.8 1.2 1.9 1.2 3.2 0 4.6-2.8 5.6-5.5 5.9.4.4.8 1.1.8 2.2v3.3c0 .3.2.7.8.6A12 12 0 0 0 12 .5Z"/></svg></a>
+      <button class="icon-btn menu-btn" type="button" aria-label="Menu"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><path d="M4 7h16M4 12h16M4 17h16"/></svg></button>
+    </div>
+  </div>
+</header>
+
+<main class="wrap">
+  <button class="btn sm doc-menu" type="button" style="margin-top:20px"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><path d="M4 7h16M4 12h16M4 17h16"/></svg> Sections</button>
+  <div class="docs">
+    <aside class="side" aria-label="Docs"><h6>Start</h6><a href="#introduction">Introduction</a><a href="#install">Install</a><a href="#quick-start">Quick start</a><h6>Config</h6><a href="#nginrfile">The Nginrfile</a><a href="#addresses">Site addresses</a><a href="#matchers">Matchers and routing</a><h6>Serving</h6><a href="#static-files">Static files</a><a href="#compression">Compression</a><a href="#redirects">Redirects and rewrites</a><a href="#headers">Headers</a><h6>Proxy</h6><a href="#reverse-proxy">Reverse proxy</a><a href="#load-balancing">Load balancing</a><a href="#health-checks">Health checks</a><a href="#cache">Response cache</a><a href="#tcp">TCP proxy</a><h6>Security</h6><a href="#https">Automatic HTTPS</a><a href="#security">Security model</a><a href="#access">Access control and limits</a><h6>Operate</h6><a href="#placeholders">Placeholders</a><a href="#logging">Logging</a><a href="#global-options">Global options</a><a href="#admin">Admin API and metrics</a><a href="#zero-downtime">Zero downtime</a><h6>More</h6><a href="#migrate">Migrate from nginx</a><a href="#benchmarks">Benchmarks</a><a href="#cli">CLI reference</a></aside>
+    <article class="prose"><section id="introduction">
+<div class="kicker">Documentation</div>
+<h1>nginr docs</h1>
+<p class="lead">nginr is a web server, reverse proxy and load balancer in Rust. These docs are short on purpose. Each section shows the config you need and nothing more.</p>
+<div class="callout ok"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M20 6 9 17l-5-5"/></svg><p>New here? Read <a href='#install'>Install</a> and <a href='#quick-start'>Quick start</a>. That covers most sites in five minutes.</p></div>
+</section><section id="install"><h2>Install</h2>
+<p>One command on Linux and macOS, x86_64 and ARM64.</p>
+<pre><code>curl -fsSL https://raw.githubusercontent.com/svviitzerland/nginr/main/install.sh | sh</code></pre>
+<p>The script downloads the right binary from GitHub Releases, verifies its SHA-256 checksum and installs it to <code>/usr/local/bin</code>. On Linux it also allows nginr to bind ports 80 and 443 without root.</p>
+<h3>Options</h3>
+<pre><code>NGINR_VERSION=v0.1.0 sh install.sh          # a specific version
+NGINR_INSTALL_DIR=$HOME/.local/bin sh install.sh   # another folder</code></pre>
+<h3>Manual download</h3>
+<p>Grab a tarball from <a href="https://github.com/svviitzerland/nginr/releases">Releases</a>, check it and copy the binary.</p>
+<pre><code>tar xzf nginr-v0.1.0-x86_64-unknown-linux-gnu.tar.gz
+sudo install -m 755 nginr-v0.1.0-x86_64-unknown-linux-gnu/nginr /usr/local/bin/
+sudo setcap cap_net_bind_service=+ep /usr/local/bin/nginr</code></pre>
+<h3>Verify a release</h3>
+<pre><code>gh attestation verify nginr-v0.1.0-x86_64-unknown-linux-gnu.tar.gz --repo svviitzerland/nginr</code></pre>
+</section><section id="quick-start"><h2>Quick start</h2>
+<p>No config needed for the common jobs.</p>
+<pre><code># serve the current folder on :8080
+nginr file-server --browse
+
+# put an app behind HTTPS (point your DNS at this machine first)
+nginr reverse-proxy --from example.com --to localhost:3000</code></pre>
+<p>For anything more, create a file named <code>Nginrfile</code> and run <code>nginr run</code> in the same folder.</p>
+<pre><code>example.com {
+	encode zstd gzip
+	root * /srv/www
+	file_server
+}
+
+api.example.com {
+	reverse_proxy app1:8080 app2:8080
+}</code></pre>
+<div class="callout ok"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M20 6 9 17l-5-5"/></svg><p>Both sites get certificates from Let's Encrypt, renewals, HTTP to HTTPS redirects and HTTP/2. You did not write any of that.</p></div>
+</section><section id="nginrfile"><h2>The Nginrfile</h2>
+<p>A config is a list of sites. Each site starts with one or more addresses and holds directives in braces.</p>
+<pre><code>{
+	email you@example.com      # global options go in a block with no address
+}
+
+example.com, www.example.com {
+	root * /srv/www
+	file_server
+}</code></pre>
+<ul>
+<li>Comments start with <code>#</code>.</li>
+<li>Environment variables: <code>{$PORT}</code> or with a default <code>{$PORT:8080}</code>.</li>
+<li>Reuse blocks with snippets: define <code>(name) { ... }</code> and write <code>import name</code>.</li>
+<li>Split big configs with <code>import sites/*.conf</code>.</li>
+<li>A <code>Caddyfile</code> works too. nginr looks for <code>Nginrfile</code> first.</li>
+</ul>
+<p>Check and tidy a config before you ship it.</p>
+<pre><code>nginr validate        # errors show file:line and a hint
+nginr fmt --overwrite</code></pre>
+</section><section id="addresses"><h2>Site addresses</h2>
+<table><tr><th>Address</th><th>Meaning</th></tr>
+<tr><td><code>example.com</code></td><td>HTTPS with a public certificate, plus a redirect from HTTP</td></tr>
+<tr><td><code>*.example.com</code></td><td>Any subdomain</td></tr>
+<tr><td><code>localhost</code>, <code>app.test</code></td><td>HTTPS with the local CA</td></tr>
+<tr><td><code>http://example.com</code></td><td>Plain HTTP only</td></tr>
+<tr><td><code>:8080</code></td><td>Any host on port 8080, plain HTTP</td></tr>
+<tr><td><code>tcp/:5432</code></td><td>A TCP proxy, see <a href="#tcp">TCP proxy</a></td></tr>
+</table>
+</section><section id="matchers"><h2>Matchers and routing</h2>
+<p>Most directives take an optional matcher to limit them to some requests.</p>
+<pre><code>example.com {
+	@api path /api/*
+	reverse_proxy @api localhost:9000
+
+	@post {
+		method POST
+		path /upload
+	}
+	request_body @post {
+		max_size 50MB
+	}
+
+	file_server
+}</code></pre>
+<p>Matchers: <code>path</code>, <code>path_regexp</code>, <code>host</code>, <code>method</code>, <code>header</code>, <code>header_regexp</code>, <code>query</code>, <code>remote_ip</code>, <code>protocol</code> and <code>not</code>.</p>
+<h3>handle and handle_path</h3>
+<p><code>handle</code> blocks are exclusive. The most specific one wins. <code>handle_path</code> also strips the matched prefix.</p>
+<pre><code>handle_path /api/* {
+	reverse_proxy localhost:9000    # /api/users arrives as /users
+}
+handle {
+	root * /srv/www
+	file_server
+}</code></pre>
+<h3>location, the nginx way</h3>
+<p>Prefer nginx rules? <code>location</code> follows them exactly. <code>=</code> first, then the longest prefix, <code>^~</code> stops the search, then regex in order.</p>
+<pre><code>location = /health { respond &quot;ok&quot; }
+location ^~ /static/ { file_server }
+location ~ \.php$ { reverse_proxy php:9000 }</code></pre>
+</section><section id="static-files"><h2>Static files</h2>
+<pre><code>example.com {
+	root * /srv/www
+	file_server {
+		browse                      # directory listings
+		precompressed br zstd gzip  # serve app.js.br if present
+		hide .git .env
+	}
+}</code></pre>
+<p>ETag and Last-Modified, 304 responses, byte ranges and an in memory cache for small hot files are automatic.</p>
+<h3>Single page apps</h3>
+<pre><code>try_files {path} /index.html</code></pre>
+</section><section id="compression"><h2>Compression</h2>
+<pre><code>encode zstd br gzip
+encode {
+	gzip
+	level 5
+	minimum_length 1024
+}</code></pre>
+<p>nginr picks the best encoding the client accepts and only compresses text like types.</p>
+</section><section id="redirects"><h2>Redirects and rewrites</h2>
+<pre><code>redir /old /new permanent         # 308
+redir https://new.example.com{uri}  # whole site
+rewrite /app /app/index.html      # internal, the URL stays
+uri strip_prefix /api
+respond /health &quot;ok&quot; 200</code></pre>
+</section><section id="headers"><h2>Headers</h2>
+<pre><code>header {
+	Strict-Transport-Security &quot;max-age=31536000&quot;
+	X-Content-Type-Options nosniff
+	-Server                 # remove
+	?Cache-Control &quot;max-age=60&quot;   # set only if missing
+}
+request_header X-Request-Id {request_id}</code></pre>
+</section><section id="reverse-proxy"><h2>Reverse proxy</h2>
+<pre><code>reverse_proxy localhost:3000
+reverse_proxy https://api.internal:8443
+reverse_proxy h2c://grpc:50051</code></pre>
+<p>WebSockets just work. nginr keeps the client Host header for HTTP upstreams and sets correct <code>X-Forwarded-For</code>, <code>-Proto</code> and <code>-Host</code> headers. Incoming forwarded headers are only trusted from <code>trusted_proxies</code>.</p>
+<pre><code>reverse_proxy app:8080 {
+	header_up X-Real-IP {remote_host}
+	header_down -X-Powered-By
+	transport http {
+		dial_timeout 3s
+		response_header_timeout 30s
+		keepalive 90s
+	}
+}</code></pre>
+</section><section id="load-balancing"><h2>Load balancing</h2>
+<pre><code>reverse_proxy app1:8080 app2:8080 app3:8080 {
+	lb_policy least_conn
+	lb_retries 2
+}</code></pre>
+<table><tr><th>Policy</th><th>Picks</th></tr>
+<tr><td><code>random</code></td><td>A random healthy upstream (default)</td></tr>
+<tr><td><code>round_robin</code></td><td>Each upstream in turn, honoring <code>weight=N</code></td></tr>
+<tr><td><code>least_conn</code></td><td>The one with fewest requests in flight</td></tr>
+<tr><td><code>p2c</code></td><td>The less busy of two random picks</td></tr>
+<tr><td><code>first</code></td><td>The first healthy one, for failover</td></tr>
+<tr><td><code>ip_hash</code>, <code>uri_hash</code></td><td>Sticky by client IP or by URI</td></tr>
+<tr><td><code>header X</code>, <code>cookie X</code></td><td>Sticky by a header or cookie value</td></tr>
+<tr><td><code>ketama {key}</code></td><td>Sticky by any placeholder</td></tr>
+</table>
+<p>Hash policies use Ketama consistent hashing, so adding a server moves as few clients as possible.</p>
+</section><section id="health-checks"><h2>Health checks</h2>
+<pre><code>reverse_proxy app1:8080 app2:8080 {
+	health_uri /health
+	health_interval 5s
+	health_timeout 2s
+	max_fails 3
+	fail_duration 30s
+}</code></pre>
+<p>Active checks probe each upstream in the background. Passive checks mark a server down after failed requests. If every upstream is down, nginr still tries them rather than failing fast.</p>
+</section><section id="cache"><h2>Response cache</h2>
+<pre><code>cache {
+	ttl 1m            # for responses without cache headers
+	stale 5m          # serve stale when the upstream fails
+	max_size 512MB
+}
+reverse_proxy app:8080</code></pre>
+<p>Cache-Control and Expires are respected. A cache lock lets one request refresh a key while others wait, so a burst of misses hits your app once. Responses carry <code>x-cache: HIT</code> or <code>MISS</code>.</p>
+</section><section id="tcp"><h2>TCP proxy</h2>
+<pre><code>tcp/:5432 {
+	proxy db1:5432 db2:5432 {
+		lb_policy least_conn
+	}
+	allow 10.0.0.0/8
+	deny all
+}</code></pre>
+</section><section id="https"><h2>Automatic HTTPS</h2>
+<p>Every site with a public name gets a Let's Encrypt certificate. nginr renews 30 days before expiry and retries with backoff if the CA is down.</p>
+<pre><code>{
+	email you@example.com
+	# acme_staging           # test against the staging CA
+}</code></pre>
+<table><tr><th>Directive</th><th>Effect</th></tr>
+<tr><td><code>tls internal</code></td><td>Use the local CA, good for internal tools</td></tr>
+<tr><td><code>tls cert.pem key.pem</code></td><td>Use your own certificate</td></tr>
+<tr><td><code>auto_https off</code></td><td>Global option to turn it all off</td></tr>
+</table>
+<p>Run <code>nginr trust</code> once to make your machine trust the local CA.</p>
+</section><section id="security"><h2>Security model</h2>
+<p>nginr is built so that the default config is the safe config.</p>
+<ul>
+<li><b>Memory safe.</b> Safe Rust throughout. <code>unsafe</code> appears only where listening sockets are handed to a new process during an upgrade.</li>
+<li><b>TLS.</b> rustls on AWS-LC. TLS 1.2 and 1.3 only. X25519MLKEM768 post-quantum key exchange preferred, then X25519 and P-256. Session tickets with rotating keys.</li>
+<li><b>Files.</b> Request paths are decoded and resolved inside the site root. <code>..</code> and encoded tricks can not escape it.</li>
+<li><b>Client IPs.</b> Forwarded headers from untrusted clients are replaced, not appended.</li>
+<li><b>Slow clients.</b> Header read and TLS handshake timeouts, body size limits and <code>max_connections</code> load shedding.</li>
+<li><b>Admin API.</b> Bound to localhost:2019. Requests with a non loopback Host or a foreign Origin are rejected, which stops DNS rebinding.</li>
+<li><b>Supply chain.</b> Releases are built by GitHub Actions with signed provenance. CI runs <code>cargo audit</code> on every push.</li>
+</ul>
+<p>Found a vulnerability? Please report it privately. See <a href="https://github.com/svviitzerland/nginr/blob/main/SECURITY.md">SECURITY.md</a>.</p>
+</section><section id="access"><h2>Access control and limits</h2>
+<pre><code>allow 192.168.0.0/16 private_ranges
+deny all
+
+basic_auth /admin/* {
+	alice $2b$12$...        # nginr hash-password
+}
+
+rate_limit 100r/s burst 50
+rate_limit {
+	key {header.X-Api-Key}
+	rate 1000r/m
+}
+
+request_body {
+	max_size 10MB
+}</code></pre>
+<p>Rate limits answer <code>429</code> with a <code>Retry-After</code> header. Bcrypt checks run off the request threads and successful logins are remembered for five minutes.</p>
+</section><section id="placeholders"><h2>Placeholders</h2>
+<p>Use request values anywhere a directive takes text.</p>
+<table><tr><th>Placeholder</th><th>Value</th></tr>
+<tr><td><code>{host}</code> <code>{path}</code> <code>{query}</code> <code>{uri}</code></td><td>Parts of the request</td></tr>
+<tr><td><code>{method}</code> <code>{scheme}</code> <code>{remote_host}</code></td><td>Method, http or https, client IP</td></tr>
+<tr><td><code>{header.Name}</code> <code>{query.name}</code> <code>{cookie.name}</code></td><td>One header, query value or cookie</td></tr>
+<tr><td><code>{labels.0}</code> <code>{uri.path.0}</code></td><td>Host label or path segment by index</td></tr>
+<tr><td><code>{request_id}</code> <code>{upstream_hostport}</code></td><td>Unique id, chosen upstream</td></tr>
+</table>
+</section><section id="logging"><h2>Logging</h2>
+<pre><code>log {
+	output file /var/log/nginr/access.log
+	format json        # or common, console
+}</code></pre>
+<p>Access logs are written by a background thread, so a slow disk never slows a request.</p>
+</section><section id="global-options"><h2>Global options</h2>
+<pre><code>{
+	email you@example.com
+	admin localhost:2019     # or off
+	workers 4                # default: one per CPU
+	grace_period 10s         # drain time on reload and stop
+	max_connections 100000
+	trusted_proxies 10.0.0.0/8
+	servers {
+		protocols h1 h2
+		timeouts {
+			read_header 10s
+			idle 2m
+		}
+	}
+}</code></pre>
+</section><section id="admin"><h2>Admin API and metrics</h2>
+<table><tr><th>Endpoint</th><th>Does</th></tr>
+<tr><td><code>GET /status</code></td><td>HTML status page</td></tr>
+<tr><td><code>GET /metrics</code></td><td>Prometheus metrics</td></tr>
+<tr><td><code>GET /upstreams</code></td><td>Live upstream health and load</td></tr>
+<tr><td><code>GET /certificates</code></td><td>Certificates and their expiry</td></tr>
+<tr><td><code>POST /load</code></td><td>Apply a new config</td></tr>
+<tr><td><code>DELETE /cache</code></td><td>Purge the response cache</td></tr>
+</table>
+<p>Expose metrics on a site instead with the <code>metrics</code> directive.</p>
+</section><section id="zero-downtime"><h2>Zero downtime</h2>
+<pre><code>nginr reload     # new config, open connections keep going
+nginr upgrade    # new binary takes over the sockets
+nginr stop       # finish in flight requests, then exit</code></pre>
+<p>Signals work too: <code>HUP</code> reloads, <code>USR2</code> upgrades, <code>TERM</code> stops. Use <code>nginr run --watch</code> during development to reload on save.</p>
+</section><section id="migrate"><h2>Migrate from nginx</h2>
+<pre><code>nginr adapt --nginx /etc/nginx/nginx.conf --out Nginrfile</code></pre>
+<p>The converter understands <code>server</code>, <code>listen</code>, <code>server_name</code>, <code>location</code>, <code>upstream</code>, <code>proxy_pass</code>, <code>proxy_set_header</code>, <code>root</code>, <code>try_files</code>, <code>return</code>, <code>rewrite</code>, <code>gzip</code>, <code>add_header</code>, <code>allow</code>, <code>deny</code> and more. Existing certificates carry over as <code>tls cert key</code> lines. Delete them to let nginr manage HTTPS for you.</p>
+<div class="callout"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><circle cx="12" cy="12" r="10"/><path d="M12 16v-4M12 8h.01"/></svg><p>Anything without a direct match, like <code>if</code> or <code>map</code>, stays in the output as a <code># TODO nginx:</code> comment with the original line. Nothing is dropped silently.</p></div>
+<h3>Coming from Caddy</h3>
+<p>Your Caddyfile mostly runs as is. Directives, matchers, snippets, placeholders and <code>import</code> work the same way.</p>
+</section><section id="benchmarks"><h2>Benchmarks</h2>
+<p>Three AWS Graviton3 machines in one placement group: a c7g.xlarge server (4 vCPU), a c7g.2xlarge load generator and a c7g.large backend. Tools were wrk, h2load and oha. Each run is 15 seconds after a warmup. Requests per second unless noted.</p>
+<table><tr><th>Test</th><th>nginr</th><th>nginx 1.31</th><th>Caddy 2</th></tr><tr><td>Static file 1 KB, 256 conns</td><td>393k</td><td>406k</td><td>62k</td></tr><tr><td>Static file 1 KB, 10k conns</td><td>298k</td><td>334k</td><td>53k</td></tr><tr><td>Static file 1 MB</td><td>1,476</td><td>1,476</td><td>1,476</td></tr><tr><td>HTTPS HTTP/1.1</td><td><b>320k</b></td><td>297k</td><td>66k</td></tr><tr><td>HTTPS HTTP/2, 16 streams</td><td>364k</td><td><b>467k</b></td><td>31k</td></tr><tr><td>TLS handshakes</td><td><b>17.2k</b></td><td>9.8k</td><td>7.6k</td></tr><tr><td>Reverse proxy</td><td>178k</td><td><b>240k</b></td><td>33k</td></tr><tr><td>gzip JSON</td><td>46.2k</td><td>46.6k</td><td>30.4k</td></tr><tr><td>Idle memory</td><td><b>30 MB</b></td><td>134 MB</td><td>52 MB</td></tr><tr><td>Memory under HTTPS load</td><td><b>53 MB</b></td><td>154 MB</td><td>101 MB</td></tr></table>
+<p>The 1 MB test is limited by the network link for all three. nginx is still ahead on HTTP/2 and proxying, and closing that gap is the top item on the roadmap. Caddy trails in every test.</p>
+</section><section id="cli"><h2>CLI reference</h2>
+<table><tr><th>Command</th><th>Does</th></tr>
+<tr><td><code>nginr run</code></td><td>Run in the foreground. <code>--config</code>, <code>--watch</code>, <code>--log-format json</code></td></tr>
+<tr><td><code>nginr validate</code></td><td>Check a config</td></tr>
+<tr><td><code>nginr fmt</code></td><td>Format a config</td></tr>
+<tr><td><code>nginr reload</code></td><td>Apply the config file to a running server</td></tr>
+<tr><td><code>nginr upgrade</code></td><td>Replace the running binary with zero downtime</td></tr>
+<tr><td><code>nginr stop</code></td><td>Stop gracefully</td></tr>
+<tr><td><code>nginr file-server</code></td><td>Serve a folder with no config</td></tr>
+<tr><td><code>nginr reverse-proxy</code></td><td>Proxy with no config</td></tr>
+<tr><td><code>nginr adapt</code></td><td>Convert an nginx config</td></tr>
+<tr><td><code>nginr hash-password</code></td><td>Make a bcrypt hash</td></tr>
+<tr><td><code>nginr trust</code></td><td>Trust the local CA</td></tr>
+<tr><td><code>nginr version</code></td><td>Print the version</td></tr>
+</table>
+<div class="next"><a href="#install"><small>Back to</small><b>Install</b></a><a href="https://github.com/svviitzerland/nginr"><small>Star and follow</small><b>nginr on GitHub</b></a></div>
+</section></article>
+    <nav class="toc" aria-label="Popular"><h6>Popular</h6><a href="#introduction">Introduction</a><a href="#install">Install</a><a href="#quick-start">Quick start</a><a href="#nginrfile">The Nginrfile</a><a href="#addresses">Site addresses</a><a href="#matchers">Matchers and routing</a><a href="#reverse-proxy">Reverse proxy</a><a href="#load-balancing">Load balancing</a><a href="#health-checks">Health checks</a><a href="#cache">Response cache</a><a href="#tcp">TCP proxy</a><a href="#https">Automatic HTTPS</a><a href="#security">Security model</a><a href="#access">Access control and limits</a></nav>
+  </div>
+</main>
+<footer>
+  <div class="wrap">
+    <div class="foot">
+      <div>
+        <a class="brand" href="../"><img src="../assets/logo.svg" alt="">nginr</a>
+        <p>Fast as nginx. Easy as Caddy. Secure by default. One small binary for your web server, reverse proxy and load balancer.</p>
+      </div>
+      <div>
+        <h5>Product</h5>
+        <ul>
+          <li><a href="../docs/#install">Install</a></li>
+          <li><a href="../docs/#quick-start">Quick start</a></li>
+          <li><a href="../#benchmarks">Benchmarks</a></li>
+          <li><a href="https://github.com/svviitzerland/nginr/releases">Releases</a></li>
+        </ul>
+      </div>
+      <div>
+        <h5>Docs</h5>
+        <ul>
+          <li><a href="../docs/#nginrfile">Nginrfile</a></li>
+          <li><a href="../docs/#reverse-proxy">Reverse proxy</a></li>
+          <li><a href="../docs/#https">Automatic HTTPS</a></li>
+          <li><a href="../docs/#migrate">Migrate from nginx</a></li>
+        </ul>
+      </div>
+      <div>
+        <h5>Project</h5>
+        <ul>
+          <li><a href="https://github.com/svviitzerland/nginr">GitHub</a></li>
+          <li><a href="https://github.com/svviitzerland/nginr/blob/main/SECURITY.md">Security policy</a></li>
+          <li><a href="https://github.com/svviitzerland/nginr/issues">Issues</a></li>
+          <li><a href="https://github.com/svviitzerland/nginr/blob/main/LICENSE">Apache 2.0 license</a></li>
+        </ul>
+      </div>
+    </div>
+    <div class="foot-bottom">
+      <span class="made"><span class="dot"></span>&nbsp;Built in Rust. Inspired by nginx, Caddy and Pingora.</span>
+      <span>© 2026 nginr contributors</span>
+    </div>
+  </div>
+</footer>
+<script src="../assets/site.js" defer></script>
+</body>
+</html>
