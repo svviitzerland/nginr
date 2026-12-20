@@ -297,7 +297,7 @@ pub struct ListenerCfg {
 
 #[derive(Default)]
 pub struct HostRouter {
-    exact: HashMap<String, Arc<Site>>,
+    exact: HashMap<String, Arc<Site>, ahash::RandomState>,
     wildcard: Vec<(HostPattern, Arc<Site>)>,
     catch_all: Option<Arc<Site>>,
     /// Whether any site here can be served by the fast lane.

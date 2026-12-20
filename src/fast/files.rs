@@ -319,7 +319,8 @@ pub struct Served {
 
 /// Find the cached response for `q` and hand it to `f`. None means the full pipeline
 /// should answer (not a plain file hit).
-pub fn lookup<R>(plan: &FilesPlan, q: &Query, f: impl FnOnce(Hit) -> R) -> Option<R> {
+/// `now` is the caller's reading of the clock.
+pub fn lookup<R>(plan: &FilesPlan, q: &Query, now: Instant, f: impl FnOnce(Hit) -> R) -> Option<R> {
     let path = q.path;
     if !clean(path.as_bytes()) {
         return None;
@@ -333,7 +334,6 @@ pub fn lookup<R>(plan: &FilesPlan, q: &Query, f: impl FnOnce(Hit) -> R) -> Optio
             c.bytes = 0;
         }
         let map = c.plans.entry(plan.id).or_default();
-        let now = Instant::now();
         let fresh = match map.get_mut(path.as_bytes()) {
             Some(e) if now.duration_since(e.checked) < VALID => true,
             Some(e) if still_valid(e) => {
@@ -414,7 +414,13 @@ pub fn lookup<R>(plan: &FilesPlan, q: &Query, f: impl FnOnce(Hit) -> R) -> Optio
 
 /// Write the HTTP/1 response for `h` into `out`. Returns the status and, for bodies too
 /// large to copy, the body to send after `out`. None: the full pipeline should answer.
-pub fn serve(plan: &FilesPlan, h: &Head, out: &mut Vec<u8>, server_header: bool) -> Option<Served> {
+pub fn serve(
+    plan: &FilesPlan,
+    h: &Head,
+    out: &mut Vec<u8>,
+    server_header: bool,
+    now: Instant,
+) -> Option<Served> {
     let head_only = match h.method {
         "GET" => false,
         "HEAD" => true,
@@ -430,12 +436,12 @@ pub fn serve(plan: &FilesPlan, h: &Head, out: &mut Vec<u8>, server_header: bool)
         if_modified_since: h.if_modified_since,
         accept_encoding: h.accept_encoding,
     };
-    lookup(plan, &q, |hit| {
+    lookup(plan, &q, now, |hit| {
         out.extend_from_slice(super::status_line(hit.status));
         if server_header {
             out.extend_from_slice(b"Server: nginr\r\n");
         }
-        super::push_date(out);
+        super::push_date_at(out, now);
         out.extend_from_slice(hit.common);
         out.extend_from_slice(hit.head);
         out.extend_from_slice(hit.extra);

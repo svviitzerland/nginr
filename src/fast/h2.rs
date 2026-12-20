@@ -163,6 +163,8 @@ fn be32(b: &[u8]) -> u32 {
 }
 
 struct Conn<'a> {
+    /// The clock as last read: once per round of frames and once per answered request.
+    now: Instant,
     cx: &'a ConnCx<'a>,
     local: SocketAddr,
     wbuf: Vec<u8>,
@@ -824,14 +826,16 @@ impl<'a> Conn<'a> {
             && let Some(Plan::Files(plan)) = &site.fast
         {
             q.path = p.split('?').next().unwrap_or("/");
-            let start = Instant::now();
+            let start = self.now;
             let server_header = rt.global.server_header;
-            if let Some((status, size)) = files::lookup(plan, &q, |hit| {
+            if let Some((status, size)) = files::lookup(plan, &q, start, |hit| {
                 let seen = (hit.status, hit.length);
-                self.file_response(id, hit, server_header);
+                self.file_response(id, hit, server_header, start);
                 seen
             }) {
-                site.stats.observe(status, start.elapsed().as_secs_f64());
+                self.now = Instant::now();
+                site.stats
+                    .observe(status, self.now.duration_since(start).as_secs_f64());
                 if let Some(l) = &site.log {
                     super::log(
                         l,
@@ -861,14 +865,14 @@ impl<'a> Conn<'a> {
 
     /// Answer from the file cache: one HEADERS frame built from prepared fragments and,
     /// when the windows allow, the body right behind it.
-    fn file_response(&mut self, id: u32, hit: files::Hit, server_header: bool) {
+    fn file_response(&mut self, id: u32, hit: files::Hit, server_header: bool, now: Instant) {
         let at = self.wbuf.len();
         self.wbuf.extend_from_slice(&[0; 9]);
         hpack::put_status(&mut self.wbuf, hit.status);
         if server_header {
             hpack::put_named(&mut self.wbuf, hpack::SERVER, b"nginr");
         }
-        hpack::put_named(&mut self.wbuf, hpack::DATE, &super::date_bytes());
+        hpack::put_named(&mut self.wbuf, hpack::DATE, &super::date_at(now));
         self.wbuf.extend_from_slice(hit.common_h2);
         self.wbuf.extend_from_slice(hit.head_h2);
         self.wbuf.extend_from_slice(hit.extra_h2);
@@ -1302,6 +1306,7 @@ enum Woke {
 pub async fn serve<S: FastIo>(io: &mut S, cx: ConnCx<'_>, local: SocketAddr) {
     let (ev_tx, mut ev_rx) = mpsc::unbounded_channel();
     let mut c = Conn {
+        now: Instant::now(),
         cx: &cx,
         local,
         wbuf: Vec::with_capacity(16 * 1024),
@@ -1350,6 +1355,8 @@ pub async fn serve<S: FastIo>(io: &mut S, cx: ConnCx<'_>, local: SocketAddr) {
             rbuf.advance(PREFACE.len());
             preface = false;
         }
+        // one reading of the clock per round, shared by every request in it
+        c.now = Instant::now();
         if !preface {
             loop {
                 match c.next_frame(&mut rbuf) {
@@ -1401,7 +1408,11 @@ pub async fn serve<S: FastIo>(io: &mut S, cx: ConnCx<'_>, local: SocketAddr) {
         // pipeline may legitimately take long, so it holds the deadline off.
         if c.bridged == 0 {
             stall = None;
-            cx.st.set(Instant::now() + rt.global.idle_timeout);
+            // the clock was read while answering, unless a write had to wait since
+            if w.pace.take_waited() {
+                c.now = Instant::now();
+            }
+            cx.st.set(c.now + rt.global.idle_timeout);
         } else if c.streams.values().any(|s| !s.out.is_empty()) {
             // a bridged response is waiting for the client to open its window: that
             // wait is the client's, and it is bounded

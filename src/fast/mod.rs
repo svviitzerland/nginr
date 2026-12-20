@@ -466,7 +466,7 @@ thread_local! {
     /// connection goes idle, so ten thousand idle connections hold no buffers at all.
     static RBUFS: RefCell<Vec<BytesMut>> = const { RefCell::new(Vec::new()) };
     static WBUFS: RefCell<Vec<Vec<u8>>> = const { RefCell::new(Vec::new()) };
-    static DATE: RefCell<(u64, [u8; 29])> = const { RefCell::new((0, [0; 29])) };
+    static DATE: RefCell<(Option<Instant>, [u8; 29])> = const { RefCell::new((None, [0; 29])) };
 }
 
 fn take_rbuf() -> BytesMut {
@@ -503,30 +503,42 @@ fn give_wbuf(mut b: Vec<u8>) {
     }
 }
 
-/// The current HTTP date. Formatted once per second per thread.
-pub fn date_bytes() -> [u8; 29] {
-    let now = SystemTime::now();
-    let secs = now
-        .duration_since(SystemTime::UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0);
+/// The HTTP date at `now`, a reading of the monotonic clock the caller already has.
+/// Formatted once per second per thread: the wall clock is only read when the cached
+/// text has run out, and the text records until when it holds.
+pub fn date_at(now: Instant) -> [u8; 29] {
     DATE.with(|d| {
         let mut d = d.borrow_mut();
-        if d.0 != secs {
-            let s = httpdate::fmt_http_date(now);
+        if d.0.is_none_or(|until| now >= until) {
+            let wall = SystemTime::now();
+            let s = httpdate::fmt_http_date(wall);
             if s.len() == 29 {
                 d.1.copy_from_slice(s.as_bytes());
-                d.0 = secs;
+                let into = wall
+                    .duration_since(SystemTime::UNIX_EPOCH)
+                    .map(|t| t.subsec_nanos())
+                    .unwrap_or(0);
+                d.0 = Some(now + Duration::from_nanos(1_000_000_000 - into as u64));
             }
         }
         d.1
     })
 }
 
+/// The current HTTP date.
+pub fn date_bytes() -> [u8; 29] {
+    date_at(Instant::now())
+}
+
 /// Append `Date: <now>\r\n`.
 pub fn push_date(out: &mut Vec<u8>) {
+    push_date_at(out, Instant::now());
+}
+
+/// Like [`push_date`], for a caller that has just read the clock.
+pub fn push_date_at(out: &mut Vec<u8>, now: Instant) {
     out.extend_from_slice(b"Date: ");
-    out.extend_from_slice(&date_bytes());
+    out.extend_from_slice(&date_at(now));
     out.extend_from_slice(b"\r\n");
 }
 
@@ -718,7 +730,7 @@ fn step<'r>(buf: &[u8], rt: &'r Runtime, cx: &ConnCx<'_>, s: &mut Scratch<'_>) -
         None => Action::Decline,
         Some(Plan::Files(p)) => {
             let start = Instant::now();
-            match files::serve(p, &head, s.wbuf, rt.global.server_header) {
+            match files::serve(p, &head, s.wbuf, rt.global.server_header, start) {
                 Some(files::Served { status, size, big }) => {
                     let end = Instant::now();
                     *s.now = Some(end);
