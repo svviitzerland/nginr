@@ -336,7 +336,6 @@ impl FileServer {
     }
 
     async fn serve_file(&self, req: &http::request::Parts, path: &Path, meta: Meta) -> Resp {
-        let ctype = ();
         // Precompressed sidecar?
         let mut encoding = None;
         let mut file_path = path.to_path_buf();
@@ -366,7 +365,6 @@ impl FileServer {
         }
         let size = file_meta.len;
         let mtime = file_meta.mtime;
-        ctype;
         let Some(hot) = hot(&file_path, size, mtime, encoding, path) else {
             return error_response(StatusCode::NOT_FOUND);
         };

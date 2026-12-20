@@ -108,7 +108,16 @@ pub fn server_config(h2: bool) -> Arc<rustls::ServerConfig> {
 }
 
 fn build_server_config(h2: bool) -> Arc<rustls::ServerConfig> {
-    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+    let mut provider = rustls::crypto::aws_lc_rs::default_provider();
+    // Post-quantum hybrid first, then X25519 and P-256. rustls ranks secp384r1 above
+    // X25519 no matter the provider order, so a client without ML-KEM would get a
+    // HelloRetryRequest round trip plus slow P-384 math. Every client that offers P-384 also
+    // offers X25519 or P-256, so leaving it out loses no one.
+    {
+        use rustls::crypto::aws_lc_rs::kx_group as kx;
+        provider.kx_groups = vec![kx::X25519MLKEM768, kx::X25519, kx::SECP256R1];
+    }
+    let provider = Arc::new(provider);
     let mut cfg = rustls::ServerConfig::builder_with_provider(provider)
         .with_safe_default_protocol_versions()
         .expect("default TLS versions")
@@ -121,6 +130,12 @@ fn build_server_config(h2: bool) -> Arc<rustls::ServerConfig> {
     };
     cfg.max_early_data_size = 0;
     cfg.session_storage = rustls::server::ServerSessionMemoryCache::new(64 * 1024);
+    // Stateless resumption with rotating ticket keys: resumed handshakes skip the key
+    // exchange and touch no shared cache.
+    match rustls::crypto::aws_lc_rs::Ticketer::new() {
+        Ok(t) => cfg.ticketer = t,
+        Err(e) => tracing::warn!("TLS session tickets disabled: {e}"),
+    }
     Arc::new(cfg)
 }
 
