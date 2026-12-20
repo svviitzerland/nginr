@@ -803,7 +803,10 @@ impl Wr {
 /// Run one write step. It may wait for the client for as long as `timeouts write` allows,
 /// so a client that stops reading does not hold the connection (and whatever upstream is
 /// behind it) forever. Nearly every write completes at once and never touches a timer.
-async fn paced<T>(limit: Duration, f: impl Future<Output = io::Result<T>>) -> io::Result<T> {
+pub(crate) async fn paced<T>(
+    limit: Duration,
+    f: impl Future<Output = io::Result<T>>,
+) -> io::Result<T> {
     let mut f = std::pin::pin!(f);
     if let Some(r) = futures_util::FutureExt::now_or_never(f.as_mut()) {
         return r;

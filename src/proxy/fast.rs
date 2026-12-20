@@ -8,7 +8,7 @@
 
 use super::upstream::Upstream;
 use super::{ReverseProxy, status_matches};
-use crate::fast::{FastIo, Head, push_date, push_error, write_all};
+use crate::fast::{FastIo, Head, paced, push_date, push_error, write_all};
 use bytes::{Buf, BytesMut};
 use http::StatusCode;
 use std::cell::RefCell;
@@ -367,6 +367,7 @@ enum Chunk {
     DataLf,
     Trailer,
     TrailerLine,
+    TrailerLf,
     EndLf,
     Done,
 }
@@ -442,16 +443,23 @@ impl Chunked {
                     self.digits = 0;
                 }
                 Chunk::Trailer => {
-                    self.st = if c == b'\r' {
-                        Chunk::EndLf
-                    } else {
-                        Chunk::TrailerLine
+                    self.st = match c {
+                        b'\r' => Chunk::EndLf,
+                        // a bare LF ends the trailers for some parsers and not for others
+                        b'\n' => return Err(()),
+                        _ => Chunk::TrailerLine,
                     };
                 }
-                Chunk::TrailerLine => {
-                    if c == b'\n' {
-                        self.st = Chunk::Trailer;
+                Chunk::TrailerLine => match c {
+                    b'\r' => self.st = Chunk::TrailerLf,
+                    b'\n' => return Err(()),
+                    _ => {}
+                },
+                Chunk::TrailerLf => {
+                    if c != b'\n' {
+                        return Err(());
                     }
+                    self.st = Chunk::Trailer;
                 }
                 Chunk::EndLf => {
                     if c != b'\n' {
@@ -780,7 +788,8 @@ impl ReverseProxy {
                 .ok_or(TIMED_OUT)?;
             match r {
                 Ok(h) => break h,
-                Err(Fail::Upstream { .. })
+                // a stale pooled connection, not an upstream that took too long
+                Err(Fail::Upstream { status: 502, .. })
                     if reused && rest == 0 && job.idempotent && conn.buf.is_empty() =>
                 {
                     conn = within(deadline, self.dial(up)).await.ok_or(TIMED_OUT)??;
@@ -816,7 +825,7 @@ impl ReverseProxy {
                     }
                     conn.buf.clear();
                     conn.buf.reserve(RELAY_CHUNK.min(left as usize));
-                    match conn.stream.read_buf(&mut conn.buf).await {
+                    match paced(self.read_idle, conn.stream.read_buf(&mut conn.buf)).await {
                         Ok(r) if r > 0 => {}
                         _ => return Err(Fail::Client),
                     }
@@ -840,7 +849,7 @@ impl ReverseProxy {
                     }
                     conn.buf.clear();
                     conn.buf.reserve(RELAY_CHUNK);
-                    match conn.stream.read_buf(&mut conn.buf).await {
+                    match paced(self.read_idle, conn.stream.read_buf(&mut conn.buf)).await {
                         Ok(r) if r > 0 => {}
                         _ => return Err(Fail::Client),
                     }
@@ -859,7 +868,7 @@ impl ReverseProxy {
                     wbuf.clear();
                     conn.buf.clear();
                     conn.buf.reserve(RELAY_CHUNK);
-                    match conn.stream.read_buf(&mut conn.buf).await {
+                    match paced(self.read_idle, conn.stream.read_buf(&mut conn.buf)).await {
                         Ok(0) => break,
                         Ok(_) => {}
                         Err(_) => return Err(Fail::Client),
@@ -929,8 +938,11 @@ impl ReverseProxy {
             if conn.buf.capacity() - conn.buf.len() < 1024 {
                 conn.buf.reserve(8 * 1024);
             }
-            match conn.stream.read_buf(&mut conn.buf).await {
+            match paced(self.read_idle, conn.stream.read_buf(&mut conn.buf)).await {
                 Ok(n) if n > 0 => {}
+                Err(e) if e.kind() == std::io::ErrorKind::TimedOut && wbuf.is_empty() => {
+                    return Err(TIMED_OUT);
+                }
                 _ => {
                     return Err(if wbuf.is_empty() {
                         upstream_err()
@@ -1018,7 +1030,15 @@ mod tests {
             assert!(ck.done());
             assert_eq!(a + b, body.len() - 4);
         }
-        for bad in [&b"zz\r\n"[..], b"4\r\nWikiXX", b"4\nWiki\r\n", b"\r\n"] {
+        for bad in [
+            &b"zz\r\n"[..],
+            b"4\r\nWikiXX",
+            b"4\nWiki\r\n",
+            b"\r\n",
+            b"0\r\nX-T: 1\n\r\n",
+            b"0\r\n\n",
+            b"0\r\nX-T: 1\rY\r\n\r\n",
+        ] {
             assert!(Chunked::new().feed(bad).is_err());
         }
     }
