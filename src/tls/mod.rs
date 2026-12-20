@@ -143,15 +143,15 @@ pub fn certified_key_from_pem(
     cert_pem: &[u8],
     key_pem: &[u8],
 ) -> Result<Arc<CertifiedKey>, String> {
-    let certs: Vec<_> = rustls_pemfile::certs(&mut &cert_pem[..])
+    use rustls::pki_types::pem::PemObject;
+    use rustls::pki_types::{CertificateDer, PrivateKeyDer};
+    let certs: Vec<_> = CertificateDer::pem_slice_iter(cert_pem)
         .collect::<Result<_, _>>()
         .map_err(|e| format!("parsing certificate: {e}"))?;
     if certs.is_empty() {
         return Err("no certificates found in PEM".into());
     }
-    let key = rustls_pemfile::private_key(&mut &key_pem[..])
-        .map_err(|e| format!("parsing key: {e}"))?
-        .ok_or("no private key found in PEM")?;
+    let key = PrivateKeyDer::from_pem_slice(key_pem).map_err(|e| format!("parsing key: {e}"))?;
     let provider = rustls::crypto::aws_lc_rs::default_provider();
     let signing = provider
         .key_provider
@@ -168,7 +168,10 @@ pub fn load_manual(cert: &Path, key: &Path) -> Result<Arc<CertifiedKey>, String>
 
 /// Seconds until the leaf certificate in `pem` expires (negative if expired).
 pub fn seconds_until_expiry(pem: &[u8]) -> Option<i64> {
-    let der = rustls_pemfile::certs(&mut &pem[..]).next()?.ok()?;
+    use rustls::pki_types::pem::PemObject;
+    let der = rustls::pki_types::CertificateDer::pem_slice_iter(pem)
+        .next()?
+        .ok()?;
     let (_, cert) = x509_parser::parse_x509_certificate(der.as_ref()).ok()?;
     let not_after = cert.validity().not_after.timestamp();
     let now = std::time::SystemTime::now()
