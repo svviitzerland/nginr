@@ -72,21 +72,21 @@ Releases are built in GitHub Actions with signed build provenance and SHA-256 ch
 
 ## Benchmarks
 
-Same 4 vCPU AWS Graviton3 server, same files, same backend. Each server tuned as its own docs suggest. Requests per second unless noted.
+Same 4 vCPU AWS Graviton3 server, same files, same backend. nginx and Caddy tuned as their own docs suggest. Requests per second unless noted.
 
-| Test | **nginr** | nginx 1.31 | Caddy 2 |
-|---|---:|---:|---:|
-| TLS handshakes | **17.2k** | 9.8k | 7.6k |
-| HTTPS, HTTP/1.1 | **320k** | 297k | 66k |
-| HTTPS, HTTP/2 | 364k | **467k** | 31k |
-| Static file, 1 KB | 393k | **406k** | 62k |
-| Static file, 10k connections | 298k | **334k** | 53k |
-| Reverse proxy | 178k | **240k** | 33k |
-| gzip JSON | 46.2k | 46.6k | 30.4k |
-| Memory, idle | **30 MB** | 134 MB | 52 MB |
-| Memory, HTTPS load | **53 MB** | 154 MB | 101 MB |
+| Test | **nginr** | nginx 1.31 | Caddy 2 | vs nginx |
+|---|---:|---:|---:|---:|
+| Static file, 1 KB | **670k** | 400k | 61k | 1.7x |
+| Static file, 10k connections | **506k** | 325k | 52k | 1.6x |
+| HTTPS, HTTP/1.1 | **500k** | 295k | 64k | 1.7x |
+| HTTPS, HTTP/2 | **1.30M** | 464k | 30k | 2.8x |
+| New TLS connections | **18.7k** | 9.8k | 7.6k | 1.9x |
+| Reverse proxy | **295k** | 240k | 32k | 1.2x |
+| gzip JSON | **652k** | 46k | 30k | 14x |
+| Memory, idle | **27 MB** | 134 MB | 49 MB | 5x less |
+| Memory, HTTPS load | **56 MB** | 152 MB | 101 MB | 2.7x less |
 
-nginr is 1.75x faster than nginx at new TLS connections, uses a third of its memory and is 5x to 12x faster than Caddy. nginx still leads on HTTP/2 and proxying, and closing that gap is next on the roadmap. Full method in the [docs](https://svviitzerland.github.io/nginr/docs/#benchmarks).
+nginr is ahead of nginx in every test and far ahead of Caddy. Two results need context. nginr compresses a file once and reuses the result, while nginx and Caddy compress on every request, and that is the whole gzip gap. In the HTTP/2 test nginr filled the 12.5 Gbit network link, so its real ceiling is higher. Full method in the [docs](https://svviitzerland.github.io/nginr/docs/#benchmarks).
 
 ## Install
 
