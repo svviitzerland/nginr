@@ -44,7 +44,7 @@
         workTitle: 'File cache or upstream pool',
         work: 'Skipped. The bytes already read are handed over as they are.',
         chain: 'The full pipeline, built on the hyper library, takes the same connection. The request runs through the site\'s handlers in order: matchers, rewrites, auth, rate limits, cache, then the file server or proxy.',
-        write: 'The answer is streamed to the client. The connection stays with the full pipeline from here on.',
+        write: 'The answer is streamed to the client. An HTTP/1.1 connection stays with the full pipeline from here on. On HTTP/2 only this request took the detour.',
       },
       done: 'Handed to the full pipeline on the same connection. The client can not tell.',
     },

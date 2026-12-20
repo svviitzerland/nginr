@@ -72,7 +72,7 @@
   </div>
   <div class="beside">
     <div><b>Main thread</b><span>Reads the config, handles signals, serves the admin API and renews certificates. It never touches a request.</span></div>
-    <div><b>Log writer</b><span>One thread that collects every worker's log lines and writes them to disk every 100 ms.</span></div>
+    <div><b>Log writer</b><span>One thread per access log. It collects every worker's lines and writes them to disk every 100 ms.</span></div>
   </div>
   <figcaption id="cores-cap">A machine with four cores. Each dot is a connection. It enters on one core and never leaves it.</figcaption>
 </figure>
@@ -135,7 +135,7 @@
 <li>A request over HTTP/2 that is not a plain file hit. Proxying over HTTP/2 uses the full pipeline.</li>
 <li>Anything malformed or ambiguous. The stricter parser judges it.</li>
 </ul>
-<p>The handover happens before a single byte of the answer is written. The bytes already read are replayed, the connection stays open and the client can not tell. Both paths are tested against each other on every commit: same requests, and the responses and access logs must match.</p>
+<p>The handover happens before a single byte of the answer is written. On HTTP/1.1 the bytes already read are replayed and the connection stays with the full pipeline. On HTTP/2 only that one request takes the detour and the connection stays with the HTTP/2 engine. Either way the connection stays open and the client can not tell. Both paths are tested against each other on every commit: same requests, and the responses and access logs must match.</p>
 </section>
 
 <section id="owned">
@@ -143,9 +143,10 @@
 <p>Most of what a request needs lives inside its worker and is never locked.</p>
 <div class="tscroll"><table>
 <tr><th>Thing</th><th>How it works</th><th>Limit</th></tr>
-<tr><td>File cache</td><td>Files with ready made header bytes and compressed forms</td><td>Files up to 1 MB. 64 MB and 16,384 files per worker. Rechecked on disk once a second</td></tr>
+<tr><td>File cache</td><td>Files with ready made header bytes and compressed forms</td><td>Files up to 1 MB. 64 MB per worker and 16,384 files per site. Rechecked on disk once a second</td></tr>
 <tr><td>Upstream pool</td><td>Idle connections to backends, reused for the next request</td><td>Dropped after 90 s idle, or just before the backend's own keep alive limit</td></tr>
 <tr><td>Log buffer</td><td>Finished log lines waiting for the writer thread</td><td>4 MB per worker. Beyond that lines are dropped, never requests</td></tr>
+<tr><td>Connections</td><td>A waiting connection keeps only a small task. Buffers are borrowed when bytes arrive and returned when it has nothing more to do</td><td>About 2 KB per idle HTTP connection</td></tr>
 <tr><td>Config snapshot</td><td>A private reference to the current config</td><td>Refreshed after a reload</td></tr>
 </table></div>
 <h3>What is shared on purpose</h3>
@@ -189,7 +190,7 @@
 <p>nginr borrows the core idea of nginx: a few workers, each running a loop that never blocks. The differences are in what surrounds that loop.</p>
 <div class="tscroll"><table>
 <tr><th></th><th>nginx</th><th>nginr</th></tr>
-<tr><td>Shape</td><td>A master process and worker processes, plus cache helper processes</td><td>One process with worker threads and one log writer thread</td></tr>
+<tr><td>Shape</td><td>A master process and worker processes, plus cache helper processes</td><td>One process with worker threads and one writer thread per access log</td></tr>
 <tr><td>Spreading connections</td><td>Workers accept from shared sockets, or one socket each with <code>reuseport</code></td><td>One socket per worker, chosen by the CPU the packet arrived on</td></tr>
 <tr><td>Reload</td><td>Starts new workers. Old ones stay until their connections end</td><td>Swaps a pointer inside the same workers</td></tr>
 <tr><td>Simple requests</td><td>One code path for everything</td><td>A short path for files and plain proxying, the full one for the rest</td></tr>

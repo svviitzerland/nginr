@@ -55,7 +55,7 @@ You should not have to choose between fast, easy and secure.
 
 ## Security
 
-Most web server CVEs are memory bugs in C code. nginr is written in safe Rust, so that whole class of bugs is gone. The few lines of `unsafe` only hand sockets to a new process during upgrades.
+Most web server CVEs are memory bugs in C code. nginr is written in safe Rust, so that whole class of bugs is gone. The few lines of `unsafe` are direct system calls: handing sockets to a new process during upgrades, pinning workers to cores and steering connections to them.
 
 Safe defaults, with nothing to turn on:
 
@@ -76,18 +76,19 @@ Same 4 vCPU AWS Graviton3 server, same files, same backend. nginx and Caddy tune
 
 | Test | **nginr** | nginx 1.31 | Caddy 2 | vs nginx |
 |---|---:|---:|---:|---:|
-| Static file, 1 KB | **668k** | 397k | 58k | 1.7x |
-| Static file with access log | **563k** | 377k | 42k | 1.5x |
-| Static file, 10k connections | **502k** | 322k | 49k | 1.6x |
-| HTTPS, HTTP/1.1 | **492k** | 293k | 62k | 1.7x |
-| HTTPS, HTTP/2 | **1.30M** | 456k | 30k | 2.9x |
-| New TLS connections | **18.3k** | 9.6k | 7.5k | 1.9x |
-| Reverse proxy | **284k** | 242k | 31k | 1.2x |
-| gzip JSON | **642k** | 48k | 29k | 13x |
+| Static file, 1 KB | **732k** | 399k | 60k | 1.8x |
+| Static file with access log | **610k** | 380k | 42k | 1.6x |
+| Static file, 10k connections | **536k** | 321k | 51k | 1.7x |
+| HTTPS, HTTP/1.1 | **529k** | 294k | 63k | 1.8x |
+| HTTPS, HTTP/2 | **1.30M** | 461k | 30k | 2.8x |
+| New TLS connections | **18.4k** | 9.4k | 7.5k | 2.0x |
+| Reverse proxy | **309k** | 245k | 32k | 1.3x |
+| gzip JSON | **702k** | 48k | 30k | 15x |
 | Memory, idle | **27 MB** | 134 MB | 48 MB | 5x less |
-| Memory, HTTPS load | **68 MB** | 154 MB | 102 MB | 2.3x less |
+| Memory, HTTPS load | **43 MB** | 153 MB | 100 MB | 3.6x less |
+| Memory, 10k connections | **61 MB** | 141 MB | 513 MB | 2.3x less |
 
-nginr is ahead of nginx in every test and far ahead of Caddy. Two results need context. nginr compresses a file once and reuses the result, while nginx and Caddy compress on every request, and that is the whole gzip gap. In the HTTP/2 test nginr filled the 12.5 Gbit network link, so its real ceiling is higher. Full method in the [docs](https://svviitzerland.github.io/nginr/docs/#benchmarks).
+nginr is ahead of nginx in every test and far ahead of Caddy. Two results need context. nginr compresses a file once and reuses the result, while nginx and Caddy compress on every request, and that is the whole gzip gap. In the HTTP/2 test nginr reached the network limit of the machine with a little over half its CPU in use, so its real ceiling is higher. Full method in the [docs](https://svviitzerland.github.io/nginr/docs/#benchmarks).
 
 ### Under rising load
 
