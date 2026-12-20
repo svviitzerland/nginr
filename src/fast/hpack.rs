@@ -552,4 +552,72 @@ mod tests {
         assert_eq!(l[4], ("server".into(), "nginr".into()));
         assert!(d.table.is_empty());
     }
+
+    /// Random and damaged header blocks never panic the decoder or make it exceed its
+    /// limits, and fields written by the encoder helpers read back unchanged.
+    #[test]
+    fn fuzz_decoder() {
+        let mut rng = fastrand::Rng::with_seed(0x687061636b);
+        let seeds = [
+            hex("8286 8441 8cf1 e3c2 e5f2 3a6b a0ab 90f4 ff"),
+            hex("8287 85bf 4088 25a8 49e9 5ba9 7d7f 8925 a849 e95b b8e8 b4bf"),
+            hex("4803 3330 3258 0770 7269 7661 7465 6e1d 4d6f 6e2c 2032 3120 4f63 7420 3230 3133"),
+            hex("3fe1 1f82 8684 4088 25a8 49e9 5ba9 7d7f"),
+        ];
+        for round in 0..40_000 {
+            let mut d = Decoder::new(4096, 8 * 1024);
+            let mut f = Fields::default();
+            // several blocks on one connection: the dynamic table carries over
+            for _ in 0..rng.usize(1..4) {
+                let mut block = if round % 8 == 0 {
+                    (0..rng.usize(..120))
+                        .map(|_| rng.u8(..))
+                        .collect::<Vec<u8>>()
+                } else {
+                    seeds[rng.usize(..seeds.len())].clone()
+                };
+                for _ in 0..rng.usize(..4) {
+                    if block.is_empty() {
+                        break;
+                    }
+                    let at = rng.usize(..block.len());
+                    match rng.u8(..4) {
+                        0 => block[at] = rng.u8(..),
+                        1 => block.truncate(at),
+                        2 => block.insert(at, rng.u8(..)),
+                        _ => block[at] ^= 1 << rng.u8(..8),
+                    }
+                }
+                f.clear();
+                if d.decode(&block, &mut f).is_err() {
+                    break;
+                }
+                assert!(f.size() <= 8 * 1024 + 4096, "list limit: {}", f.size());
+                assert!(d.size <= 4096, "table limit: {}", d.size);
+            }
+        }
+        for _ in 0..5_000 {
+            let mut block = Vec::new();
+            let mut want = Vec::new();
+            for _ in 0..rng.usize(1..8) {
+                let name: String = (0..rng.usize(1..20))
+                    .map(|_| {
+                        rng.choice(b"abcdefghijklmnopqrstuvwxyz-".iter())
+                            .map(|b| *b as char)
+                            .unwrap()
+                    })
+                    .collect();
+                let name = *rng
+                    .choice(&["content-type", "etag", "x-frame-options", name.as_str()])
+                    .unwrap();
+                let value: Vec<u8> = (0..rng.usize(..60)).map(|_| rng.u8(0x20..0x7f)).collect();
+                put_field(&mut block, name, &value);
+                want.push((name.to_string(), String::from_utf8(value).unwrap()));
+            }
+            let mut d = Decoder::new(4096, 16 * 1024);
+            let mut f = Fields::default();
+            d.decode(&block, &mut f).unwrap();
+            assert_eq!(list(&f), want);
+        }
+    }
 }

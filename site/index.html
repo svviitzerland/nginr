@@ -20,7 +20,8 @@
     <a class="brand" href="./"><img src="./assets/logo.svg" alt="" width="24" height="26">nginr</a>
     <nav aria-label="Main">
       <a href="./docs/">Docs</a>
-      <a href="#benchmarks">Benchmarks</a>
+      <a href="architecture/">Architecture</a>
+      <a class="wide" href="#benchmarks">Benchmarks</a>
       <a class="wide" href="#security">Security</a>
       <a href="https://github.com/svviitzerland/nginr">GitHub</a>
     </nav>
@@ -109,20 +110,21 @@ nginr reverse-proxy --from example.com --to :3000</code></pre>
       <table class="bench">
         <thead><tr><th>Test</th><th class="me">nginr</th><th>nginx 1.31</th><th class="cad">Caddy 2</th><th>vs nginx</th></tr></thead>
         <tbody>
-          <tr><td>Static file, 1 KB</td><td class="me">670k</td><td>400k</td><td class="cad">61k</td><td class="x">1.7x</td></tr>
-          <tr><td>Static file, 10,000 connections</td><td class="me">506k</td><td>325k</td><td class="cad">52k</td><td class="x">1.6x</td></tr>
-          <tr><td>HTTPS, HTTP/1.1</td><td class="me">500k</td><td>295k</td><td class="cad">64k</td><td class="x">1.7x</td></tr>
-          <tr><td>HTTPS, HTTP/2</td><td class="me">1.30M</td><td>464k</td><td class="cad">30k</td><td class="x">2.8x</td></tr>
-          <tr><td>New TLS connections</td><td class="me">18.7k</td><td>9.8k</td><td class="cad">7.6k</td><td class="x">1.9x</td></tr>
-          <tr><td>Reverse proxy</td><td class="me">295k</td><td>240k</td><td class="cad">32k</td><td class="x">1.2x</td></tr>
-          <tr><td>gzip JSON</td><td class="me">652k</td><td>46k</td><td class="cad">30k</td><td class="x">14x</td></tr>
-          <tr><td>Memory, idle</td><td class="me">27 MB</td><td>134 MB</td><td class="cad">49 MB</td><td class="x">5x less</td></tr>
-          <tr><td>Memory, HTTPS load</td><td class="me">56 MB</td><td>152 MB</td><td class="cad">101 MB</td><td class="x">2.7x less</td></tr>
+          <tr><td>Static file, 1 KB</td><td class="me">732k</td><td>399k</td><td class="cad">60k</td><td class="x">1.8x</td></tr>
+          <tr><td>Static file, 10,000 connections</td><td class="me">536k</td><td>321k</td><td class="cad">51k</td><td class="x">1.7x</td></tr>
+          <tr><td>HTTPS, HTTP/1.1</td><td class="me">529k</td><td>294k</td><td class="cad">63k</td><td class="x">1.8x</td></tr>
+          <tr><td>HTTPS, HTTP/2</td><td class="me">1.30M</td><td>461k</td><td class="cad">30k</td><td class="x">2.8x</td></tr>
+          <tr><td>New TLS connections</td><td class="me">18.4k</td><td>9.4k</td><td class="cad">7.5k</td><td class="x">2.0x</td></tr>
+          <tr><td>Reverse proxy</td><td class="me">309k</td><td>245k</td><td class="cad">32k</td><td class="x">1.3x</td></tr>
+          <tr><td>gzip JSON</td><td class="me">702k</td><td>48k</td><td class="cad">30k</td><td class="x">15x</td></tr>
+          <tr><td>Memory, idle</td><td class="me">27 MB</td><td>134 MB</td><td class="cad">48 MB</td><td class="x">5x less</td></tr>
+          <tr><td>Memory, HTTPS load</td><td class="me">43 MB</td><td>153 MB</td><td class="cad">100 MB</td><td class="x">3.6x less</td></tr>
+          <tr><td>Memory, 10,000 connections</td><td class="me">61 MB</td><td>141 MB</td><td class="cad">513 MB</td><td class="x">2.3x less</td></tr>
         </tbody>
       </table>
     </div>
     <div class="notes">
-      <p>Two results need context. nginr compresses a file once and reuses the result, while nginx and Caddy compress on every request. That is the whole gzip gap. In the HTTP/2 test nginr filled the 12.5 Gbit network link, so its real ceiling is higher than the number shown.</p>
+      <p>Two results need context. nginr compresses a file once and reuses the result, while nginx and Caddy compress on every request. That is the whole gzip gap. In the HTTP/2 test nginr reached the network limit of the machine with a little over half its CPU in use, so its real ceiling is higher than the number shown.</p>
       <p><a class="more" href="./docs/#benchmarks">Method and full results</a></p>
     </div>
   </div>
@@ -195,6 +197,7 @@ nginr reverse-proxy --from example.com --to :3000</code></pre>
     <a class="brand" href="./"><img src="./assets/logo.svg" alt="" width="20" height="22">nginr</a>
     <nav aria-label="Footer">
       <a href="./docs/">Docs</a>
+      <a href="architecture/">Architecture</a>
       <a href="https://github.com/svviitzerland/nginr">GitHub</a>
       <a href="https://github.com/svviitzerland/nginr/releases">Releases</a>
       <a href="https://github.com/svviitzerland/nginr/blob/main/SECURITY.md">Security policy</a>

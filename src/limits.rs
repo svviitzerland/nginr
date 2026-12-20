@@ -9,6 +9,52 @@ use std::hash::Hash;
 use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
+/// Counts open connections per client address. An IPv6 client owns a whole /64, so those
+/// are counted by prefix: one count per address would be no limit at all.
+pub struct PerIp {
+    shards: Box<[Mutex<std::collections::HashMap<u64, u32, ahash::RandomState>>]>,
+    hasher: ahash::RandomState,
+}
+
+impl Default for PerIp {
+    fn default() -> Self {
+        PerIp {
+            shards: (0..32).map(|_| Mutex::new(Default::default())).collect(),
+            hasher: ahash::RandomState::new(),
+        }
+    }
+}
+
+impl PerIp {
+    fn key(&self, ip: std::net::IpAddr) -> u64 {
+        match ip {
+            std::net::IpAddr::V4(a) => self.hasher.hash_one(a),
+            std::net::IpAddr::V6(a) => self.hasher.hash_one(&a.octets()[..8]),
+        }
+    }
+    /// Count one more connection for `ip` unless it already holds `max`.
+    pub fn enter(&self, ip: std::net::IpAddr, max: usize) -> bool {
+        let k = self.key(ip);
+        let mut m = self.shards[(k % self.shards.len() as u64) as usize].lock();
+        let n = m.entry(k).or_insert(0);
+        if *n as usize >= max {
+            return false;
+        }
+        *n += 1;
+        true
+    }
+    pub fn leave(&self, ip: std::net::IpAddr) {
+        let k = self.key(ip);
+        let mut m = self.shards[(k % self.shards.len() as u64) as usize].lock();
+        if let Some(n) = m.get_mut(&k) {
+            *n -= 1;
+            if *n == 0 {
+                m.remove(&k);
+            }
+        }
+    }
+}
+
 pub struct Estimator {
     rows: Box<[(Box<[AtomicI64]>, ahash::RandomState)]>,
 }

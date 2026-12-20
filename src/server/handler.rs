@@ -32,7 +32,14 @@ where
             .insert(header::CONTENT_TYPE, HeaderValue::from_static("text/plain"));
         return Ok(r);
     }
-    let req = req.map(|b| b.map_err(Into::into).boxed_unsync());
+    let req = req.map(|b| {
+        if b.is_end_stream() {
+            b.map_err(Into::into).boxed_unsync()
+        } else {
+            let limit = rt.global.read_body_timeout;
+            crate::http::IdleBody::new(b.map_err(Into::into).boxed_unsync(), limit).boxed_unsync()
+        }
+    });
     let host = crate::http::request_host(&req);
     let Some(ListenerKind::Http(router)) = rt.listeners.get(&key).map(|l| &l.kind) else {
         return Ok(crate::http::error_response(StatusCode::MISDIRECTED_REQUEST));
@@ -91,7 +98,8 @@ where
     }
     resp.extensions_mut().remove::<ErrorMarker>();
 
-    metrics_observe(&resp, &ctx);
+    site.stats
+        .observe(resp.status().as_u16(), ctx.start.elapsed().as_secs_f64());
     if let (Some(log), Some(s)) = (&site.log, &snapshot) {
         let hdr = |h: header::HeaderName| {
             s.headers()
@@ -117,7 +125,7 @@ where
                 .duration_since(std::time::UNIX_EPOCH)
                 .map(|d| d.as_secs_f64())
                 .unwrap_or(0.0),
-            remote_ip: ctx.remote.ip().to_string(),
+            remote_ip: &ctx.remote.ip().to_string(),
             method: s.method().as_str(),
             host: &host,
             uri: &uri,
@@ -130,7 +138,7 @@ where
             upstream: ctx.upstream.as_deref(),
             cache: ctx.cache_status,
             user: ctx.user.as_deref(),
-            request_id: format!("{:016x}", ctx.request_id),
+            request_id: crate::logging::RequestId(ctx.request_id),
         });
     }
     Ok(resp)

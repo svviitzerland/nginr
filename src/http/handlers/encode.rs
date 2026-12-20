@@ -268,28 +268,24 @@ impl Handler for Encode {
                 .unwrap_or("")
                 .to_string();
             let method = req.method().clone();
-            let resp = next.run(req, ctx).await?;
-            if accept.is_empty() {
-                return Ok(resp);
+            let mut resp = next.run(req, ctx).await?;
+            if let Some(enc) = self.pick(&accept)
+                && should_encode(&resp, &method, self.min_len)
+            {
+                return Ok(compress(resp, enc, self.level));
             }
-            let Some(enc) = self.pick(&accept) else {
-                return Ok(resp);
-            };
-            if !should_encode(&resp, &method, self.min_len) {
-                if resp
-                    .headers()
-                    .get(header::CONTENT_TYPE)
-                    .and_then(|v| v.to_str().ok())
-                    .is_some_and(compressible)
-                {
-                    let mut resp = resp;
-                    resp.headers_mut()
-                        .append(header::VARY, HeaderValue::from_static("Accept-Encoding"));
-                    return Ok(resp);
-                }
-                return Ok(resp);
+            // The answer could have been compressed for another client, so a cache must
+            // key on Accept-Encoding even when this one gets the plain form.
+            let varies = resp
+                .headers()
+                .get(header::CONTENT_TYPE)
+                .and_then(|v| v.to_str().ok())
+                .is_some_and(|ct| compressible(ct) && !ct.starts_with("text/event-stream"));
+            if varies && !resp.headers().contains_key(header::CONTENT_ENCODING) {
+                resp.headers_mut()
+                    .append(header::VARY, HeaderValue::from_static("Accept-Encoding"));
             }
-            Ok(compress(resp, enc, self.level))
+            Ok(resp)
         })
     }
     fn fast(&self) -> Option<crate::http::FastKind<'_>> {

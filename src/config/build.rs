@@ -35,6 +35,13 @@ pub struct GlobalOptions {
     pub trusted_proxies: Vec<Cidr>,
     pub debug: bool,
     pub max_connections: usize,
+    /// Connections one client address may hold at once (0: no limit). IPv6 clients are
+    /// counted per /64.
+    pub max_connections_per_ip: usize,
+    /// How long a write to a client may make no progress.
+    pub write_timeout: Duration,
+    /// How long a client may pause in the middle of a request body.
+    pub read_body_timeout: Duration,
     pub read_header_timeout: Duration,
     pub idle_timeout: Duration,
     pub workers: Option<usize>,
@@ -83,6 +90,9 @@ impl Default for GlobalOptions {
             trusted_proxies: vec![],
             debug: false,
             max_connections: 0,
+            max_connections_per_ip: 0,
+            write_timeout: Duration::from_secs(30),
+            read_body_timeout: Duration::from_secs(60),
             read_header_timeout: Duration::from_secs(30),
             idle_timeout: Duration::from_secs(120),
             workers: None,
@@ -169,6 +179,11 @@ fn parse_global(nodes: &[Node]) -> Result<GlobalOptions, String> {
                     .parse()
                     .map_err(|_| format!("{}: bad number", n.loc()))?
             }
+            "max_connections_per_ip" => {
+                g.max_connections_per_ip = need()?
+                    .parse()
+                    .map_err(|_| format!("{}: bad number", n.loc()))?
+            }
             "server_header" => g.server_header = a0 != Some("off"),
             "fast_lane" => g.fast_lane = a0 != Some("off"),
             "cpu_affinity" => g.cpu_affinity = a0 != Some("off"),
@@ -193,7 +208,8 @@ fn parse_global(nodes: &[Node]) -> Result<GlobalOptions, String> {
                                 match t.name.as_str() {
                                     "read_header" => g.read_header_timeout = d,
                                     "idle" => g.idle_timeout = d,
-                                    "read_body" | "write" => {}
+                                    "read_body" => g.read_body_timeout = d,
+                                    "write" => g.write_timeout = d,
                                     o => return Err(format!("{}: unknown timeout '{o}'", t.loc())),
                                 }
                             }
@@ -262,6 +278,8 @@ pub struct Site {
     pub errors: Option<Vec<Entry>>,
     pub log: Option<Arc<AccessLog>>,
     pub label: String,
+    /// Request counters, shared with earlier generations of the same site.
+    pub stats: Arc<crate::metrics::SiteStats>,
     /// Set when the fast lane can serve this site without the handler chain.
     pub fast: Option<crate::fast::Plan>,
 }
@@ -279,7 +297,7 @@ pub struct ListenerCfg {
 
 #[derive(Default)]
 pub struct HostRouter {
-    exact: HashMap<String, Arc<Site>>,
+    exact: HashMap<String, Arc<Site>, ahash::RandomState>,
     wildcard: Vec<(HostPattern, Arc<Site>)>,
     catch_all: Option<Arc<Site>>,
     /// Whether any site here can be served by the fast lane.
@@ -626,7 +644,7 @@ pub fn build(doc: Document, source: String) -> Result<Runtime, String> {
             let site_obj = Arc::new(Site {
                 fast: global
                     .fast_lane
-                    .then(|| crate::fast::plan(&entries, log.is_some(), errors.is_some()))
+                    .then(|| crate::fast::plan(&entries, errors.is_some()))
                     .flatten(),
                 hosts: hosts.clone(),
                 entries: vec![Entry {
@@ -640,6 +658,7 @@ pub fn build(doc: Document, source: String) -> Result<Runtime, String> {
                     }]
                 }),
                 log: log.clone(),
+                stats: crate::metrics::site(&site.addresses.join(", ")),
                 label: site.addresses.join(", "),
             });
             for ip in &bind_ips {
@@ -700,6 +719,7 @@ pub fn build(doc: Document, source: String) -> Result<Runtime, String> {
                     errors: None,
                     log: None,
                     fast: None,
+                    stats: crate::metrics::site(&format!("redirect {host}")),
                     label: format!("redirect {host}"),
                 }));
             }

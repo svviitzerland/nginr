@@ -56,6 +56,7 @@ pub enum FastKind<'a> {
     Encode(&'a handlers::encode::Encode),
     Files(&'a handlers::file_server::FileServer),
     Proxy(&'a crate::proxy::ReverseProxy),
+    Header(&'a handlers::headers::Header),
 }
 
 /// A response produced by an error path; `handle_errors` routes react to it.
@@ -137,6 +138,63 @@ impl<'a> Next<'a> {
                 None => Ok(not_found()),
             }
         })
+    }
+}
+
+/// A request body with the `read_body` timeout: a client that stops sending in the middle
+/// of a body fails the request instead of holding it open. The timer is created the first
+/// time the body has to wait.
+pub struct IdleBody {
+    inner: Body,
+    limit: std::time::Duration,
+    sleep: Option<std::pin::Pin<Box<tokio::time::Sleep>>>,
+    waiting: bool,
+}
+
+impl IdleBody {
+    pub fn new(inner: Body, limit: std::time::Duration) -> Self {
+        IdleBody {
+            inner,
+            limit,
+            sleep: None,
+            waiting: false,
+        }
+    }
+}
+
+impl http_body::Body for IdleBody {
+    type Data = Bytes;
+    type Error = BoxError;
+    fn poll_frame(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Option<Result<http_body::Frame<Bytes>, BoxError>>> {
+        use std::future::Future;
+        use std::task::Poll;
+        let me = &mut *self;
+        let r = std::pin::Pin::new(&mut me.inner).poll_frame(cx);
+        if r.is_ready() {
+            me.waiting = false;
+            return r;
+        }
+        if !me.waiting {
+            me.waiting = true;
+            let at = tokio::time::Instant::now() + me.limit;
+            match &mut me.sleep {
+                Some(s) => s.as_mut().reset(at),
+                None => me.sleep = Some(Box::pin(tokio::time::sleep_until(at))),
+            }
+        }
+        match me.sleep.as_mut().map(|s| s.as_mut().poll(cx)) {
+            Some(Poll::Ready(())) => Poll::Ready(Some(Err("request body timed out".into()))),
+            _ => Poll::Pending,
+        }
+    }
+    fn is_end_stream(&self) -> bool {
+        self.inner.is_end_stream()
+    }
+    fn size_hint(&self) -> http_body::SizeHint {
+        self.inner.size_hint()
     }
 }
 

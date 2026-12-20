@@ -75,6 +75,7 @@ const STREAM_CLOSED: u32 = 5;
 const FRAME_SIZE_ERROR: u32 = 6;
 const REFUSED_STREAM: u32 = 7;
 const COMPRESSION_ERROR: u32 = 9;
+const CANCEL: u32 = 8;
 const ENHANCE_YOUR_CALM: u32 = 0xb;
 
 /// Shared between a response task and the connection, for back-pressure and cancellation.
@@ -100,6 +101,8 @@ struct Stream {
     shared: Option<Arc<Shared>>,
     /// A request waiting for the rest of its body before it runs.
     held: Option<Box<Held>>,
+    /// When a held request's body last moved.
+    body_at: Option<Instant>,
     /// The response is complete: the rest of the request body is read and discarded.
     draining: bool,
     drained: usize,
@@ -136,6 +139,7 @@ impl Stream {
             remote_closed: true,
             shared: None,
             held: None,
+            body_at: None,
             draining: false,
             drained: 0,
             task: None,
@@ -163,6 +167,8 @@ fn be32(b: &[u8]) -> u32 {
 }
 
 struct Conn<'a> {
+    /// The clock as last read: once per round of frames and once per answered request.
+    now: Instant,
     cx: &'a ConnCx<'a>,
     local: SocketAddr,
     wbuf: Vec<u8>,
@@ -184,6 +190,10 @@ struct Conn<'a> {
     ev_tx: mpsc::UnboundedSender<Ev>,
     control_at: Instant,
     control_n: u32,
+    /// Resets sent since the last frame was handled.
+    provoked: u32,
+    /// How many requests are held back waiting for their body.
+    held_n: usize,
     /// Streams opened lately, and streams we reset lately. Finished streams keep no
     /// state, so these tell a frame for a closed stream from one for a stream that never
     /// existed, and frames that were already in flight when we reset from misbehaviour.
@@ -198,6 +208,15 @@ type Fatal = u32;
 
 impl<'a> Conn<'a> {
     fn rst(&mut self, id: u32, code: u32) {
+        // A reset the client provoked frees its stream slot like one it sent, so it draws
+        // on the same budget (the frame loop checks it).
+        self.provoked += 1;
+        self.rst_ours(id, code);
+    }
+
+    /// Reset a stream for a reason on our side (a handler failed, a body timed out). It
+    /// is not the client's doing, so it does not count against the client.
+    fn rst_ours(&mut self, id: u32, code: u32) {
         self.resets[self.resets_at % 16] = id;
         self.resets_at += 1;
         frame_head(&mut self.wbuf, 4, RST_STREAM, 0, id);
@@ -237,6 +256,7 @@ impl<'a> Conn<'a> {
         let Some(s) = self.streams.remove(&id) else {
             return;
         };
+        self.held_n -= s.held.is_some() as usize;
         // a handler still waiting on an upstream must not outlive its stream
         if let Some(t) = &s.task {
             t.abort();
@@ -305,7 +325,12 @@ impl<'a> Conn<'a> {
         {
             return Err(PROTOCOL_ERROR);
         }
-        let r = self.frame(ty, flags, id, &rbuf[9..9 + len]);
+        let mut r = self.frame(ty, flags, id, &rbuf[9..9 + len]);
+        while self.provoked > 0 && r.is_ok() {
+            self.provoked -= 1;
+            r = self.control();
+        }
+        self.provoked = 0;
         rbuf.advance(9 + len);
         r.map(|_| true)
     }
@@ -594,6 +619,10 @@ impl<'a> Conn<'a> {
                 s.recv_win += refill as i64;
                 s.recv_unacked = 0;
             }
+            // only real body bytes count as progress, not empty or padded frames
+            if s.held.is_some() && !data.is_empty() {
+                s.body_at = Some(self.now);
+            }
             if !data.is_empty()
                 && let Some(tx) = &s.body_tx
             {
@@ -607,6 +636,7 @@ impl<'a> Conn<'a> {
             }
             s.remote_closed = true;
             run = s.held.take();
+            self.held_n -= run.is_some() as usize;
             if s.end_sent {
                 self.drop_stream(id);
             }
@@ -681,6 +711,7 @@ impl<'a> Conn<'a> {
             }
             s.remote_closed = true;
             let run = s.held.take();
+            self.held_n -= run.is_some() as usize;
             if s.end_sent {
                 self.drop_stream(id);
             }
@@ -714,6 +745,8 @@ impl<'a> Conn<'a> {
             accept_encoding: None,
         };
         let mut plain = true;
+        let mut user_agent: &[u8] = b"";
+        let mut referer: &[u8] = b"";
         let mut length: Option<u64> = None;
         let mut regular = false;
         let mut malformed = false;
@@ -743,7 +776,12 @@ impl<'a> Conn<'a> {
                 malformed = true;
             }
             match n {
-                b"host" => host = Some(v),
+                b"host" => {
+                    if host.is_some() {
+                        malformed = true;
+                    }
+                    host = Some(v);
+                }
                 b"connection" | b"keep-alive" | b"proxy-connection" | b"transfer-encoding"
                 | b"upgrade" => malformed = true,
                 b"te" if v != b"trailers" => malformed = true,
@@ -751,6 +789,8 @@ impl<'a> Conn<'a> {
                 b"if-modified-since" => q.if_modified_since = Some(v),
                 b"accept-encoding" => q.accept_encoding = Some(v),
                 b"range" | b"if-range" => plain = false,
+                b"user-agent" => user_agent = v,
+                b"referer" => referer = v,
                 b"content-length" => {
                     let n = std::str::from_utf8(v)
                         .ok()
@@ -776,7 +816,19 @@ impl<'a> Conn<'a> {
             self.rst(id, PROTOCOL_ERROR);
             return Ok(());
         }
+        // One name per request. A Host that disagrees with :authority would let routing and
+        // the upstream see different sites, and userinfo has no business here.
+        if let (Some(a), Some(h)) = (authority, host)
+            && !a.eq_ignore_ascii_case(h)
+        {
+            self.rst(id, PROTOCOL_ERROR);
+            return Ok(());
+        }
         let authority = authority.or(host).unwrap_or(b"");
+        if authority.contains(&b'@') {
+            self.rst(id, PROTOCOL_ERROR);
+            return Ok(());
+        }
 
         let rt = self.cx.server.local_runtime();
         // cached files are answered right here
@@ -793,14 +845,34 @@ impl<'a> Conn<'a> {
             && let Some(Plan::Files(plan)) = &site.fast
         {
             q.path = p.split('?').next().unwrap_or("/");
-            let start = Instant::now();
+            let start = self.now;
             let server_header = rt.global.server_header;
-            if let Some(status) = files::lookup(plan, &q, |hit| {
-                let status = hit.status;
-                self.file_response(id, hit, server_header);
-                status
+            if let Some((status, size)) = files::lookup(plan, &q, start, |hit| {
+                let seen = (hit.status, hit.length);
+                self.file_response(id, hit, server_header, start);
+                seen
             }) {
-                crate::metrics::observe(status, start.elapsed().as_secs_f64());
+                self.now = Instant::now();
+                site.stats
+                    .observe(status, self.now.duration_since(start).as_secs_f64());
+                if let Some(l) = &site.log {
+                    super::log(
+                        l,
+                        super::Line {
+                            remote: self.cx.remote.ip(),
+                            method: if q.head_only { "HEAD" } else { "GET" },
+                            host: h,
+                            uri: p,
+                            proto: "HTTP/2.0",
+                            status,
+                            size,
+                            started: start,
+                            user_agent,
+                            referer,
+                            upstream: None,
+                        },
+                    );
+                }
                 return Ok(());
             }
         }
@@ -812,21 +884,34 @@ impl<'a> Conn<'a> {
 
     /// Answer from the file cache: one HEADERS frame built from prepared fragments and,
     /// when the windows allow, the body right behind it.
-    fn file_response(&mut self, id: u32, hit: files::Hit, server_header: bool) {
+    fn file_response(&mut self, id: u32, hit: files::Hit, server_header: bool, now: Instant) {
         let at = self.wbuf.len();
         self.wbuf.extend_from_slice(&[0; 9]);
         hpack::put_status(&mut self.wbuf, hit.status);
         if server_header {
             hpack::put_named(&mut self.wbuf, hpack::SERVER, b"nginr");
         }
-        hpack::put_named(&mut self.wbuf, hpack::DATE, &super::date_bytes());
+        hpack::put_named(&mut self.wbuf, hpack::DATE, &super::date_at(now));
         self.wbuf.extend_from_slice(hit.common_h2);
         self.wbuf.extend_from_slice(hit.head_h2);
+        self.wbuf.extend_from_slice(hit.extra_h2);
         let len = self.wbuf.len() - at - 9;
-        let flags = END_HEADERS | if hit.body.is_none() { END_STREAM } else { 0 };
-        let mut head = Vec::with_capacity(9);
-        frame_head(&mut head, len, HEADERS, flags, id);
-        self.wbuf[at..at + 9].copy_from_slice(&head);
+        if len > self.peer_max_frame {
+            // a very long configured header: split the block over CONTINUATION frames
+            let block = self.wbuf.split_off(at + 9);
+            self.wbuf.truncate(at);
+            self.write_headers(id, &block, hit.body.is_none());
+        } else {
+            let flags = END_HEADERS | if hit.body.is_none() { END_STREAM } else { 0 };
+            let mut head = [0u8; 9];
+            head[0] = (len >> 16) as u8;
+            head[1] = (len >> 8) as u8;
+            head[2] = len as u8;
+            head[3] = HEADERS;
+            head[4] = flags;
+            head[5..9].copy_from_slice(&id.to_be_bytes());
+            self.wbuf[at..at + 9].copy_from_slice(&head);
+        }
         let Some(body) = hit.body else {
             return;
         };
@@ -880,8 +965,20 @@ impl<'a> Conn<'a> {
             .method(method)
             .uri(uri.as_slice())
             .version(http::Version::HTTP_2);
+        // HTTP/2 may split Cookie into one field per pair. HTTP/1 backends expect one line.
+        let mut cookie: Vec<u8> = Vec::new();
         for (n, v) in fields.iter().filter(|(n, _)| n.first() != Some(&b':')) {
+            if n == b"cookie" {
+                if !cookie.is_empty() {
+                    cookie.extend_from_slice(b"; ");
+                }
+                cookie.extend_from_slice(v);
+                continue;
+            }
             b = b.header(n, v);
+        }
+        if !cookie.is_empty() {
+            b = b.header(http::header::COOKIE, cookie.as_slice());
         }
         let (body_tx, body_rx) = if end_stream {
             (None, None)
@@ -909,6 +1006,8 @@ impl<'a> Conn<'a> {
         };
         if !end_stream && length.is_some_and(|l| l <= HOLD_BODY) {
             s.held = Some(Box::new(held));
+            s.body_at = Some(self.now);
+            self.held_n += 1;
             self.streams.insert(id, s);
         } else {
             self.streams.insert(id, s);
@@ -970,7 +1069,7 @@ impl<'a> Conn<'a> {
             }
             Ev::Reset { id } => {
                 if self.streams.contains_key(&id) {
-                    self.rst(id, INTERNAL_ERROR);
+                    self.rst_ours(id, INTERNAL_ERROR);
                     self.drop_stream(id);
                 }
             }
@@ -1228,6 +1327,7 @@ enum Woke {
 pub async fn serve<S: FastIo>(io: &mut S, cx: ConnCx<'_>, local: SocketAddr) {
     let (ev_tx, mut ev_rx) = mpsc::unbounded_channel();
     let mut c = Conn {
+        now: Instant::now(),
         cx: &cx,
         local,
         wbuf: Vec::with_capacity(16 * 1024),
@@ -1248,6 +1348,8 @@ pub async fn serve<S: FastIo>(io: &mut S, cx: ConnCx<'_>, local: SocketAddr) {
         ev_tx,
         control_at: Instant::now(),
         control_n: 0,
+        provoked: 0,
+        held_n: 0,
         opened: [0; 32],
         opened_at: 0,
         resets: [0; 16],
@@ -1267,6 +1369,8 @@ pub async fn serve<S: FastIo>(io: &mut S, cx: ConnCx<'_>, local: SocketAddr) {
     let mut preface = true;
     // when a response blocked on the client's flow control window gives up
     let mut stall: Option<Instant> = None;
+    // wakes the connection when a held request's body is overdue
+    let mut body_timer: Option<Pin<Box<tokio::time::Sleep>>> = None;
     loop {
         if preface && rbuf.len() >= PREFACE.len() {
             if &rbuf[..PREFACE.len()] != PREFACE {
@@ -1275,6 +1379,8 @@ pub async fn serve<S: FastIo>(io: &mut S, cx: ConnCx<'_>, local: SocketAddr) {
             rbuf.advance(PREFACE.len());
             preface = false;
         }
+        // one reading of the clock per round, shared by every request in it
+        c.now = Instant::now();
         if !preface {
             loop {
                 match c.next_frame(&mut rbuf) {
@@ -1282,8 +1388,13 @@ pub async fn serve<S: FastIo>(io: &mut S, cx: ConnCx<'_>, local: SocketAddr) {
                     Ok(false) => break,
                     Err(code) => {
                         c.goaway(code);
-                        let _ = super::write_all(io, true, &c.wbuf).await;
-                        let _ = tokio::io::AsyncWriteExt::shutdown(io).await;
+                        cx.st.park();
+                        let rt = cx.server.local_runtime();
+                        let w = super::Wr::new(true, &rt.global, cx.w.pace);
+                        drop(rt);
+                        if super::write_all(io, w, &c.wbuf).await.is_ok() {
+                            super::finish(io, w).await;
+                        }
                         return;
                     }
                 }
@@ -1295,6 +1406,36 @@ pub async fn serve<S: FastIo>(io: &mut S, cx: ConnCx<'_>, local: SocketAddr) {
         while let Ok(ev) = ev_rx.try_recv() {
             c.on_event(ev);
         }
+        // the limits of the configuration in force now, so a reload reaches this connection
+        let rt = cx.server.local_runtime();
+        let w = super::Wr::new(true, &rt.global, cx.w.pace);
+        // A request held back until its body is complete must keep receiving it: the
+        // `read_body` timeout applies here as it does to a body a handler reads. Pings
+        // keep the connection alive, not a body that stopped.
+        let mut body_due: Option<Instant> = None;
+        if c.held_n > 0 {
+            let limit = rt.global.read_body_timeout;
+            let mut late: Vec<u32> = Vec::new();
+            for (id, s) in &c.streams {
+                if let (Some(_), Some(at)) = (&s.held, s.body_at) {
+                    let due = at + limit;
+                    if due <= c.now {
+                        late.push(*id);
+                    } else if body_due.is_none_or(|d| due < d) {
+                        body_due = Some(due);
+                    }
+                }
+            }
+            for id in late {
+                c.rst_ours(id, CANCEL);
+                c.drop_stream(id);
+            }
+        }
+        match (body_due, &mut body_timer) {
+            (Some(due), Some(t)) => t.as_mut().reset(due.into()),
+            (Some(due), None) => body_timer = Some(Box::pin(tokio::time::sleep_until(due.into()))),
+            _ => {}
+        }
         let before = c.wbuf.len();
         c.pump();
         let progressed = c.wbuf.len() > before;
@@ -1302,7 +1443,9 @@ pub async fn serve<S: FastIo>(io: &mut S, cx: ConnCx<'_>, local: SocketAddr) {
             c.goaway(NO_ERROR);
         }
         if !c.wbuf.is_empty() {
-            if super::write_all(io, true, &c.wbuf).await.is_err() {
+            // bounded by the write timeout alone, not by the idle deadline set earlier
+            cx.st.park();
+            if super::write_all(io, w, &c.wbuf).await.is_err() {
                 return;
             }
             c.wbuf.clear();
@@ -1311,27 +1454,31 @@ pub async fn serve<S: FastIo>(io: &mut S, cx: ConnCx<'_>, local: SocketAddr) {
             }
         }
         if (c.goaway_sent || c.peer_goaway) && c.streams.is_empty() {
-            let _ = tokio::io::AsyncWriteExt::shutdown(io).await;
+            cx.st.park();
+            super::finish(io, w).await;
             return;
         }
         // Idle connections and stalled downloads time out. A request running on the full
         // pipeline may legitimately take long, so it holds the deadline off.
         if c.bridged == 0 {
             stall = None;
-            let idle = cx.server.local_runtime().global.idle_timeout;
-            cx.st.set(Instant::now() + idle);
+            // the clock was read while answering, unless a write had to wait since
+            if w.pace.take_waited() {
+                c.now = Instant::now();
+            }
+            cx.st.set(c.now + rt.global.idle_timeout);
         } else if c.streams.values().any(|s| !s.out.is_empty()) {
             // a bridged response is waiting for the client to open its window: that
             // wait is the client's, and it is bounded
             if progressed || stall.is_none() {
-                let idle = cx.server.local_runtime().global.idle_timeout;
-                stall = Some(Instant::now() + idle);
+                stall = Some(Instant::now() + rt.global.idle_timeout);
             }
             cx.st.set(stall.unwrap());
         } else {
             stall = None;
             cx.st.park();
         }
+        drop(rt);
         // more to do without new input: output still queued, or frames still buffered
         let busy = !c.ready.is_empty()
             || (!preface && rbuf.len() >= 9 && {
@@ -1345,6 +1492,12 @@ pub async fn serve<S: FastIo>(io: &mut S, cx: ConnCx<'_>, local: SocketAddr) {
             }
             if let Poll::Ready(Some(ev)) = ev_rx.poll_recv(pcx) {
                 return Poll::Ready(Woke::Ev(ev));
+            }
+            if body_due.is_some()
+                && let Some(t) = &mut body_timer
+                && t.as_mut().poll(pcx).is_ready()
+            {
+                return Poll::Ready(Woke::Tick);
             }
             if rbuf.capacity() - rbuf.len() < 4096 {
                 rbuf.reserve(16 * 1024);

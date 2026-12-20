@@ -28,6 +28,25 @@ use std::time::Duration;
 use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
 
+/// One accepted connection's place in the counts: the total, the gauge and its address's
+/// share of `max_connections_per_ip`. Released when dropped. An upgraded connection
+/// (WebSocket) hands this to the task that carries its tunnel, so the place stays taken
+/// for as long as the socket is open.
+pub struct ConnSlot {
+    server: Arc<Server>,
+    per_ip: Option<std::net::IpAddr>,
+}
+
+impl Drop for ConnSlot {
+    fn drop(&mut self) {
+        if let Some(ip) = self.per_ip {
+            self.server.per_ip.leave(ip);
+        }
+        self.server.active.fetch_sub(1, Ordering::Relaxed);
+        metrics::CONNECTIONS_ACTIVE.dec();
+    }
+}
+
 struct ListenerHandle {
     cancel: CancellationToken,
     #[cfg(unix)]
@@ -49,9 +68,13 @@ pub struct Server {
     listeners: Mutex<HashMap<SocketAddr, ListenerHandle>>,
     pub config_path: Option<PathBuf>,
     shutdown: CancellationToken,
+    /// True once shutdown has started. Connections ask this on every poll, so it is a
+    /// plain flag: asking the token takes a lock that every worker would share.
+    stopping: std::sync::atomic::AtomicBool,
     generation: Mutex<CancellationToken>,
     conns: TaskTracker,
     active: AtomicUsize,
+    per_ip: crate::limits::PerIp,
     reload_lock: tokio::sync::Mutex<()>,
     id: u64,
     cfg_gen: std::sync::atomic::AtomicU64,
@@ -64,9 +87,11 @@ impl Server {
             listeners: Mutex::new(HashMap::new()),
             config_path,
             shutdown: CancellationToken::new(),
+            stopping: std::sync::atomic::AtomicBool::new(false),
             generation: Mutex::new(CancellationToken::new()),
             conns: TaskTracker::new(),
             active: AtomicUsize::new(0),
+            per_ip: Default::default(),
             reload_lock: tokio::sync::Mutex::new(()),
             id: SERVER_IDS.fetch_add(1, Ordering::Relaxed),
             cfg_gen: std::sync::atomic::AtomicU64::new(0),
@@ -198,11 +223,17 @@ impl Server {
         cancel: CancellationToken,
     ) {
         let mut steered = cfg!(target_os = "linux") && workers::pinned();
+        // registered once: doing it per connection would take the tokens' shared locks
+        // on every accept
+        let closed = cancel.cancelled();
+        let stopped = self.shutdown.cancelled();
+        tokio::pin!(closed, stopped);
         loop {
             let accepted = tokio::select! {
-                _ = cancel.cancelled() => return,
-                _ = self.shutdown.cancelled() => return,
+                biased;
                 r = l.accept() => r,
+                _ = &mut closed => return,
+                _ = &mut stopped => return,
             };
             match accepted {
                 Ok((stream, remote)) => {
@@ -221,20 +252,26 @@ impl Server {
                         drop(stream);
                         continue;
                     }
+                    let per_ip = rt.global.max_connections_per_ip;
+                    if per_ip > 0 && !self.per_ip.enter(remote.ip(), per_ip) {
+                        metrics::CONNECTIONS_SHED.inc();
+                        drop(stream);
+                        continue;
+                    }
                     let _ = stream.set_nodelay(true);
                     let local = stream
                         .local_addr()
                         .map(|l| SocketAddr::new(l.ip().to_canonical(), l.port()))
                         .unwrap_or(addr);
-                    let me = self.clone();
                     self.active.fetch_add(1, Ordering::Relaxed);
                     metrics::CONNECTIONS_ACTIVE.inc();
                     metrics::CONNECTIONS_TOTAL.inc();
-                    self.conns.spawn(async move {
-                        me.connection(stream, addr, remote, local, rt).await;
-                        me.active.fetch_sub(1, Ordering::Relaxed);
-                        metrics::CONNECTIONS_ACTIVE.dec();
-                    });
+                    let slot = ConnSlot {
+                        server: self.clone(),
+                        per_ip: (per_ip > 0).then(|| remote.ip()),
+                    };
+                    self.conns
+                        .spawn(Self::connection(stream, addr, remote, local, rt, slot));
                 }
                 Err(e) => {
                     // EMFILE/ENFILE etc.: back off briefly rather than spinning
@@ -245,115 +282,161 @@ impl Server {
         }
     }
 
+    /// One accepted connection. What stays in the task for the connection's whole life is
+    /// kept small, because ten thousand idle connections each hold one: the rarer and
+    /// larger paths (TLS, HTTP/2, the full pipeline, TCP proxying) live in their own
+    /// allocation, made only when a connection takes them.
     async fn connection(
-        self: &Arc<Self>,
         stream: tokio::net::TcpStream,
         key: SocketAddr,
         remote: SocketAddr,
         local: SocketAddr,
         rt: LocalRt,
+        slot: ConnSlot,
     ) {
+        // the slot holds the server for as long as the connection lives
+        let me = &slot.server;
         let Some(lcfg) = rt.listeners.get(&key) else {
             return;
         };
         match &lcfg.kind {
             ListenerKind::Tcp(sp) => {
                 let sp = sp.clone();
-                tokio::select! {
-                    _ = sp.serve(stream, remote, local) => {}
-                    _ = self.shutdown_deadline() => {}
-                }
+                Box::pin(async {
+                    tokio::select! {
+                        _ = sp.serve(stream, remote, local) => {}
+                        _ = me.shutdown_deadline() => {}
+                    }
+                })
+                .await;
             }
             ListenerKind::Http(router) => {
-                let tls = lcfg.tls;
                 let fast = router.fast;
-                // Each request uses the configuration that is current when it arrives, so a reload
-                // takes effect on keep-alive and HTTP/2 connections immediately; in-flight requests
-                // finish on the generation they started with.
-                let me = self.clone();
-                let service = hyper::service::service_fn(move |req| {
-                    let rt = me.local_runtime();
-                    async move { handler::handle(req, rt, key, remote, local, tls).await }
-                });
-                if tls {
-                    let acceptor =
-                        tokio_rustls::TlsAcceptor::from(crate::tls::server_config(rt.global.h2));
-                    let mut s = match tokio::time::timeout(
-                        Duration::from_secs(10),
-                        acceptor.accept(stream),
-                    )
-                    .await
-                    {
-                        Ok(Ok(s)) => s,
-                        Ok(Err(e)) => {
-                            metrics::TLS_HANDSHAKE_ERRORS.inc();
-                            tracing::debug!(%remote, "TLS handshake failed: {e}");
-                            return;
-                        }
-                        Err(_) => {
-                            metrics::TLS_HANDSHAKE_ERRORS.inc();
-                            return;
-                        }
-                    };
-                    let h2 = s.get_ref().1.alpn_protocol() == Some(b"h2");
-                    if fast && h2 {
-                        let st = crate::fast::ConnState::new(rt.global.read_header_timeout);
-                        let cx = crate::fast::ConnCx {
-                            server: self,
-                            key,
-                            remote,
-                            tls: true,
-                            st: &st,
-                        };
-                        let fut = crate::fast::h2::serve(&mut s, cx, local);
-                        tokio::pin!(fut);
-                        let grace = rt.global.grace_period;
-                        crate::fast::Guard::new(fut.as_mut(), &st, &self.shutdown, grace).await;
-                        return;
-                    }
-                    let pre = if fast && !h2 {
-                        match self.fast_lane(&mut s, key, remote, true, &rt).await {
-                            Some(pre) => pre,
-                            None => return,
-                        }
-                    } else {
-                        bytes::Bytes::new()
-                    };
-                    let io = TokioIo::new(crate::fast::Rewind::new(pre, s));
-                    self.serve_http(&http_builder(&rt), io, service).await;
-                } else {
-                    let mut stream = stream;
-                    let pre = if fast {
-                        match self.fast_lane(&mut stream, key, remote, false, &rt).await {
-                            Some(pre) => pre,
-                            None => return,
-                        }
-                    } else {
-                        bytes::Bytes::new()
-                    };
-                    let io = TokioIo::new(crate::fast::Rewind::new(pre, stream));
-                    if rt.global.h2c {
-                        self.serve_http(&http_builder(&rt), io, service).await;
-                        return;
-                    }
-                    // plain HTTP/1.x: no protocol sniffing
-                    let conn = h1_builder(&rt)
-                        .serve_connection(io, service)
-                        .with_upgrades();
-                    tokio::pin!(conn);
-                    if !(ShutdownAware {
-                        fut: conn.as_mut(),
-                        token: &self.shutdown,
-                        wait: None,
-                    })
-                    .await
-                    {
-                        conn.as_mut().graceful_shutdown();
-                        let _ = tokio::time::timeout(self.current.load().global.grace_period, conn)
-                            .await;
-                    }
+                if lcfg.tls {
+                    let server = me.clone();
+                    Box::pin(server.tls_connection(stream, key, remote, local, rt, slot, fast))
+                        .await;
+                    return;
                 }
+                let mut stream = stream;
+                let pre = if fast {
+                    match me.fast_lane(&mut stream, key, remote, false, &rt).await {
+                        Some(pre) => pre,
+                        None => return,
+                    }
+                } else {
+                    bytes::Bytes::new()
+                };
+                let server = me.clone();
+                Box::pin(server.pipeline(stream, pre, key, remote, local, rt, slot, false)).await;
             }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn tls_connection(
+        self: &Arc<Self>,
+        stream: tokio::net::TcpStream,
+        key: SocketAddr,
+        remote: SocketAddr,
+        local: SocketAddr,
+        rt: LocalRt,
+        slot: ConnSlot,
+        fast: bool,
+    ) {
+        let acceptor = tokio_rustls::TlsAcceptor::from(crate::tls::server_config(rt.global.h2));
+        let mut s =
+            match tokio::time::timeout(Duration::from_secs(10), acceptor.accept(stream)).await {
+                Ok(Ok(s)) => s,
+                Ok(Err(e)) => {
+                    metrics::TLS_HANDSHAKE_ERRORS.inc();
+                    tracing::debug!(%remote, "TLS handshake failed: {e}");
+                    return;
+                }
+                Err(_) => {
+                    metrics::TLS_HANDSHAKE_ERRORS.inc();
+                    return;
+                }
+            };
+        let h2 = s.get_ref().1.alpn_protocol() == Some(b"h2");
+        if fast && h2 {
+            let st = crate::fast::ConnState::new(rt.global.read_header_timeout);
+            let pace = crate::fast::Pace::default();
+            let cx = crate::fast::ConnCx {
+                server: self,
+                key,
+                remote,
+                tls: true,
+                w: crate::fast::Wr::new(true, &rt.global, &pace),
+                st: &st,
+            };
+            let grace = rt.global.grace_period;
+            drop(rt);
+            let mut fut = Box::pin(crate::fast::h2::serve(&mut s, cx, local));
+            crate::fast::Guard::new(fut.as_mut(), &st, &self.shutdown, &self.stopping, grace).await;
+            return;
+        }
+        let pre = if fast && !h2 {
+            match self.fast_lane(&mut s, key, remote, true, &rt).await {
+                Some(pre) => pre,
+                None => return,
+            }
+        } else {
+            bytes::Bytes::new()
+        };
+        Box::pin(self.pipeline(s, pre, key, remote, local, rt, slot, true)).await;
+    }
+
+    /// The full pipeline on hyper, for a connection the fast lane does not serve.
+    #[allow(clippy::too_many_arguments)]
+    async fn pipeline<S>(
+        self: &Arc<Self>,
+        stream: S,
+        pre: bytes::Bytes,
+        key: SocketAddr,
+        remote: SocketAddr,
+        local: SocketAddr,
+        rt: LocalRt,
+        slot: ConnSlot,
+        tls: bool,
+    ) where
+        S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
+    {
+        // Each request uses the configuration that is current when it arrives, so a reload
+        // takes effect on keep-alive and HTTP/2 connections immediately; in-flight requests
+        // finish on the generation they started with.
+        let me = self.clone();
+        let slot = Arc::new(slot);
+        let service =
+            hyper::service::service_fn(move |mut req: hyper::Request<hyper::body::Incoming>| {
+                let rt = me.local_runtime();
+                if req.headers().contains_key(hyper::header::UPGRADE) {
+                    // a tunnel outlives this function: it keeps the slot
+                    req.extensions_mut().insert(slot.clone());
+                }
+                async move { handler::handle(req, rt, key, remote, local, tls).await }
+            });
+        let io = TokioIo::new(crate::fast::Rewind::new(pre, stream, self.clone()));
+        if tls || rt.global.h2c {
+            self.serve_http(&http_builder(&rt), io, service).await;
+            return;
+        }
+        // plain HTTP/1.x: no protocol sniffing
+        let conn = h1_builder(&rt)
+            .serve_connection(io, service)
+            .with_upgrades();
+        drop(rt);
+        tokio::pin!(conn);
+        if !(ShutdownAware {
+            fut: conn.as_mut(),
+            token: &self.shutdown,
+            stop: &self.stopping,
+            wait: None,
+        })
+        .await
+        {
+            conn.as_mut().graceful_shutdown();
+            let _ = tokio::time::timeout(self.current.load().global.grace_period, conn).await;
         }
     }
 
@@ -368,19 +451,24 @@ impl Server {
         rt: &Runtime,
     ) -> Option<bytes::Bytes> {
         let st = crate::fast::ConnState::new(rt.global.read_header_timeout);
-        let fut = crate::fast::serve(
-            io,
-            crate::fast::ConnCx {
-                server: self,
-                key,
-                remote,
-                tls,
-                st: &st,
-            },
-        );
+        let pace = crate::fast::Pace::default();
+        let cx = crate::fast::ConnCx {
+            server: self,
+            key,
+            remote,
+            tls,
+            w: crate::fast::Wr::new(tls, &rt.global, &pace),
+            st: &st,
+        };
+        let fut = crate::fast::serve(io, &cx);
         tokio::pin!(fut);
-        let guard =
-            crate::fast::Guard::new(fut.as_mut(), &st, &self.shutdown, rt.global.grace_period);
+        let guard = crate::fast::Guard::new(
+            fut.as_mut(),
+            &st,
+            &self.shutdown,
+            &self.stopping,
+            rt.global.grace_period,
+        );
         match guard.await {
             Some(crate::fast::Outcome::Handoff(pre)) => Some(pre),
             _ => None,
@@ -403,6 +491,7 @@ impl Server {
         if (ShutdownAware {
             fut: conn.as_mut(),
             token: &self.shutdown,
+            stop: &self.stopping,
             wait: None,
         })
         .await
@@ -444,6 +533,8 @@ impl Server {
     }
 
     pub fn trigger_shutdown(&self) {
+        // the flag first: the token wakes the connections, which then read the flag
+        self.stopping.store(true, Ordering::Release);
         self.shutdown.cancel();
     }
 
@@ -509,6 +600,7 @@ impl Server {
 struct ShutdownAware<'a, F> {
     fut: Pin<&'a mut F>,
     token: &'a CancellationToken,
+    stop: &'a std::sync::atomic::AtomicBool,
     wait: Option<Pin<Box<tokio_util::sync::WaitForCancellationFuture<'a>>>>,
 }
 
@@ -528,7 +620,7 @@ where
             if self.wait.as_mut().unwrap().as_mut().poll(cx).is_ready() {
                 return std::task::Poll::Ready(false);
             }
-        } else if self.token.is_cancelled() {
+        } else if self.stop.load(Ordering::Relaxed) {
             return std::task::Poll::Ready(false);
         }
         std::task::Poll::Pending

@@ -213,10 +213,18 @@ impl Upstream {
     }
 }
 
+const RR_SHARDS: usize = 32;
+
+/// Smooth weighted round robin weights of one worker, on its own cache line.
+#[repr(align(128))]
+pub struct RrState(Mutex<Vec<i64>>);
+
 pub enum Policy {
     Random,
     /// nginx smooth weighted round robin
-    RoundRobin(Mutex<Vec<i64>>),
+    /// One state per worker thread: each takes its own turns, so the choice needs no
+    /// lock that all workers share, and the spread over the upstreams stays the same.
+    RoundRobin(Box<[RrState]>),
     LeastConn,
     PowerOfTwo,
     First,
@@ -235,9 +243,11 @@ impl Policy {
         };
         Ok(match args.first().map(String::as_str) {
             None | Some("random") => Policy::Random,
-            Some("round_robin") | Some("weighted_round_robin") => {
-                Policy::RoundRobin(Mutex::new(vec![0; ups.len()]))
-            }
+            Some("round_robin") | Some("weighted_round_robin") => Policy::RoundRobin(
+                (0..RR_SHARDS)
+                    .map(|_| RrState(Mutex::new(vec![0; ups.len()])))
+                    .collect(),
+            ),
             Some("least_conn") => Policy::LeastConn,
             Some("random_choose") | Some("p2c") => Policy::PowerOfTwo,
             Some("first") => Policy::First,
@@ -340,7 +350,7 @@ impl Policy {
             }
             Policy::RoundRobin(cw) => {
                 // smooth weighted round-robin (nginx ngx_http_upstream_get_peer)
-                let mut cw = cw.lock();
+                let mut cw = cw[crate::metrics::shard() % RR_SHARDS].0.lock();
                 if cw.len() != ups.len() {
                     *cw = vec![0; ups.len()];
                 }

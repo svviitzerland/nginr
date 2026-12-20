@@ -42,19 +42,90 @@ const READ_CHUNK: usize = 4096;
 /// What a site compiles to when the fast lane can serve it.
 pub enum Plan {
     Files(files::FilesPlan),
-    Proxy(SharedHandler),
+    Proxy(SharedHandler, Extra),
+}
+
+/// Fixed response fields from `header` directives, serialized once at config time.
+#[derive(Default)]
+pub struct Extra {
+    /// HTTP/1 lines, each CRLF-terminated.
+    pub h1: Box<[u8]>,
+    /// The same fields as an HPACK fragment.
+    pub h2: Box<[u8]>,
+    /// Fields of a proxied response that these replace (lowercase).
+    pub strip: Box<[Box<str>]>,
+}
+
+/// Fields the engines write themselves. A `header` that touches one needs the full chain.
+const OWN_FIELDS: [&str; 16] = [
+    "accept-ranges",
+    "connection",
+    "content-encoding",
+    "content-length",
+    "content-type",
+    "date",
+    "etag",
+    "keep-alive",
+    "last-modified",
+    "proxy-connection",
+    "server",
+    "te",
+    "trailer",
+    "transfer-encoding",
+    "upgrade",
+    "vary",
+];
+
+fn extra(kinds: &[FastKind], proxied: bool) -> Option<Extra> {
+    use crate::http::handlers::headers::FixedMode;
+    let mut seen: Vec<&str> = Vec::new();
+    let mut e = (Vec::new(), Vec::new(), Vec::new());
+    for k in kinds {
+        let FastKind::Header(h) = k else { continue };
+        for (name, value, mode) in h.fixed_fields()? {
+            // one directive overriding another: the chain knows the order, we do not
+            if seen.contains(&name) || OWN_FIELDS.contains(&name) {
+                return None;
+            }
+            seen.push(name);
+            if proxied {
+                match mode {
+                    // depends on what the upstream sent
+                    FixedMode::Default => return None,
+                    FixedMode::Set => e.2.push(name.into()),
+                    FixedMode::Add => {}
+                }
+            }
+            e.0.extend_from_slice(name.as_bytes());
+            e.0.extend_from_slice(b": ");
+            e.0.extend_from_slice(value.as_bytes());
+            e.0.extend_from_slice(b"\r\n");
+            hpack::put_field(&mut e.1, name, value.as_bytes());
+        }
+    }
+    Some(Extra {
+        h1: e.0.into(),
+        h2: e.1.into(),
+        strip: e.2.into(),
+    })
 }
 
 /// Decide at config time whether a site is simple enough for the fast lane: a static file
 /// tree (optionally compressed) or a plain reverse proxy, with nothing else in the chain.
-pub fn plan(entries: &[Entry], has_log: bool, has_errors: bool) -> Option<Plan> {
-    if has_log || has_errors || entries.iter().any(|e| e.matcher.is_some()) {
+pub fn plan(entries: &[Entry], has_errors: bool) -> Option<Plan> {
+    if has_errors || entries.iter().any(|e| e.matcher.is_some()) {
         return None;
     }
     let kinds: Option<Vec<FastKind>> = entries.iter().map(|e| e.handler.fast()).collect();
     let kinds = kinds?;
     match kinds.as_slice() {
-        [FastKind::Proxy(p)] if p.fast_ok() => Some(Plan::Proxy(entries[0].handler.clone())),
+        [rest @ .., FastKind::Proxy(p)] if p.fast_ok() => {
+            if !rest.iter().all(|k| matches!(k, FastKind::Header(_))) {
+                return None;
+            }
+            let handler = entries[entries.len() - 1].handler.clone();
+            Some(Plan::Proxy(handler, extra(rest, true)?))
+        }
         [rest @ .., FastKind::Files(fs)] => {
             let mut root = None;
             let mut enc = None;
@@ -62,10 +133,12 @@ pub fn plan(entries: &[Entry], has_log: bool, has_errors: bool) -> Option<Plan> 
                 match k {
                     FastKind::Root(r) if root.is_none() => root = Some(r.to_path_buf()),
                     FastKind::Encode(e) if enc.is_none() => enc = Some(e.fast_plan()),
+                    FastKind::Header(_) => {}
                     _ => return None,
                 }
             }
-            fs.fast_plan(root, enc).map(Plan::Files)
+            let extra = extra(rest, false)?;
+            Some(Plan::Files(fs.fast_plan(root, enc)?.with_extra(extra)))
         }
         _ => None,
     }
@@ -84,6 +157,8 @@ pub struct Head<'b> {
     pub if_modified_since: Option<&'b [u8]>,
     pub accept_encoding: Option<&'b [u8]>,
     pub range: bool,
+    pub user_agent: &'b [u8],
+    pub referer: &'b [u8],
 }
 
 enum Parsed<'b> {
@@ -118,6 +193,8 @@ fn parse<'b>(buf: &'b [u8], slots: &'b mut [MaybeUninit<httparse::Header<'b>>]) 
         if_modified_since: None,
         accept_encoding: None,
         range: false,
+        user_agent: b"",
+        referer: b"",
     };
     let mut seen_host = false;
     let mut seen_len = false;
@@ -139,6 +216,8 @@ fn parse<'b>(buf: &'b [u8], slots: &'b mut [MaybeUninit<httparse::Header<'b>>]) 
             7 if n.eq_ignore_ascii_case(b"upgrade") || n.eq_ignore_ascii_case(b"trailer") => {
                 return Parsed::Decline;
             }
+            7 if n.eq_ignore_ascii_case(b"referer") => h.referer = v,
+            10 if n.eq_ignore_ascii_case(b"user-agent") => h.user_agent = v,
             8 if n.eq_ignore_ascii_case(b"if-range") => h.range = true,
             10 if n.eq_ignore_ascii_case(b"connection") => {
                 for tok in v.split(|b| *b == b',') {
@@ -228,6 +307,9 @@ pub struct Guard<'a, F> {
     pub fut: Pin<&'a mut F>,
     pub st: &'a ConnState,
     pub token: &'a CancellationToken,
+    /// Set when shutdown starts. The token only wakes the task: asking the token itself
+    /// takes a lock every worker shares, and this is asked on every poll.
+    pub stop: &'a AtomicBool,
     pub grace: Duration,
     sleep: Option<Pin<Box<tokio::time::Sleep>>>,
     wait: Option<Pin<Box<tokio_util::sync::WaitForCancellationFuture<'a>>>>,
@@ -252,12 +334,14 @@ impl<'a, F> Guard<'a, F> {
         fut: Pin<&'a mut F>,
         st: &'a ConnState,
         token: &'a CancellationToken,
+        stop: &'a AtomicBool,
         grace: Duration,
     ) -> Self {
         Guard {
             fut,
             st,
             token,
+            stop,
             grace,
             sleep: None,
             wait: None,
@@ -276,12 +360,12 @@ impl<F: Future> Future for Guard<'_, F> {
         }
         if !me.draining {
             let cancelled = match &mut me.wait {
-                Some(_) => me.token.is_cancelled(),
+                Some(_) => me.stop.load(Ordering::Relaxed),
                 None => {
                     let mut w = Box::pin(me.token.cancelled());
                     let ready = w.as_mut().poll(cx).is_ready();
                     me.wait = Some(w);
-                    ready
+                    ready || me.stop.load(Ordering::Relaxed)
                 }
             };
             if cancelled {
@@ -296,13 +380,18 @@ impl<F: Future> Future for Guard<'_, F> {
         }
         loop {
             let Some(dl) = me.deadline() else {
-                // parked: check again later, cheaply
-                let at = tokio::time::Instant::now() + Duration::from_secs(30);
-                match &mut me.sleep {
-                    Some(s) => s.as_mut().reset(at),
-                    None => me.sleep = Some(Box::pin(tokio::time::sleep_until(at))),
+                // Parked: look again later. Whatever the timer is set to will do for
+                // that, so it is left alone until it has fired.
+                let later = || tokio::time::Instant::now() + Duration::from_secs(30);
+                let s = match &mut me.sleep {
+                    Some(s) => s,
+                    None => me.sleep.insert(Box::pin(tokio::time::sleep_until(later()))),
+                };
+                if s.as_mut().poll(cx).is_pending() {
+                    return Poll::Pending;
                 }
-                if me.sleep.as_mut().unwrap().as_mut().poll(cx).is_pending() {
+                s.as_mut().reset(later());
+                if s.as_mut().poll(cx).is_pending() {
                     return Poll::Pending;
                 }
                 continue;
@@ -329,26 +418,55 @@ impl<F: Future> Future for Guard<'_, F> {
 
 /// A stream the fast lane can serve. `poll_idle` lets an idle keep-alive connection wait
 /// for its next request without holding a read buffer.
+///
+/// `fresh` says nothing was read from the socket yet. A new socket is assumed readable
+/// until a read proves otherwise, so only a look at it tells whether bytes are there: a
+/// connection that was opened and then sends nothing must not be given buffers.
 pub trait FastIo: AsyncRead + AsyncWrite + Unpin + Send {
-    fn poll_idle(&mut self, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+    fn poll_idle(&mut self, _cx: &mut Context<'_>, _fresh: bool) -> Poll<io::Result<()>> {
         Poll::Ready(Ok(()))
     }
 }
 
+fn poll_arrived(
+    tcp: &tokio::net::TcpStream,
+    cx: &mut Context<'_>,
+    fresh: bool,
+) -> Poll<io::Result<()>> {
+    if !fresh {
+        return tcp.poll_read_ready(cx);
+    }
+    let mut one = [0u8; 1];
+    let mut buf = tokio::io::ReadBuf::new(&mut one);
+    // bytes, a close or an error: the read that follows reports which
+    tcp.poll_peek(cx, &mut buf).map(|_| Ok(()))
+}
+
 impl FastIo for tokio::net::TcpStream {
-    fn poll_idle(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        self.poll_read_ready(cx)
+    fn poll_idle(&mut self, cx: &mut Context<'_>, fresh: bool) -> Poll<io::Result<()>> {
+        poll_arrived(self, cx, fresh)
     }
 }
 
-impl FastIo for tokio_rustls::server::TlsStream<tokio::net::TcpStream> {}
+impl FastIo for tokio_rustls::server::TlsStream<tokio::net::TcpStream> {
+    fn poll_idle(&mut self, cx: &mut Context<'_>, fresh: bool) -> Poll<io::Result<()>> {
+        use std::io::BufRead;
+        let (tcp, tls) = self.get_mut();
+        // decrypted bytes may already be waiting inside the TLS session
+        match tls.reader().fill_buf() {
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => poll_arrived(tcp, cx, fresh),
+            // data, a clean close or an error: the next read reports which
+            _ => Poll::Ready(Ok(())),
+        }
+    }
+}
 
 thread_local! {
     /// Read and write buffers are borrowed per burst of requests and returned when the
     /// connection goes idle, so ten thousand idle connections hold no buffers at all.
     static RBUFS: RefCell<Vec<BytesMut>> = const { RefCell::new(Vec::new()) };
     static WBUFS: RefCell<Vec<Vec<u8>>> = const { RefCell::new(Vec::new()) };
-    static DATE: RefCell<(u64, [u8; 29])> = const { RefCell::new((0, [0; 29])) };
+    static DATE: RefCell<(Option<Instant>, [u8; 29])> = const { RefCell::new((None, [0; 29])) };
 }
 
 fn take_rbuf() -> BytesMut {
@@ -385,30 +503,42 @@ fn give_wbuf(mut b: Vec<u8>) {
     }
 }
 
-/// The current HTTP date. Formatted once per second per thread.
-pub fn date_bytes() -> [u8; 29] {
-    let now = SystemTime::now();
-    let secs = now
-        .duration_since(SystemTime::UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0);
+/// The HTTP date at `now`, a reading of the monotonic clock the caller already has.
+/// Formatted once per second per thread: the wall clock is only read when the cached
+/// text has run out, and the text records until when it holds.
+pub fn date_at(now: Instant) -> [u8; 29] {
     DATE.with(|d| {
         let mut d = d.borrow_mut();
-        if d.0 != secs {
-            let s = httpdate::fmt_http_date(now);
+        if d.0.is_none_or(|until| now >= until) {
+            let wall = SystemTime::now();
+            let s = httpdate::fmt_http_date(wall);
             if s.len() == 29 {
                 d.1.copy_from_slice(s.as_bytes());
-                d.0 = secs;
+                let into = wall
+                    .duration_since(SystemTime::UNIX_EPOCH)
+                    .map(|t| t.subsec_nanos())
+                    .unwrap_or(0);
+                d.0 = Some(now + Duration::from_nanos(1_000_000_000 - into as u64));
             }
         }
         d.1
     })
 }
 
+/// The current HTTP date.
+pub fn date_bytes() -> [u8; 29] {
+    date_at(Instant::now())
+}
+
 /// Append `Date: <now>\r\n`.
 pub fn push_date(out: &mut Vec<u8>) {
+    push_date_at(out, Instant::now());
+}
+
+/// Like [`push_date`], for a caller that has just read the clock.
+pub fn push_date_at(out: &mut Vec<u8>, now: Instant) {
     out.extend_from_slice(b"Date: ");
-    out.extend_from_slice(&date_bytes());
+    out.extend_from_slice(&date_at(now));
     out.extend_from_slice(b"\r\n");
 }
 
@@ -424,12 +554,13 @@ pub fn status_line(status: u16) -> &'static [u8] {
 }
 
 /// A bodyless error response (upstream failures).
-pub fn push_error(out: &mut Vec<u8>, status: u16, server_header: bool, close: bool) {
+pub fn push_error(out: &mut Vec<u8>, status: u16, server_header: bool, close: bool, extra: &[u8]) {
     out.extend_from_slice(status_line(status));
     if server_header {
         out.extend_from_slice(b"Server: nginr\r\n");
     }
     push_date(out);
+    out.extend_from_slice(extra);
     if close {
         out.extend_from_slice(b"Connection: close\r\n");
     }
@@ -442,6 +573,7 @@ pub struct ConnCx<'a> {
     pub key: SocketAddr,
     pub remote: SocketAddr,
     pub tls: bool,
+    pub w: Wr<'a>,
     pub st: &'a ConnState,
 }
 
@@ -468,7 +600,8 @@ enum Action<'r> {
     },
     Proxy {
         rp: &'r crate::proxy::ReverseProxy,
-        job: crate::proxy::fast::Job,
+        job: crate::proxy::fast::Job<'r>,
+        log: Option<&'r crate::logging::AccessLog>,
     },
 }
 
@@ -488,6 +621,89 @@ struct Scratch<'a> {
     wbuf: &'a mut Vec<u8>,
     ureq: &'a mut Vec<u8>,
     ip: &'a mut String,
+    /// Request facts kept for the access log of a proxied request.
+    kept: &'a mut Kept,
+    /// The clock as last read while answering, for whoever needs the time next.
+    now: &'a mut Option<Instant>,
+}
+
+/// What the access log says about a request, copied out of the read buffer because the
+/// buffer moves on while the upstream answers.
+#[derive(Default)]
+struct Kept {
+    /// method, host, target, user agent and referer, one after the other
+    text: Vec<u8>,
+    ends: [u32; 5],
+}
+
+impl Kept {
+    fn set(&mut self, parts: [&[u8]; 5]) {
+        self.text.clear();
+        for (end, part) in self.ends.iter_mut().zip(parts) {
+            self.text.extend_from_slice(part);
+            *end = self.text.len() as u32;
+        }
+    }
+    fn get(&self, i: usize) -> &[u8] {
+        let from = if i == 0 { 0 } else { self.ends[i - 1] as usize };
+        &self.text[from..self.ends[i] as usize]
+    }
+    fn text(&self, i: usize) -> &str {
+        std::str::from_utf8(self.get(i)).unwrap_or("")
+    }
+}
+
+/// One access log line from the fast lane.
+pub(crate) struct Line<'a> {
+    pub remote: std::net::IpAddr,
+    pub method: &'a str,
+    pub host: &'a str,
+    pub uri: &'a str,
+    pub proto: &'static str,
+    pub status: u16,
+    pub size: Option<u64>,
+    pub started: Instant,
+    pub user_agent: &'a [u8],
+    pub referer: &'a [u8],
+    pub upstream: Option<&'a str>,
+}
+
+pub(crate) fn log(log: &crate::logging::AccessLog, l: Line) {
+    use std::io::Write;
+    // the longest address is 45 characters
+    let mut ip = [0u8; 48];
+    let mut w = &mut ip[..];
+    let _ = write!(w, "{}", l.remote);
+    let left = w.len();
+    let n = ip.len() - left;
+    // a field value with bytes outside visible ASCII is logged as empty
+    fn text(v: &[u8]) -> &str {
+        if v.iter().all(|b| (0x20..0x7f).contains(b) || *b == b'\t') {
+            std::str::from_utf8(v).unwrap_or("")
+        } else {
+            ""
+        }
+    }
+    log.write(&crate::logging::Record {
+        ts: SystemTime::now()
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .map(|d| d.as_secs_f64())
+            .unwrap_or(0.0),
+        remote_ip: std::str::from_utf8(&ip[..n]).unwrap_or(""),
+        method: l.method,
+        host: l.host,
+        uri: l.uri,
+        proto: l.proto,
+        status: l.status,
+        size: l.size,
+        duration_ms: l.started.elapsed().as_secs_f64() * 1000.0,
+        user_agent: text(l.user_agent),
+        referer: text(l.referer),
+        upstream: l.upstream,
+        cache: None,
+        user: None,
+        request_id: crate::logging::RequestId(fastrand::u64(..)),
+    });
 }
 
 fn step<'r>(buf: &[u8], rt: &'r Runtime, cx: &ConnCx<'_>, s: &mut Scratch<'_>) -> Action<'r> {
@@ -514,9 +730,30 @@ fn step<'r>(buf: &[u8], rt: &'r Runtime, cx: &ConnCx<'_>, s: &mut Scratch<'_>) -
         None => Action::Decline,
         Some(Plan::Files(p)) => {
             let start = Instant::now();
-            match files::serve(p, &head, s.wbuf, rt.global.server_header) {
-                Some((status, big)) => {
-                    crate::metrics::observe(status, start.elapsed().as_secs_f64());
+            match files::serve(p, &head, s.wbuf, rt.global.server_header, start) {
+                Some(files::Served { status, size, big }) => {
+                    let end = Instant::now();
+                    *s.now = Some(end);
+                    site.stats
+                        .observe(status, end.duration_since(start).as_secs_f64());
+                    if let Some(l) = &site.log {
+                        log(
+                            l,
+                            Line {
+                                remote: cx.remote.ip(),
+                                method: head.method,
+                                host,
+                                uri: head.target,
+                                proto: "HTTP/1.1",
+                                status,
+                                size,
+                                started: start,
+                                user_agent: head.user_agent,
+                                referer: head.referer,
+                                upstream: None,
+                            },
+                        );
+                    }
                     match big {
                         Some(body) => Action::Big {
                             consumed: head.len,
@@ -532,7 +769,7 @@ fn step<'r>(buf: &[u8], rt: &'r Runtime, cx: &ConnCx<'_>, s: &mut Scratch<'_>) -
                 None => Action::Decline,
             }
         }
-        Some(Plan::Proxy(h)) => {
+        Some(Plan::Proxy(h, extra)) => {
             let Some(FastKind::Proxy(rp)) = h.fast() else {
                 return Action::Decline;
             };
@@ -544,9 +781,23 @@ fn step<'r>(buf: &[u8], rt: &'r Runtime, cx: &ConnCx<'_>, s: &mut Scratch<'_>) -
             if !rp.fast_build(&head, s.ureq, cx.remote.ip(), s.ip, cx.tls) {
                 return Action::Decline;
             }
+            if site.log.is_some() {
+                s.kept.set([
+                    head.method.as_bytes(),
+                    host.as_bytes(),
+                    head.target.as_bytes(),
+                    head.user_agent,
+                    head.referer,
+                ]);
+            }
             Action::Proxy {
                 rp,
+                log: site.log.as_deref(),
                 job: crate::proxy::fast::Job {
+                    started: Instant::now(),
+                    stats: &site.stats,
+                    extra,
+                    server_header: rt.global.server_header,
                     head_len: head.len,
                     body: head.body,
                     close: head.close,
@@ -581,6 +832,7 @@ impl<S: FastIo> Future for ReadMore<'_, S> {
 struct Idle<'a, S> {
     io: &'a mut S,
     st: &'a ConnState,
+    fresh: bool,
 }
 
 impl<S: FastIo> Future for Idle<'_, S> {
@@ -590,92 +842,317 @@ impl<S: FastIo> Future for Idle<'_, S> {
         if self.st.closing() {
             return Poll::Ready(Ok(false));
         }
-        self.io.poll_idle(cx).map(|r| r.map(|_| true))
+        let fresh = self.fresh;
+        self.io.poll_idle(cx, fresh).map(|r| r.map(|_| true))
     }
 }
 
-pub async fn write_all<S: FastIo>(io: &mut S, tls: bool, data: &[u8]) -> io::Result<()> {
-    io.write_all(data).await?;
-    if tls {
-        io.flush().await?;
+/// The one timer a connection uses for its write and upstream-read limits. It is armed
+/// only when a step has to wait, and then left in place: later waits find it already
+/// registered, so a busy connection touches the timer wheel about once per timeout.
+#[derive(Default)]
+pub struct Pace {
+    sleep: parking_lot::Mutex<Option<std::pin::Pin<Box<tokio::time::Sleep>>>>,
+    /// Whether any step had to wait since this was last asked.
+    waited: AtomicBool,
+}
+
+impl Pace {
+    /// A step is waiting for the peer. False while it may keep waiting (the timer will
+    /// wake the task), true once it has waited for `limit`. `until` belongs to the step:
+    /// None when the wait begins.
+    pub(crate) fn expired(
+        &self,
+        cx: &mut Context<'_>,
+        until: &mut Option<tokio::time::Instant>,
+        limit: Duration,
+    ) -> bool {
+        let at = *until.get_or_insert_with(|| {
+            self.waited.store(true, Ordering::Relaxed);
+            tokio::time::Instant::now() + limit
+        });
+        let mut slot = self.sleep.lock();
+        let s = slot.get_or_insert_with(|| Box::pin(tokio::time::sleep_until(at)));
+        if s.deadline() > at {
+            s.as_mut().reset(at);
+        }
+        loop {
+            if s.as_mut().poll(cx).is_pending() {
+                return false;
+            }
+            if tokio::time::Instant::now() >= at {
+                return true;
+            }
+            // it fired for an earlier wait
+            s.as_mut().reset(at);
+        }
     }
-    Ok(())
+
+    /// Whether a step has waited for the peer and nobody has asked since.
+    pub(crate) fn waited(&self) -> bool {
+        self.waited.load(Ordering::Relaxed)
+    }
+
+    /// True when a step waited for the peer since the last call: time has passed that
+    /// nobody measured.
+    pub(crate) fn take_waited(&self) -> bool {
+        self.waited.load(Ordering::Relaxed) && self.waited.swap(false, Ordering::Relaxed)
+    }
+
+    /// Run one step. It may wait for the peer for as long as `limit` allows. A step that
+    /// completes at once reads no clock and touches no timer.
+    pub(crate) async fn run<T>(
+        &self,
+        limit: Duration,
+        f: impl Future<Output = io::Result<T>>,
+    ) -> io::Result<T> {
+        let mut f = std::pin::pin!(f);
+        let mut until = None;
+        std::future::poll_fn(|cx| {
+            if let Poll::Ready(r) = f.as_mut().poll(cx) {
+                return Poll::Ready(r);
+            }
+            if self.expired(cx, &mut until, limit) {
+                return Poll::Ready(Err(io::ErrorKind::TimedOut.into()));
+            }
+            Poll::Pending
+        })
+        .await
+    }
+}
+
+/// How writes to one client behave: whether TLS needs a flush, and the `timeouts` that
+/// bound a client that stops reading or stops sending its body. A client that stops
+/// reading does not hold the connection (and whatever upstream is behind it) forever.
+#[derive(Clone, Copy)]
+pub struct Wr<'a> {
+    pub tls: bool,
+    pub stall: Duration,
+    pub body_idle: Duration,
+    pub pace: &'a Pace,
+}
+
+impl<'a> Wr<'a> {
+    pub fn new(tls: bool, g: &crate::config::build::GlobalOptions, pace: &'a Pace) -> Wr<'a> {
+        Wr {
+            tls,
+            stall: g.write_timeout,
+            body_idle: g.read_body_timeout,
+            pace,
+        }
+    }
+}
+
+/// Write `data`, flushing TLS.
+pub fn write_all<'a, S: FastIo>(io: &'a mut S, w: Wr<'a>, data: &'a [u8]) -> Write<'a, S> {
+    write_pair(io, w, data, &[])
+}
+
+/// Write a response head and its body with one system call where the transport allows it.
+pub fn write_pair<'a, S: FastIo>(
+    io: &'a mut S,
+    w: Wr<'a>,
+    head: &'a [u8],
+    body: &'a [u8],
+) -> Write<'a, S> {
+    // TLS copies into records anyway
+    let vectored = !w.tls && io.is_write_vectored();
+    Write {
+        io,
+        w,
+        head,
+        body,
+        done: 0,
+        vectored,
+        until: None,
+    }
+}
+
+/// A write of up to two slices, bounded by the write timeout. Written by hand rather than
+/// as an async fn: it is part of every connection's task, and this form is a fraction of
+/// the size.
+pub struct Write<'a, S> {
+    io: &'a mut S,
+    w: Wr<'a>,
+    head: &'a [u8],
+    body: &'a [u8],
+    done: usize,
+    vectored: bool,
+    /// When the step that is waiting gives up.
+    until: Option<tokio::time::Instant>,
+}
+
+impl<S: FastIo> Future for Write<'_, S> {
+    type Output = io::Result<()>;
+    fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        let me = &mut *self;
+        let total = me.head.len() + me.body.len();
+        while me.done < total {
+            let r = if me.done < me.head.len() {
+                if me.vectored && !me.body.is_empty() {
+                    let bufs = [
+                        io::IoSlice::new(&me.head[me.done..]),
+                        io::IoSlice::new(me.body),
+                    ];
+                    Pin::new(&mut *me.io).poll_write_vectored(cx, &bufs)
+                } else {
+                    Pin::new(&mut *me.io).poll_write(cx, &me.head[me.done..])
+                }
+            } else {
+                Pin::new(&mut *me.io).poll_write(cx, &me.body[me.done - me.head.len()..])
+            };
+            match r {
+                Poll::Ready(Ok(0)) => return Poll::Ready(Err(io::ErrorKind::WriteZero.into())),
+                Poll::Ready(Ok(n)) => {
+                    me.done += n;
+                    me.until = None;
+                }
+                Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
+                Poll::Pending => return me.wait(cx),
+            }
+        }
+        if me.w.tls {
+            match Pin::new(&mut *me.io).poll_flush(cx) {
+                Poll::Ready(r) => return Poll::Ready(r),
+                Poll::Pending => return me.wait(cx),
+            }
+        }
+        Poll::Ready(Ok(()))
+    }
+}
+
+impl<S> Write<'_, S> {
+    fn wait(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        if self.w.pace.expired(cx, &mut self.until, self.w.stall) {
+            return Poll::Ready(Err(io::ErrorKind::TimedOut.into()));
+        }
+        Poll::Pending
+    }
+}
+
+/// Close the write side. A TLS close has a record to send, so it gets the same limit as
+/// any other write: a client that stopped reading cannot hold the connection here.
+pub async fn finish<S: FastIo>(io: &mut S, w: Wr<'_>) {
+    let _ = w.pace.run(w.stall, io.shutdown()).await;
 }
 
 /// Serve requests until the connection ends or needs the full pipeline.
-pub async fn serve<S: FastIo>(io: &mut S, cx: ConnCx<'_>) -> Outcome {
-    let mut rbuf = BytesMut::new();
-    let mut wbuf: Vec<u8> = Vec::new();
-    let mut ureq: Vec<u8> = Vec::new();
+///
+/// A connection spends most of its life waiting for the next request, and ten thousand of
+/// them may be waiting at once. So what stays in the task while it waits is kept small:
+/// the buffers belong to a burst, which takes them when bytes arrive and gives them back
+/// when the connection has no more to do, and the proxy machinery is allocated per
+/// request.
+pub async fn serve<S: FastIo>(io: &mut S, cx: &ConnCx<'_>) -> Outcome {
     let mut ip = String::new();
-    let out = run(io, &cx, &mut rbuf, &mut wbuf, &mut ureq, &mut ip).await;
-    give_wbuf(wbuf);
-    match out {
-        Outcome::Closed => {
-            give_rbuf(rbuf);
-            Outcome::Closed
+    let mut first = true;
+    loop {
+        let idle = Idle {
+            io,
+            st: cx.st,
+            fresh: first,
+        };
+        match idle.await {
+            Ok(true) => {}
+            _ => return Outcome::Closed,
         }
-        h => h,
+        match burst(io, cx, &mut ip, first).await {
+            // the burst set the idle deadline on its way out
+            None => first = false,
+            Some(out) => return out,
+        }
     }
 }
 
-async fn run<S: FastIo>(
+/// The buffers of one burst. They go back to the worker's pool when the burst ends,
+/// however it ends.
+struct Bufs {
+    rbuf: BytesMut,
+    wbuf: Vec<u8>,
+    ureq: Vec<u8>,
+    kept: Kept,
+}
+
+impl Drop for Bufs {
+    fn drop(&mut self) {
+        give_rbuf(std::mem::take(&mut self.rbuf));
+        give_wbuf(std::mem::take(&mut self.wbuf));
+        give_wbuf(std::mem::take(&mut self.ureq));
+        give_wbuf(std::mem::take(&mut self.kept.text));
+    }
+}
+
+/// Requests from the moment bytes arrive until the connection is idle again (None) or is
+/// finished with the fast lane.
+async fn burst<S: FastIo>(
     io: &mut S,
     cx: &ConnCx<'_>,
-    rbuf: &mut BytesMut,
-    wbuf: &mut Vec<u8>,
-    ureq: &mut Vec<u8>,
     ip: &mut String,
-) -> Outcome {
+    first: bool,
+) -> Option<Outcome> {
+    let mut bufs = Bufs {
+        rbuf: take_rbuf(),
+        wbuf: take_wbuf(),
+        ureq: take_wbuf(),
+        kept: Kept::default(),
+    };
+    let Bufs {
+        rbuf,
+        wbuf,
+        ureq,
+        kept,
+    } = &mut bufs;
     let mut partial = false;
-    let mut first = true;
-    // whether the header deadline of the request being read is set (the caller set the
-    // first one)
-    let mut armed = true;
+    // whether the header deadline of the request being read is set: the first request's
+    // was set when the connection was accepted
+    let mut armed = first;
+    // the write limits of the configuration the current request arrived under
+    let mut w = cx.w;
+    // nothing was read yet: the bytes that woke this burst are still in the socket
+    let mut fresh = true;
+    // for the idle deadline set when the burst ends
+    let mut idle = Duration::ZERO;
+    let mut now: Option<Instant> = None;
     loop {
         if rbuf.is_empty() || partial {
             if !wbuf.is_empty() {
-                if write_all(io, cx.tls, wbuf).await.is_err() {
-                    return Outcome::Closed;
+                // a write is bounded by the write timeout alone, not by the deadline of
+                // the request that was read before it
+                cx.st.park();
+                if write_all(io, w, wbuf).await.is_err() {
+                    return Some(Outcome::Closed);
                 }
                 wbuf.clear();
+                if partial {
+                    // the request being read gets its header deadline back
+                    let rt = cx.server.local_runtime();
+                    cx.st.set(Instant::now() + rt.global.read_header_timeout);
+                }
             }
-            let rt = cx.server.local_runtime();
-            if rbuf.is_empty() {
-                if !first {
-                    // idle between requests: give the buffers back and wait
-                    cx.st.set(Instant::now() + rt.global.idle_timeout);
-                    if rbuf.capacity() > 0 {
-                        give_rbuf(std::mem::take(rbuf));
-                        give_wbuf(std::mem::take(wbuf));
-                    }
-                }
-                drop(rt);
-                match (Idle { io, st: cx.st }).await {
-                    Ok(true) => {}
-                    _ => return Outcome::Closed,
-                }
-                if rbuf.capacity() == 0 {
-                    *rbuf = take_rbuf();
-                    *wbuf = take_wbuf();
-                }
-            } else {
-                drop(rt);
+            if rbuf.is_empty() && !fresh {
+                // Idle between requests: give everything back and wait. The clock was
+                // read a moment ago unless something had to wait in between.
+                let now = match now {
+                    Some(t) if !w.pace.take_waited() => t,
+                    _ => Instant::now(),
+                };
+                cx.st.set(now + idle);
+                return None;
             }
+            fresh = false;
             match (ReadMore { io, buf: rbuf }).await {
                 Ok(n) if n > 0 => {}
-                _ => return Outcome::Closed,
-            }
-            if !armed {
-                // a request has started: it must complete within the header timeout
-                let rt = cx.server.local_runtime();
-                cx.st.set(Instant::now() + rt.global.read_header_timeout);
-                armed = true;
+                _ => return Some(Outcome::Closed),
             }
             partial = false;
         }
-        first = false;
+        // The header deadline is set when a request turns out to be incomplete (below):
+        // one that is whole when it arrives never needs it.
         let rt = cx.server.local_runtime();
+        w.stall = rt.global.write_timeout;
+        w.body_idle = rt.global.read_body_timeout;
+        idle = rt.global.idle_timeout;
+        now = None;
         let action = step(
             rbuf,
             &rt,
@@ -684,12 +1161,15 @@ async fn run<S: FastIo>(
                 wbuf: &mut *wbuf,
                 ureq: &mut *ureq,
                 ip: &mut *ip,
+                kept: &mut *kept,
+                now: &mut now,
             },
         );
         match action {
             Action::Partial => {
                 if rbuf.len() > MAX_HEAD {
-                    return handoff(io, cx, rbuf, wbuf).await;
+                    // too long for this engine: the full pipeline decides
+                    break;
                 }
                 if !armed {
                     // its first bytes came in with the request before it
@@ -698,18 +1178,21 @@ async fn run<S: FastIo>(
                 }
                 partial = true;
             }
-            Action::Decline => return handoff(io, cx, rbuf, wbuf).await,
+            Action::Decline => break,
             Action::Done { consumed, close } => {
                 armed = false;
                 rbuf.advance(consumed);
                 if close || cx.st.closing() {
-                    let _ = write_all(io, cx.tls, wbuf).await;
-                    let _ = io.shutdown().await;
-                    return Outcome::Closed;
+                    cx.st.park();
+                    if write_all(io, w, wbuf).await.is_ok() {
+                        finish(io, w).await;
+                    }
+                    return Some(Outcome::Closed);
                 }
                 if wbuf.len() >= FLUSH_AT {
-                    if write_all(io, cx.tls, wbuf).await.is_err() {
-                        return Outcome::Closed;
+                    cx.st.park();
+                    if write_all(io, w, wbuf).await.is_err() {
+                        return Some(Outcome::Closed);
                     }
                     wbuf.clear();
                 }
@@ -722,70 +1205,128 @@ async fn run<S: FastIo>(
                 armed = false;
                 rbuf.advance(consumed);
                 cx.st.park();
-                let ok = write_all(io, cx.tls, wbuf).await.is_ok()
-                    && write_all(io, cx.tls, &body).await.is_ok();
+                let ok = write_pair(io, w, wbuf, &body).await.is_ok();
                 wbuf.clear();
                 if !ok {
-                    return Outcome::Closed;
+                    return Some(Outcome::Closed);
                 }
                 if close || cx.st.closing() {
-                    let _ = io.shutdown().await;
-                    return Outcome::Closed;
+                    finish(io, w).await;
+                    return Some(Outcome::Closed);
                 }
             }
-            Action::Proxy { rp, job } => {
-                if !wbuf.is_empty() {
-                    if write_all(io, cx.tls, wbuf).await.is_err() {
-                        return Outcome::Closed;
-                    }
-                    wbuf.clear();
-                }
+            Action::Proxy {
+                rp,
+                job,
+                log: logger,
+            } => {
                 armed = false;
                 rbuf.advance(job.head_len);
                 cx.st.park();
-                let close = job.close;
-                let server_header = rt.global.server_header;
-                match rp
-                    .fast_run(io, cx.tls, rbuf, ureq, wbuf, job, server_header)
-                    .await
-                {
-                    Ok(true) if !close && !cx.st.closing() => {}
-                    _ => {
-                        let _ = io.shutdown().await;
-                        return Outcome::Closed;
+                if !wbuf.is_empty() {
+                    if write_all(io, w, wbuf).await.is_err() {
+                        return Some(Outcome::Closed);
                     }
+                    wbuf.clear();
                 }
-                cx.st
-                    .set(Instant::now() + cx.server.local_runtime().global.idle_timeout);
+                let close = job.close;
+                let started = job.started;
+                let mut seen = crate::proxy::fast::Seen::default();
+                // The proxy's state machine is several times the size of everything else
+                // here. It gets its own allocation for the length of the request, so a
+                // connection that is not being proxied right now does not carry it.
+                let r = Box::pin(rp.fast_run(io, w, rbuf, ureq, wbuf, job, &mut seen)).await;
+                if let Some(l) = logger
+                    && seen.status != 0
+                {
+                    log(
+                        l,
+                        Line {
+                            remote: cx.remote.ip(),
+                            method: kept.text(0),
+                            host: kept.text(1),
+                            uri: kept.text(2),
+                            proto: "HTTP/1.1",
+                            status: seen.status,
+                            size: seen.size,
+                            started,
+                            user_agent: kept.get(3),
+                            referer: kept.get(4),
+                            upstream: seen.upstream.map(|i| rp.fast_upstream(i)),
+                        },
+                    );
+                }
+                match r {
+                    Ok(true) if !close && !cx.st.closing() => {}
+                    Ok(_) => {
+                        finish(io, w).await;
+                        return Some(Outcome::Closed);
+                    }
+                    // the client is gone or stopped reading: nothing more to send it
+                    Err(()) => return Some(Outcome::Closed),
+                }
+                // The deadline stays parked: going idle sets the idle timeout, and a
+                // request already in the buffer sets its own.
             }
         }
     }
-}
-
-async fn handoff<S: FastIo>(
-    io: &mut S,
-    cx: &ConnCx<'_>,
-    rbuf: &mut BytesMut,
-    wbuf: &mut Vec<u8>,
-) -> Outcome {
+    // The full pipeline takes over: it gets the bytes read so far, after the responses
+    // already built have gone out.
     if !wbuf.is_empty() {
-        if write_all(io, cx.tls, wbuf).await.is_err() {
-            return Outcome::Closed;
+        cx.st.park();
+        if write_all(io, w, wbuf).await.is_err() {
+            return Some(Outcome::Closed);
         }
         wbuf.clear();
     }
-    Outcome::Handoff(std::mem::take(rbuf).freeze())
+    Some(Outcome::Handoff(std::mem::take(rbuf).freeze()))
 }
 
 /// Replays bytes the fast lane already read, then continues with the stream.
+///
+/// It also carries the write timeout onto the full pipeline: a write, flush or close that
+/// makes no progress for `stall` fails, so a client that stopped reading is let go there
+/// too. The timer is created the first time a write has to wait and then reused.
 pub struct Rewind<S> {
     pre: Bytes,
     io: S,
+    /// Where the write timeout in force is read from, so a reload reaches this connection.
+    server: std::sync::Arc<crate::server::Server>,
+    sleep: Option<Pin<Box<tokio::time::Sleep>>>,
+    waiting: bool,
 }
 
 impl<S> Rewind<S> {
-    pub fn new(pre: Bytes, io: S) -> Self {
-        Rewind { pre, io }
+    pub fn new(pre: Bytes, io: S, server: std::sync::Arc<crate::server::Server>) -> Self {
+        Rewind {
+            pre,
+            io,
+            server,
+            sleep: None,
+            waiting: false,
+        }
+    }
+
+    /// Account for the outcome of one write step: Pending past the limit becomes an error.
+    fn bound<T>(&mut self, cx: &mut Context<'_>, r: Poll<io::Result<T>>) -> Poll<io::Result<T>> {
+        if r.is_ready() {
+            self.waiting = false;
+            return r;
+        }
+        if !self.waiting {
+            self.waiting = true;
+            // the limit of the configuration current when the wait begins
+            let stall = self.server.current.load().global.write_timeout;
+            let at = tokio::time::Instant::now() + stall;
+            match &mut self.sleep {
+                Some(s) => s.as_mut().reset(at),
+                None => self.sleep = Some(Box::pin(tokio::time::sleep_until(at))),
+            }
+        }
+        match self.sleep.as_mut().map(|s| s.as_mut().poll(cx)) {
+            Some(Poll::Ready(())) => Poll::Ready(Err(io::ErrorKind::TimedOut.into())),
+            _ => Poll::Pending,
+        }
     }
 }
 
@@ -811,20 +1352,24 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for Rewind<S> {
         cx: &mut Context<'_>,
         buf: &[u8],
     ) -> Poll<io::Result<usize>> {
-        Pin::new(&mut self.io).poll_write(cx, buf)
+        let r = Pin::new(&mut self.io).poll_write(cx, buf);
+        self.bound(cx, r)
     }
     fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        Pin::new(&mut self.io).poll_flush(cx)
+        let r = Pin::new(&mut self.io).poll_flush(cx);
+        self.bound(cx, r)
     }
     fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        Pin::new(&mut self.io).poll_shutdown(cx)
+        let r = Pin::new(&mut self.io).poll_shutdown(cx);
+        self.bound(cx, r)
     }
     fn poll_write_vectored(
         mut self: Pin<&mut Self>,
         cx: &mut Context<'_>,
         bufs: &[io::IoSlice<'_>],
     ) -> Poll<io::Result<usize>> {
-        Pin::new(&mut self.io).poll_write_vectored(cx, bufs)
+        let r = Pin::new(&mut self.io).poll_write_vectored(cx, bufs);
+        self.bound(cx, r)
     }
     fn is_write_vectored(&self) -> bool {
         self.io.is_write_vectored()
@@ -869,6 +1414,65 @@ mod tests {
             b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n",
         ] {
             assert!(head(bad).is_none(), "{}", String::from_utf8_lossy(bad));
+        }
+    }
+
+    /// Damage `seed` in a few random places: flip, insert, drop, repeat or cut.
+    fn mutate(rng: &mut fastrand::Rng, seed: &[u8]) -> Vec<u8> {
+        let mut b = seed.to_vec();
+        for _ in 0..rng.usize(1..6) {
+            if b.is_empty() {
+                b.push(rng.u8(..));
+                continue;
+            }
+            let at = rng.usize(..b.len());
+            match rng.u8(..6) {
+                0 => b[at] = rng.u8(..),
+                1 => b.insert(at, *rng.choice(b"\r\n :,;\0\t0aZ\xff").unwrap()),
+                2 => {
+                    b.remove(at);
+                }
+                3 => {
+                    let end = (at + rng.usize(1..12)).min(b.len());
+                    let part = b[at..end].to_vec();
+                    b.splice(at..at, part);
+                }
+                4 => b.truncate(at),
+                _ => b[at] ^= 1 << rng.u8(..8),
+            }
+        }
+        b
+    }
+
+    /// Damaged and random requests never panic the parser, and whatever it accepts is
+    /// consistent: the head ends inside the buffer, and a request the fast lane takes has
+    /// exactly one way to be framed.
+    #[test]
+    fn fuzz_request_parser() {
+        let seeds: [&[u8]; 5] = [
+            b"GET /a/b?c=d HTTP/1.1\r\nHost: example.test\r\nUser-Agent: x\r\nAccept-Encoding: gzip, br\r\nIf-None-Match: \"abc\"\r\n\r\n",
+            b"POST /api HTTP/1.1\r\nHost: h\r\nContent-Length: 11\r\nConnection: keep-alive\r\n\r\nhello world",
+            b"HEAD / HTTP/1.1\r\nhost: h:8080\r\nconnection: close\r\nrange: bytes=0-1\r\n\r\n",
+            b"PUT /x HTTP/1.1\r\nHost: h\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n",
+            b"GET / HTTP/1.1\r\nHost: h\r\nContent-Length: 3\r\nContent-Length: 4\r\n\r\n",
+        ];
+        let mut rng = fastrand::Rng::with_seed(0x6e67696e72);
+        for round in 0..60_000 {
+            let buf = if round % 10 == 0 {
+                (0..rng.usize(..200)).map(|_| rng.u8(..)).collect()
+            } else {
+                mutate(&mut rng, seeds[round % seeds.len()])
+            };
+            let mut slots = [MaybeUninit::<httparse::Header>::uninit(); MAX_HEADERS];
+            if let Parsed::Head(h) = parse(&buf, &mut slots) {
+                assert!(h.len <= buf.len());
+                assert!(h.target.starts_with('/'));
+                let lower = String::from_utf8_lossy(&buf[..h.len]).to_ascii_lowercase();
+                assert!(!lower.contains("\ntransfer-encoding:"), "{lower:?}");
+                assert!(lower.matches("\ncontent-length:").count() <= 1, "{lower:?}");
+                assert!(lower.matches("\nhost:").count() <= 1, "{lower:?}");
+                assert!(!h.target.bytes().any(|b| b <= b' ' || b == 0x7f));
+            }
         }
     }
 }

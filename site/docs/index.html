@@ -20,7 +20,8 @@
     <a class="brand" href="../"><img src="../assets/logo.svg" alt="" width="24" height="26">nginr</a>
     <nav aria-label="Main">
       <a href="./" aria-current="page">Docs</a>
-      <a href="../#benchmarks">Benchmarks</a>
+      <a href="../architecture/">Architecture</a>
+      <a class="wide" href="../#benchmarks">Benchmarks</a>
       <a class="wide" href="../#security">Security</a>
       <a href="https://github.com/svviitzerland/nginr">GitHub</a>
     </nav>
@@ -30,7 +31,7 @@
 <main id="main" class="wrap">
   <button class="btn plain doc-menu" type="button" aria-expanded="false" style="margin-top:20px">Sections</button>
   <div class="docs">
-    <aside class="side" aria-label="Docs"><h2>Start</h2><a href="#introduction">Introduction</a><a href="#install">Install</a><a href="#quick-start">Quick start</a><h2>Config</h2><a href="#nginrfile">The Nginrfile</a><a href="#addresses">Site addresses</a><a href="#matchers">Matchers and routing</a><h2>Serving</h2><a href="#static-files">Static files</a><a href="#compression">Compression</a><a href="#redirects">Redirects and rewrites</a><a href="#headers">Headers</a><h2>Proxy</h2><a href="#reverse-proxy">Reverse proxy</a><a href="#load-balancing">Load balancing</a><a href="#health-checks">Health checks</a><a href="#cache">Response cache</a><a href="#tcp">TCP proxy</a><h2>Security</h2><a href="#https">Automatic HTTPS</a><a href="#security">Security model</a><a href="#access">Access control and limits</a><h2>Operate</h2><a href="#placeholders">Placeholders</a><a href="#logging">Logging</a><a href="#global-options">Global options</a><a href="#admin">Admin API and metrics</a><a href="#zero-downtime">Zero downtime</a><h2>More</h2><a href="#migrate">Migrate from nginx</a><a href="#benchmarks">Benchmarks</a><a href="#cli">CLI reference</a></aside>
+    <aside class="side" aria-label="Docs"><h2>Start</h2><a href="#introduction">Introduction</a><a href="#install">Install</a><a href="#quick-start">Quick start</a><a href="../architecture/">Architecture</a><h2>Config</h2><a href="#nginrfile">The Nginrfile</a><a href="#addresses">Site addresses</a><a href="#matchers">Matchers and routing</a><h2>Serving</h2><a href="#static-files">Static files</a><a href="#compression">Compression</a><a href="#redirects">Redirects and rewrites</a><a href="#headers">Headers</a><h2>Proxy</h2><a href="#reverse-proxy">Reverse proxy</a><a href="#load-balancing">Load balancing</a><a href="#health-checks">Health checks</a><a href="#cache">Response cache</a><a href="#tcp">TCP proxy</a><h2>Security</h2><a href="#https">Automatic HTTPS</a><a href="#security">Security model</a><a href="#access">Access control and limits</a><h2>Operate</h2><a href="#placeholders">Placeholders</a><a href="#logging">Logging</a><a href="#global-options">Global options</a><a href="#admin">Admin API and metrics</a><a href="#zero-downtime">Zero downtime</a><h2>More</h2><a href="#migrate">Migrate from nginx</a><a href="#benchmarks">Benchmarks</a><a href="#cli">CLI reference</a></aside>
     <article class="prose"><section id="introduction">
 <h1>nginr docs</h1>
 <p class="lead">nginr is a web server, reverse proxy and load balancer in Rust. These docs are short on purpose. Each section shows the config you need and nothing more.</p>
@@ -40,15 +41,15 @@
 <pre><code>curl -fsSL https://raw.githubusercontent.com/svviitzerland/nginr/main/install.sh | sh</code></pre>
 <p>The script downloads the right binary from GitHub Releases, verifies its SHA-256 checksum and installs it to <code>/usr/local/bin</code>. On Linux it also allows nginr to bind ports 80 and 443 without root.</p>
 <h3>Options</h3>
-<pre><code>NGINR_VERSION=v0.1.0 sh install.sh          # a specific version
+<pre><code>NGINR_VERSION=v0.1.1 sh install.sh          # a specific version
 NGINR_INSTALL_DIR=$HOME/.local/bin sh install.sh   # another folder</code></pre>
 <h3>Manual download</h3>
 <p>Grab a tarball from <a href="https://github.com/svviitzerland/nginr/releases">Releases</a>, check it and copy the binary.</p>
-<pre><code>tar xzf nginr-v0.1.0-x86_64-unknown-linux-gnu.tar.gz
-sudo install -m 755 nginr-v0.1.0-x86_64-unknown-linux-gnu/nginr /usr/local/bin/
+<pre><code>tar xzf nginr-v0.1.1-x86_64-unknown-linux-gnu.tar.gz
+sudo install -m 755 nginr-v0.1.1-x86_64-unknown-linux-gnu/nginr /usr/local/bin/
 sudo setcap cap_net_bind_service=+ep /usr/local/bin/nginr</code></pre>
 <h3>Verify a release</h3>
-<pre><code>gh attestation verify nginr-v0.1.0-x86_64-unknown-linux-gnu.tar.gz --repo svviitzerland/nginr</code></pre>
+<pre><code>gh attestation verify nginr-v0.1.1-x86_64-unknown-linux-gnu.tar.gz --repo svviitzerland/nginr</code></pre>
 </section><section id="quick-start"><h2>Quick start</h2>
 <p>No config needed for the common jobs.</p>
 <pre><code># serve the current folder on :8080
@@ -172,9 +173,11 @@ reverse_proxy h2c://grpc:50051</code></pre>
 	transport http {
 		dial_timeout 3s
 		response_header_timeout 30s
+		read_idle_timeout 5m
 		keepalive 90s
 	}
 }</code></pre>
+<p>An upstream that sends nothing for <code>read_idle_timeout</code> (5 minutes by default) is given up on, so a hung backend can not pile up connections. If the response had not started the client gets a 504. If it had, the response is cut off there. If the upstream announces its own idle limit with <code>Keep-Alive: timeout=</code>, pooled connections are retired just before it. That removes the random 502 you get when a proxy reuses a connection the backend is closing.</p>
 </section><section id="load-balancing"><h2>Load balancing</h2>
 <pre><code>reverse_proxy app1:8080 app2:8080 app3:8080 {
 	lb_policy least_conn
@@ -231,11 +234,13 @@ reverse_proxy app:8080</code></pre>
 </section><section id="security"><h2>Security model</h2>
 <p>nginr is built so that the default config is the safe config.</p>
 <ul>
-<li><b>Memory safe.</b> Safe Rust throughout. <code>unsafe</code> appears only where listening sockets are handed to a new process during an upgrade.</li>
+<li><b>Memory safe.</b> Safe Rust throughout. <code>unsafe</code> appears only around a few system calls: handing listening sockets to a new process during an upgrade, pinning workers to cores and steering connections to them.</li>
 <li><b>TLS.</b> rustls on AWS-LC. TLS 1.2 and 1.3 only. X25519MLKEM768 post-quantum key exchange preferred, then X25519 and P-256. Session tickets with rotating keys.</li>
 <li><b>Files.</b> Request paths are decoded and resolved inside the site root. <code>..</code> and encoded tricks can not escape it.</li>
 <li><b>Client IPs.</b> Forwarded headers from untrusted clients are replaced, not appended.</li>
-<li><b>Slow clients.</b> Header read and TLS handshake timeouts, body size limits and <code>max_connections</code> load shedding.</li>
+<li><b>Slow clients.</b> Timeouts for reading headers, reading bodies, writing responses and TLS handshakes. A client that stops reading is cut off. <code>max_connections</code> sheds load and <code>max_connections_per_ip</code> caps what one address can hold.</li>
+<li><b>Request smuggling.</b> A request has exactly one length or it is refused. Conflicting <code>Content-Length</code> and <code>Transfer-Encoding</code>, folded headers and bare line feeds never reach an upstream. An HTTP/2 request whose <code>Host</code> disagrees with <code>:authority</code> is reset.</li>
+<li><b>Tested against attacks.</b> Every parser is fuzzed on each CI run. The HTTP/2 engine passes all 146 h2spec cases and is hit with hostile frame sequences. The fast engines and the full pipeline are compared response by response.</li>
 <li><b>Admin API.</b> Bound to localhost:2019. Requests with a non loopback Host or a foreign Origin are rejected, which stops DNS rebinding.</li>
 <li><b>Supply chain.</b> Releases are built by GitHub Actions with signed provenance. CI runs <code>cargo audit</code> on every push.</li>
 </ul>
@@ -272,7 +277,7 @@ request_body {
 	output file /var/log/nginr/access.log
 	format json        # or common, console
 }</code></pre>
-<p>Access logs are written by a background thread, so a slow disk never slows a request.</p>
+<p>Each worker collects its own lines and a background thread writes them every 100 ms, so logging costs a request almost nothing and a slow disk never slows one. Lines from different workers can land slightly out of order. Sort on <code>ts</code> if order matters. Sites with <code>log</code> still run on the fast engines.</p>
 </section><section id="global-options"><h2>Global options</h2>
 <pre><code>{
 	email you@example.com
@@ -282,11 +287,14 @@ request_body {
 	fast_lane on             # nginr's own HTTP engines, or off
 	grace_period 10s         # drain time on reload and stop
 	max_connections 100000
+	max_connections_per_ip 200   # IPv6 clients count per /64, WebSocket tunnels included
 	trusted_proxies 10.0.0.0/8
 	servers {
 		protocols h1 h2
 		timeouts {
 			read_header 10s
+			read_body 60s        # longest pause inside a request body
+			write 30s            # longest a client may stop reading
 			idle 2m
 		}
 	}
@@ -294,7 +302,7 @@ request_body {
 </section><section id="admin"><h2>Admin API and metrics</h2>
 <div class="tscroll"><table><tr><th>Endpoint</th><th>Does</th></tr>
 <tr><td><code>GET /status</code></td><td>HTML status page</td></tr>
-<tr><td><code>GET /metrics</code></td><td>Prometheus metrics</td></tr>
+<tr><td><code>GET /metrics</code></td><td>Prometheus metrics, with requests per site and per upstream</td></tr>
 <tr><td><code>GET /upstreams</code></td><td>Live upstream health and load</td></tr>
 <tr><td><code>GET /certificates</code></td><td>Certificates and their expiry</td></tr>
 <tr><td><code>POST /load</code></td><td>Apply a new config</td></tr>
@@ -313,30 +321,32 @@ nginr stop       # finish in flight requests, then exit</code></pre>
 <h3>Coming from Caddy</h3>
 <p>Your Caddyfile mostly runs as is. Directives, matchers, snippets, placeholders and <code>import</code> work the same way.</p>
 </section><section id="benchmarks"><h2>Benchmarks</h2>
-<p>Two AWS Graviton3 machines in one placement group: a c7g.xlarge server with 4 vCPU and a c7g.2xlarge that runs the load generator and the backend on separate cores. Tools were wrk, h2load and oha. Each run is 15 seconds after a warmup. Requests per second unless noted.</p>
+<p>Two AWS Graviton3 machines in one placement group: a c7g.xlarge server with 4 vCPU and a c7g.2xlarge that runs the load generator and the backend on separate cores. Tools were wrk, h2load and oha. Each run is 15 seconds after a warmup. Numbers are the median of three runs. Requests per second unless noted.</p>
 <div class="tscroll"><table><tr><th>Test</th><th>nginr</th><th>nginx 1.31</th><th>Caddy 2</th></tr>
-<tr><td>Static file 1 KB, 256 connections</td><td><b>670k</b></td><td>400k</td><td>61k</td></tr>
-<tr><td>Static file 1 KB, 10,000 connections</td><td><b>506k</b></td><td>325k</td><td>52k</td></tr>
-<tr><td>Static file 1 MB</td><td>1,476</td><td>1,477</td><td>1,476</td></tr>
-<tr><td>HTTPS HTTP/1.1</td><td><b>500k</b></td><td>295k</td><td>64k</td></tr>
-<tr><td>HTTPS HTTP/2, 16 streams</td><td><b>1.30M</b></td><td>464k</td><td>30k</td></tr>
-<tr><td>New TLS connections</td><td><b>18.7k</b></td><td>9.8k</td><td>7.6k</td></tr>
-<tr><td>Reverse proxy</td><td><b>295k</b></td><td>240k</td><td>32k</td></tr>
-<tr><td>Reverse proxy p99 at 20k rps</td><td>0.33 ms</td><td>0.33 ms</td><td>10.1 ms</td></tr>
-<tr><td>gzip JSON</td><td><b>652k</b></td><td>46k</td><td>30k</td></tr>
-<tr><td>Idle memory</td><td><b>27 MB</b></td><td>134 MB</td><td>49 MB</td></tr>
-<tr><td>Memory under HTTPS load</td><td><b>56 MB</b></td><td>152 MB</td><td>101 MB</td></tr>
-<tr><td>Memory with 10,000 connections</td><td><b>131 MB</b></td><td>140 MB</td><td>513 MB</td></tr>
+<tr><td>Static file 1 KB, 256 connections</td><td><b>732k</b></td><td>399k</td><td>60k</td></tr>
+<tr><td>Static file 1 KB with access log</td><td><b>610k</b></td><td>380k</td><td>42k</td></tr>
+<tr><td>Static file 1 KB, 10,000 connections</td><td><b>536k</b></td><td>321k</td><td>51k</td></tr>
+<tr><td>Static file 1 MB</td><td>1,476</td><td>1,476</td><td>1,476</td></tr>
+<tr><td>HTTPS HTTP/1.1</td><td><b>529k</b></td><td>294k</td><td>63k</td></tr>
+<tr><td>HTTPS HTTP/2, 16 streams</td><td><b>1.30M</b></td><td>461k</td><td>30k</td></tr>
+<tr><td>New TLS connections</td><td><b>18.4k</b></td><td>9.4k</td><td>7.5k</td></tr>
+<tr><td>Reverse proxy</td><td><b>309k</b></td><td>245k</td><td>32k</td></tr>
+<tr><td>Reverse proxy p99 at 20k rps</td><td>0.35 ms</td><td>0.34 ms</td><td>9.8 ms</td></tr>
+<tr><td>gzip JSON</td><td><b>702k</b></td><td>48k</td><td>30k</td></tr>
+<tr><td>Idle memory</td><td><b>27 MB</b></td><td>134 MB</td><td>48 MB</td></tr>
+<tr><td>Memory under HTTPS load</td><td><b>43 MB</b></td><td>153 MB</td><td>100 MB</td></tr>
+<tr><td>Memory with 10,000 connections</td><td><b>61 MB</b></td><td>141 MB</td><td>513 MB</td></tr>
 </table></div>
 <h3>Reading the numbers</h3>
 <ul>
 <li>The 1 MB test is limited by the network link for all three.</li>
-<li>In the HTTP/2 test nginr filled the 12.5 Gbit link, so its real ceiling is higher.</li>
+<li>In the HTTP/2 test nginr reached the network limit of the machine with a little over half its CPU in use, so its real ceiling is higher.</li>
+<li>A waiting connection costs nginr about 2 KB. Buffers are borrowed only while bytes are moving, which is why 10,000 connections fit in 61 MB.</li>
 <li>nginr compresses each file version once and reuses the result. nginx and Caddy compress on every request, which explains the gzip gap. nginx can close it with <code>gzip_static</code> and files you compress ahead of time.</li>
 <li>nginx ran with <code>worker_cpu_affinity auto</code>, <code>reuseport</code>, <code>open_file_cache</code> and upstream keepalive.</li>
 </ul>
 <h3>Why it is fast</h3>
-<p>Simple sites, meaning static files or a plain <code>reverse_proxy</code>, are served by nginr's own HTTP/1.1 and HTTP/2 engines. They keep ready made response bytes per worker, write each burst of responses with one system call and keep every connection on the CPU core its packets arrive on. Anything unusual falls back to the full pipeline on the same connection. Turn this off with <code>fast_lane off</code>.</p>
+<p>Simple sites are served by nginr's own HTTP/1.1 and HTTP/2 engines. That means static files, with or without <code>log</code>, <code>encode</code> and fixed <code>header</code> lines, or a plain <code>reverse_proxy</code>, with or without <code>log</code> and fixed <code>header</code> lines. They keep ready made response bytes per worker, write each burst of responses with one system call and keep every connection on the CPU core its packets arrive on. Anything unusual falls back to the full pipeline on the same connection. Turn this off with <code>fast_lane off</code>. The <a href="../architecture/">architecture page</a> walks through all of it.</p>
 </section><section id="cli"><h2>CLI reference</h2>
 <div class="tscroll"><table><tr><th>Command</th><th>Does</th></tr>
 <tr><td><code>nginr run</code></td><td>Run in the foreground. <code>--config</code>, <code>--watch</code>, <code>--log-format json</code></td></tr>
@@ -362,6 +372,7 @@ nginr stop       # finish in flight requests, then exit</code></pre>
     <a class="brand" href="../"><img src="../assets/logo.svg" alt="" width="20" height="22">nginr</a>
     <nav aria-label="Footer">
       <a href="./">Docs</a>
+      <a href="../architecture/">Architecture</a>
       <a href="https://github.com/svviitzerland/nginr">GitHub</a>
       <a href="https://github.com/svviitzerland/nginr/releases">Releases</a>
       <a href="https://github.com/svviitzerland/nginr/blob/main/SECURITY.md">Security policy</a>

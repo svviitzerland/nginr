@@ -24,7 +24,14 @@ const MAX_RESP_HEADERS: usize = 100;
 const RELAY_CHUNK: usize = 64 * 1024;
 
 /// The request being proxied, reduced to what the relay needs.
-pub struct Job {
+pub struct Job<'a> {
+    /// When the request was taken up. Read once and used for everything that needs to
+    /// know the time at the start.
+    pub started: Instant,
+    pub stats: &'a crate::metrics::SiteStats,
+    /// Fixed response fields from `header` directives.
+    pub extra: &'a crate::fast::Extra,
+    pub server_header: bool,
     pub head_len: usize,
     pub body: u64,
     pub close: bool,
@@ -33,8 +40,15 @@ pub struct Job {
     pub idempotent: bool,
 }
 
-/// How long a client may pause in the middle of a request body.
-const CLIENT_BODY_IDLE: Duration = Duration::from_secs(60);
+/// What the access log needs to know about a proxied request. Status 0: nothing was sent.
+#[derive(Default)]
+pub struct Seen {
+    pub status: u16,
+    pub size: Option<u64>,
+    /// Index of the upstream that answered.
+    pub upstream: Option<usize>,
+}
+
 /// Interim (1xx) responses forwarded for one request.
 const MAX_INTERIM: usize = 8;
 
@@ -54,7 +68,9 @@ const TIMED_OUT: Fail = Fail::Upstream {
 struct UpConn {
     stream: TcpStream,
     buf: BytesMut,
+    /// When it went idle, and for how long the upstream said it keeps idle connections.
     since: Instant,
+    keep_for: Option<Duration>,
 }
 
 struct HostPool {
@@ -66,18 +82,22 @@ thread_local! {
     static POOL: RefCell<Vec<HostPool>> = const { RefCell::new(Vec::new()) };
 }
 
-fn pool_take(host: &Arc<str>, idle_timeout: Duration) -> Option<UpConn> {
+/// `now` is the caller's reading of the clock: one per request is enough.
+fn pool_take(host: &Arc<str>, idle_timeout: Duration, now: Instant) -> Option<UpConn> {
     POOL.with(|p| {
         let mut p = p.borrow_mut();
         let hp = p
             .iter_mut()
             .find(|h| Arc::ptr_eq(&h.host, host) || h.host == *host)?;
-        let now = Instant::now();
         while let Some(c) = hp.idle.pop() {
-            if now.duration_since(c.since) >= idle_timeout {
-                // the stack is newest-first: everything below is older still
-                hp.idle.clear();
-                return None;
+            // An upstream that announces its own idle timeout closes at that moment. Using
+            // the connection close to it races with that close: retire it a second early.
+            let limit = match c.keep_for {
+                Some(k) => idle_timeout.min(k.saturating_sub(Duration::from_secs(1))),
+                None => idle_timeout,
+            };
+            if now.duration_since(c.since) >= limit {
+                continue;
             }
             // An idle upstream has nothing to say. Readable means it closed (or sent junk).
             // The runtime tracks readiness, so this costs a syscall only in that case.
@@ -91,11 +111,10 @@ fn pool_take(host: &Arc<str>, idle_timeout: Duration) -> Option<UpConn> {
     })
 }
 
-fn pool_put(host: &Arc<str>, mut c: UpConn, max_idle: usize) {
+fn pool_put(host: &Arc<str>, c: UpConn, max_idle: usize) {
     if max_idle == 0 {
         return;
     }
-    c.since = Instant::now();
     POOL.with(|p| {
         let mut p = p.borrow_mut();
         let i = match p
@@ -125,6 +144,9 @@ enum Fail {
     Client,
     /// Nothing was sent to the client yet.
     Upstream { connect: bool, status: u16 },
+    /// The upstream failed in the middle of a response the client already has the start
+    /// of. The client is closed, and the failure counts against the upstream.
+    Late,
 }
 
 const fn upstream_err() -> Fail {
@@ -147,6 +169,10 @@ struct RespHead {
     status: u16,
     framing: Framing,
     keep: bool,
+    /// The Content-Length sent to the client, if one was.
+    length: Option<u64>,
+    /// Seconds from the upstream's `Keep-Alive: timeout=`.
+    keep_for: Option<u32>,
 }
 
 enum RespParse {
@@ -180,6 +206,7 @@ fn response_head(
     head_only: bool,
     server_header: bool,
     client_close: bool,
+    extra: &crate::fast::Extra,
 ) -> RespParse {
     let mut slots = [httparse::EMPTY_HEADER; MAX_RESP_HEADERS];
     let mut resp = httparse::Response::new(&mut slots);
@@ -234,6 +261,7 @@ fn response_head(
     let mut length: Option<u64> = None;
     let mut seen_server = false;
     let mut seen_date = false;
+    let mut keep_for: Option<u32> = None;
     for h in resp.headers.iter() {
         let n = h.name;
         if hop(n) {
@@ -246,6 +274,12 @@ fn response_head(
                         keep = true;
                     }
                 }
+            } else if eq(n, "keep-alive") {
+                keep_for = h
+                    .value
+                    .split(|b| *b == b',')
+                    .filter_map(|p| p.trim_ascii().strip_prefix(b"timeout="))
+                    .find_map(|v| std::str::from_utf8(v).ok()?.trim().parse().ok());
             } else if eq(n, "transfer-encoding") {
                 if chunked || !h.value.trim_ascii().eq_ignore_ascii_case(b"chunked") {
                     out.truncate(start);
@@ -259,6 +293,10 @@ fn response_head(
             .iter()
             .any(|t| t.eq_ignore_ascii_case(n.as_bytes()))
         {
+            continue;
+        }
+        // a `header` directive that sets this field replaces the upstream's
+        if extra.strip.iter().any(|s| eq(n, s)) {
             continue;
         }
         if eq(n, "content-length") {
@@ -293,6 +331,8 @@ fn response_head(
             status,
             framing: Framing::None,
             keep: true,
+            length: None,
+            keep_for: None,
         });
     }
     let bodyless = head_only || status == 204 || status == 304;
@@ -324,6 +364,7 @@ fn response_head(
     if !seen_date {
         push_date(out);
     }
+    out.extend_from_slice(&extra.h1);
     if client_close || framing == Framing::UntilClose {
         out.extend_from_slice(b"Connection: close\r\n");
     }
@@ -333,6 +374,8 @@ fn response_head(
         status,
         framing,
         keep: keep && framing != Framing::UntilClose,
+        length: if chunked { None } else { length },
+        keep_for,
     })
 }
 
@@ -347,6 +390,7 @@ enum Chunk {
     DataLf,
     Trailer,
     TrailerLine,
+    TrailerLf,
     EndLf,
     Done,
 }
@@ -422,16 +466,23 @@ impl Chunked {
                     self.digits = 0;
                 }
                 Chunk::Trailer => {
-                    self.st = if c == b'\r' {
-                        Chunk::EndLf
-                    } else {
-                        Chunk::TrailerLine
+                    self.st = match c {
+                        b'\r' => Chunk::EndLf,
+                        // a bare LF ends the trailers for some parsers and not for others
+                        b'\n' => return Err(()),
+                        _ => Chunk::TrailerLine,
                     };
                 }
-                Chunk::TrailerLine => {
-                    if c == b'\n' {
-                        self.st = Chunk::Trailer;
+                Chunk::TrailerLine => match c {
+                    b'\r' => self.st = Chunk::TrailerLf,
+                    b'\n' => return Err(()),
+                    _ => {}
+                },
+                Chunk::TrailerLf => {
+                    if c != b'\n' {
+                        return Err(());
                     }
+                    self.st = Chunk::Trailer;
                 }
                 Chunk::EndLf => {
                     if c != b'\n' {
@@ -453,6 +504,11 @@ impl Chunked {
 
 impl ReverseProxy {
     /// Whether this proxy's configuration needs nothing the fast lane lacks.
+    /// The address of upstream `i`, as the access log names it.
+    pub fn fast_upstream(&self, i: usize) -> &str {
+        &self.ups[i].hostport
+    }
+
     pub fn fast_ok(&self) -> bool {
         self.header_up.is_empty()
             && self.header_down.is_empty()
@@ -534,14 +590,14 @@ impl ReverseProxy {
     pub async fn fast_run<S: FastIo>(
         &self,
         io: &mut S,
-        tls: bool,
+        w: crate::fast::Wr<'_>,
         rbuf: &mut BytesMut,
         ureq: &mut Vec<u8>,
         wbuf: &mut Vec<u8>,
-        job: Job,
-        server_header: bool,
+        job: Job<'_>,
+        seen: &mut Seen,
     ) -> Result<bool, ()> {
-        let started = Instant::now();
+        let started = job.started;
         // a body that is already here travels with the head, in the same write
         let inline = (job.body.min(rbuf.len() as u64)) as usize;
         if inline > 0 {
@@ -554,9 +610,7 @@ impl ReverseProxy {
         let mut attempt = 0usize;
         loop {
             let Some(idx) = self.policy.pick(&self.ups, &tried, |_| String::new()) else {
-                return self
-                    .fast_fail(io, tls, wbuf, 503, &job, server_header, started)
-                    .await;
+                return self.fast_fail(io, w, wbuf, 503, &job, seen, started).await;
             };
             let up = &self.ups[idx];
             let st = &up.state;
@@ -564,25 +618,48 @@ impl ReverseProxy {
             st.requests.inc();
             crate::metrics::UPSTREAM_REQUESTS.inc();
             let r = self
-                .attempt(io, tls, rbuf, ureq, wbuf, &job, rest, up, server_header)
+                .attempt(io, w, rbuf, ureq, wbuf, &job, rest, up, seen, attempt == 0)
                 .await;
             st.inflight.dec();
             match r {
-                Ok((keep, status)) => {
-                    let took = started.elapsed();
-                    st.last_latency_us
-                        .store(took.as_micros() as u64, Ordering::Relaxed);
+                Ok((keep, status, done)) => {
+                    seen.upstream = Some(idx);
+                    let took = done.duration_since(started);
+                    // shown by the admin API only: a sample is enough, and writing a
+                    // shared value on every request costs every worker a cache miss
+                    if fastrand::u8(..) < 4 {
+                        st.last_latency_us
+                            .store(took.as_micros() as u64, Ordering::Relaxed);
+                    }
                     if !self.unhealthy_status.is_empty()
                         && let Ok(s) = StatusCode::from_u16(status)
                         && self.unhealthy_status.iter().any(|p| status_matches(p, s))
                     {
                         st.record_failure(self.max_fails, self.fail_duration);
                     }
-                    crate::metrics::observe(status, took.as_secs_f64());
+                    job.stats.observe(status, took.as_secs_f64());
                     return Ok(keep);
                 }
-                Err(Fail::Client) => return Err(()),
+                Err(Fail::Client) => {
+                    // a response that had started is still counted and logged
+                    if seen.status != 0 {
+                        seen.upstream = Some(idx);
+                        job.stats
+                            .observe(seen.status, started.elapsed().as_secs_f64());
+                    }
+                    return Err(());
+                }
+                Err(Fail::Late) => {
+                    seen.upstream = Some(idx);
+                    st.record_failure(self.max_fails, self.fail_duration);
+                    crate::metrics::UPSTREAM_ERRORS.inc();
+                    tracing::warn!(upstream = %up.hostport, "upstream failed mid response");
+                    job.stats
+                        .observe(seen.status, started.elapsed().as_secs_f64());
+                    return Err(());
+                }
                 Err(Fail::Upstream { connect, status }) => {
+                    seen.upstream = Some(idx);
                     st.record_failure(self.max_fails, self.fail_duration);
                     crate::metrics::UPSTREAM_ERRORS.inc();
                     tracing::warn!(upstream = %up.hostport, "proxy error ({status})");
@@ -602,7 +679,7 @@ impl ReverseProxy {
                         continue;
                     }
                     return self
-                        .fast_fail(io, tls, wbuf, status, &job, server_header, started)
+                        .fast_fail(io, w, wbuf, status, &job, seen, started)
                         .await;
                 }
             }
@@ -613,20 +690,24 @@ impl ReverseProxy {
     async fn fast_fail<S: FastIo>(
         &self,
         io: &mut S,
-        tls: bool,
+        w: crate::fast::Wr<'_>,
         wbuf: &mut Vec<u8>,
         status: u16,
-        job: &Job,
-        server_header: bool,
+        job: &Job<'_>,
+        seen: &mut Seen,
         started: Instant,
     ) -> Result<bool, ()> {
         wbuf.clear();
         // an unread request body would be taken for the next request: close instead
         let close = job.close || job.body > 0;
-        push_error(wbuf, status, server_header, close);
-        let r = write_all(io, tls, wbuf).await;
+        push_error(wbuf, status, job.server_header, close, &job.extra.h1);
+        let r = write_all(io, w, wbuf).await;
+        if r.is_ok() {
+            seen.status = status;
+            seen.size = Some(0);
+        }
         wbuf.clear();
-        crate::metrics::observe(status, started.elapsed().as_secs_f64());
+        job.stats.observe(status, started.elapsed().as_secs_f64());
         match r {
             Ok(()) => Ok(!close),
             Err(_) => Err(()),
@@ -642,6 +723,7 @@ impl ReverseProxy {
                     stream,
                     buf: BytesMut::with_capacity(8 * 1024),
                     since: Instant::now(),
+                    keep_for: None,
                 })
             }
             _ => Err(Fail::Upstream {
@@ -656,21 +738,31 @@ impl ReverseProxy {
     async fn attempt<S: FastIo>(
         &self,
         io: &mut S,
-        tls: bool,
+        w: crate::fast::Wr<'_>,
         rbuf: &mut BytesMut,
         ureq: &[u8],
         wbuf: &mut Vec<u8>,
-        job: &Job,
+        job: &Job<'_>,
         rest: u64,
         up: &Upstream,
-        server_header: bool,
-    ) -> Result<(bool, u16), Fail> {
+        seen: &mut Seen,
+        first: bool,
+    ) -> Result<(bool, u16, Instant), Fail> {
         // One deadline covers connecting, sending the request and reading the response
         // head, as it does on the full pipeline.
         let deadline = self
             .resp_header_timeout
             .map(|t| tokio::time::Instant::now() + t);
-        let (mut conn, mut reused) = match pool_take(&up.hostport, self.tcfg.idle_timeout) {
+        // How old an idle connection is must be judged now. The reading taken when the
+        // request arrived will do unless something has waited since (an earlier try, a
+        // write to a slow client).
+        let checkout = if first && !w.pace.waited() {
+            job.started
+        } else {
+            Instant::now()
+        };
+        let (mut conn, mut reused) = match pool_take(&up.hostport, self.tcfg.idle_timeout, checkout)
+        {
             Some(c) => (c, true),
             None => (
                 within(deadline, self.dial(up)).await.ok_or(TIMED_OUT)??,
@@ -685,11 +777,21 @@ impl ReverseProxy {
         // A request that is not idempotent is only sent again when none of it left.
         let head = loop {
             conn.buf.clear();
+            // interim responses of an earlier try were never sent
+            wbuf.clear();
             let mut sent = 0;
+            // an upstream that stops reading the request is as silent as one that stops
+            // answering: the same idle limit applies
+            let mut stalled = false;
             let wrote = within(deadline, async {
                 while sent < ureq.len() {
-                    match conn.stream.write(&ureq[sent..]).await {
+                    let step = conn.stream.write(&ureq[sent..]);
+                    match w.pace.run(self.read_idle, step).await {
                         Ok(n) if n > 0 => sent += n,
+                        Err(e) if e.kind() == std::io::ErrorKind::TimedOut => {
+                            stalled = true;
+                            return false;
+                        }
                         _ => return false,
                     }
                 }
@@ -697,6 +799,9 @@ impl ReverseProxy {
             })
             .await
             .ok_or(TIMED_OUT)?;
+            if stalled {
+                return Err(TIMED_OUT);
+            }
             if !wrote {
                 if !reused || (sent > 0 && !job.idempotent) {
                     return Err(upstream_err());
@@ -728,7 +833,7 @@ impl ReverseProxy {
                                     Err(_) => return Err(upstream_err()),
                                 }
                             }
-                            r = tokio::time::timeout(CLIENT_BODY_IDLE, io.read_buf(rbuf)) => {
+                            r = tokio::time::timeout(w.body_idle, io.read_buf(rbuf)) => {
                                 match r {
                                     Ok(Ok(n)) if n > 0 => break,
                                     _ => return Err(Fail::Client),
@@ -738,23 +843,35 @@ impl ReverseProxy {
                     }
                 }
                 let take = (left.min(rbuf.len() as u64)) as usize;
-                match within(deadline, conn.stream.write_all(&rbuf[..take])).await {
+                let relay = async {
+                    let mut done = 0;
+                    while done < take {
+                        let step = conn.stream.write(&rbuf[done..take]);
+                        match w.pace.run(self.read_idle, step).await? {
+                            0 => return Err(std::io::ErrorKind::WriteZero.into()),
+                            n => done += n,
+                        }
+                    }
+                    Ok::<(), std::io::Error>(())
+                };
+                match within(deadline, relay).await {
                     Some(Ok(())) => {}
+                    Some(Err(e)) if e.kind() == std::io::ErrorKind::TimedOut => {
+                        return Err(TIMED_OUT);
+                    }
                     Some(Err(_)) => return Err(upstream_err()),
                     None => return Err(TIMED_OUT),
                 }
                 rbuf.advance(take);
                 left -= take as u64;
             }
-            let r = within(
-                deadline,
-                self.read_head(&mut conn, wbuf, job, server_header),
-            )
-            .await
-            .ok_or(TIMED_OUT)?;
+            let r = within(deadline, self.read_head(&mut conn, wbuf, job, w))
+                .await
+                .ok_or(TIMED_OUT)?;
             match r {
                 Ok(h) => break h,
-                Err(Fail::Upstream { .. })
+                // a stale pooled connection, not an upstream that took too long
+                Err(Fail::Upstream { status: 502, .. })
                     if reused && rest == 0 && job.idempotent && conn.buf.is_empty() =>
                 {
                     conn = within(deadline, self.dial(up)).await.ok_or(TIMED_OUT)??;
@@ -764,12 +881,16 @@ impl ReverseProxy {
             }
         };
         conn.buf.advance(head.len);
+        // from here on the response is committed: it is counted and logged even if the
+        // rest of it fails
+        seen.status = head.status;
+        seen.size = head.length;
 
         // Body: whatever arrived with the head leaves in the same write as the head.
         let mut clean = true;
         match head.framing {
             Framing::None => {
-                write_all(io, tls, wbuf).await.map_err(|_| Fail::Client)?;
+                write_all(io, w, wbuf).await.map_err(|_| Fail::Client)?;
             }
             Framing::Len(n) => {
                 let mut left = n;
@@ -777,10 +898,10 @@ impl ReverseProxy {
                     let take = (left.min(conn.buf.len() as u64)) as usize;
                     left -= take as u64;
                     if wbuf.is_empty() {
-                        write_all(io, tls, &conn.buf[..take]).await
+                        write_all(io, w, &conn.buf[..take]).await
                     } else {
                         wbuf.extend_from_slice(&conn.buf[..take]);
-                        write_all(io, tls, wbuf).await
+                        write_all(io, w, wbuf).await
                     }
                     .map_err(|_| Fail::Client)?;
                     wbuf.clear();
@@ -790,21 +911,25 @@ impl ReverseProxy {
                     }
                     conn.buf.clear();
                     conn.buf.reserve(RELAY_CHUNK.min(left as usize));
-                    match conn.stream.read_buf(&mut conn.buf).await {
+                    match w
+                        .pace
+                        .run(self.read_idle, conn.stream.read_buf(&mut conn.buf))
+                        .await
+                    {
                         Ok(r) if r > 0 => {}
-                        _ => return Err(Fail::Client),
+                        _ => return Err(Fail::Late),
                     }
                 }
             }
             Framing::Chunked => {
                 let mut ck = Chunked::new();
                 loop {
-                    let take = ck.feed(&conn.buf).map_err(|_| Fail::Client)?;
+                    let take = ck.feed(&conn.buf).map_err(|_| Fail::Late)?;
                     if wbuf.is_empty() {
-                        write_all(io, tls, &conn.buf[..take]).await
+                        write_all(io, w, &conn.buf[..take]).await
                     } else {
                         wbuf.extend_from_slice(&conn.buf[..take]);
-                        write_all(io, tls, wbuf).await
+                        write_all(io, w, wbuf).await
                     }
                     .map_err(|_| Fail::Client)?;
                     wbuf.clear();
@@ -814,9 +939,13 @@ impl ReverseProxy {
                     }
                     conn.buf.clear();
                     conn.buf.reserve(RELAY_CHUNK);
-                    match conn.stream.read_buf(&mut conn.buf).await {
+                    match w
+                        .pace
+                        .run(self.read_idle, conn.stream.read_buf(&mut conn.buf))
+                        .await
+                    {
                         Ok(r) if r > 0 => {}
-                        _ => return Err(Fail::Client),
+                        _ => return Err(Fail::Late),
                     }
                 }
             }
@@ -824,35 +953,44 @@ impl ReverseProxy {
                 clean = false;
                 loop {
                     if wbuf.is_empty() {
-                        write_all(io, tls, &conn.buf).await
+                        write_all(io, w, &conn.buf).await
                     } else {
                         wbuf.extend_from_slice(&conn.buf);
-                        write_all(io, tls, wbuf).await
+                        write_all(io, w, wbuf).await
                     }
                     .map_err(|_| Fail::Client)?;
                     wbuf.clear();
                     conn.buf.clear();
                     conn.buf.reserve(RELAY_CHUNK);
-                    match conn.stream.read_buf(&mut conn.buf).await {
+                    match w
+                        .pace
+                        .run(self.read_idle, conn.stream.read_buf(&mut conn.buf))
+                        .await
+                    {
                         Ok(0) => break,
                         Ok(_) => {}
-                        Err(_) => return Err(Fail::Client),
+                        Err(_) => return Err(Fail::Late),
                     }
                 }
             }
         }
         wbuf.clear();
+        // the one reading of the clock at the end: latency, and when the connection went idle
+        let done = Instant::now();
         // anything left over is not part of this response: do not reuse the connection
         if clean && !early && head.keep && conn.buf.is_empty() {
             if conn.buf.capacity() > 2 * RELAY_CHUNK {
                 conn.buf = BytesMut::with_capacity(8 * 1024);
             }
+            conn.keep_for = head.keep_for.map(|s| Duration::from_secs(s as u64));
+            conn.since = done;
             pool_put(&up.hostport, conn, self.tcfg.max_idle_per_host);
         }
         // after an early answer part of the request body is still unread: close
         Ok((
             !job.close && !early && head.framing != Framing::UntilClose,
             head.status,
+            done,
         ))
     }
 
@@ -862,31 +1000,38 @@ impl ReverseProxy {
         &self,
         conn: &mut UpConn,
         wbuf: &mut Vec<u8>,
-        job: &Job,
-        server_header: bool,
+        job: &Job<'_>,
+        w: crate::fast::Wr<'_>,
     ) -> Result<RespHead, Fail> {
         let mut interim = 0;
         loop {
             if !conn.buf.is_empty() {
-                match response_head(&conn.buf, wbuf, job.head_only, server_header, job.close) {
+                match response_head(
+                    &conn.buf,
+                    wbuf,
+                    job.head_only,
+                    job.server_header,
+                    job.close,
+                    job.extra,
+                ) {
                     RespParse::Head(h) if h.status < 200 => {
                         interim += 1;
                         if interim > MAX_INTERIM {
-                            return Err(Fail::Client);
+                            wbuf.clear();
+                            return Err(upstream_err());
                         }
                         conn.buf.advance(h.len);
                         continue;
                     }
                     RespParse::Head(h) => return Ok(h),
+                    // Interim responses wait in `wbuf` for the final head and have not
+                    // been sent, so a failure here can still be answered properly.
                     RespParse::Bad => {
-                        // interim responses already forwarded cannot be taken back
-                        return Err(if wbuf.is_empty() {
-                            upstream_err()
-                        } else {
-                            Fail::Client
-                        });
+                        wbuf.clear();
+                        return Err(upstream_err());
                     }
                     RespParse::Partial if conn.buf.len() > MAX_RESP_HEAD => {
+                        wbuf.clear();
                         return Err(upstream_err());
                     }
                     RespParse::Partial => {}
@@ -895,14 +1040,19 @@ impl ReverseProxy {
             if conn.buf.capacity() - conn.buf.len() < 1024 {
                 conn.buf.reserve(8 * 1024);
             }
-            match conn.stream.read_buf(&mut conn.buf).await {
+            match w
+                .pace
+                .run(self.read_idle, conn.stream.read_buf(&mut conn.buf))
+                .await
+            {
                 Ok(n) if n > 0 => {}
+                Err(e) if e.kind() == std::io::ErrorKind::TimedOut => {
+                    wbuf.clear();
+                    return Err(TIMED_OUT);
+                }
                 _ => {
-                    return Err(if wbuf.is_empty() {
-                        upstream_err()
-                    } else {
-                        Fail::Client
-                    });
+                    wbuf.clear();
+                    return Err(upstream_err());
                 }
             }
         }
@@ -915,7 +1065,7 @@ mod tests {
 
     fn head(raw: &[u8]) -> Option<(String, Framing, bool)> {
         let mut out = Vec::new();
-        match response_head(raw, &mut out, false, false, false) {
+        match response_head(raw, &mut out, false, false, false, &Default::default()) {
             RespParse::Head(h) => Some((String::from_utf8(out).unwrap(), h.framing, h.keep)),
             _ => None,
         }
@@ -984,8 +1134,147 @@ mod tests {
             assert!(ck.done());
             assert_eq!(a + b, body.len() - 4);
         }
-        for bad in [&b"zz\r\n"[..], b"4\r\nWikiXX", b"4\nWiki\r\n", b"\r\n"] {
+        for bad in [
+            &b"zz\r\n"[..],
+            b"4\r\nWikiXX",
+            b"4\nWiki\r\n",
+            b"\r\n",
+            b"0\r\nX-T: 1\n\r\n",
+            b"0\r\n\n",
+            b"0\r\nX-T: 1\rY\r\n\r\n",
+        ] {
             assert!(Chunked::new().feed(bad).is_err());
+        }
+    }
+
+    /// Damage `seed` in a few random places: flip, insert, drop, repeat or cut.
+    fn mutate(rng: &mut fastrand::Rng, seed: &[u8]) -> Vec<u8> {
+        let mut b = seed.to_vec();
+        for _ in 0..rng.usize(1..6) {
+            if b.is_empty() {
+                b.push(rng.u8(..));
+                continue;
+            }
+            let at = rng.usize(..b.len());
+            match rng.u8(..6) {
+                0 => b[at] = rng.u8(..),
+                1 => b.insert(at, *rng.choice(b"\r\n :,;\0\t0aZ\xff").unwrap()),
+                2 => {
+                    b.remove(at);
+                }
+                3 => {
+                    let end = (at + rng.usize(1..12)).min(b.len());
+                    let part = b[at..end].to_vec();
+                    b.splice(at..at, part);
+                }
+                4 => b.truncate(at),
+                _ => b[at] ^= 1 << rng.u8(..8),
+            }
+        }
+        b
+    }
+
+    /// Damaged and random upstream responses never panic the parser. What it accepts has
+    /// one framing: a head sent to the client never carries both a length and chunking,
+    /// never two lengths, and never a field the upstream marked hop-by-hop.
+    #[test]
+    fn fuzz_response_parser() {
+        let seeds: [&[u8]; 5] = [
+            b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\nContent-Type: text/plain\r\nServer: up\r\n\r\nhello",
+            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n5\r\nhello\r\n0\r\n\r\n",
+            b"HTTP/1.0 404 Not Found\r\nDate: x\r\nConnection: keep-alive, X-Hop\r\nX-Hop: 1\r\n\r\n",
+            b"HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 204 No Content\r\n\r\n",
+            b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\nContent-Length: 6\r\nTransfer-Encoding: chunked\r\n\r\n",
+        ];
+        let mut rng = fastrand::Rng::with_seed(0x70726f7879);
+        for round in 0..60_000 {
+            let buf = if round % 10 == 0 {
+                (0..rng.usize(..200)).map(|_| rng.u8(..)).collect()
+            } else {
+                mutate(&mut rng, seeds[round % seeds.len()])
+            };
+            let mut out = Vec::new();
+            let head_only = rng.bool();
+            let extra = Default::default();
+            match response_head(&buf, &mut out, head_only, rng.bool(), rng.bool(), &extra) {
+                RespParse::Head(h) => {
+                    assert!(h.len <= buf.len());
+                    assert!(out.ends_with(b"\r\n\r\n"));
+                    let text = String::from_utf8_lossy(&out).to_ascii_lowercase();
+                    let lengths = text.matches("\ncontent-length:").count();
+                    let chunked = text.matches("\ntransfer-encoding:").count();
+                    assert!(lengths + chunked <= 1, "{text:?}");
+                    assert_eq!(
+                        h.framing == Framing::Chunked,
+                        chunked == 1
+                            && !head_only
+                            && h.status >= 200
+                            && h.status != 204
+                            && h.status != 304,
+                        "{text:?}"
+                    );
+                    if let Framing::Len(_) = h.framing {
+                        assert_eq!(lengths, 1, "{text:?}");
+                    }
+                    assert!(!text.contains("\nkeep-alive:"), "{text:?}");
+                    // exactly one head: no blank line before the end
+                    assert_eq!(text.matches("\r\n\r\n").count(), 1, "{text:?}");
+                }
+                RespParse::Bad | RespParse::Partial => assert!(out.is_empty()),
+            }
+        }
+    }
+
+    /// The chunk follower finds the same end however the bytes arrive, and never reads
+    /// past it or panics on garbage.
+    #[test]
+    fn fuzz_chunk_follower() {
+        let mut rng = fastrand::Rng::with_seed(0x6368756e6b);
+        for round in 0..20_000 {
+            // a valid body, followed by bytes that belong to the next response
+            let mut body = Vec::new();
+            for _ in 0..rng.usize(..5) {
+                let n = rng.usize(1..40);
+                body.extend_from_slice(format!("{n:x}").as_bytes());
+                if rng.bool() {
+                    body.extend_from_slice(b";ext=\"v\"");
+                }
+                body.extend_from_slice(b"\r\n");
+                body.extend((0..n).map(|_| rng.u8(..)));
+                body.extend_from_slice(b"\r\n");
+            }
+            body.extend_from_slice(b"0\r\n");
+            if rng.bool() {
+                body.extend_from_slice(b"X-Trailer: 1\r\n");
+            }
+            body.extend_from_slice(b"\r\n");
+            let end = body.len();
+            body.extend_from_slice(b"HTTP/1.1 200 OK\r\n");
+            let damaged = round % 4 == 0;
+            if damaged {
+                body = mutate(&mut rng, &body);
+            }
+            let mut ck = Chunked::new();
+            let mut at = 0;
+            let mut failed = false;
+            while at < body.len() && !ck.done() {
+                let step = rng.usize(1..=(body.len() - at).min(17));
+                match ck.feed(&body[at..at + step]) {
+                    Ok(n) => {
+                        assert!(n <= step);
+                        assert!(n == step || ck.done());
+                        at += n;
+                    }
+                    Err(()) => {
+                        failed = true;
+                        break;
+                    }
+                }
+            }
+            if !damaged {
+                assert!(!failed && ck.done());
+                assert_eq!(at, end);
+            }
         }
     }
 }

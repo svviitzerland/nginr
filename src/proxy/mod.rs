@@ -52,6 +52,8 @@ pub struct ReverseProxy {
     trusted: Vec<Cidr>,
     tcfg: TransportCfg,
     resp_header_timeout: Option<Duration>,
+    /// How long an upstream may send nothing while a response is awaited or in flight.
+    pub(crate) read_idle: Duration,
     h2c: bool,
     needs_request: bool,
 }
@@ -149,6 +151,7 @@ impl ReverseProxy {
         };
         let mut tcfg = TransportCfg::default();
         let mut resp_header_timeout = None;
+        let mut read_idle = Duration::from_secs(300);
         let mut tls_upstream = false;
         let dur = |c: &Node| {
             c.args
@@ -214,6 +217,13 @@ impl ReverseProxy {
                             "dial_timeout" => tcfg.dial_timeout = dur(t)?,
                             "response_header_timeout" | "read_timeout" => {
                                 resp_header_timeout = Some(dur(t)?)
+                            }
+                            "read_idle_timeout" => {
+                                read_idle = dur(t)?;
+                                if read_idle.is_zero() {
+                                    // off
+                                    read_idle = Duration::from_secs(u32::MAX as u64);
+                                }
                             }
                             "keepalive" => {
                                 if t.args.first().map(String::as_str) == Some("off") {
@@ -298,6 +308,7 @@ impl ReverseProxy {
             trusted,
             tcfg: tcfg.clone(),
             resp_header_timeout,
+            read_idle,
             h2c,
         })
     }
@@ -448,6 +459,11 @@ impl Handler for ReverseProxy {
     ) -> BoxFut<'a, HandlerResult> {
         Box::pin(async move {
             let upgrade = is_upgrade(&req);
+            // the connection's place in the limits, held for as long as a tunnel is open
+            let slot = req
+                .extensions()
+                .get::<Arc<crate::server::ConnSlot>>()
+                .cloned();
             let server_upgrade = if upgrade {
                 Some(hyper::upgrade::on(&mut req))
             } else {
@@ -494,7 +510,23 @@ impl Handler for ReverseProxy {
                     Some(b) => b,
                     None => crate::http::empty_body(),
                 };
+                let t0_body = Instant::now();
+                // The upstream may be silent while the request body is still on its way
+                // to it, but not after: the body reports its progress to the wait below.
+                let progress = Arc::new(std::sync::atomic::AtomicU64::new(0));
+                let b = Tracked {
+                    inner: b,
+                    at: progress.clone(),
+                    t0: t0_body,
+                }
+                .boxed_unsync();
                 let out_req = Request::from_parts(p, b);
+                let wait = HeadWait {
+                    hard: self.resp_header_timeout,
+                    idle: self.read_idle,
+                    progress,
+                    t0: t0_body,
+                };
                 let st = up.state.clone();
                 st.inflight.inc();
                 st.requests.inc();
@@ -508,12 +540,9 @@ impl Handler for ReverseProxy {
                         self.tcfg.dial_timeout,
                         self.tcfg.idle_timeout,
                     );
-                    let r = match self.resp_header_timeout {
-                        Some(t) => tokio::time::timeout(t, fut)
-                            .await
-                            .map_err(|_| None)
-                            .and_then(|r| r.map_err(|e| Some(UpErr::Pool(e)))),
-                        None => fut.await.map_err(|e| Some(UpErr::Pool(e))),
+                    let r = match wait.run(fut).await {
+                        Some(r) => r.map_err(|e| Some(UpErr::Pool(e))),
+                        None => Err(None),
                     };
                     r.map(|(resp, s)| {
                         pooled_sender = Some(s);
@@ -521,12 +550,9 @@ impl Handler for ReverseProxy {
                     })
                 } else {
                     let fut = transport::client(&self.tcfg).request(out_req);
-                    match self.resp_header_timeout {
-                        Some(t) => match tokio::time::timeout(t, fut).await {
-                            Ok(r) => r.map_err(|e| Some(UpErr::Client(e))),
-                            Err(_) => Err(None),
-                        },
-                        None => fut.await.map_err(|e| Some(UpErr::Client(e))),
+                    match wait.run(fut).await {
+                        Some(r) => r.map_err(|e| Some(UpErr::Client(e))),
+                        None => Err(None),
                     }
                 };
                 match res {
@@ -545,7 +571,9 @@ impl Handler for ReverseProxy {
                             let up_upgrade = hyper::upgrade::on(&mut resp);
                             let (rparts, _) = resp.into_parts();
                             if let Some(su) = server_upgrade {
+                                let slot = slot.clone();
                                 tokio::spawn(async move {
+                                    let _slot = slot;
                                     match tokio::try_join!(su, up_upgrade) {
                                         Ok((a, b)) => {
                                             let mut a = hyper_util::rt::TokioIo::new(a);
@@ -573,6 +601,9 @@ impl Handler for ReverseProxy {
                             inner: rbody,
                             state: Some(st),
                             pool,
+                            idle: None,
+                            limit: self.read_idle,
+                            fails: (self.max_fails, self.fail_duration),
                         };
                         return Ok(http::Response::from_parts(rparts, guarded.boxed_unsync()));
                     }
@@ -638,6 +669,69 @@ enum UpErr {
 
 /// Response body that releases the upstream's in-flight slot when the transfer ends, and
 /// hands a pooled connection back to its worker's idle list once the body is complete.
+/// A request body that notes when it last moved.
+struct Tracked {
+    inner: crate::http::Body,
+    at: Arc<std::sync::atomic::AtomicU64>,
+    t0: Instant,
+}
+
+impl HttpBody for Tracked {
+    type Data = Bytes;
+    type Error = crate::http::BoxError;
+    fn poll_frame(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<Option<Result<Frame<Bytes>, Self::Error>>> {
+        let r = Pin::new(&mut self.inner).poll_frame(cx);
+        if r.is_ready() {
+            self.at
+                .store(self.t0.elapsed().as_millis() as u64, Ordering::Relaxed);
+        }
+        r
+    }
+    fn is_end_stream(&self) -> bool {
+        self.inner.is_end_stream()
+    }
+    fn size_hint(&self) -> SizeHint {
+        self.inner.size_hint()
+    }
+}
+
+/// Waits for an upstream's response head: at most `hard` in total when configured, and
+/// never longer than `idle` without the request body moving either.
+struct HeadWait {
+    hard: Option<Duration>,
+    idle: Duration,
+    progress: Arc<std::sync::atomic::AtomicU64>,
+    t0: Instant,
+}
+
+impl HeadWait {
+    async fn run<F: Future>(&self, fut: F) -> Option<F::Output> {
+        let mut fut = std::pin::pin!(fut);
+        let end = self.hard.map(|h| self.t0 + h);
+        loop {
+            let moved = self.t0 + Duration::from_millis(self.progress.load(Ordering::Relaxed));
+            let mut until = moved + self.idle;
+            if let Some(end) = end {
+                until = until.min(end);
+            }
+            match tokio::time::timeout_at(until.into(), fut.as_mut()).await {
+                Ok(r) => return Some(r),
+                Err(_) => {
+                    let moved =
+                        self.t0 + Duration::from_millis(self.progress.load(Ordering::Relaxed));
+                    let now = Instant::now();
+                    if end.is_some_and(|e| now >= e) || now >= moved + self.idle {
+                        return None;
+                    }
+                }
+            }
+        }
+    }
+}
+
 struct GuardedBody {
     inner: hyper::body::Incoming,
     state: Option<Arc<UpstreamState>>,
@@ -646,6 +740,11 @@ struct GuardedBody {
         Arc<str>,
         usize,
     )>,
+    /// Runs while the upstream is silent in the middle of a response.
+    idle: Option<Pin<Box<tokio::time::Sleep>>>,
+    limit: Duration,
+    /// `max_fails` and `fail_duration`, for a response that stops arriving.
+    fails: (u32, Duration),
 }
 
 impl Drop for GuardedBody {
@@ -670,6 +769,24 @@ impl HttpBody for GuardedBody {
         cx: &mut Context<'_>,
     ) -> Poll<Option<Result<Frame<Bytes>, Self::Error>>> {
         let r = Pin::new(&mut self.inner).poll_frame(cx);
+        match &r {
+            Poll::Pending => {
+                let limit = self.limit;
+                let idle = self
+                    .idle
+                    .get_or_insert_with(|| Box::pin(tokio::time::sleep(limit)));
+                if idle.as_mut().poll(cx).is_ready() {
+                    self.idle = None;
+                    // the response is lost, and the upstream is the one that failed
+                    if let Some(s) = &self.state {
+                        s.record_failure(self.fails.0, self.fails.1);
+                    }
+                    crate::metrics::UPSTREAM_ERRORS.inc();
+                    return Poll::Ready(Some(Err("upstream sent nothing for too long".into())));
+                }
+            }
+            Poll::Ready(_) => self.idle = None,
+        }
         match r {
             Poll::Ready(None) => {
                 if let Some(s) = self.state.take() {

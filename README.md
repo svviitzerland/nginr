@@ -55,7 +55,7 @@ You should not have to choose between fast, easy and secure.
 
 ## Security
 
-Most web server CVEs are memory bugs in C code. nginr is written in safe Rust, so that whole class of bugs is gone. The few lines of `unsafe` only hand sockets to a new process during upgrades.
+Most web server CVEs are memory bugs in C code. nginr is written in safe Rust, so that whole class of bugs is gone. The few lines of `unsafe` are direct system calls: handing sockets to a new process during upgrades, pinning workers to cores and steering connections to them.
 
 Safe defaults, with nothing to turn on:
 
@@ -72,21 +72,35 @@ Releases are built in GitHub Actions with signed build provenance and SHA-256 ch
 
 ## Benchmarks
 
-Same 4 vCPU AWS Graviton3 server, same files, same backend. nginx and Caddy tuned as their own docs suggest. Requests per second unless noted.
+Same 4 vCPU AWS Graviton3 server, same files, same backend. nginx and Caddy tuned as their own docs suggest. Requests per second unless noted, median of three runs.
 
 | Test | **nginr** | nginx 1.31 | Caddy 2 | vs nginx |
 |---|---:|---:|---:|---:|
-| Static file, 1 KB | **670k** | 400k | 61k | 1.7x |
-| Static file, 10k connections | **506k** | 325k | 52k | 1.6x |
-| HTTPS, HTTP/1.1 | **500k** | 295k | 64k | 1.7x |
-| HTTPS, HTTP/2 | **1.30M** | 464k | 30k | 2.8x |
-| New TLS connections | **18.7k** | 9.8k | 7.6k | 1.9x |
-| Reverse proxy | **295k** | 240k | 32k | 1.2x |
-| gzip JSON | **652k** | 46k | 30k | 14x |
-| Memory, idle | **27 MB** | 134 MB | 49 MB | 5x less |
-| Memory, HTTPS load | **56 MB** | 152 MB | 101 MB | 2.7x less |
+| Static file, 1 KB | **732k** | 399k | 60k | 1.8x |
+| Static file with access log | **610k** | 380k | 42k | 1.6x |
+| Static file, 10k connections | **536k** | 321k | 51k | 1.7x |
+| HTTPS, HTTP/1.1 | **529k** | 294k | 63k | 1.8x |
+| HTTPS, HTTP/2 | **1.30M** | 461k | 30k | 2.8x |
+| New TLS connections | **18.4k** | 9.4k | 7.5k | 2.0x |
+| Reverse proxy | **309k** | 245k | 32k | 1.3x |
+| gzip JSON | **702k** | 48k | 30k | 15x |
+| Memory, idle | **27 MB** | 134 MB | 48 MB | 5x less |
+| Memory, HTTPS load | **43 MB** | 153 MB | 100 MB | 3.6x less |
+| Memory, 10k connections | **61 MB** | 141 MB | 513 MB | 2.3x less |
 
-nginr is ahead of nginx in every test and far ahead of Caddy. Two results need context. nginr compresses a file once and reuses the result, while nginx and Caddy compress on every request, and that is the whole gzip gap. In the HTTP/2 test nginr filled the 12.5 Gbit network link, so its real ceiling is higher. Full method in the [docs](https://svviitzerland.github.io/nginr/docs/#benchmarks).
+nginr is ahead of nginx in every test and far ahead of Caddy. Two results need context. nginr compresses a file once and reuses the result, while nginx and Caddy compress on every request, and that is the whole gzip gap. In the HTTP/2 test nginr reached the network limit of the machine with a little over half its CPU in use, so its real ceiling is higher. Full method in the [docs](https://svviitzerland.github.io/nginr/docs/#benchmarks).
+
+### Under rising load
+
+Three identical 2 vCPU machines, one server on each, loaded at the same moment while open connections grow from 2 to 1,024. No request failed on any of them.
+
+Plain HTTP, 1 KB file. Peak 353k requests per second for nginr, 213k for nginx, 33k for Caddy.
+
+![Requests per second, p99 latency, CPU and memory over HTTP](assets/bench-static.png)
+
+HTTPS, same file. Peak 259k for nginr, 155k for nginx, 34k for Caddy.
+
+![Requests per second, p99 latency, CPU and memory over HTTPS](assets/bench-tls.png)
 
 ## Install
 
@@ -101,8 +115,8 @@ The script picks the right binary, checks its SHA-256 checksum and installs it t
 Prefer to do it by hand? Download a binary from [Releases](https://github.com/svviitzerland/nginr/releases), check it and put it on your `PATH`.
 
 ```sh
-tar xzf nginr-v0.1.0-x86_64-unknown-linux-gnu.tar.gz
-sudo install -m 755 nginr-v0.1.0-x86_64-unknown-linux-gnu/nginr /usr/local/bin/
+tar xzf nginr-v0.1.1-x86_64-unknown-linux-gnu.tar.gz
+sudo install -m 755 nginr-v0.1.1-x86_64-unknown-linux-gnu/nginr /usr/local/bin/
 ```
 
 Building from source works too: `cargo build --release`.
