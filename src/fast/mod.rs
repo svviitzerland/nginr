@@ -9,6 +9,8 @@
 //! the fast lane never guesses at ambiguous framing, it declines.
 
 pub mod files;
+pub mod h2;
+pub mod hpack;
 
 use crate::config::build::{ListenerKind, Runtime};
 use crate::http::route::Entry;
@@ -367,8 +369,8 @@ fn give_wbuf(mut b: Vec<u8>) {
     }
 }
 
-/// Append `Date: <now>\r\n`. The formatted date is cached per thread for a second.
-pub fn push_date(out: &mut Vec<u8>) {
+/// The current HTTP date. Formatted once per second per thread.
+pub fn date_bytes() -> [u8; 29] {
     let now = SystemTime::now();
     let secs = now
         .duration_since(SystemTime::UNIX_EPOCH)
@@ -383,10 +385,15 @@ pub fn push_date(out: &mut Vec<u8>) {
                 d.0 = secs;
             }
         }
-        out.extend_from_slice(b"Date: ");
-        out.extend_from_slice(&d.1);
-        out.extend_from_slice(b"\r\n");
-    });
+        d.1
+    })
+}
+
+/// Append `Date: <now>\r\n`.
+pub fn push_date(out: &mut Vec<u8>) {
+    out.extend_from_slice(b"Date: ");
+    out.extend_from_slice(&date_bytes());
+    out.extend_from_slice(b"\r\n");
 }
 
 pub fn status_line(status: u16) -> &'static [u8] {
@@ -449,6 +456,18 @@ enum Action<'r> {
     },
 }
 
+/// The host to route on: port stripped, lowercased (in `buf`, only when needed).
+pub(crate) fn route_host<'a>(raw: &'a [u8], buf: &'a mut [u8; 255]) -> Option<&'a str> {
+    let host = crate::http::strip_port(std::str::from_utf8(raw).ok()?);
+    if !host.bytes().any(|b| b.is_ascii_uppercase()) {
+        return Some(host);
+    }
+    let l = buf.get_mut(..host.len())?;
+    l.copy_from_slice(host.as_bytes());
+    l.make_ascii_lowercase();
+    std::str::from_utf8(l).ok()
+}
+
 struct Scratch<'a> {
     wbuf: &'a mut Vec<u8>,
     ureq: &'a mut Vec<u8>,
@@ -468,22 +487,9 @@ fn step<'r>(buf: &[u8], rt: &'r Runtime, cx: &ConnCx<'_>, s: &mut Scratch<'_>) -
     let Some(ListenerKind::Http(router)) = rt.listeners.get(&cx.key).map(|l| &l.kind) else {
         return Action::Decline;
     };
-    // host without port, lowercased on the stack when needed
-    let Ok(host) = std::str::from_utf8(head.host) else {
-        return Action::Decline;
-    };
-    let host = crate::http::strip_port(host);
     let mut lower = [0u8; 255];
-    let host = if host.bytes().any(|b| b.is_ascii_uppercase()) {
-        if host.len() > lower.len() {
-            return Action::Decline;
-        }
-        let l = &mut lower[..host.len()];
-        l.copy_from_slice(host.as_bytes());
-        l.make_ascii_lowercase();
-        std::str::from_utf8(l).unwrap_or("")
-    } else {
-        host
+    let Some(host) = route_host(head.host, &mut lower) else {
+        return Action::Decline;
     };
     let Some(site) = router.route(host) else {
         return Action::Decline;

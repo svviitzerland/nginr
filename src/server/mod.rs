@@ -289,6 +289,21 @@ impl Server {
                         }
                     };
                     let h2 = s.get_ref().1.alpn_protocol() == Some(b"h2");
+                    if fast && h2 {
+                        let st = crate::fast::ConnState::new(rt.global.read_header_timeout);
+                        let cx = crate::fast::ConnCx {
+                            server: self,
+                            key,
+                            remote,
+                            tls: true,
+                            st: &st,
+                        };
+                        let fut = crate::fast::h2::serve(&mut s, cx, local);
+                        tokio::pin!(fut);
+                        let grace = rt.global.grace_period;
+                        crate::fast::Guard::new(fut.as_mut(), &st, &self.shutdown, grace).await;
+                        return;
+                    }
                     let pre = if fast && !h2 {
                         match self.fast_lane(&mut s, key, remote, true, &rt).await {
                             Some(pre) => pre,

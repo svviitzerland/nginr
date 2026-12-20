@@ -2,7 +2,7 @@
 //! bytes plus body, and so is every compressed variant. A hit is a hash lookup and a copy
 //! into the write buffer. Compression runs once per file version, not once per request.
 
-use super::Head;
+use super::{Head, hpack};
 use crate::http::handlers::encode::{self, Enc};
 use crate::http::handlers::file_server;
 use bytes::Bytes;
@@ -45,8 +45,11 @@ impl FilesPlan {
 }
 
 struct Variant {
-    /// Entity headers that differ per encoding, each line CRLF-terminated.
+    /// Entity headers that differ per encoding, each line CRLF-terminated. ETag first.
     head: Box<[u8]>,
+    /// The same fields as an HPACK fragment, and how much of it is the ETag.
+    h2: Box<[u8]>,
+    h2_etag: usize,
     body: Bytes,
 }
 
@@ -61,6 +64,7 @@ struct Entry {
     etag: Box<[u8]>,
     /// Headers every response for this file carries, 304 included.
     common: Box<[u8]>,
+    common_h2: Box<[u8]>,
     identity: Variant,
     compressible: bool,
     variants: [Option<Variant>; 3],
@@ -141,21 +145,32 @@ fn load(plan: &FilesPlan, url_path: &str) -> Option<Entry> {
             size >= e.min_len && encode::compressible(ct) && !ct.starts_with("text/event-stream")
         })
     });
+    let modified = httpdate::fmt_http_date(mtime);
     let mut common = Vec::with_capacity(160);
+    let mut common_h2 = Vec::with_capacity(96);
     common.extend_from_slice(b"Content-Type: ");
     common.extend_from_slice(ctype.as_bytes());
     common.extend_from_slice(b"\r\nLast-Modified: ");
-    common.extend_from_slice(httpdate::fmt_http_date(mtime).as_bytes());
+    common.extend_from_slice(modified.as_bytes());
     common.extend_from_slice(b"\r\n");
+    hpack::put_field(&mut common_h2, "content-type", ctype.as_bytes());
+    hpack::put_field(&mut common_h2, "last-modified", modified.as_bytes());
     if compressible {
         common.extend_from_slice(b"Vary: Accept-Encoding\r\n");
+        hpack::put_field(&mut common_h2, "vary", b"Accept-Encoding");
     }
+    let length = size.to_string();
     let mut head = Vec::with_capacity(96);
     head.extend_from_slice(b"ETag: ");
     head.extend_from_slice(etag.as_bytes());
     head.extend_from_slice(b"\r\nAccept-Ranges: bytes\r\nContent-Length: ");
-    head.extend_from_slice(size.to_string().as_bytes());
+    head.extend_from_slice(length.as_bytes());
     head.extend_from_slice(b"\r\n");
+    let mut h2 = Vec::with_capacity(64);
+    hpack::put_field(&mut h2, "etag", etag.as_bytes());
+    let h2_etag = h2.len();
+    hpack::put_field(&mut h2, "accept-ranges", b"bytes");
+    hpack::put_field(&mut h2, "content-length", length.as_bytes());
     Some(Entry {
         checked: Instant::now(),
         path,
@@ -168,8 +183,11 @@ fn load(plan: &FilesPlan, url_path: &str) -> Option<Entry> {
             .unwrap_or(0),
         etag: etag.into_bytes().into_boxed_slice(),
         common: common.into_boxed_slice(),
+        common_h2: common_h2.into_boxed_slice(),
         identity: Variant {
             head: head.into_boxed_slice(),
+            h2: h2.into_boxed_slice(),
+            h2_etag,
             body,
         },
         compressible,
@@ -206,15 +224,26 @@ fn make_variant(e: &Entry, enc: Enc, level: Option<i32>) -> Option<Variant> {
     head.extend_from_slice(b"\r\nContent-Encoding: ");
     head.extend_from_slice(enc.name().as_bytes());
     head.extend_from_slice(b"\r\nContent-Length: ");
-    head.extend_from_slice(body.len().to_string().as_bytes());
+    let length = body.len().to_string();
+    head.extend_from_slice(length.as_bytes());
     head.extend_from_slice(b"\r\n");
+    let mut weak = Vec::with_capacity(e.etag.len() + 2);
+    weak.extend_from_slice(b"W/");
+    weak.extend_from_slice(&e.etag);
+    let mut h2 = Vec::with_capacity(64);
+    hpack::put_field(&mut h2, "etag", &weak);
+    let h2_etag = h2.len();
+    hpack::put_field(&mut h2, "content-encoding", enc.name().as_bytes());
+    hpack::put_field(&mut h2, "content-length", length.as_bytes());
     Some(Variant {
         head: head.into_boxed_slice(),
+        h2: h2.into_boxed_slice(),
+        h2_etag,
         body,
     })
 }
 
-fn not_modified(e: &Entry, h: &Head) -> bool {
+fn not_modified(e: &Entry, h: &Query) -> bool {
     if let Some(inm) = h.if_none_match {
         return inm.split(|b| *b == b',').any(|t| {
             let t = t.trim_ascii();
@@ -234,23 +263,33 @@ fn not_modified(e: &Entry, h: &Head) -> bool {
     false
 }
 
-/// Write the response for `h` into `out`. Returns the status and, for bodies too large to
-/// copy, the body to send after `out`. None means the full pipeline should answer.
-pub fn serve(
-    plan: &FilesPlan,
-    h: &Head,
-    out: &mut Vec<u8>,
-    server_header: bool,
-) -> Option<(u16, Option<Bytes>)> {
-    let head_only = match h.method {
-        "GET" => false,
-        "HEAD" => true,
-        _ => return None,
-    };
-    if h.body != 0 || h.range {
-        return None;
-    }
-    let path = h.target.split('?').next().unwrap_or("/");
+/// What the fast lane needs to know about a request to answer it from the cache.
+pub struct Query<'a> {
+    /// Path without the query string.
+    pub path: &'a str,
+    pub head_only: bool,
+    pub if_none_match: Option<&'a [u8]>,
+    pub if_modified_since: Option<&'a [u8]>,
+    pub accept_encoding: Option<&'a [u8]>,
+}
+
+/// A cached response, ready to serialize for either protocol.
+pub struct Hit<'a> {
+    pub status: u16,
+    /// HTTP/1 header lines: for every status, and for this variant.
+    pub common: &'a [u8],
+    pub head: &'a [u8],
+    /// The same as HPACK fragments.
+    pub common_h2: &'a [u8],
+    pub head_h2: &'a [u8],
+    /// None when the response has no body (HEAD, 304, empty file).
+    pub body: Option<&'a Bytes>,
+}
+
+/// Find the cached response for `q` and hand it to `f`. None means the full pipeline
+/// should answer (not a plain file hit).
+pub fn lookup<R>(plan: &FilesPlan, q: &Query, f: impl FnOnce(Hit) -> R) -> Option<R> {
+    let path = q.path;
     if !clean(path.as_bytes()) {
         return None;
     }
@@ -289,11 +328,11 @@ pub fn serve(
         }
         let e = map.get_mut(path.as_bytes())?;
 
-        let status = if not_modified(e, h) { 304 } else { 200 };
+        let status = if not_modified(e, q) { 304 } else { 200 };
         // pick the first configured encoding the client accepts
         let mut chosen = None;
         if e.compressible
-            && let (Some(ep), Some(accept)) = (&plan.enc, h.accept_encoding)
+            && let (Some(ep), Some(accept)) = (&plan.enc, q.accept_encoding)
             && let Ok(accept) = std::str::from_utf8(accept)
             && let Some(enc) = ep
                 .encs
@@ -316,36 +355,71 @@ pub fn serve(
             Some(i) => e.variants[i].as_ref()?,
             None => &e.identity,
         };
-
-        out.extend_from_slice(super::status_line(status));
-        if server_header {
-            out.extend_from_slice(b"Server: nginr\r\n");
-        }
-        super::push_date(out);
-        out.extend_from_slice(&e.common);
-        if status == 304 {
+        let (head, head_h2) = if status == 304 {
             // validators only: no entity length for a response without a body
             let etag_line = v
                 .head
                 .split_inclusive(|b| *b == b'\n')
                 .next()
                 .unwrap_or(&[]);
-            out.extend_from_slice(etag_line);
+            (etag_line, &v.h2[..v.h2_etag])
         } else {
-            out.extend_from_slice(&v.head);
+            (&*v.head, &*v.h2)
+        };
+        let bodyless = status == 304 || q.head_only || v.body.is_empty();
+        Some(f(Hit {
+            status,
+            common: &e.common,
+            head,
+            common_h2: &e.common_h2,
+            head_h2,
+            body: (!bodyless).then_some(&v.body),
+        }))
+    })
+}
+
+/// Write the HTTP/1 response for `h` into `out`. Returns the status and, for bodies too
+/// large to copy, the body to send after `out`. None: the full pipeline should answer.
+pub fn serve(
+    plan: &FilesPlan,
+    h: &Head,
+    out: &mut Vec<u8>,
+    server_header: bool,
+) -> Option<(u16, Option<Bytes>)> {
+    let head_only = match h.method {
+        "GET" => false,
+        "HEAD" => true,
+        _ => return None,
+    };
+    if h.body != 0 || h.range {
+        return None;
+    }
+    let q = Query {
+        path: h.target.split('?').next().unwrap_or("/"),
+        head_only,
+        if_none_match: h.if_none_match,
+        if_modified_since: h.if_modified_since,
+        accept_encoding: h.accept_encoding,
+    };
+    lookup(plan, &q, |hit| {
+        out.extend_from_slice(super::status_line(hit.status));
+        if server_header {
+            out.extend_from_slice(b"Server: nginr\r\n");
         }
+        super::push_date(out);
+        out.extend_from_slice(hit.common);
+        out.extend_from_slice(hit.head);
         if h.close {
             out.extend_from_slice(b"Connection: close\r\n");
         }
         out.extend_from_slice(b"\r\n");
-        if status == 304 || head_only || v.body.is_empty() {
-            return Some((status, None));
-        }
-        if v.body.len() <= super::INLINE_BODY {
-            out.extend_from_slice(&v.body);
-            Some((status, None))
-        } else {
-            Some((status, Some(v.body.clone())))
+        match hit.body {
+            Some(b) if b.len() <= super::INLINE_BODY => {
+                out.extend_from_slice(b);
+                (hit.status, None)
+            }
+            Some(b) => (hit.status, Some(b.clone())),
+            None => (hit.status, None),
         }
     })
 }
