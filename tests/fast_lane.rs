@@ -44,6 +44,36 @@ fn client() -> reqwest::Client {
 }
 
 /// Send raw bytes, read until the peer closes (or two quiet seconds pass).
+/// Read one whole response: the head, then as many body bytes as Content-Length says.
+async fn read_response<S: tokio::io::AsyncRead + Unpin>(c: &mut S) -> std::io::Result<String> {
+    let mut got = Vec::new();
+    let mut buf = [0u8; 2048];
+    let read = async {
+        loop {
+            if let Some(end) = got.windows(4).position(|w| w == b"\r\n\r\n") {
+                let head = String::from_utf8_lossy(&got[..end]).to_ascii_lowercase();
+                let len = head
+                    .lines()
+                    .find_map(|l| l.strip_prefix("content-length:"))
+                    .and_then(|v| v.trim().parse::<usize>().ok())
+                    .unwrap_or(0);
+                if got.len() >= end + 4 + len {
+                    return Ok(());
+                }
+            }
+            match c.read(&mut buf).await? {
+                0 => return Err(std::io::ErrorKind::UnexpectedEof.into()),
+                n => got.extend_from_slice(&buf[..n]),
+            }
+        }
+    };
+    match tokio::time::timeout(Duration::from_secs(5), read).await {
+        Ok(Ok(())) => Ok(String::from_utf8_lossy(&got).into_owned()),
+        Ok(Err(e)) => Err(e),
+        Err(_) => Err(std::io::ErrorKind::TimedOut.into()),
+    }
+}
+
 async fn raw(port: u16, req: &[u8]) -> String {
     let mut s = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
     s.write_all(req).await.unwrap();
@@ -587,18 +617,180 @@ async fn upstream_keep_alive_timeout_is_honored() {
     )
     .await;
     let mut c = TcpStream::connect(("127.0.0.1", p)).await.unwrap();
-    let mut buf = [0u8; 1024];
     // POST is never replayed, so a race with the upstream's close would surface as a 502
     for gap in [0u64, 300, 1200, 1900, 1950, 2000, 2050, 1100] {
         tokio::time::sleep(Duration::from_millis(gap)).await;
         c.write_all(b"POST /x HTTP/1.1\r\nHost: x\r\nContent-Length: 0\r\n\r\n")
             .await
             .unwrap();
-        let n = c.read(&mut buf).await.unwrap();
-        let head = String::from_utf8_lossy(&buf[..n]);
+        let head = read_response(&mut c).await.unwrap();
         assert!(head.starts_with("HTTP/1.1 200"), "after {gap} ms: {head}");
     }
     // connections were reused while fresh and replaced once they neared the timeout
     let conns = CONNS.load(Ordering::SeqCst);
     assert!((2..=7).contains(&conns), "{conns} upstream connections");
+}
+
+/// A backend for the tests below: `first` goes out when a request arrives, then the
+/// connection stays open and silent.
+async fn stalling_backend(first: &'static [u8]) -> u16 {
+    let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = l.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        loop {
+            let Ok((mut s, _)) = l.accept().await else {
+                continue;
+            };
+            tokio::spawn(async move {
+                let mut buf = [0u8; 4096];
+                if s.read(&mut buf).await.unwrap_or(0) == 0 {
+                    return;
+                }
+                let _ = s.write_all(first).await;
+                tokio::time::sleep(Duration::from_secs(30)).await;
+            });
+        }
+    });
+    port
+}
+
+fn idle_proxy(port: u16, up: u16, extra: &str) -> String {
+    format!(
+        ":{port} {{\n{extra}\treverse_proxy 127.0.0.1:{up} {{\n\t\ttransport http {{\n\t\t\tread_idle_timeout 400ms\n\t\t}}\n\t}}\n}}\n"
+    )
+}
+
+/// An upstream that sends only an interim response and then goes silent has committed
+/// nothing: the client gets a 504, not a dropped connection.
+#[tokio::test(flavor = "multi_thread")]
+async fn silence_after_an_interim_response_is_a_504() {
+    let up = stalling_backend(b"HTTP/1.1 103 Early Hints\r\nLink: </a.css>\r\n\r\n").await;
+    let p = free_port();
+    let _s = start(&idle_proxy(p, up, "")).await;
+    let mut c = TcpStream::connect(("127.0.0.1", p)).await.unwrap();
+    c.write_all(b"GET / HTTP/1.1\r\nHost: x\r\n\r\n")
+        .await
+        .unwrap();
+    let head = read_response(&mut c).await.unwrap();
+    assert!(head.starts_with("HTTP/1.1 504"), "{head}");
+}
+
+/// A response that stops halfway is still in the access log, with the status the client
+/// was sent.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_response_cut_short_is_still_logged() {
+    let up = stalling_backend(b"HTTP/1.1 200 OK\r\nContent-Length: 10\r\n\r\nab").await;
+    let dir = tempfile::tempdir().unwrap();
+    let log = dir.path().join("access.log");
+    let p = free_port();
+    let extra = format!("\tlog {{\n\t\toutput file {}\n\t}}\n", log.display());
+    let _s = start(&idle_proxy(p, up, &extra)).await;
+    let got = raw(p, b"GET /cut HTTP/1.1\r\nHost: x\r\n\r\n").await;
+    assert!(
+        got.starts_with("HTTP/1.1 200") && got.ends_with("ab"),
+        "{got}"
+    );
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    let lines = std::fs::read_to_string(&log).unwrap_or_default();
+    assert!(
+        lines.contains("/cut") && lines.contains("\"status\":200"),
+        "{lines}"
+    );
+}
+
+/// An upgraded connection keeps its place in the per-address limit while the tunnel is
+/// open, even though the HTTP connection that carried the upgrade is finished.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_tunnel_keeps_its_connection_slot() {
+    let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let up = l.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        loop {
+            let Ok((mut s, _)) = l.accept().await else {
+                continue;
+            };
+            tokio::spawn(async move {
+                let mut buf = [0u8; 4096];
+                if s.read(&mut buf).await.unwrap_or(0) == 0 {
+                    return;
+                }
+                let _ = s
+                    .write_all(
+                        b"HTTP/1.1 101 Switching Protocols\r\nConnection: upgrade\r\nUpgrade: echo\r\n\r\n",
+                    )
+                    .await;
+                while let Ok(n) = s.read(&mut buf).await {
+                    if n == 0 || s.write_all(&buf[..n]).await.is_err() {
+                        return;
+                    }
+                }
+            });
+        }
+    });
+    let p = free_port();
+    let _s = start_with(
+        "\tmax_connections_per_ip 1\n",
+        &format!(":{p} {{\n\treverse_proxy 127.0.0.1:{up}\n}}\n"),
+    )
+    .await;
+    let mut tunnel = TcpStream::connect(("127.0.0.1", p)).await.unwrap();
+    tunnel
+        .write_all(b"GET /ws HTTP/1.1\r\nHost: x\r\nConnection: Upgrade\r\nUpgrade: echo\r\n\r\n")
+        .await
+        .unwrap();
+    let head = read_response(&mut tunnel).await.unwrap();
+    assert!(head.starts_with("HTTP/1.1 101"), "{head}");
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    // the tunnel is the one connection this address may have
+    let mut second = TcpStream::connect(("127.0.0.1", p)).await.unwrap();
+    let _ = second.write_all(b"GET / HTTP/1.1\r\nHost: x\r\n\r\n").await;
+    let mut buf = [0u8; 256];
+    let served = matches!(
+        tokio::time::timeout(Duration::from_secs(2), second.read(&mut buf)).await,
+        Ok(Ok(n)) if n > 0
+    );
+    assert!(!served, "a second connection was served beside the tunnel");
+    // the tunnel still works, and closing it frees the slot
+    tunnel.write_all(b"ping").await.unwrap();
+    let mut echo = [0u8; 4];
+    tunnel.read_exact(&mut echo).await.unwrap();
+    assert_eq!(&echo, b"ping");
+    drop(tunnel);
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    let got = raw(p, b"GET / HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n").await;
+    assert!(
+        got.starts_with("HTTP/1.1"),
+        "no answer after the tunnel closed"
+    );
+}
+
+/// The write timeout also holds on the full pipeline.
+#[tokio::test(flavor = "multi_thread")]
+async fn client_that_stops_reading_is_cut_off_on_the_full_pipeline() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("big.bin"), vec![b'x'; 1_000_000]).unwrap();
+    let p = free_port();
+    let _s = start_with(
+        "\tfast_lane off\n\tservers {\n\t\ttimeouts {\n\t\t\twrite 1s\n\t\t}\n\t}\n",
+        &format!(
+            ":{p} {{\n\troot * {}\n\tfile_server\n}}\n",
+            dir.path().display()
+        ),
+    )
+    .await;
+    let mut s = TcpStream::connect(("127.0.0.1", p)).await.unwrap();
+    let req = b"GET /big.bin HTTP/1.1\r\nHost: x\r\n\r\n".repeat(40);
+    s.write_all(&req).await.unwrap();
+    tokio::time::sleep(Duration::from_secs(4)).await;
+    let mut total = 0usize;
+    let mut buf = vec![0u8; 1 << 16];
+    let closed = loop {
+        match tokio::time::timeout(Duration::from_secs(3), s.read(&mut buf)).await {
+            Ok(Ok(0)) | Ok(Err(_)) => break true,
+            Ok(Ok(n)) => total += n,
+            Err(_) => break false,
+        }
+    };
+    assert!(closed, "the stalled connection is still open");
+    assert!(total < 40_000_000, "everything was sent: {total}");
 }

@@ -4,7 +4,6 @@
 
 use nginr::config::build::ListenerKind;
 use nginr::server::Server;
-use std::collections::BTreeSet;
 use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
@@ -52,7 +51,7 @@ fn is_fast(s: &Server, port: u16) -> bool {
 #[derive(PartialEq)]
 struct Seen {
     status: String,
-    fields: BTreeSet<String>,
+    fields: Vec<String>,
     body: Vec<u8>,
 }
 
@@ -93,18 +92,24 @@ async fn ask(port: u16, req: &str) -> Seen {
         .map(|(n, v)| format!("{}: {}", n.to_ascii_lowercase(), v.trim()))
         .filter(|l| !l.starts_with("date:"))
         .collect();
-    let mut fields: BTreeSet<String> = fields;
+    // a list, so a field sent twice by one lane and once by the other is a difference
+    let mut fields: Vec<String> = fields;
     let mut body = out[end + 4..].to_vec();
     // the pipeline compresses as a stream and so sends chunks where the fast lane, which
     // has the whole variant cached, sends a length: the same response, framed differently
-    if fields.remove("transfer-encoding: chunked") {
+    if let Some(at) = fields
+        .iter()
+        .position(|f| f == "transfer-encoding: chunked")
+    {
+        fields.remove(at);
         body = dechunk(&body);
         if !req.starts_with("HEAD ") {
-            fields.insert(format!("content-length: {}", body.len()));
+            fields.push(format!("content-length: {}", body.len()));
         }
     } else if req.starts_with("HEAD ") {
         fields.retain(|f| !f.starts_with("content-length:"));
     }
+    fields.sort();
     Seen {
         status,
         fields,

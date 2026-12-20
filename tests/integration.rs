@@ -758,6 +758,8 @@ async fn reloads_under_load_lose_nothing() {
             tokio::spawn(async move {
                 let mut buf = vec![0u8; 4096];
                 let mut tunnel = false;
+                // bytes of a request head that has not fully arrived yet
+                let mut pending: Vec<u8> = Vec::new();
                 loop {
                     let n = match s.read(&mut buf).await {
                         Ok(n) if n > 0 => n,
@@ -769,7 +771,12 @@ async fn reloads_under_load_lose_nothing() {
                         }
                         continue;
                     }
-                    let req = String::from_utf8_lossy(&buf[..n]).to_ascii_lowercase();
+                    pending.extend_from_slice(&buf[..n]);
+                    let Some(end) = pending.windows(4).position(|w| w == b"\r\n\r\n") else {
+                        continue;
+                    };
+                    let req = String::from_utf8_lossy(&pending[..end]).to_ascii_lowercase();
+                    pending.drain(..end + 4);
                     let reply: &[u8] = if req.contains("upgrade: echo") {
                         tunnel = true;
                         b"HTTP/1.1 101 Switching Protocols\r\nConnection: upgrade\r\nUpgrade: echo\r\n\r\n"
@@ -802,8 +809,8 @@ async fn reloads_under_load_lose_nothing() {
         .await
         .unwrap();
     let mut buf = vec![0u8; 1024];
-    let n = tunnel.read(&mut buf).await.unwrap();
-    assert!(String::from_utf8_lossy(&buf[..n]).starts_with("HTTP/1.1 101"));
+    let head = read_response(&mut tunnel).await.unwrap();
+    assert!(head.starts_with("HTTP/1.1 101"), "{head}");
 
     let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let done = Arc::new(AtomicUsize::new(0));
@@ -823,7 +830,6 @@ async fn reloads_under_load_lose_nothing() {
                     failures.push("connect refused".to_string());
                     continue;
                 };
-                let mut buf = vec![0u8; 2048];
                 for _ in 0..4 {
                     if c.write_all(b"GET /a.txt HTTP/1.1\r\nHost: x\r\n\r\n")
                         .await
@@ -832,9 +838,8 @@ async fn reloads_under_load_lose_nothing() {
                         failures.push("write failed".into());
                         break;
                     }
-                    match tokio::time::timeout(Duration::from_secs(5), c.read(&mut buf)).await {
-                        Ok(Ok(n)) if n > 0 => {
-                            let text = String::from_utf8_lossy(&buf[..n]);
+                    match read_response(&mut c).await {
+                        Ok(text) => {
                             if !text.starts_with("HTTP/1.1 200") || !text.ends_with(want) {
                                 failures.push(format!("bad answer: {text}"));
                             }
@@ -879,11 +884,42 @@ async fn reloads_under_load_lose_nothing() {
     assert!(text.to_ascii_lowercase().contains("x-gen: 150"), "{text}");
     // and the tunnel from before the first reload is still open
     tunnel.write_all(b"still-here").await.unwrap();
-    let n = tokio::time::timeout(Duration::from_secs(5), tunnel.read(&mut buf))
+    let echo = &mut buf[..b"still-here".len()];
+    tokio::time::timeout(Duration::from_secs(5), tunnel.read_exact(echo))
         .await
         .unwrap()
         .unwrap();
-    assert_eq!(&buf[..n], b"still-here");
+    assert_eq!(echo, b"still-here");
+}
+
+/// Read one whole response: the head, then as many body bytes as Content-Length says.
+async fn read_response<S: tokio::io::AsyncRead + Unpin>(c: &mut S) -> std::io::Result<String> {
+    let mut got = Vec::new();
+    let mut buf = [0u8; 2048];
+    let read = async {
+        loop {
+            if let Some(end) = got.windows(4).position(|w| w == b"\r\n\r\n") {
+                let head = String::from_utf8_lossy(&got[..end]).to_ascii_lowercase();
+                let len = head
+                    .lines()
+                    .find_map(|l| l.strip_prefix("content-length:"))
+                    .and_then(|v| v.trim().parse::<usize>().ok())
+                    .unwrap_or(0);
+                if got.len() >= end + 4 + len {
+                    return Ok(());
+                }
+            }
+            match c.read(&mut buf).await? {
+                0 => return Err(std::io::ErrorKind::UnexpectedEof.into()),
+                n => got.extend_from_slice(&buf[..n]),
+            }
+        }
+    };
+    match tokio::time::timeout(Duration::from_secs(5), read).await {
+        Ok(Ok(())) => Ok(String::from_utf8_lossy(&got).into_owned()),
+        Ok(Err(e)) => Err(e),
+        Err(_) => Err(std::io::ErrorKind::TimedOut.into()),
+    }
 }
 
 async fn raw_get(port: u16, path: &str) -> String {

@@ -885,6 +885,12 @@ pub async fn write_pair<S: FastIo>(
     write_all(io, w, &body[done - head.len()..]).await
 }
 
+/// Close the write side. A TLS close has a record to send, so it gets the same limit as
+/// any other write: a client that stopped reading cannot hold the connection here.
+pub async fn finish<S: FastIo>(io: &mut S, w: Wr<'_>) {
+    let _ = w.pace.run(w.stall, io.shutdown()).await;
+}
+
 /// Serve requests until the connection ends or needs the full pipeline.
 pub async fn serve<S: FastIo>(io: &mut S, cx: ConnCx<'_>) -> Outcome {
     let mut rbuf = BytesMut::new();
@@ -916,13 +922,23 @@ async fn run<S: FastIo>(
     // whether the header deadline of the request being read is set (the caller set the
     // first one)
     let mut armed = true;
+    // the write limits of the configuration the current request arrived under
+    let mut w = cx.w;
     loop {
         if rbuf.is_empty() || partial {
             if !wbuf.is_empty() {
-                if write_all(io, cx.w, wbuf).await.is_err() {
+                // a write is bounded by the write timeout alone, not by the deadline of
+                // the request that was read before it
+                cx.st.park();
+                if write_all(io, w, wbuf).await.is_err() {
                     return Outcome::Closed;
                 }
                 wbuf.clear();
+                if partial {
+                    // the request being read gets its header deadline back
+                    let rt = cx.server.local_runtime();
+                    cx.st.set(Instant::now() + rt.global.read_header_timeout);
+                }
             }
             let rt = cx.server.local_runtime();
             if rbuf.is_empty() {
@@ -960,6 +976,8 @@ async fn run<S: FastIo>(
         }
         first = false;
         let rt = cx.server.local_runtime();
+        w.stall = rt.global.write_timeout;
+        w.body_idle = rt.global.read_body_timeout;
         let action = step(
             rbuf,
             &rt,
@@ -974,7 +992,7 @@ async fn run<S: FastIo>(
         match action {
             Action::Partial => {
                 if rbuf.len() > MAX_HEAD {
-                    return handoff(io, cx, rbuf, wbuf).await;
+                    return handoff(io, cx, w, rbuf, wbuf).await;
                 }
                 if !armed {
                     // its first bytes came in with the request before it
@@ -983,17 +1001,20 @@ async fn run<S: FastIo>(
                 }
                 partial = true;
             }
-            Action::Decline => return handoff(io, cx, rbuf, wbuf).await,
+            Action::Decline => return handoff(io, cx, w, rbuf, wbuf).await,
             Action::Done { consumed, close } => {
                 armed = false;
                 rbuf.advance(consumed);
                 if close || cx.st.closing() {
-                    let _ = write_all(io, cx.w, wbuf).await;
-                    let _ = io.shutdown().await;
+                    cx.st.park();
+                    if write_all(io, w, wbuf).await.is_ok() {
+                        finish(io, w).await;
+                    }
                     return Outcome::Closed;
                 }
                 if wbuf.len() >= FLUSH_AT {
-                    if write_all(io, cx.w, wbuf).await.is_err() {
+                    cx.st.park();
+                    if write_all(io, w, wbuf).await.is_err() {
                         return Outcome::Closed;
                     }
                     wbuf.clear();
@@ -1007,13 +1028,13 @@ async fn run<S: FastIo>(
                 armed = false;
                 rbuf.advance(consumed);
                 cx.st.park();
-                let ok = write_pair(io, cx.w, wbuf, &body).await.is_ok();
+                let ok = write_pair(io, w, wbuf, &body).await.is_ok();
                 wbuf.clear();
                 if !ok {
                     return Outcome::Closed;
                 }
                 if close || cx.st.closing() {
-                    let _ = io.shutdown().await;
+                    finish(io, w).await;
                     return Outcome::Closed;
                 }
             }
@@ -1022,21 +1043,19 @@ async fn run<S: FastIo>(
                 job,
                 log: logger,
             } => {
+                armed = false;
+                rbuf.advance(job.head_len);
+                cx.st.park();
                 if !wbuf.is_empty() {
-                    if write_all(io, cx.w, wbuf).await.is_err() {
+                    if write_all(io, w, wbuf).await.is_err() {
                         return Outcome::Closed;
                     }
                     wbuf.clear();
                 }
-                armed = false;
-                rbuf.advance(job.head_len);
-                cx.st.park();
                 let close = job.close;
                 let started = Instant::now();
                 let mut seen = crate::proxy::fast::Seen::default();
-                let r = rp
-                    .fast_run(io, cx.w, rbuf, ureq, wbuf, job, &mut seen)
-                    .await;
+                let r = rp.fast_run(io, w, rbuf, ureq, wbuf, job, &mut seen).await;
                 if let Some(l) = logger
                     && seen.status != 0
                 {
@@ -1059,10 +1078,12 @@ async fn run<S: FastIo>(
                 }
                 match r {
                     Ok(true) if !close && !cx.st.closing() => {}
-                    _ => {
-                        let _ = io.shutdown().await;
+                    Ok(_) => {
+                        finish(io, w).await;
                         return Outcome::Closed;
                     }
+                    // the client is gone or stopped reading: nothing more to send it
+                    Err(()) => return Outcome::Closed,
                 }
                 cx.st
                     .set(Instant::now() + cx.server.local_runtime().global.idle_timeout);
@@ -1074,11 +1095,13 @@ async fn run<S: FastIo>(
 async fn handoff<S: FastIo>(
     io: &mut S,
     cx: &ConnCx<'_>,
+    w: Wr<'_>,
     rbuf: &mut BytesMut,
     wbuf: &mut Vec<u8>,
 ) -> Outcome {
     if !wbuf.is_empty() {
-        if write_all(io, cx.w, wbuf).await.is_err() {
+        cx.st.park();
+        if write_all(io, w, wbuf).await.is_err() {
             return Outcome::Closed;
         }
         wbuf.clear();
@@ -1087,14 +1110,47 @@ async fn handoff<S: FastIo>(
 }
 
 /// Replays bytes the fast lane already read, then continues with the stream.
+///
+/// It also carries the write timeout onto the full pipeline: a write, flush or close that
+/// makes no progress for `stall` fails, so a client that stopped reading is let go there
+/// too. The timer is created the first time a write has to wait and then reused.
 pub struct Rewind<S> {
     pre: Bytes,
     io: S,
+    stall: Duration,
+    sleep: Option<Pin<Box<tokio::time::Sleep>>>,
+    waiting: bool,
 }
 
 impl<S> Rewind<S> {
-    pub fn new(pre: Bytes, io: S) -> Self {
-        Rewind { pre, io }
+    pub fn new(pre: Bytes, io: S, stall: Duration) -> Self {
+        Rewind {
+            pre,
+            io,
+            stall,
+            sleep: None,
+            waiting: false,
+        }
+    }
+
+    /// Account for the outcome of one write step: Pending past the limit becomes an error.
+    fn bound<T>(&mut self, cx: &mut Context<'_>, r: Poll<io::Result<T>>) -> Poll<io::Result<T>> {
+        if r.is_ready() {
+            self.waiting = false;
+            return r;
+        }
+        if !self.waiting {
+            self.waiting = true;
+            let at = tokio::time::Instant::now() + self.stall;
+            match &mut self.sleep {
+                Some(s) => s.as_mut().reset(at),
+                None => self.sleep = Some(Box::pin(tokio::time::sleep_until(at))),
+            }
+        }
+        match self.sleep.as_mut().map(|s| s.as_mut().poll(cx)) {
+            Some(Poll::Ready(())) => Poll::Ready(Err(io::ErrorKind::TimedOut.into())),
+            _ => Poll::Pending,
+        }
     }
 }
 
@@ -1120,20 +1176,24 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for Rewind<S> {
         cx: &mut Context<'_>,
         buf: &[u8],
     ) -> Poll<io::Result<usize>> {
-        Pin::new(&mut self.io).poll_write(cx, buf)
+        let r = Pin::new(&mut self.io).poll_write(cx, buf);
+        self.bound(cx, r)
     }
     fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        Pin::new(&mut self.io).poll_flush(cx)
+        let r = Pin::new(&mut self.io).poll_flush(cx);
+        self.bound(cx, r)
     }
     fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        Pin::new(&mut self.io).poll_shutdown(cx)
+        let r = Pin::new(&mut self.io).poll_shutdown(cx);
+        self.bound(cx, r)
     }
     fn poll_write_vectored(
         mut self: Pin<&mut Self>,
         cx: &mut Context<'_>,
         bufs: &[io::IoSlice<'_>],
     ) -> Poll<io::Result<usize>> {
-        Pin::new(&mut self.io).poll_write_vectored(cx, bufs)
+        let r = Pin::new(&mut self.io).poll_write_vectored(cx, bufs);
+        self.bound(cx, r)
     }
     fn is_write_vectored(&self) -> bool {
         self.io.is_write_vectored()

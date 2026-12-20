@@ -28,6 +28,25 @@ use std::time::Duration;
 use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
 
+/// One accepted connection's place in the counts: the total, the gauge and its address's
+/// share of `max_connections_per_ip`. Released when dropped. An upgraded connection
+/// (WebSocket) hands this to the task that carries its tunnel, so the place stays taken
+/// for as long as the socket is open.
+pub struct ConnSlot {
+    server: Arc<Server>,
+    per_ip: Option<std::net::IpAddr>,
+}
+
+impl Drop for ConnSlot {
+    fn drop(&mut self) {
+        if let Some(ip) = self.per_ip {
+            self.server.per_ip.leave(ip);
+        }
+        self.server.active.fetch_sub(1, Ordering::Relaxed);
+        metrics::CONNECTIONS_ACTIVE.dec();
+    }
+}
+
 struct ListenerHandle {
     cancel: CancellationToken,
     #[cfg(unix)]
@@ -238,13 +257,12 @@ impl Server {
                     self.active.fetch_add(1, Ordering::Relaxed);
                     metrics::CONNECTIONS_ACTIVE.inc();
                     metrics::CONNECTIONS_TOTAL.inc();
+                    let slot = ConnSlot {
+                        server: self.clone(),
+                        per_ip: (per_ip > 0).then(|| remote.ip()),
+                    };
                     self.conns.spawn(async move {
-                        me.connection(stream, addr, remote, local, rt).await;
-                        if per_ip > 0 {
-                            me.per_ip.leave(remote.ip());
-                        }
-                        me.active.fetch_sub(1, Ordering::Relaxed);
-                        metrics::CONNECTIONS_ACTIVE.dec();
+                        me.connection(stream, addr, remote, local, rt, slot).await;
                     });
                 }
                 Err(e) => {
@@ -263,6 +281,7 @@ impl Server {
         remote: SocketAddr,
         local: SocketAddr,
         rt: LocalRt,
+        slot: ConnSlot,
     ) {
         let Some(lcfg) = rt.listeners.get(&key) else {
             return;
@@ -282,10 +301,17 @@ impl Server {
                 // takes effect on keep-alive and HTTP/2 connections immediately; in-flight requests
                 // finish on the generation they started with.
                 let me = self.clone();
-                let service = hyper::service::service_fn(move |req| {
-                    let rt = me.local_runtime();
-                    async move { handler::handle(req, rt, key, remote, local, tls).await }
-                });
+                let slot = Arc::new(slot);
+                let service = hyper::service::service_fn(
+                    move |mut req: hyper::Request<hyper::body::Incoming>| {
+                        let rt = me.local_runtime();
+                        if req.headers().contains_key(hyper::header::UPGRADE) {
+                            // a tunnel outlives this function: it keeps the slot
+                            req.extensions_mut().insert(slot.clone());
+                        }
+                        async move { handler::handle(req, rt, key, remote, local, tls).await }
+                    },
+                );
                 if tls {
                     let acceptor =
                         tokio_rustls::TlsAcceptor::from(crate::tls::server_config(rt.global.h2));
@@ -332,7 +358,8 @@ impl Server {
                     } else {
                         bytes::Bytes::new()
                     };
-                    let io = TokioIo::new(crate::fast::Rewind::new(pre, s));
+                    let io =
+                        TokioIo::new(crate::fast::Rewind::new(pre, s, rt.global.write_timeout));
                     self.serve_http(&http_builder(&rt), io, service).await;
                 } else {
                     let mut stream = stream;
@@ -344,7 +371,11 @@ impl Server {
                     } else {
                         bytes::Bytes::new()
                     };
-                    let io = TokioIo::new(crate::fast::Rewind::new(pre, stream));
+                    let io = TokioIo::new(crate::fast::Rewind::new(
+                        pre,
+                        stream,
+                        rt.global.write_timeout,
+                    ));
                     if rt.global.h2c {
                         self.serve_http(&http_builder(&rt), io, service).await;
                         return;

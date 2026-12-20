@@ -459,6 +459,11 @@ impl Handler for ReverseProxy {
     ) -> BoxFut<'a, HandlerResult> {
         Box::pin(async move {
             let upgrade = is_upgrade(&req);
+            // the connection's place in the limits, held for as long as a tunnel is open
+            let slot = req
+                .extensions()
+                .get::<Arc<crate::server::ConnSlot>>()
+                .cloned();
             let server_upgrade = if upgrade {
                 Some(hyper::upgrade::on(&mut req))
             } else {
@@ -566,7 +571,9 @@ impl Handler for ReverseProxy {
                             let up_upgrade = hyper::upgrade::on(&mut resp);
                             let (rparts, _) = resp.into_parts();
                             if let Some(su) = server_upgrade {
+                                let slot = slot.clone();
                                 tokio::spawn(async move {
+                                    let _slot = slot;
                                     match tokio::try_join!(su, up_upgrade) {
                                         Ok((a, b)) => {
                                             let mut a = hyper_util::rt::TokioIo::new(a);

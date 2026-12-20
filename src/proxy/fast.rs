@@ -142,6 +142,9 @@ enum Fail {
     Client,
     /// Nothing was sent to the client yet.
     Upstream { connect: bool, status: u16 },
+    /// The upstream failed in the middle of a response the client already has the start
+    /// of. The client is closed, and the failure counts against the upstream.
+    Late,
 }
 
 const fn upstream_err() -> Fail {
@@ -631,7 +634,24 @@ impl ReverseProxy {
                     job.stats.observe(status, took.as_secs_f64());
                     return Ok(keep);
                 }
-                Err(Fail::Client) => return Err(()),
+                Err(Fail::Client) => {
+                    // a response that had started is still counted and logged
+                    if seen.status != 0 {
+                        seen.upstream = Some(idx);
+                        job.stats
+                            .observe(seen.status, started.elapsed().as_secs_f64());
+                    }
+                    return Err(());
+                }
+                Err(Fail::Late) => {
+                    seen.upstream = Some(idx);
+                    st.record_failure(self.max_fails, self.fail_duration);
+                    crate::metrics::UPSTREAM_ERRORS.inc();
+                    tracing::warn!(upstream = %up.hostport, "upstream failed mid response");
+                    job.stats
+                        .observe(seen.status, started.elapsed().as_secs_f64());
+                    return Err(());
+                }
                 Err(Fail::Upstream { connect, status }) => {
                     seen.upstream = Some(idx);
                     st.record_failure(self.max_fails, self.fail_duration);
@@ -741,11 +761,21 @@ impl ReverseProxy {
         // A request that is not idempotent is only sent again when none of it left.
         let head = loop {
             conn.buf.clear();
+            // interim responses of an earlier try were never sent
+            wbuf.clear();
             let mut sent = 0;
+            // an upstream that stops reading the request is as silent as one that stops
+            // answering: the same idle limit applies
+            let mut stalled = false;
             let wrote = within(deadline, async {
                 while sent < ureq.len() {
-                    match conn.stream.write(&ureq[sent..]).await {
+                    let step = conn.stream.write(&ureq[sent..]);
+                    match w.pace.run(self.read_idle, step).await {
                         Ok(n) if n > 0 => sent += n,
+                        Err(e) if e.kind() == std::io::ErrorKind::TimedOut => {
+                            stalled = true;
+                            return false;
+                        }
                         _ => return false,
                     }
                 }
@@ -753,6 +783,9 @@ impl ReverseProxy {
             })
             .await
             .ok_or(TIMED_OUT)?;
+            if stalled {
+                return Err(TIMED_OUT);
+            }
             if !wrote {
                 if !reused || (sent > 0 && !job.idempotent) {
                     return Err(upstream_err());
@@ -794,8 +827,22 @@ impl ReverseProxy {
                     }
                 }
                 let take = (left.min(rbuf.len() as u64)) as usize;
-                match within(deadline, conn.stream.write_all(&rbuf[..take])).await {
+                let relay = async {
+                    let mut done = 0;
+                    while done < take {
+                        let step = conn.stream.write(&rbuf[done..take]);
+                        match w.pace.run(self.read_idle, step).await? {
+                            0 => return Err(std::io::ErrorKind::WriteZero.into()),
+                            n => done += n,
+                        }
+                    }
+                    Ok::<(), std::io::Error>(())
+                };
+                match within(deadline, relay).await {
                     Some(Ok(())) => {}
+                    Some(Err(e)) if e.kind() == std::io::ErrorKind::TimedOut => {
+                        return Err(TIMED_OUT);
+                    }
                     Some(Err(_)) => return Err(upstream_err()),
                     None => return Err(TIMED_OUT),
                 }
@@ -818,6 +865,10 @@ impl ReverseProxy {
             }
         };
         conn.buf.advance(head.len);
+        // from here on the response is committed: it is counted and logged even if the
+        // rest of it fails
+        seen.status = head.status;
+        seen.size = head.length;
 
         // Body: whatever arrived with the head leaves in the same write as the head.
         let mut clean = true;
@@ -850,14 +901,14 @@ impl ReverseProxy {
                         .await
                     {
                         Ok(r) if r > 0 => {}
-                        _ => return Err(Fail::Client),
+                        _ => return Err(Fail::Late),
                     }
                 }
             }
             Framing::Chunked => {
                 let mut ck = Chunked::new();
                 loop {
-                    let take = ck.feed(&conn.buf).map_err(|_| Fail::Client)?;
+                    let take = ck.feed(&conn.buf).map_err(|_| Fail::Late)?;
                     if wbuf.is_empty() {
                         write_all(io, w, &conn.buf[..take]).await
                     } else {
@@ -878,7 +929,7 @@ impl ReverseProxy {
                         .await
                     {
                         Ok(r) if r > 0 => {}
-                        _ => return Err(Fail::Client),
+                        _ => return Err(Fail::Late),
                     }
                 }
             }
@@ -902,7 +953,7 @@ impl ReverseProxy {
                     {
                         Ok(0) => break,
                         Ok(_) => {}
-                        Err(_) => return Err(Fail::Client),
+                        Err(_) => return Err(Fail::Late),
                     }
                 }
             }
@@ -916,8 +967,6 @@ impl ReverseProxy {
             conn.keep_for = head.keep_for.map(|s| Duration::from_secs(s as u64));
             pool_put(&up.hostport, conn, self.tcfg.max_idle_per_host);
         }
-        seen.status = head.status;
-        seen.size = head.length;
         // after an early answer part of the request body is still unread: close
         Ok((
             !job.close && !early && head.framing != Framing::UntilClose,
@@ -948,21 +997,21 @@ impl ReverseProxy {
                     RespParse::Head(h) if h.status < 200 => {
                         interim += 1;
                         if interim > MAX_INTERIM {
-                            return Err(Fail::Client);
+                            wbuf.clear();
+                            return Err(upstream_err());
                         }
                         conn.buf.advance(h.len);
                         continue;
                     }
                     RespParse::Head(h) => return Ok(h),
+                    // Interim responses wait in `wbuf` for the final head and have not
+                    // been sent, so a failure here can still be answered properly.
                     RespParse::Bad => {
-                        // interim responses already forwarded cannot be taken back
-                        return Err(if wbuf.is_empty() {
-                            upstream_err()
-                        } else {
-                            Fail::Client
-                        });
+                        wbuf.clear();
+                        return Err(upstream_err());
                     }
                     RespParse::Partial if conn.buf.len() > MAX_RESP_HEAD => {
+                        wbuf.clear();
                         return Err(upstream_err());
                     }
                     RespParse::Partial => {}
@@ -977,15 +1026,13 @@ impl ReverseProxy {
                 .await
             {
                 Ok(n) if n > 0 => {}
-                Err(e) if e.kind() == std::io::ErrorKind::TimedOut && wbuf.is_empty() => {
+                Err(e) if e.kind() == std::io::ErrorKind::TimedOut => {
+                    wbuf.clear();
                     return Err(TIMED_OUT);
                 }
                 _ => {
-                    return Err(if wbuf.is_empty() {
-                        upstream_err()
-                    } else {
-                        Fail::Client
-                    });
+                    wbuf.clear();
+                    return Err(upstream_err());
                 }
             }
         }

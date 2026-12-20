@@ -206,8 +206,15 @@ async fn one_request_names_one_host() {
                 continue;
             };
             tokio::spawn(async move {
+                // the whole head, however many reads it takes to arrive
                 let mut buf = vec![0u8; 8192];
-                let n = s.read(&mut buf).await.unwrap_or(0);
+                let mut n = 0;
+                while !buf[..n].windows(4).any(|w| w == b"\r\n\r\n") && n < buf.len() {
+                    match s.read(&mut buf[n..]).await {
+                        Ok(m) if m > 0 => n += m,
+                        _ => break,
+                    }
+                }
                 let reply =
                     format!("HTTP/1.1 200 OK\r\nContent-Length: {n}\r\nConnection: close\r\n\r\n");
                 let _ = s.write_all(reply.as_bytes()).await;

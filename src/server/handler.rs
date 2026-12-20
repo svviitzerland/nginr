@@ -32,7 +32,14 @@ where
             .insert(header::CONTENT_TYPE, HeaderValue::from_static("text/plain"));
         return Ok(r);
     }
-    let req = req.map(|b| b.map_err(Into::into).boxed_unsync());
+    let req = req.map(|b| {
+        if b.is_end_stream() {
+            b.map_err(Into::into).boxed_unsync()
+        } else {
+            let limit = rt.global.read_body_timeout;
+            crate::http::IdleBody::new(b.map_err(Into::into).boxed_unsync(), limit).boxed_unsync()
+        }
+    });
     let host = crate::http::request_host(&req);
     let Some(ListenerKind::Http(router)) = rt.listeners.get(&key).map(|l| &l.kind) else {
         return Ok(crate::http::error_response(StatusCode::MISDIRECTED_REQUEST));

@@ -43,13 +43,53 @@ struct Inner {
     shards: Box<[Mutex<Vec<u8>>]>,
     stop: AtomicBool,
     dropped: AtomicU64,
+    writer: std::sync::OnceLock<std::thread::Thread>,
+}
+
+impl Inner {
+    fn stop(&self) {
+        self.stop.store(true, Ordering::Release);
+        if let Some(t) = self.writer.get() {
+            t.unpark();
+        }
+    }
 }
 
 pub struct AccessLog {
     inner: Arc<Inner>,
     format: Format,
-    writer: Mutex<Option<std::thread::JoinHandle<()>>>,
 }
+
+/// Writer threads that have not finished, and the logs they serve. A writer outlives its
+/// log just long enough to write what is pending.
+static WRITERS: AtomicUsize = AtomicUsize::new(0);
+static LOGS: Mutex<Vec<std::sync::Weak<Inner>>> = Mutex::new(Vec::new());
+
+/// Counts a writer thread as finished when it ends, however it ends.
+struct Running;
+
+impl Drop for Running {
+    fn drop(&mut self) {
+        WRITERS.fetch_sub(1, Ordering::Release);
+    }
+}
+
+/// Write out every access log and wait for the writers, at most `max`. Called once when
+/// the process is about to exit. A sink that does not drain is given up on.
+pub fn drain(max: Duration) {
+    for l in LOGS.lock().drain(..) {
+        if let Some(l) = l.upgrade() {
+            l.stop();
+        }
+    }
+    let until = std::time::Instant::now() + max;
+    while WRITERS.load(Ordering::Acquire) > 0 && std::time::Instant::now() < until {
+        std::thread::sleep(Duration::from_millis(2));
+    }
+}
+
+/// A buffer this long unused gives its memory back (in flush periods).
+const IDLE_ROUNDS: u8 = 20;
 
 #[derive(Serialize)]
 pub struct Record<'a> {
@@ -138,21 +178,38 @@ impl AccessLog {
             shards: (0..SHARDS).map(|_| Mutex::new(Vec::new())).collect(),
             stop: AtomicBool::new(false),
             dropped: AtomicU64::new(0),
+            writer: std::sync::OnceLock::new(),
         });
         let shared = inner.clone();
+        WRITERS.fetch_add(1, Ordering::Release);
+        let running = Running;
         let writer = std::thread::Builder::new()
             .name("nginr-log".into())
             .spawn(move || {
+                let _running = running;
                 let mut batch = Vec::new();
+                // how many rounds each buffer has gone unused
+                let mut quiet = [0u8; SHARDS];
+                let mut batch_quiet = 0u8;
                 loop {
                     let stop = shared.stop.load(Ordering::Acquire);
                     let mut wrote = false;
-                    for shard in shared.shards.iter() {
+                    for (shard, quiet) in shared.shards.iter().zip(quiet.iter_mut()) {
                         {
                             let mut pending = shard.lock();
                             if pending.is_empty() {
+                                // after a burst a buffer can be megabytes: let it go
+                                // once the worker has been quiet for a while
+                                if pending.capacity() > 0 {
+                                    *quiet += 1;
+                                    if *quiet >= IDLE_ROUNDS {
+                                        *pending = Vec::new();
+                                        *quiet = 0;
+                                    }
+                                }
                                 continue;
                             }
+                            *quiet = 0;
                             // take the lines and leave the worker an empty buffer
                             std::mem::swap(&mut *pending, &mut batch);
                         }
@@ -162,6 +219,13 @@ impl AccessLog {
                     }
                     if wrote {
                         let _ = sink.flush();
+                        batch_quiet = 0;
+                    } else if batch.capacity() > 0 {
+                        batch_quiet += 1;
+                        if batch_quiet >= IDLE_ROUNDS {
+                            batch = Vec::new();
+                            batch_quiet = 0;
+                        }
                     }
                     if stop {
                         break;
@@ -170,11 +234,15 @@ impl AccessLog {
                 }
             })
             .map_err(|e| e.to_string())?;
-        Ok(AccessLog {
-            inner,
-            format,
-            writer: Mutex::new(Some(writer)),
-        })
+        let _ = inner.writer.set(writer.thread().clone());
+        // a stop that raced with the line above still reaches the thread
+        if inner.stop.load(Ordering::Acquire) {
+            writer.thread().unpark();
+        }
+        let mut logs = LOGS.lock();
+        logs.retain(|l| l.strong_count() > 0);
+        logs.push(Arc::downgrade(&inner));
+        Ok(AccessLog { inner, format })
     }
 
     /// Queue one finished line. Never blocks on the disk.
@@ -238,11 +306,9 @@ impl AccessLog {
 
 impl Drop for AccessLog {
     fn drop(&mut self) {
-        // write what is pending before the log goes away (reload, shutdown)
-        self.inner.stop.store(true, Ordering::Release);
-        if let Some(t) = self.writer.lock().take() {
-            t.thread().unpark();
-            let _ = t.join();
-        }
+        // The writer writes what is pending and then ends on its own. Nothing waits for
+        // it here: this can run on a worker thread (a reload drops the old
+        // configuration there), and a sink that stopped draining must not stop requests.
+        self.inner.stop();
     }
 }

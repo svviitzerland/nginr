@@ -873,10 +873,22 @@ impl<'a> Conn<'a> {
         self.wbuf.extend_from_slice(hit.head_h2);
         self.wbuf.extend_from_slice(hit.extra_h2);
         let len = self.wbuf.len() - at - 9;
-        let flags = END_HEADERS | if hit.body.is_none() { END_STREAM } else { 0 };
-        let mut head = Vec::with_capacity(9);
-        frame_head(&mut head, len, HEADERS, flags, id);
-        self.wbuf[at..at + 9].copy_from_slice(&head);
+        if len > self.peer_max_frame {
+            // a very long configured header: split the block over CONTINUATION frames
+            let block = self.wbuf.split_off(at + 9);
+            self.wbuf.truncate(at);
+            self.write_headers(id, &block, hit.body.is_none());
+        } else {
+            let flags = END_HEADERS | if hit.body.is_none() { END_STREAM } else { 0 };
+            let mut head = [0u8; 9];
+            head[0] = (len >> 16) as u8;
+            head[1] = (len >> 8) as u8;
+            head[2] = len as u8;
+            head[3] = HEADERS;
+            head[4] = flags;
+            head[5..9].copy_from_slice(&id.to_be_bytes());
+            self.wbuf[at..at + 9].copy_from_slice(&head);
+        }
         let Some(body) = hit.body else {
             return;
         };
@@ -1345,8 +1357,10 @@ pub async fn serve<S: FastIo>(io: &mut S, cx: ConnCx<'_>, local: SocketAddr) {
                     Ok(false) => break,
                     Err(code) => {
                         c.goaway(code);
-                        let _ = super::write_all(io, cx.w, &c.wbuf).await;
-                        let _ = tokio::io::AsyncWriteExt::shutdown(io).await;
+                        cx.st.park();
+                        if super::write_all(io, cx.w, &c.wbuf).await.is_ok() {
+                            super::finish(io, cx.w).await;
+                        }
                         return;
                     }
                 }
@@ -1364,8 +1378,13 @@ pub async fn serve<S: FastIo>(io: &mut S, cx: ConnCx<'_>, local: SocketAddr) {
         if cx.st.closing() && !c.goaway_sent {
             c.goaway(NO_ERROR);
         }
+        // the limits of the configuration in force now, so a reload reaches this connection
+        let rt = cx.server.local_runtime();
+        let w = super::Wr::new(true, &rt.global, cx.w.pace);
         if !c.wbuf.is_empty() {
-            if super::write_all(io, cx.w, &c.wbuf).await.is_err() {
+            // bounded by the write timeout alone, not by the idle deadline set earlier
+            cx.st.park();
+            if super::write_all(io, w, &c.wbuf).await.is_err() {
                 return;
             }
             c.wbuf.clear();
@@ -1374,27 +1393,27 @@ pub async fn serve<S: FastIo>(io: &mut S, cx: ConnCx<'_>, local: SocketAddr) {
             }
         }
         if (c.goaway_sent || c.peer_goaway) && c.streams.is_empty() {
-            let _ = tokio::io::AsyncWriteExt::shutdown(io).await;
+            cx.st.park();
+            super::finish(io, w).await;
             return;
         }
         // Idle connections and stalled downloads time out. A request running on the full
         // pipeline may legitimately take long, so it holds the deadline off.
         if c.bridged == 0 {
             stall = None;
-            let idle = cx.server.local_runtime().global.idle_timeout;
-            cx.st.set(Instant::now() + idle);
+            cx.st.set(Instant::now() + rt.global.idle_timeout);
         } else if c.streams.values().any(|s| !s.out.is_empty()) {
             // a bridged response is waiting for the client to open its window: that
             // wait is the client's, and it is bounded
             if progressed || stall.is_none() {
-                let idle = cx.server.local_runtime().global.idle_timeout;
-                stall = Some(Instant::now() + idle);
+                stall = Some(Instant::now() + rt.global.idle_timeout);
             }
             cx.st.set(stall.unwrap());
         } else {
             stall = None;
             cx.st.park();
         }
+        drop(rt);
         // more to do without new input: output still queued, or frames still buffered
         let busy = !c.ready.is_empty()
             || (!preface && rbuf.len() >= 9 && {

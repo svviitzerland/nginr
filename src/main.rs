@@ -392,6 +392,8 @@ fn run(
             tokio::spawn(watch_file(server.clone(), p));
         }
         server.wait_shutdown().await;
+        // access log lines still in memory reach their files before the process ends
+        nginr::logging::drain(Duration::from_secs(5));
         tracing::info!("stopped");
         0
     })
