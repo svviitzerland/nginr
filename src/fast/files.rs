@@ -320,13 +320,17 @@ pub fn lookup<R>(plan: &FilesPlan, q: &Query, f: impl FnOnce(Hit) -> R) -> Optio
         if !fresh {
             let e = load(plan, path)?;
             if map.len() >= MAX_ENTRIES || c.bytes + e.bytes() > MAX_BYTES {
-                map.clear();
+                // the byte budget is shared by every site on this worker
+                c.plans.values_mut().for_each(|m| m.clear());
                 c.bytes = 0;
             }
             c.bytes += e.bytes();
-            map.insert(path.as_bytes().into(), e);
+            c.plans
+                .entry(plan.id)
+                .or_default()
+                .insert(path.as_bytes().into(), e);
         }
-        let e = map.get_mut(path.as_bytes())?;
+        let e = c.plans.get_mut(&plan.id)?.get_mut(path.as_bytes())?;
 
         let status = if not_modified(e, q) { 304 } else { 200 };
         // pick the first configured encoding the client accepts
@@ -343,6 +347,7 @@ pub fn lookup<R>(plan: &FilesPlan, q: &Query, f: impl FnOnce(Hit) -> R) -> Optio
             let i = slot(enc);
             if e.variants[i].is_none()
                 && let Some(v) = make_variant(e, enc, ep.level)
+                && c.bytes + v.body.len() <= MAX_BYTES
             {
                 c.bytes += v.body.len();
                 e.variants[i] = Some(v);

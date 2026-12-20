@@ -232,6 +232,19 @@ pub struct Guard<'a, F> {
     sleep: Option<Pin<Box<tokio::time::Sleep>>>,
     wait: Option<Pin<Box<tokio_util::sync::WaitForCancellationFuture<'a>>>>,
     draining: bool,
+    /// The end of the shutdown grace period. Kept here so nothing the connection does to
+    /// its own deadline can extend it.
+    drain_until: Option<Instant>,
+}
+
+impl<F> Guard<'_, F> {
+    /// The deadline in force: the connection's own, capped by the shutdown grace period.
+    fn deadline(&self) -> Option<Instant> {
+        match (self.st.get(), self.drain_until) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        }
+    }
 }
 
 impl<'a, F> Guard<'a, F> {
@@ -249,6 +262,7 @@ impl<'a, F> Guard<'a, F> {
             sleep: None,
             wait: None,
             draining: false,
+            drain_until: None,
         }
     }
 }
@@ -274,17 +288,14 @@ impl<F: Future> Future for Guard<'_, F> {
                 // finish what is in flight, close idle connections now
                 me.draining = true;
                 me.st.closing.store(true, Ordering::Relaxed);
-                let limit = Instant::now() + me.grace;
-                if me.st.get().is_none_or(|d| d > limit) {
-                    me.st.set(limit);
-                }
+                me.drain_until = Some(Instant::now() + me.grace);
                 if let Poll::Ready(o) = me.fut.as_mut().poll(cx) {
                     return Poll::Ready(Some(o));
                 }
             }
         }
         loop {
-            let Some(dl) = me.st.get() else {
+            let Some(dl) = me.deadline() else {
                 // parked: check again later, cheaply
                 let at = tokio::time::Instant::now() + Duration::from_secs(30);
                 match &mut me.sleep {
@@ -296,15 +307,20 @@ impl<F: Future> Future for Guard<'_, F> {
                 }
                 continue;
             };
-            let sleep = me
-                .sleep
-                .get_or_insert_with(|| Box::pin(tokio::time::sleep_until(dl.into())));
-            if sleep.as_mut().poll(cx).is_pending() {
+            let at = tokio::time::Instant::from_std(dl);
+            match &mut me.sleep {
+                // A later deadline is picked up when the timer fires. An earlier one
+                // must move the timer, or it would be enforced late.
+                Some(s) if s.deadline() > at => s.as_mut().reset(at),
+                Some(_) => {}
+                None => me.sleep = Some(Box::pin(tokio::time::sleep_until(at))),
+            }
+            if me.sleep.as_mut().unwrap().as_mut().poll(cx).is_pending() {
                 return Poll::Pending;
             }
-            match me.st.get() {
+            match me.deadline() {
                 Some(now_dl) if Instant::now() >= now_dl => return Poll::Ready(None),
-                Some(now_dl) => sleep.as_mut().reset(now_dl.into()),
+                Some(now_dl) => me.sleep.as_mut().unwrap().as_mut().reset(now_dl.into()),
                 None => continue,
             }
         }
@@ -535,6 +551,10 @@ fn step<'r>(buf: &[u8], rt: &'r Runtime, cx: &ConnCx<'_>, s: &mut Scratch<'_>) -
                     body: head.body,
                     close: head.close,
                     head_only: head.method == "HEAD",
+                    idempotent: matches!(
+                        head.method,
+                        "GET" | "HEAD" | "OPTIONS" | "PUT" | "DELETE" | "TRACE"
+                    ),
                 },
             }
         }
@@ -609,6 +629,9 @@ async fn run<S: FastIo>(
 ) -> Outcome {
     let mut partial = false;
     let mut first = true;
+    // whether the header deadline of the request being read is set (the caller set the
+    // first one)
+    let mut armed = true;
     loop {
         if rbuf.is_empty() || partial {
             if !wbuf.is_empty() {
@@ -643,10 +666,11 @@ async fn run<S: FastIo>(
                 Ok(n) if n > 0 => {}
                 _ => return Outcome::Closed,
             }
-            if !first && !partial {
+            if !armed {
                 // a request has started: it must complete within the header timeout
                 let rt = cx.server.local_runtime();
                 cx.st.set(Instant::now() + rt.global.read_header_timeout);
+                armed = true;
             }
             partial = false;
         }
@@ -667,10 +691,16 @@ async fn run<S: FastIo>(
                 if rbuf.len() > MAX_HEAD {
                     return handoff(io, cx, rbuf, wbuf).await;
                 }
+                if !armed {
+                    // its first bytes came in with the request before it
+                    cx.st.set(Instant::now() + rt.global.read_header_timeout);
+                    armed = true;
+                }
                 partial = true;
             }
             Action::Decline => return handoff(io, cx, rbuf, wbuf).await,
             Action::Done { consumed, close } => {
+                armed = false;
                 rbuf.advance(consumed);
                 if close || cx.st.closing() {
                     let _ = write_all(io, cx.tls, wbuf).await;
@@ -689,6 +719,7 @@ async fn run<S: FastIo>(
                 close,
                 body,
             } => {
+                armed = false;
                 rbuf.advance(consumed);
                 cx.st.park();
                 let ok = write_all(io, cx.tls, wbuf).await.is_ok()
@@ -709,6 +740,7 @@ async fn run<S: FastIo>(
                     }
                     wbuf.clear();
                 }
+                armed = false;
                 rbuf.advance(job.head_len);
                 cx.st.park();
                 let close = job.close;

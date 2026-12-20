@@ -29,7 +29,27 @@ pub struct Job {
     pub body: u64,
     pub close: bool,
     pub head_only: bool,
+    /// Safe to send again when it is unclear whether the upstream acted on it.
+    pub idempotent: bool,
 }
+
+/// How long a client may pause in the middle of a request body.
+const CLIENT_BODY_IDLE: Duration = Duration::from_secs(60);
+/// Interim (1xx) responses forwarded for one request.
+const MAX_INTERIM: usize = 8;
+
+/// Run `f` up to an optional deadline. None when the deadline passed.
+async fn within<F: Future>(deadline: Option<tokio::time::Instant>, f: F) -> Option<F::Output> {
+    match deadline {
+        Some(at) => tokio::time::timeout_at(at, f).await.ok(),
+        None => Some(f.await),
+    }
+}
+
+const TIMED_OUT: Fail = Fail::Upstream {
+    connect: false,
+    status: 504,
+};
 
 struct UpConn {
     stream: TcpStream,
@@ -114,7 +134,7 @@ const fn upstream_err() -> Fail {
     }
 }
 
-#[derive(Clone, Copy, PartialEq)]
+#[derive(Clone, Copy, PartialEq, Debug)]
 enum Framing {
     None,
     Len(u64),
@@ -174,6 +194,30 @@ fn response_head(
     if !(100..=599).contains(&status) || status == 101 {
         return RespParse::Bad;
     }
+    // Fields the response's Connection header names are hop-by-hop too.
+    let mut nominated: [&[u8]; 8] = [b""; 8];
+    let mut nn = 0;
+    for h in resp.headers.iter().filter(|h| eq(h.name, "connection")) {
+        for tok in h.value.split(|b| *b == b',') {
+            let tok = tok.trim_ascii();
+            if tok.is_empty()
+                || tok.eq_ignore_ascii_case(b"close")
+                || tok.eq_ignore_ascii_case(b"keep-alive")
+            {
+                continue;
+            }
+            // dropping a framing field on the upstream's say-so is never safe
+            if tok.eq_ignore_ascii_case(b"content-length")
+                || tok.eq_ignore_ascii_case(b"transfer-encoding")
+                || nn == nominated.len()
+            {
+                return RespParse::Bad;
+            }
+            nominated[nn] = tok;
+            nn += 1;
+        }
+    }
+    let nominated = &nominated[..nn];
     let start = out.len();
     out.extend_from_slice(b"HTTP/1.1 ");
     let mut code = [0u8; 3];
@@ -200,10 +244,6 @@ fn response_head(
                         keep = false;
                     } else if tok.eq_ignore_ascii_case(b"keep-alive") {
                         keep = true;
-                    } else if !tok.is_empty() {
-                        // it names other fields to drop: not worth a fast path
-                        out.truncate(start);
-                        return RespParse::Bad;
                     }
                 }
             } else if eq(n, "transfer-encoding") {
@@ -213,6 +253,12 @@ fn response_head(
                 }
                 chunked = true;
             }
+            continue;
+        }
+        if nominated
+            .iter()
+            .any(|t| t.eq_ignore_ascii_case(n.as_bytes()))
+        {
             continue;
         }
         if eq(n, "content-length") {
@@ -619,57 +665,99 @@ impl ReverseProxy {
         up: &Upstream,
         server_header: bool,
     ) -> Result<(bool, u16), Fail> {
+        // One deadline covers connecting, sending the request and reading the response
+        // head, as it does on the full pipeline.
+        let deadline = self
+            .resp_header_timeout
+            .map(|t| tokio::time::Instant::now() + t);
         let (mut conn, mut reused) = match pool_take(&up.hostport, self.tcfg.idle_timeout) {
             Some(c) => (c, true),
-            None => (self.dial(up).await?, false),
+            None => (
+                within(deadline, self.dial(up)).await.ok_or(TIMED_OUT)??,
+                false,
+            ),
         };
+        // the client stopped sending its body because the upstream answered early
+        let mut early = false;
         // An idle connection may have been closed by the upstream a moment ago. If the
         // request could not be written, or nothing at all came back, try once more on a
         // fresh connection. The body not yet read from the client is still intact then.
+        // A request that is not idempotent is only sent again when none of it left.
         let head = loop {
             conn.buf.clear();
-            if conn.stream.write_all(ureq).await.is_err() {
-                if !reused {
+            let mut sent = 0;
+            let wrote = within(deadline, async {
+                while sent < ureq.len() {
+                    match conn.stream.write(&ureq[sent..]).await {
+                        Ok(n) if n > 0 => sent += n,
+                        _ => return false,
+                    }
+                }
+                true
+            })
+            .await
+            .ok_or(TIMED_OUT)?;
+            if !wrote {
+                if !reused || (sent > 0 && !job.idempotent) {
                     return Err(upstream_err());
                 }
-                conn = self.dial(up).await?;
+                conn = within(deadline, self.dial(up)).await.ok_or(TIMED_OUT)??;
                 reused = false;
                 continue;
             }
-            // Relay the rest of the request body.
+            // Relay the rest of the request body, watching for an early answer.
             let mut left = rest;
-            while left > 0 {
+            'body: while left > 0 {
                 if rbuf.is_empty() {
                     rbuf.reserve(RELAY_CHUNK.min(left as usize));
-                    match io.read_buf(rbuf).await {
-                        Ok(n) if n > 0 => {}
-                        _ => return Err(Fail::Client),
+                    loop {
+                        tokio::select! {
+                            biased;
+                            r = conn.stream.readable() => {
+                                if r.is_err() {
+                                    return Err(upstream_err());
+                                }
+                                match conn.stream.try_read_buf(&mut conn.buf) {
+                                    Ok(0) => return Err(upstream_err()),
+                                    Ok(_) => {
+                                        early = true;
+                                        break 'body;
+                                    }
+                                    // not really readable: wait again
+                                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {}
+                                    Err(_) => return Err(upstream_err()),
+                                }
+                            }
+                            r = tokio::time::timeout(CLIENT_BODY_IDLE, io.read_buf(rbuf)) => {
+                                match r {
+                                    Ok(Ok(n)) if n > 0 => break,
+                                    _ => return Err(Fail::Client),
+                                }
+                            }
+                        }
                     }
                 }
                 let take = (left.min(rbuf.len() as u64)) as usize;
-                if conn.stream.write_all(&rbuf[..take]).await.is_err() {
-                    return Err(upstream_err());
+                match within(deadline, conn.stream.write_all(&rbuf[..take])).await {
+                    Some(Ok(())) => {}
+                    Some(Err(_)) => return Err(upstream_err()),
+                    None => return Err(TIMED_OUT),
                 }
                 rbuf.advance(take);
                 left -= take as u64;
             }
-            let read = self.read_head(&mut conn, wbuf, job, server_header);
-            let r = match self.resp_header_timeout {
-                Some(t) => match tokio::time::timeout(t, read).await {
-                    Ok(r) => r,
-                    Err(_) => {
-                        return Err(Fail::Upstream {
-                            connect: false,
-                            status: 504,
-                        });
-                    }
-                },
-                None => read.await,
-            };
+            let r = within(
+                deadline,
+                self.read_head(&mut conn, wbuf, job, server_header),
+            )
+            .await
+            .ok_or(TIMED_OUT)?;
             match r {
                 Ok(h) => break h,
-                Err(Fail::Upstream { .. }) if reused && rest == 0 && conn.buf.is_empty() => {
-                    conn = self.dial(up).await?;
+                Err(Fail::Upstream { .. })
+                    if reused && rest == 0 && job.idempotent && conn.buf.is_empty() =>
+                {
+                    conn = within(deadline, self.dial(up)).await.ok_or(TIMED_OUT)??;
                     reused = false;
                 }
                 Err(e) => return Err(e),
@@ -755,14 +843,15 @@ impl ReverseProxy {
         }
         wbuf.clear();
         // anything left over is not part of this response: do not reuse the connection
-        if clean && head.keep && conn.buf.is_empty() {
+        if clean && !early && head.keep && conn.buf.is_empty() {
             if conn.buf.capacity() > 2 * RELAY_CHUNK {
                 conn.buf = BytesMut::with_capacity(8 * 1024);
             }
             pool_put(&up.hostport, conn, self.tcfg.max_idle_per_host);
         }
+        // after an early answer part of the request body is still unread: close
         Ok((
-            !job.close && head.framing != Framing::UntilClose,
+            !job.close && !early && head.framing != Framing::UntilClose,
             head.status,
         ))
     }
@@ -776,10 +865,15 @@ impl ReverseProxy {
         job: &Job,
         server_header: bool,
     ) -> Result<RespHead, Fail> {
+        let mut interim = 0;
         loop {
             if !conn.buf.is_empty() {
                 match response_head(&conn.buf, wbuf, job.head_only, server_header, job.close) {
                     RespParse::Head(h) if h.status < 200 => {
+                        interim += 1;
+                        if interim > MAX_INTERIM {
+                            return Err(Fail::Client);
+                        }
                         conn.buf.advance(h.len);
                         continue;
                     }
@@ -856,9 +950,22 @@ mod tests {
             b"HTTP/1.1 200 OK\r\nTransfer-Encoding: gzip, chunked\r\n\r\n",
             b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nTransfer-Encoding: chunked\r\n\r\n",
             b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: x\r\n\r\n",
+            b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: content-length\r\n\r\n",
         ] {
             assert!(head(bad).is_none(), "{}", String::from_utf8_lossy(bad));
         }
+    }
+
+    #[test]
+    fn connection_nominated_fields_are_dropped() {
+        let (out, framing, keep) = head(
+            b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: X-Internal, keep-alive\r\nX-Internal: v\r\nX-Keep: 1\r\n\r\n",
+        )
+        .unwrap();
+        assert!(!out.contains("X-Internal"), "{out}");
+        assert!(out.contains("X-Keep: 1"), "{out}");
+        assert_eq!(framing, Framing::Len(2));
+        assert!(keep);
     }
 
     #[test]

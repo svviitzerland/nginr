@@ -92,7 +92,7 @@ struct Stream {
     trailers: Option<Vec<u8>>,
     ready: bool,
     /// Where request body data goes. None once the request is complete (or had no body).
-    body_tx: Option<mpsc::UnboundedSender<Option<Bytes>>>,
+    body_tx: Option<mpsc::UnboundedSender<Part>>,
     body_left: Option<u64>,
     recv_win: i64,
     recv_unacked: u32,
@@ -103,6 +103,15 @@ struct Stream {
     /// The response is complete: the rest of the request body is read and discarded.
     draining: bool,
     drained: usize,
+    /// The handler task of a bridged request, stopped when the stream goes away.
+    task: Option<tokio::task::AbortHandle>,
+}
+
+/// A piece of a request body on its way to the full pipeline.
+enum Part {
+    Data(Bytes),
+    Trailers(http::HeaderMap),
+    End,
 }
 
 struct Held {
@@ -129,6 +138,7 @@ impl Stream {
             held: None,
             draining: false,
             drained: 0,
+            task: None,
         }
     }
 }
@@ -224,9 +234,14 @@ impl<'a> Conn<'a> {
     }
 
     fn drop_stream(&mut self, id: u32) {
-        if let Some(s) = self.streams.remove(&id)
-            && let Some(sh) = s.shared
-        {
+        let Some(s) = self.streams.remove(&id) else {
+            return;
+        };
+        // a handler still waiting on an upstream must not outlive its stream
+        if let Some(t) = &s.task {
+            t.abort();
+        }
+        if let Some(sh) = s.shared {
             self.bridged -= 1;
             sh.closed.store(true, Ordering::Relaxed);
             sh.notify.notify_one();
@@ -299,7 +314,7 @@ impl<'a> Conn<'a> {
         match ty {
             DATA => self.on_data(flags, id, p),
             HEADERS => {
-                if id == 0 || id % 2 == 0 {
+                if id == 0 || id.is_multiple_of(2) {
                     return Err(PROTOCOL_ERROR);
                 }
                 let mut p = p;
@@ -456,7 +471,7 @@ impl<'a> Conn<'a> {
                 Err(FRAME_SIZE_ERROR)
             };
         }
-        if p.len() % 6 != 0 {
+        if !p.len().is_multiple_of(6) {
             return Err(FRAME_SIZE_ERROR);
         }
         self.control()?;
@@ -574,16 +589,21 @@ impl<'a> Conn<'a> {
         } else {
             // padding is consumed here and now
             s.recv_unacked += total - data.len() as u32;
+            if s.recv_unacked as i64 >= DEFAULT_WINDOW / 2 {
+                refill = s.recv_unacked;
+                s.recv_win += refill as i64;
+                s.recv_unacked = 0;
+            }
             if !data.is_empty()
                 && let Some(tx) = &s.body_tx
             {
-                let _ = tx.send(Some(Bytes::copy_from_slice(data)));
+                let _ = tx.send(Part::Data(Bytes::copy_from_slice(data)));
             }
         }
         let mut run = None;
         if end {
             if let Some(tx) = s.body_tx.take() {
-                let _ = tx.send(None);
+                let _ = tx.send(Part::End);
             }
             s.remote_closed = true;
             run = s.held.take();
@@ -639,8 +659,25 @@ impl<'a> Conn<'a> {
                 self.drop_stream(id);
                 return Ok(());
             }
+            let mut trailers = http::HeaderMap::new();
+            for (n, v) in fields.iter() {
+                // pseudo-header fields are not allowed in trailers
+                let (Ok(n), Ok(v)) = (
+                    http::HeaderName::from_bytes(n),
+                    http::HeaderValue::from_bytes(v),
+                ) else {
+                    self.rst(id, PROTOCOL_ERROR);
+                    self.drop_stream(id);
+                    return Ok(());
+                };
+                trailers.append(n, v);
+            }
             if let Some(tx) = s.body_tx.take() {
-                let _ = tx.send(None);
+                let _ = tx.send(if trailers.is_empty() {
+                    Part::End
+                } else {
+                    Part::Trailers(trailers)
+                });
             }
             s.remote_closed = true;
             let run = s.held.take();
@@ -893,10 +930,13 @@ impl<'a> Conn<'a> {
         self.bridged += 1;
         let (key, remote, local) = (self.cx.key, self.cx.remote, self.local);
         let ev = self.ev_tx.clone();
-        tokio::spawn(async move {
+        let task = tokio::spawn(async move {
             let resp = crate::server::handler::handle(h.req, h.rt, key, remote, local, true).await;
             respond(resp, id, ev, shared, h.head_only).await;
         });
+        if let Some(s) = self.streams.get_mut(&id) {
+            s.task = Some(task.abort_handle());
+        }
     }
 
     fn on_event(&mut self, ev: Ev) {
@@ -935,7 +975,9 @@ impl<'a> Conn<'a> {
                 }
             }
             Ev::Consumed { id, n } => {
-                if let Some(s) = self.streams.get_mut(&id) {
+                if let Some(s) = self.streams.get_mut(&id)
+                    && !s.draining
+                {
                     s.recv_unacked += n;
                     if s.recv_unacked as i64 >= DEFAULT_WINDOW / 2 && !s.remote_closed {
                         let n = s.recv_unacked;
@@ -963,10 +1005,18 @@ impl<'a> Conn<'a> {
         s.draining = true;
         s.body_tx = None;
         s.out.clear();
+        // body data that was queued and is now discarded still counts against the window:
+        // hand it all back so the client is able to finish
+        let back = DEFAULT_WINDOW - s.recv_win;
+        s.recv_win = DEFAULT_WINDOW;
+        s.recv_unacked = 0;
         if let Some(sh) = s.shared.take() {
             self.bridged -= 1;
             sh.closed.store(true, Ordering::Relaxed);
             sh.notify.notify_one();
+        }
+        if back > 0 {
+            self.window_update(id, back as u32);
         }
     }
 
@@ -1035,8 +1085,19 @@ impl<'a> Conn<'a> {
 /// Request body of a bridged stream: chunks arrive from the connection task, and every
 /// chunk taken is reported back so the stream's window is refilled only as fast as the
 /// handler reads.
+impl Drop for Conn<'_> {
+    fn drop(&mut self) {
+        // the connection is gone: stop every handler that was still working for it
+        for s in self.streams.values() {
+            if let Some(t) = &s.task {
+                t.abort();
+            }
+        }
+    }
+}
+
 struct ChanBody {
-    rx: Option<mpsc::UnboundedReceiver<Option<Bytes>>>,
+    rx: Option<mpsc::UnboundedReceiver<Part>>,
     ev: mpsc::UnboundedSender<Ev>,
     id: u32,
 }
@@ -1052,14 +1113,18 @@ impl http_body::Body for ChanBody {
             return Poll::Ready(None);
         };
         match rx.poll_recv(cx) {
-            Poll::Ready(Some(Some(b))) => {
+            Poll::Ready(Some(Part::Data(b))) => {
                 let _ = self.ev.send(Ev::Consumed {
                     id: self.id,
                     n: b.len() as u32,
                 });
                 Poll::Ready(Some(Ok(http_body::Frame::data(b))))
             }
-            Poll::Ready(Some(None)) => {
+            Poll::Ready(Some(Part::Trailers(t))) => {
+                self.rx = None;
+                Poll::Ready(Some(Ok(http_body::Frame::trailers(t))))
+            }
+            Poll::Ready(Some(Part::End)) => {
                 self.rx = None;
                 Poll::Ready(None)
             }
@@ -1200,6 +1265,8 @@ pub async fn serve<S: FastIo>(io: &mut S, cx: ConnCx<'_>, local: SocketAddr) {
     c.window_update(0, (CONN_WINDOW - DEFAULT_WINDOW) as u32);
 
     let mut preface = true;
+    // when a response blocked on the client's flow control window gives up
+    let mut stall: Option<Instant> = None;
     loop {
         if preface && rbuf.len() >= PREFACE.len() {
             if &rbuf[..PREFACE.len()] != PREFACE {
@@ -1228,7 +1295,9 @@ pub async fn serve<S: FastIo>(io: &mut S, cx: ConnCx<'_>, local: SocketAddr) {
         while let Ok(ev) = ev_rx.try_recv() {
             c.on_event(ev);
         }
+        let before = c.wbuf.len();
         c.pump();
+        let progressed = c.wbuf.len() > before;
         if cx.st.closing() && !c.goaway_sent {
             c.goaway(NO_ERROR);
         }
@@ -1248,9 +1317,19 @@ pub async fn serve<S: FastIo>(io: &mut S, cx: ConnCx<'_>, local: SocketAddr) {
         // Idle connections and stalled downloads time out. A request running on the full
         // pipeline may legitimately take long, so it holds the deadline off.
         if c.bridged == 0 {
+            stall = None;
             let idle = cx.server.local_runtime().global.idle_timeout;
             cx.st.set(Instant::now() + idle);
+        } else if c.streams.values().any(|s| !s.out.is_empty()) {
+            // a bridged response is waiting for the client to open its window: that
+            // wait is the client's, and it is bounded
+            if progressed || stall.is_none() {
+                let idle = cx.server.local_runtime().global.idle_timeout;
+                stall = Some(Instant::now() + idle);
+            }
+            cx.st.set(stall.unwrap());
         } else {
+            stall = None;
             cx.st.park();
         }
         // more to do without new input: output still queued, or frames still buffered

@@ -15,10 +15,15 @@ fn free_port() -> u16 {
 }
 
 async fn start(src: &str) -> Arc<Server> {
+    start_with("", src).await
+}
+
+/// Like `start`, with extra lines for the global options block.
+async fn start_with(global: &str, src: &str) -> Arc<Server> {
     nginr::init_crypto();
     let tmp = tempfile::tempdir().unwrap();
     let src = format!(
-        "{{\n\tadmin off\n\tstorage {}\n}}\n{src}",
+        "{{\n\tadmin off\n\tstorage {}\n{global}}}\n{src}",
         tmp.path().display()
     );
     std::mem::forget(tmp);
@@ -394,4 +399,83 @@ async fn h2_files_and_bridged_requests() {
         let t = r.text().await.unwrap();
         assert!(t.starts_with(&format!("POST /up HTTP/1.1|{n}|")), "{t}");
     }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn h1_proxy_early_answer_reaches_a_paused_upload() {
+    // an upstream that rejects on the head alone, without reading the body
+    let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let up = l.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        loop {
+            let Ok((mut s, _)) = l.accept().await else {
+                continue;
+            };
+            tokio::spawn(async move {
+                let mut buf = Vec::new();
+                let mut chunk = [0u8; 4096];
+                while !buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                    match s.read(&mut chunk).await {
+                        Ok(n) if n > 0 => buf.extend_from_slice(&chunk[..n]),
+                        _ => return,
+                    }
+                }
+                let _ = s
+                    .write_all(b"HTTP/1.1 413 Payload Too Large\r\nContent-Length: 0\r\n\r\n")
+                    .await;
+                tokio::time::sleep(Duration::from_secs(5)).await;
+            });
+        }
+    });
+    let p = free_port();
+    let _s = start(&format!(":{p} {{\n\treverse_proxy 127.0.0.1:{up}\n}}\n")).await;
+    // the client sends ten bytes of a large body and then stalls
+    let mut s = TcpStream::connect(("127.0.0.1", p)).await.unwrap();
+    s.write_all(b"POST /up HTTP/1.1\r\nHost: x\r\nContent-Length: 100000\r\n\r\n0123456789")
+        .await
+        .unwrap();
+    let mut out = Vec::new();
+    let mut buf = [0u8; 4096];
+    // the answer arrives, and the connection is closed because the body was never read
+    let closed = loop {
+        match tokio::time::timeout(Duration::from_secs(3), s.read(&mut buf)).await {
+            Ok(Ok(0)) => break true,
+            Ok(Ok(n)) => out.extend_from_slice(&buf[..n]),
+            _ => break false,
+        }
+    };
+    let out = String::from_utf8_lossy(&out);
+    assert!(out.starts_with("HTTP/1.1 413"), "{out}");
+    assert!(closed, "connection stays open with an unread body");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn h1_slow_second_request_times_out() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("big.bin"), vec![b'x'; 100_000]).unwrap();
+    let p = free_port();
+    let _s = start_with(
+        "\tservers {\n\t\ttimeouts {\n\t\t\tread_header 1s\n\t\t}\n\t}\n",
+        &format!(
+            ":{p} {{\n\troot * {}\n\tfile_server\n}}\n",
+            dir.path().display()
+        ),
+    )
+    .await;
+    // a full request for a large file, then the start of a second one in the same write
+    let mut s = TcpStream::connect(("127.0.0.1", p)).await.unwrap();
+    s.write_all(b"GET /big.bin HTTP/1.1\r\nHost: x\r\n\r\nGET /big.bin HTT")
+        .await
+        .unwrap();
+    let mut total = 0;
+    let mut buf = [0u8; 65536];
+    let closed = loop {
+        match tokio::time::timeout(Duration::from_secs(5), s.read(&mut buf)).await {
+            Ok(Ok(0)) => break true,
+            Ok(Ok(n)) => total += n,
+            _ => break false,
+        }
+    };
+    assert!(total > 100_000, "first response incomplete: {total}");
+    assert!(closed, "half a request kept the connection open");
 }
