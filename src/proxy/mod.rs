@@ -2,6 +2,7 @@
 //! active + passive health checks and retries. Plain HTTP/1.1 backends use nginr's own
 //! per-worker connection pool (see h1pool), the rest go through hyper's client.
 
+pub mod fast;
 pub mod h1pool;
 pub mod ketama;
 pub mod stream;
@@ -495,8 +496,8 @@ impl Handler for ReverseProxy {
                 };
                 let out_req = Request::from_parts(p, b);
                 let st = up.state.clone();
-                st.inflight.fetch_add(1, Ordering::Relaxed);
-                st.requests.fetch_add(1, Ordering::Relaxed);
+                st.inflight.inc();
+                st.requests.inc();
                 crate::metrics::UPSTREAM_REQUESTS.inc();
                 let t0 = Instant::now();
                 let mut pooled_sender = None;
@@ -540,7 +541,7 @@ impl Handler for ReverseProxy {
                             st.record_failure(self.max_fails, self.fail_duration);
                         }
                         if upgrade && resp.status() == StatusCode::SWITCHING_PROTOCOLS {
-                            st.inflight.fetch_sub(1, Ordering::Relaxed);
+                            st.inflight.dec();
                             let up_upgrade = hyper::upgrade::on(&mut resp);
                             let (rparts, _) = resp.into_parts();
                             if let Some(su) = server_upgrade {
@@ -576,7 +577,7 @@ impl Handler for ReverseProxy {
                         return Ok(http::Response::from_parts(rparts, guarded.boxed_unsync()));
                     }
                     Err(err) => {
-                        st.inflight.fetch_sub(1, Ordering::Relaxed);
+                        st.inflight.dec();
                         st.record_failure(self.max_fails, self.fail_duration);
                         crate::metrics::UPSTREAM_ERRORS.inc();
                         let (status, connect) = match &err {
@@ -625,6 +626,9 @@ impl Handler for ReverseProxy {
     fn is_terminal(&self) -> bool {
         true
     }
+    fn fast(&self) -> Option<crate::http::FastKind<'_>> {
+        Some(crate::http::FastKind::Proxy(self))
+    }
 }
 
 enum UpErr {
@@ -647,7 +651,7 @@ struct GuardedBody {
 impl Drop for GuardedBody {
     fn drop(&mut self) {
         if let Some(s) = self.state.take() {
-            s.inflight.fetch_sub(1, Ordering::Relaxed);
+            s.inflight.dec();
         }
         // an empty body (204, 304, HEAD) is never polled, but its connection is reusable
         if self.inner.is_end_stream()
@@ -669,7 +673,7 @@ impl HttpBody for GuardedBody {
         match r {
             Poll::Ready(None) => {
                 if let Some(s) = self.state.take() {
-                    s.inflight.fetch_sub(1, Ordering::Relaxed);
+                    s.inflight.dec();
                 }
                 if let Some((sender, key, max)) = self.pool.take() {
                     h1pool::put_idle(&key, sender, max);

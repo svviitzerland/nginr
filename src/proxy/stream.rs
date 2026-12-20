@@ -17,7 +17,6 @@ use crate::http::Ctx;
 use crate::util::Cidr;
 use std::net::SocketAddr;
 use std::sync::Arc;
-use std::sync::atomic::Ordering;
 use std::time::Duration;
 use tokio::net::TcpStream;
 
@@ -145,14 +144,14 @@ impl StreamProxy {
             match tokio::time::timeout(self.dial_timeout, TcpStream::connect(&*up.hostport)).await {
                 Ok(Ok(mut out)) => {
                     let _ = out.set_nodelay(true);
-                    up.state.inflight.fetch_add(1, Ordering::Relaxed);
-                    up.state.requests.fetch_add(1, Ordering::Relaxed);
+                    up.state.inflight.inc();
+                    up.state.requests.inc();
                     let copy = tokio::io::copy_bidirectional(&mut inbound, &mut out);
                     let _ = match self.idle_timeout {
                         Some(t) => tokio::time::timeout(t, copy).await.unwrap_or(Ok((0, 0))),
                         None => copy.await,
                     };
-                    up.state.inflight.fetch_sub(1, Ordering::Relaxed);
+                    up.state.inflight.dec();
                     return;
                 }
                 _ => {
