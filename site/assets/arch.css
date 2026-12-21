@@ -18,7 +18,7 @@
 .a-facts { margin-top: clamp(28px, 4vw, 44px); }
 .a-sub + .a-facts { margin-top: 14px; }
 .a-facts > div:nth-last-child(1):nth-child(odd) { grid-column: 1 / -1; }
-.arch code { background: var(--panel); border: 1px solid var(--line); border-radius: 4px; padding: 1px 5px; font-size: 0.84em; color: var(--ink); white-space: nowrap; }
+.arch code { background: var(--panel); border: 1px solid var(--line); border-radius: 4px; padding: 2px 7px; font-size: 0.84em; color: var(--ink); white-space: nowrap; }
 .arch .next { margin-top: 40px; }
 .arch .next a { color: var(--rust); }
 
