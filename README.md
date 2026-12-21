@@ -90,17 +90,19 @@ Same 4 vCPU AWS Graviton3 server, same files, same backend. nginx and Caddy tune
 
 nginr is ahead of nginx in every test and far ahead of Caddy. Two results need context. nginr compresses a file once and reuses the result, while nginx and Caddy compress on every request, and that is the whole gzip gap. In the HTTP/2 test nginr reached the network limit of the machine with a little over half its CPU in use, so its real ceiling is higher. Full method in the [docs](https://svviitzerland.github.io/nginr/docs/#benchmarks).
 
-### Under rising load
+### At the same request rate
 
-Three identical 2 vCPU machines, one server on each, loaded at the same moment while open connections grow from 2 to 1,024. No request failed on any of them.
+Three identical 1 vCPU machines, one server on each. All three are sent the same number of requests per second at the same moment, and that number is raised step by step. No request failed on any of them.
 
-Plain HTTP, 1 KB file. Peak 353k requests per second for nginr, 213k for nginx, 33k for Caddy.
+Plain HTTP, 1 KB file. At 100k requests per second nginr uses 51% of the CPU and nginx 90%. Caddy stops keeping up at 17k and nginx at 116k. nginr still answers 199k.
 
-![Requests per second, p99 latency, CPU and memory over HTTP](assets/bench-static.png)
+![Requests answered, p99 latency, CPU and memory over HTTP](assets/bench-static.png)
 
-HTTPS, same file. Peak 259k for nginr, 155k for nginx, 34k for Caddy.
+HTTPS, same file. At 70k requests per second nginr uses 52% of the CPU and nginx 88%. Caddy stops keeping up at 16k and nginx at 82k. nginr still answers 138k with a p99 of 6 ms.
 
-![Requests per second, p99 latency, CPU and memory over HTTPS](assets/bench-tls.png)
+![Requests answered, p99 latency, CPU and memory over HTTPS](assets/bench-tls.png)
+
+Once a server gets more requests than it can answer they queue up, which is why its latency climbs into seconds.
 
 ## Install
 
