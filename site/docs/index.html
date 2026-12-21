@@ -321,7 +321,7 @@ nginr stop       # finish in flight requests, then exit</code></pre>
 <h3>Coming from Caddy</h3>
 <p>Your Caddyfile mostly runs as is. Directives, matchers, snippets, placeholders and <code>import</code> work the same way.</p>
 </section><section id="benchmarks"><h2>Benchmarks</h2>
-<p>Two AWS Graviton3 machines in one placement group: a c7g.xlarge server with 4 vCPU and a c7g.2xlarge that runs the load generator and the backend on separate cores. Tools were wrk, h2load and oha. Each run is 15 seconds after a warmup. Numbers are the median of three runs. Requests per second unless noted.</p>
+<p>Two AWS Graviton3 machines in one placement group: a c7g.xlarge server with 4 vCPU and a c7g.2xlarge that runs the load generator and the backend on separate cores. The tools are wrk, h2load and oha. Each run is 15 seconds after a warmup. Numbers are the median of three runs. Requests per second unless noted.</p>
 <div class="tscroll"><table><tr><th>Test</th><th>nginr</th><th>nginx 1.31</th><th>Caddy 2</th></tr>
 <tr><td>Static file 1 KB, 256 connections</td><td><b>732k</b></td><td>399k</td><td>60k</td></tr>
 <tr><td>Static file 1 KB with access log</td><td><b>610k</b></td><td>380k</td><td>42k</td></tr>

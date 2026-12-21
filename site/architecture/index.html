@@ -4,10 +4,10 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Architecture · nginr</title>
-<meta name="description" content="How nginr works inside: one worker per CPU core, two request paths, per worker caches and reloads that swap a pointer.">
+<meta name="description" content="The design of nginr in seven diagrams: one worker per CPU core, two request lanes, connections that cost 2 KB while they wait, and reloads that swap one pointer.">
 <meta name="theme-color" content="#ffffff">
 <meta property="og:title" content="Architecture · nginr">
-<meta property="og:description" content="How nginr works inside: one worker per CPU core, two request paths, per worker caches and reloads that swap a pointer.">
+<meta property="og:description" content="The design of nginr in seven diagrams: one worker per CPU core, two request lanes, connections that cost 2 KB while they wait, and reloads that swap one pointer.">
 <meta property="og:type" content="website">
 <link rel="icon" href="../favicon.svg" type="image/svg+xml">
 <link rel="preload" href="../assets/fonts/archivo.woff2" as="font" type="font/woff2" crossorigin>
@@ -29,194 +29,458 @@
   </div>
 </header>
 
-<main id="main" class="wrap">
-  <button class="btn plain doc-menu" type="button" aria-expanded="false" style="margin-top:20px">Sections</button>
-  <div class="docs arch">
-    <aside class="side" aria-label="Architecture">
-      <h2>Architecture</h2>
-      <a href="#overview">Overview</a>
-      <a href="#workers">One worker per core</a>
-      <a href="#request">Life of a request</a>
-      <a href="#owned">What a worker owns</a>
+<main id="main" class="arch">
+
+<section class="a-top">
+  <div class="wrap">
+    <h1>How nginr works</h1>
+    <p class="a-lead">One process. One worker per CPU core. Each worker has its own socket, its own caches and its own connections to your backends, so a request is answered on one core without waiting on any other.</p>
+    <nav class="a-toc" aria-label="On this page">
+      <a href="#map">The whole system</a>
+      <a href="#lanes">Two lanes</a>
+      <a href="#memory">Connections</a>
+      <a href="#files">Files</a>
+      <a href="#proxy">Backends</a>
+      <a href="#limits">Time limits</a>
       <a href="#reload">Reload</a>
-      <a href="#nginx">Compared with nginx</a>
-      <a href="#limits">What it does not do</a>
-      <h2>More</h2>
-      <a href="../docs/">Docs</a>
-      <a href="../docs/#benchmarks">Benchmarks</a>
-    </aside>
-    <article class="prose">
-
-<section id="overview">
-<h1>How nginr works</h1>
-<p class="lead">nginr is one process with one worker thread per CPU core. A worker has its own listening socket, its own event loop, its own file cache and its own connections to your backends. A request is handled from start to finish by one worker, on one core, without waiting on any other.</p>
-<p>This page follows the code as it is today. Where something is slower, missing or works on Linux only, it says so.</p>
+      <a href="#trade">Trade offs</a>
+    </nav>
+  </div>
 </section>
 
-<section id="workers">
-<h2>One worker per core</h2>
-<p>At start nginr counts the CPUs it may use and starts that many workers. Each one opens its own socket on every address you serve. On Linux each worker is pinned to one CPU, and the kernel is told to hand a new connection to the worker on the CPU where its packets arrive. The packet, the socket and the code that answers all stay on one core.</p>
+<section class="a-sec" id="map">
+  <div class="wrap">
+    <div class="a-head">
+      <h2>The whole system</h2>
+      <p>The kernel hands every new connection to the worker on the CPU where its packets arrived. From there the packet, the socket and the code that answers stay on that core. Two helper threads stand beside the workers and never touch a request.</p>
+    </div>
+    <figure class="dia" data-loop>
+      <div class="dia-scroll">
+      <svg viewBox="0 0 880 534" role="img" aria-labelledby="d1-t d1-d">
+        <title id="d1-t">System map</title>
+        <desc id="d1-d">Clients connect through the kernel to four workers, one per CPU. Each worker holds a socket, an event loop, a file cache, an upstream pool, a log buffer and a snapshot of the config. Workers read files from disk and talk to backends. A main thread loads the config and a log writer thread writes access logs.</desc>
+        <defs>
+          <marker id="d1-a" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M1 1 9 5 1 9" class="ah"/></marker>
+        </defs>
 
-<figure class="fig cores" aria-labelledby="cores-cap">
-  <div class="stage">
-    <div class="who clients">Clients</div>
-    <div class="who kernel">Kernel</div>
-    <div class="lane" style="--i:0"><i></i><i></i><i></i></div>
-    <div class="worker"><b>Worker 0</b><span>CPU 0</span><ul><li>socket</li><li>event loop</li><li>file cache</li><li>upstream pool</li><li>log buffer</li></ul></div>
-    <div class="lane" style="--i:1"><i></i><i></i><i></i></div>
-    <div class="worker"><b>Worker 1</b><span>CPU 1</span><ul><li>socket</li><li>event loop</li><li>file cache</li><li>upstream pool</li><li>log buffer</li></ul></div>
-    <div class="lane" style="--i:2"><i></i><i></i><i></i></div>
-    <div class="worker"><b>Worker 2</b><span>CPU 2</span><ul><li>socket</li><li>event loop</li><li>file cache</li><li>upstream pool</li><li>log buffer</li></ul></div>
-    <div class="lane" style="--i:3"><i></i><i></i><i></i></div>
-    <div class="worker"><b>Worker 3</b><span>CPU 3</span><ul><li>socket</li><li>event loop</li><li>file cache</li><li>upstream pool</li><li>log buffer</li></ul></div>
-  </div>
-  <div class="beside">
-    <div><b>Main thread</b><span>Reads the config, handles signals, serves the admin API and renews certificates. It never touches a request.</span></div>
-    <div><b>Log writer</b><span>One thread per access log. It collects every worker's lines and writes them to disk every 100 ms.</span></div>
-  </div>
-  <figcaption id="cores-cap">A machine with four cores. Each dot is a connection. It enters on one core and never leaves it.</figcaption>
-</figure>
+        <text class="t-b" x="20" y="24">Clients</text>
+        <g class="ln" marker-end="url(#d1-a)">
+          <path d="M90 34V56"/><path d="M250 34V56"/><path d="M410 34V56"/><path d="M570 34V56"/>
+          <path d="M90 102V128"/><path d="M250 102V128"/><path d="M410 102V128"/><path d="M570 102V128"/>
+        </g>
+        <rect class="bx-ink" x="20" y="58" width="620" height="44" rx="8"/>
+        <text class="t" x="330" y="85" text-anchor="middle"><tspan class="t-b">Kernel</tspan> picks the worker on the CPU where the packet arrived</text>
 
-<h3>Why this is fast</h3>
-<ul>
-<li><b>No waiting on other cores.</b> Workers do not share a queue, a cache or a connection pool, so they never wait for each other.</li>
-<li><b>Warm memory.</b> The data for a connection stays in the cache of the core that handles it.</li>
-<li><b>Nothing blocks.</b> A worker runs an event loop. It serves thousands of connections by doing a little work for whichever one is ready, the same idea nginx is built on.</li>
-</ul>
-<h3>The fine print</h3>
-<ul>
-<li>Pinning and steering need Linux on x86_64, ARM64 or RISC-V. On macOS the kernel spreads connections its own way.</li>
-<li>Pinning is skipped when nginr does not own CPUs 0 to n, which is common in containers with a CPU set.</li>
-<li>If a worker ends up with less than a quarter of its fair share of connections, for example because one core handles all network interrupts, nginr turns steering off and lets the kernel spread connections evenly. It logs when it does.</li>
-<li>Turn the whole thing off with <code>cpu_affinity off</code>.</li>
-</ul>
+        <g class="wk">
+          <rect class="bx" x="20" y="130" width="140" height="296" rx="10"/>
+          <text class="t-b" x="34" y="156">Worker 0</text><text class="t-m" x="146" y="156" text-anchor="end">CPU 0</text>
+          <rect class="cell" x="32" y="170" width="116" height="34" rx="6"/><text class="t-s" x="90" y="192" text-anchor="middle">socket</text>
+          <rect class="cell" x="32" y="212" width="116" height="34" rx="6"/><text class="t-s" x="90" y="234" text-anchor="middle">event loop</text>
+          <rect class="cell" x="32" y="254" width="116" height="34" rx="6"/><text class="t-s" x="90" y="276" text-anchor="middle">file cache</text>
+          <rect class="cell" x="32" y="296" width="116" height="34" rx="6"/><text class="t-s" x="90" y="318" text-anchor="middle">upstream pool</text>
+          <rect class="cell" x="32" y="338" width="116" height="34" rx="6"/><text class="t-s" x="90" y="360" text-anchor="middle">log buffer</text>
+          <rect class="cell" x="32" y="380" width="116" height="34" rx="6"/><text class="t-s" x="90" y="402" text-anchor="middle">config snapshot</text>
+        </g>
+        <g class="wk">
+          <rect class="bx" x="180" y="130" width="140" height="296" rx="10"/>
+          <text class="t-b" x="194" y="156">Worker 1</text><text class="t-m" x="306" y="156" text-anchor="end">CPU 1</text>
+          <rect class="cell" x="192" y="170" width="116" height="34" rx="6"/><text class="t-s" x="250" y="192" text-anchor="middle">socket</text>
+          <rect class="cell" x="192" y="212" width="116" height="34" rx="6"/><text class="t-s" x="250" y="234" text-anchor="middle">event loop</text>
+          <rect class="cell" x="192" y="254" width="116" height="34" rx="6"/><text class="t-s" x="250" y="276" text-anchor="middle">file cache</text>
+          <rect class="cell" x="192" y="296" width="116" height="34" rx="6"/><text class="t-s" x="250" y="318" text-anchor="middle">upstream pool</text>
+          <rect class="cell" x="192" y="338" width="116" height="34" rx="6"/><text class="t-s" x="250" y="360" text-anchor="middle">log buffer</text>
+          <rect class="cell" x="192" y="380" width="116" height="34" rx="6"/><text class="t-s" x="250" y="402" text-anchor="middle">config snapshot</text>
+        </g>
+        <g class="wk">
+          <rect class="bx" x="340" y="130" width="140" height="296" rx="10"/>
+          <text class="t-b" x="354" y="156">Worker 2</text><text class="t-m" x="466" y="156" text-anchor="end">CPU 2</text>
+          <rect class="cell" x="352" y="170" width="116" height="34" rx="6"/><text class="t-s" x="410" y="192" text-anchor="middle">socket</text>
+          <rect class="cell" x="352" y="212" width="116" height="34" rx="6"/><text class="t-s" x="410" y="234" text-anchor="middle">event loop</text>
+          <rect class="cell" x="352" y="254" width="116" height="34" rx="6"/><text class="t-s" x="410" y="276" text-anchor="middle">file cache</text>
+          <rect class="cell" x="352" y="296" width="116" height="34" rx="6"/><text class="t-s" x="410" y="318" text-anchor="middle">upstream pool</text>
+          <rect class="cell" x="352" y="338" width="116" height="34" rx="6"/><text class="t-s" x="410" y="360" text-anchor="middle">log buffer</text>
+          <rect class="cell" x="352" y="380" width="116" height="34" rx="6"/><text class="t-s" x="410" y="402" text-anchor="middle">config snapshot</text>
+        </g>
+        <g class="wk">
+          <rect class="bx" x="500" y="130" width="140" height="296" rx="10"/>
+          <text class="t-b" x="514" y="156">Worker 3</text><text class="t-m" x="626" y="156" text-anchor="end">CPU 3</text>
+          <rect class="cell" x="512" y="170" width="116" height="34" rx="6"/><text class="t-s" x="570" y="192" text-anchor="middle">socket</text>
+          <rect class="cell" x="512" y="212" width="116" height="34" rx="6"/><text class="t-s" x="570" y="234" text-anchor="middle">event loop</text>
+          <rect class="cell" x="512" y="254" width="116" height="34" rx="6"/><text class="t-s" x="570" y="276" text-anchor="middle">file cache</text>
+          <rect class="cell" x="512" y="296" width="116" height="34" rx="6"/><text class="t-s" x="570" y="318" text-anchor="middle">upstream pool</text>
+          <rect class="cell" x="512" y="338" width="116" height="34" rx="6"/><text class="t-s" x="570" y="360" text-anchor="middle">log buffer</text>
+          <rect class="cell" x="512" y="380" width="116" height="34" rx="6"/><text class="t-s" x="570" y="402" text-anchor="middle">config snapshot</text>
+        </g>
+
+        <g class="ln">
+          <path d="M90 426V446"/><path d="M250 426V446"/><path d="M410 426V446"/><path d="M570 426V446"/>
+          <path d="M90 446H570"/>
+        </g>
+        <g class="ln" marker-end="url(#d1-a)"><path d="M170 446V468"/><path d="M490 446V468"/></g>
+        <rect class="bx-ink" x="20" y="470" width="300" height="44" rx="8"/><text class="t" x="170" y="497" text-anchor="middle">Files on disk</text>
+        <rect class="bx-ink" x="340" y="470" width="300" height="44" rx="8"/><text class="t" x="490" y="497" text-anchor="middle">Your backends</text>
+
+        <rect class="bx-dash" x="680" y="130" width="180" height="136" rx="10"/>
+        <text class="t-b" x="696" y="156">Main thread</text>
+        <text class="t-s" x="696" y="182">Loads the config</text>
+        <text class="t-s" x="696" y="204">Handles signals</text>
+        <text class="t-s" x="696" y="226">Serves the admin API</text>
+        <text class="t-s" x="696" y="248">Renews certificates</text>
+
+        <rect class="bx-dash" x="680" y="286" width="180" height="134" rx="10"/>
+        <text class="t-b" x="696" y="312">Log writer</text>
+        <text class="t-s" x="696" y="338">One thread per access log</text>
+        <text class="t-s" x="696" y="360">Collects every worker's</text>
+        <text class="t-s" x="696" y="382">lines every 100 ms</text>
+        <path class="ln-d" d="M628 355H680" marker-end="url(#d1-a)"/>
+        <path class="ln" d="M770 420V468" marker-end="url(#d1-a)"/>
+        <rect class="bx-ink" x="680" y="470" width="180" height="44" rx="8"/><text class="t" x="770" y="497" text-anchor="middle">access.log</text>
+
+        <g class="pk" aria-hidden="true">
+          <circle r="5" opacity="0"><animateMotion dur="2.6s" begin="0s" repeatCount="indefinite" path="M90 24V187"/><animate attributeName="opacity" dur="2.6s" begin="0s" repeatCount="indefinite" values="0;1;1;0" keyTimes="0;0.1;0.85;1"/></circle>
+          <circle r="5" opacity="0"><animateMotion dur="2.6s" begin="0.9s" repeatCount="indefinite" path="M250 24V187"/><animate attributeName="opacity" dur="2.6s" begin="0.9s" repeatCount="indefinite" values="0;1;1;0" keyTimes="0;0.1;0.85;1"/></circle>
+          <circle r="5" opacity="0"><animateMotion dur="2.6s" begin="0.4s" repeatCount="indefinite" path="M410 24V187"/><animate attributeName="opacity" dur="2.6s" begin="0.4s" repeatCount="indefinite" values="0;1;1;0" keyTimes="0;0.1;0.85;1"/></circle>
+          <circle r="5" opacity="0"><animateMotion dur="2.6s" begin="1.5s" repeatCount="indefinite" path="M570 24V187"/><animate attributeName="opacity" dur="2.6s" begin="1.5s" repeatCount="indefinite" values="0;1;1;0" keyTimes="0;0.1;0.85;1"/></circle>
+        </g>
+      </svg>
+      </div>
+      <figcaption>A machine with four cores. A connection enters on one core and stays there.</figcaption>
+    </figure>
+    <dl class="list a-facts">
+      <div><dt>Nothing to wait for</dt><dd>Workers share no queue, no cache and no connection pool. A busy core never holds up another.</dd></div>
+      <div><dt>Warm memory</dt><dd>Everything a connection needs sits in the cache of the core that serves it.</dd></div>
+      <div><dt>Nothing blocks</dt><dd>A worker is an event loop. It serves thousands of connections by doing a little work for whichever one is ready.</dd></div>
+      <div><dt>Linux does the steering</dt><dd>Pinning and steering need Linux on x86_64, ARM64 or RISC-V. On macOS the kernel spreads connections its own way.</dd></div>
+      <div><dt>It backs off when it should</dt><dd>If one worker gets less than a quarter of its fair share, steering is turned off and the kernel spreads connections evenly. nginr logs when it does.</dd></div>
+      <div><dt>One switch</dt><dd><code>cpu_affinity off</code> turns pinning and steering off.</dd></div>
+    </dl>
+  </div>
 </section>
 
-<section id="request">
-<h2>Life of a request</h2>
-<p>nginr has two ways to answer. The <b>fast lane</b> is its own HTTP/1.1 and HTTP/2 code, written for the two things most sites do: send a file and pass a request to a backend. The <b>full pipeline</b> runs everything else through a chain of handlers on top of the hyper library. Which one a site gets is decided once, when the config is loaded.</p>
-<p>Pick a request and follow it.</p>
-
-<div class="player" data-player>
-  <div class="pick" role="group" aria-label="Request to follow">
-    <button type="button" class="on" data-case="file" aria-pressed="true">A static file</button>
-    <button type="button" data-case="proxy" aria-pressed="false">A proxied request</button>
-    <button type="button" data-case="odd" aria-pressed="false">Something unusual</button>
-  </div>
-  <div class="route" data-lane="fast">
-    <i class="pkt" aria-hidden="true"></i>
-    <ol class="trunk">
-      <li data-step="accept"><b>Accept</b><p>The connection arrives on this worker's own socket. Nothing is handed between threads.</p></li>
-      <li data-step="tls"><b>TLS</b><p>For HTTPS the handshake runs here with rustls. It also settles whether the client speaks HTTP/2 or HTTP/1.1.</p></li>
-      <li data-step="parse"><b>Read the request</b><p>The request line and headers are parsed in place, without copying them.</p></li>
-      <li data-step="route"><b>Find the site</b><p>The Host header picks the site. Its plan was made when the config loaded: this site only serves files, so it runs on the fast lane.</p></li>
-    </ol>
-    <div class="fork">
-      <ol class="branch fast"><li class="head">Fast lane</li>
-        <li data-step="work"><b>File cache</b><p>This worker keeps the file with its headers already written out as bytes, and its gzip, zstd or brotli form once a client has asked for one. The file on disk is checked at most once a second.</p></li>
-      </ol>
-      <ol class="branch full"><li class="head">Full pipeline</li>
-        <li data-step="chain"><b>Handler chain</b><p>Not used for this request.</p></li>
+<section class="a-sec" id="lanes">
+  <div class="wrap">
+    <div class="a-head">
+      <h2>Two lanes for a request</h2>
+      <p>The fast lane is nginr's own HTTP/1.1 and HTTP/2 code. It does the two things most sites do: send a file and pass a request to a backend. The full pipeline runs everything else through a chain of handlers. Which lane a site gets is decided once, when the config loads.</p>
+    </div>
+    <div class="route" data-route>
+      <div class="seg" role="group" aria-label="Request to follow">
+        <button type="button" data-case="file" aria-pressed="true">A static file</button>
+        <button type="button" data-case="proxy" aria-pressed="false">A proxied request</button>
+        <button type="button" data-case="odd" aria-pressed="false">Something unusual</button>
+      </div>
+      <figure class="dia">
+        <div class="dia-scroll">
+        <svg viewBox="0 0 880 380" role="img" aria-labelledby="d2-t d2-d" data-case="file">
+          <title id="d2-t">Path of a request</title>
+          <desc id="d2-d">A request is accepted, TLS is handled, the request is read and the site is found. A simple request goes through the fast lane, to the file cache or the upstream pool. Anything else goes through the handler chain of the full pipeline. Both end in one answer.</desc>
+          <g class="grp">
+            <rect class="bx" x="556" y="28" width="180" height="158" rx="12"/><text class="t-b" x="572" y="54">Fast lane</text>
+            <rect class="bx" x="556" y="232" width="180" height="120" rx="12"/><text class="t-b" x="572" y="258">Full pipeline</text>
+          </g>
+          <g class="ln-m">
+            <path d="M116 200H140"/><path d="M220 200H244"/><path d="M372 200H396"/>
+            <path d="M516 200C546 200 542 92 572 92"/><path d="M516 200C546 200 542 148 572 148"/><path d="M516 200C546 200 542 308 572 308"/>
+            <path d="M720 92C750 92 742 200 772 200"/><path d="M720 148C750 148 742 200 772 200"/><path d="M720 308C750 308 742 200 772 200"/>
+          </g>
+          <path class="hot r-file" d="M20 200H516C546 200 542 92 572 92H720C750 92 742 200 772 200H860"/>
+          <path class="hot r-proxy" d="M20 200H516C546 200 542 148 572 148H720C750 148 742 200 772 200H860"/>
+          <path class="hot r-odd" d="M20 200H516C546 200 542 308 572 308H720C750 308 742 200 772 200H860"/>
+          <g class="nodes">
+            <g class="n n-all"><rect x="20" y="178" width="96" height="44" rx="8"/><text x="68" y="205" text-anchor="middle">Accept</text></g>
+            <g class="n n-all"><rect x="140" y="178" width="80" height="44" rx="8"/><text x="180" y="205" text-anchor="middle">TLS</text></g>
+            <g class="n n-all"><rect x="244" y="178" width="128" height="44" rx="8"/><text x="308" y="205" text-anchor="middle">Read request</text></g>
+            <g class="n n-all"><rect x="396" y="178" width="120" height="44" rx="8"/><text x="456" y="205" text-anchor="middle">Find the site</text></g>
+            <g class="n n-file"><rect x="572" y="70" width="148" height="44" rx="8"/><text x="646" y="97" text-anchor="middle">File cache</text></g>
+            <g class="n n-proxy"><rect x="572" y="126" width="148" height="44" rx="8"/><text x="646" y="153" text-anchor="middle">Upstream pool</text></g>
+            <g class="n n-odd"><rect x="572" y="286" width="148" height="44" rx="8"/><text x="646" y="313" text-anchor="middle">Handler chain</text></g>
+            <g class="n n-all"><rect x="772" y="178" width="88" height="44" rx="8"/><text x="816" y="205" text-anchor="middle">Answer</text></g>
+          </g>
+          <circle class="runner" r="6" aria-hidden="true"/>
+        </svg>
+        </div>
+      </figure>
+      <ol class="steps" aria-live="polite">
+        <li><b>Find the site</b><span data-t="route">The Host header picks the site. Its plan was made when the config loaded. This site only serves files, so it runs on the fast lane.</span></li>
+        <li><b data-t="midTitle">File cache</b><span data-t="mid">The worker holds the file with its headers already written out as bytes, in every compressed form a client has asked for.</span></li>
+        <li><b>Answer</b><span data-t="end">Headers and body leave in one write. If the client sent several requests at once, their answers leave together.</span></li>
       </ol>
     </div>
-    <ol class="trunk end">
-      <li data-step="write"><b>Answer</b><p>Headers and body leave in one write. If the client sent several requests at once, their answers leave together.</p></li>
-    </ol>
+    <dl class="list a-facts">
+      <div><dt>The fast lane steps aside for</dt><dd>Matchers, rewrites, redirects, auth, rate limits, the response cache, templates, <code>handle_errors</code> and headers built from placeholders.</dd></div>
+      <div><dt>And for</dt><dd>Files over 1 MB, <code>Range</code> requests, directory listings, missing files, WebSocket upgrades, chunked request bodies and anything malformed.</dd></div>
+      <div><dt>The handover is invisible</dt><dd>It happens before one byte of the answer is written. The connection stays open and the client can not tell.</dd></div>
+      <div><dt>HTTP/2</dt><dd>Plain file hits are answered by the HTTP/2 engine itself. Any other request takes the detour alone and its connection stays where it is.</dd></div>
+      <div><dt>Both lanes must agree</dt><dd>Every commit sends the same requests down both. Responses and access logs have to match.</dd></div>
+      <div><dt>One switch</dt><dd><code>fast_lane off</code> sends every request through the full pipeline.</dd></div>
+    </dl>
   </div>
-  <p class="playbar"><button type="button" class="btn plain" data-replay>Play again</button><span data-status aria-live="polite"></span></p>
-</div>
-
-<h3>When the fast lane steps aside</h3>
-<p>The fast lane only handles what it is sure about. It hands the connection to the full pipeline when it meets any of these:</p>
-<ul>
-<li>A site that uses matchers, rewrites, redirects, auth, rate limits, the response cache, templates, <code>handle_errors</code> or headers built from placeholders.</li>
-<li>A file larger than 1 MB, a <code>Range</code> request, a directory listing or a missing file.</li>
-<li>A WebSocket upgrade, a chunked request body or an <code>Expect</code> header.</li>
-<li>A request over HTTP/2 that is not a plain file hit. Proxying over HTTP/2 uses the full pipeline.</li>
-<li>Anything malformed or ambiguous. The stricter parser judges it.</li>
-</ul>
-<p>The handover happens before a single byte of the answer is written. On HTTP/1.1 the bytes already read are replayed and the connection stays with the full pipeline. On HTTP/2 only that one request takes the detour and the connection stays with the HTTP/2 engine. Either way the connection stays open and the client can not tell. Both paths are tested against each other on every commit: same requests, and the responses and access logs must match.</p>
 </section>
 
-<section id="owned">
-<h2>What a worker owns</h2>
-<p>Most of what a request needs lives inside its worker and is never locked.</p>
-<div class="tscroll"><table>
-<tr><th>Thing</th><th>How it works</th><th>Limit</th></tr>
-<tr><td>File cache</td><td>Files with ready made header bytes and compressed forms</td><td>Files up to 1 MB. 64 MB per worker and 16,384 files per site. Rechecked on disk once a second</td></tr>
-<tr><td>Upstream pool</td><td>Idle connections to backends, reused for the next request</td><td>Dropped after 90 s idle, or just before the backend's own keep alive limit</td></tr>
-<tr><td>Log buffer</td><td>Finished log lines waiting for the writer thread</td><td>4 MB per worker. Beyond that lines are dropped, never requests</td></tr>
-<tr><td>Connections</td><td>A waiting connection keeps only a small task. Buffers are borrowed when bytes arrive and returned when it has nothing more to do</td><td>About 2 KB per idle HTTP connection</td></tr>
-<tr><td>Config snapshot</td><td>A private reference to the current config</td><td>Refreshed after a reload</td></tr>
-</table></div>
-<h3>What is shared on purpose</h3>
-<p>Some things are only correct when every worker sees the same value. These are shared and built to be cheap to share: rate limit counters, upstream health and load, the response cache, metrics and the count of open connections per address.</p>
-<h3>What this costs</h3>
-<p>Each worker fills its own file cache, so a hot file is held once per worker. With 8 workers the file caches can use up to 512 MB in the worst case. A worker that serves few files uses little.</p>
-</section>
-
-<section id="reload">
-<h2>Reload</h2>
-<p>Changing the config does not start new processes and does not close anything. nginr reads the new file completely, checks it, and only then swaps one pointer. Sockets stay bound. Requests in flight finish under the config they started with.</p>
-
-<figure class="fig swap" data-swap aria-labelledby="swap-cap">
-  <div class="cfgs">
-    <div class="cfg" data-v="1"><b>Nginrfile v1</b><span>in use</span></div>
-    <div class="cfg" data-v="2"><b>Nginrfile v2</b><span>on disk</span></div>
+<section class="a-sec" id="memory">
+  <div class="wrap">
+    <div class="a-head">
+      <h2>A waiting connection costs 2 KB</h2>
+      <p>Most connections are doing nothing most of the time. So a connection owns almost nothing. Buffers belong to the worker. A connection borrows them when bytes arrive and gives them back the moment it has nothing left to do.</p>
+    </div>
+    <figure class="dia">
+      <div class="dia-scroll">
+      <svg viewBox="0 0 880 284" role="img" aria-labelledby="d3-t d3-d">
+        <title id="d3-t">Memory held by one connection over time</title>
+        <desc id="d3-d">A connection holds about 2 KB while it waits. When bytes arrive it borrows buffers from its worker, answers, and returns them. Then it is back at 2 KB.</desc>
+        <path class="ax" d="M70 30V246H850"/>
+        <text class="t-m" x="70" y="18">Memory held by one connection</text>
+        <text class="t-m" x="850" y="238" text-anchor="end">time</text>
+        <path class="wash" d="M250 226V96H420V226Z"/><path class="wash" d="M580 226V96H730V226Z"/>
+        <path class="hot on" d="M70 226H250V96H420V226H580V96H730V226H850"/>
+        <text class="t-b" x="80" y="214">Waiting</text><text class="t-m" x="150" y="214">about 2 KB</text>
+        <text class="t-b" x="262" y="84">Answering</text>
+        <text class="t-s" x="262" y="122">read and write buffers</text><text class="t-s" x="262" y="142">on loan from the worker</text>
+        <text class="t-b" x="436" y="214">Waiting</text>
+        <text class="t-b" x="592" y="84">Answering</text>
+        <text class="t-b" x="744" y="214">Waiting</text>
+        <g class="tick"><path d="M250 246v8"/><path d="M420 246v8"/><path d="M580 246v8"/><path d="M730 246v8"/></g>
+        <text class="t-m" x="250" y="270" text-anchor="middle">bytes arrive</text>
+        <text class="t-m" x="420" y="270" text-anchor="middle">nothing left to do</text>
+        <text class="t-m" x="580" y="270" text-anchor="middle">bytes arrive</text>
+        <text class="t-m" x="730" y="270" text-anchor="middle">nothing left to do</text>
+      </svg>
+      </div>
+    </figure>
+    <dl class="list a-facts">
+      <div><dt>10,000 open connections</dt><dd>61 MB for the whole process while they are being served. nginx used 141 MB and Caddy 513 MB in the same test.</dd></div>
+      <div><dt>Proxy state is per request</dt><dd>What a proxied request needs is set up when the request starts and released when it ends.</dd></div>
+      <div><dt>One timer, rarely touched</dt><dd>The write and backend limits of a connection share one timer. It is armed only while the connection is waiting on its peer.</dd></div>
+      <div><dt>Buffers stay on their core</dt><dd>A buffer that comes back is handed to the next connection on the same worker.</dd></div>
+    </dl>
   </div>
-  <ol class="wk">
-    <li>Worker 0<em>v1</em></li>
-    <li>Worker 1<em>v1</em></li>
-    <li>Worker 2<em>v1</em></li>
-    <li>Worker 3<em>v1</em></li>
-  </ol>
-  <p class="conns"><b>3,208</b> open connections</p>
-  <p class="status" data-status aria-live="polite">Serving with v1.</p>
-  <p class="playbar"><button type="button" class="btn plain" data-run="ok">Reload</button><button type="button" class="btn plain" data-run="bad">Reload a broken file</button></p>
-  <figcaption id="swap-cap">Press a button. The number of open connections does not move in either case.</figcaption>
-</figure>
-
-<ul>
-<li><b>A broken file changes nothing.</b> It is rejected with the file and line of the error, and the old config keeps serving.</li>
-<li><b>Listeners persist.</b> Only addresses you added or removed are bound or closed.</li>
-<li><b>Long connections survive.</b> A WebSocket opened before a reload is still open after it.</li>
-<li><b>It is tested.</b> A test reloads 150 times while clients keep connecting and sending. Not one request may fail.</li>
-</ul>
-<p>Replacing the binary itself is a different step. <code>nginr upgrade</code> starts the new binary, passes it the listening sockets, and the old process finishes its connections and exits.</p>
 </section>
 
-<section id="nginx">
-<h2>Compared with nginx</h2>
-<p>nginr borrows the core idea of nginx: a few workers, each running a loop that never blocks. The differences are in what surrounds that loop.</p>
-<div class="tscroll"><table>
-<tr><th></th><th>nginx</th><th>nginr</th></tr>
-<tr><td>Shape</td><td>A master process and worker processes, plus cache helper processes</td><td>One process with worker threads and one writer thread per access log</td></tr>
-<tr><td>Spreading connections</td><td>Workers accept from shared sockets, or one socket each with <code>reuseport</code></td><td>One socket per worker, chosen by the CPU the packet arrived on</td></tr>
-<tr><td>Reload</td><td>Starts new workers. Old ones stay until their connections end</td><td>Swaps a pointer inside the same workers</td></tr>
-<tr><td>Simple requests</td><td>One code path for everything</td><td>A short path for files and plain proxying, the full one for the rest</td></tr>
-<tr><td>Memory safety</td><td>C</td><td>Rust</td></tr>
-<tr><td>A crash</td><td>The master starts a new worker. Other workers keep serving</td><td>A failed request ends only its own connection. If the whole process dies, all workers go with it and the service manager must restart it</td></tr>
-</table></div>
-<p>That last row is a real trade. One process is simpler and reloads cleanly, but it has no second process watching over it. Run nginr under systemd or a container runtime so it is restarted if it ever goes down.</p>
-</section>
-
-<section id="limits">
-<h2>What it does not do</h2>
-<p>Things you might assume from the rest of this page, and should not.</p>
-<ul>
-<li><b>No HTTP/3.</b> nginr speaks HTTP/1.1 and HTTP/2.</li>
-<li><b>No <code>sendfile</code> and no <code>io_uring</code>.</b> Files larger than 1 MB are read and written in user space by the full pipeline.</li>
-<li><b>A cache miss reads the disk on the worker.</b> The first request for a file reads it right there. Files in the cache are at most 1 MB so the pause is short, but on a slow disk it is real.</li>
-<li><b>Edits show up within a second, not at once.</b> The file cache checks the disk at most once a second per file.</li>
-<li><b>The response cache is in memory only.</b> It is empty after a restart.</li>
-<li><b>Log lines can be out of order.</b> Workers buffer on their own, so lines from different workers may be up to 100 ms apart. Every line carries a timestamp.</li>
-<li><b>The fast lane is not the whole server.</b> The benchmark numbers for static files and plain proxying come from the fast lane. A site that needs the full pipeline is served correctly, but not at those numbers.</li>
-</ul>
-<div class="next"><a href="../docs/#benchmarks">Benchmarks and how they were run</a><a href="../docs/">Docs</a><a href="https://github.com/svviitzerland/nginr/tree/main/src">Read the source</a></div>
-</section>
-
-    </article>
+<section class="a-sec" id="files">
+  <div class="wrap">
+    <div class="a-head">
+      <h2>A file is answered from ready bytes</h2>
+      <p>Each worker keeps small files in memory together with their response headers, already written out. A hit does no formatting and no disk read. It writes two slices with one system call.</p>
+    </div>
+    <figure class="dia">
+      <div class="dia-scroll">
+      <svg viewBox="0 0 880 270" role="img" aria-labelledby="d7-t d7-d">
+        <title id="d7-t">A file cache entry</title>
+        <desc id="d7-d">A request for a file that accepts brotli is matched to a cache entry. The entry holds ready header bytes and a body for the plain, gzip, zstd and brotli forms. The brotli row is written to the client in one write.</desc>
+        <defs><marker id="d7-a" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M1 1 9 5 1 9" class="ah hot-ah"/></marker></defs>
+        <rect class="bx-ink" x="20" y="92" width="200" height="66" rx="8"/>
+        <text class="t-c" x="36" y="120">GET /app.css</text><text class="t-c" x="36" y="142">Accept-Encoding: br</text>
+        <rect class="bx" x="290" y="20" width="320" height="210" rx="12"/>
+        <text class="t-b" x="306" y="46">Cache entry for /app.css</text>
+        <g class="row"><text class="t-m" x="306" y="83">plain</text><rect class="cell" x="362" y="64" width="96" height="30" rx="6"/><text class="t-s" x="410" y="84" text-anchor="middle">headers</text><rect class="cell" x="466" y="64" width="128" height="30" rx="6"/><text class="t-s" x="530" y="84" text-anchor="middle">body</text></g>
+        <g class="row"><text class="t-m" x="306" y="121">gzip</text><rect class="cell" x="362" y="102" width="96" height="30" rx="6"/><text class="t-s" x="410" y="122" text-anchor="middle">headers</text><rect class="cell" x="466" y="102" width="92" height="30" rx="6"/><text class="t-s" x="512" y="122" text-anchor="middle">body</text></g>
+        <g class="row"><text class="t-m" x="306" y="159">zstd</text><rect class="cell" x="362" y="140" width="96" height="30" rx="6"/><text class="t-s" x="410" y="160" text-anchor="middle">headers</text><rect class="cell" x="466" y="140" width="86" height="30" rx="6"/><text class="t-s" x="509" y="160" text-anchor="middle">body</text></g>
+        <g class="row pick"><text class="t-b" x="306" y="197">br</text><rect class="cell" x="362" y="178" width="96" height="30" rx="6"/><text class="t-s" x="410" y="198" text-anchor="middle">headers</text><rect class="cell" x="466" y="178" width="78" height="30" rx="6"/><text class="t-s" x="505" y="198" text-anchor="middle">body</text></g>
+        <path class="hot on" d="M220 125C262 125 252 193 290 193" marker-end="url(#d7-a)"/>
+        <path class="hot on" d="M610 193C646 193 636 125 668 125" marker-end="url(#d7-a)"/>
+        <rect class="bx-ink" x="670" y="92" width="190" height="66" rx="8"/>
+        <text class="t-b" x="686" y="120">One write</text><text class="t-s" x="686" y="142">headers and body together</text>
+        <text class="t-m" x="450" y="256" text-anchor="middle">Checked against the file on disk at most once a second</text>
+      </svg>
+      </div>
+    </figure>
+    <dl class="list a-facts">
+      <div><dt>Compressed once</dt><dd>A gzip, zstd or brotli form is built the first time a client asks for it and reused after that.</dd></div>
+      <div><dt>Bounded</dt><dd>Files up to 1 MB. At most 64 MB per worker and 16,384 files per site.</dd></div>
+      <div><dt>Held once per worker</dt><dd>Workers do not share the cache, so a hot file is in memory once per worker. With 8 workers that is up to 512 MB in the worst case.</dd></div>
+      <div><dt>Edits show within a second</dt><dd>A cached file is compared with the disk at most once a second, not on every request.</dd></div>
+    </dl>
   </div>
+</section>
+
+<section class="a-sec" id="proxy">
+  <div class="wrap">
+    <div class="a-head">
+      <h2>Backends are reached through the worker's own pool</h2>
+      <p>A proxied request picks a backend, takes an idle connection to it from the pool of its own worker, and puts the connection back when the answer is complete. No worker ever waits for another to hand a connection over.</p>
+    </div>
+    <figure class="dia">
+      <div class="dia-scroll">
+      <svg viewBox="0 0 880 320" role="img" aria-labelledby="d5-t d5-d">
+        <title id="d5-t">How a request reaches a backend</title>
+        <desc id="d5-d">A request picks a backend by policy and health, takes an idle connection from the worker's pool, reaches the backend, and the connection returns to the pool. A backend that keeps failing is skipped.</desc>
+        <defs>
+          <marker id="d5-a" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M1 1 9 5 1 9" class="ah hot-ah"/></marker>
+          <marker id="d5-b" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M1 1 9 5 1 9" class="ah"/></marker>
+        </defs>
+        <rect class="bx-ink" x="20" y="118" width="104" height="44" rx="8"/><text class="t" x="72" y="145" text-anchor="middle">Request</text>
+        <path class="hot on" d="M124 140H160" marker-end="url(#d5-a)"/>
+        <rect class="bx-ink" x="162" y="118" width="150" height="44" rx="8"/><text class="t" x="237" y="145" text-anchor="middle">Pick a backend</text>
+        <text class="t-m" x="237" y="184" text-anchor="middle">by policy and health</text>
+        <path class="hot on" d="M312 140H358" marker-end="url(#d5-a)"/>
+
+        <rect class="bx" x="360" y="30" width="210" height="220" rx="12"/>
+        <text class="t-b" x="376" y="56">This worker's pool</text>
+        <text class="t-m" x="376" y="96">app3</text><text class="t-m" x="424" y="96">skipped</text>
+        <text class="t-m" x="376" y="146">app1</text><rect class="cell" x="424" y="130" width="38" height="22" rx="5"/><rect class="cell" x="468" y="130" width="38" height="22" rx="5"/><rect class="cell" x="512" y="130" width="38" height="22" rx="5"/>
+        <text class="t-b" x="376" y="196">app2</text><rect class="cell hotc" x="424" y="180" width="38" height="22" rx="5"/><rect class="cell" x="468" y="180" width="38" height="22" rx="5"/>
+        <text class="t-m" x="376" y="234">idle connections, kept warm</text>
+
+        <rect class="bx-off" x="700" y="73" width="160" height="36" rx="8"/><text class="t-m" x="780" y="96" text-anchor="middle">app3 is failing</text>
+        <rect class="bx-ink" x="700" y="123" width="160" height="36" rx="8"/><text class="t" x="780" y="146" text-anchor="middle">app1</text>
+        <rect class="bx-ink" x="700" y="173" width="160" height="36" rx="8"/><text class="t" x="780" y="196" text-anchor="middle">app2</text>
+        <path class="ln-m" d="M570 141H698"/>
+        <path class="hot on" d="M570 191H698" marker-end="url(#d5-a)"/>
+        <path class="ln" d="M780 209C780 296 560 304 454 254" marker-end="url(#d5-b)"/>
+        <text class="t-m" x="668" y="306" text-anchor="middle">the connection goes back when the answer is complete</text>
+      </svg>
+      </div>
+    </figure>
+    <dl class="list a-facts">
+      <div><dt>Six ways to choose</dt><dd>Round robin, least connections, power of two choices, random, first available and consistent hash on address, URI, header or cookie.</dd></div>
+      <div><dt>Failing backends are skipped</dt><dd>A backend that keeps failing is left out for a while. Active health checks can bring it back sooner.</dd></div>
+      <div><dt>Retired before the backend hangs up</dt><dd>If a backend announces its own keep alive limit, pooled connections are dropped just before it. That removes the random 502 from reusing a connection that is closing.</dd></div>
+      <div><dt>One length or nothing</dt><dd>A backend's answer has exactly one length or it is refused. Ambiguous framing never reaches a client.</dd></div>
+      <div><dt>Retries are safe</dt><dd>A request is sent to another backend only when it never left, or when it is safe to repeat.</dd></div>
+      <div><dt>HTTP/2 clients</dt><dd>A proxied request from an HTTP/2 client runs on the full pipeline.</dd></div>
+    </dl>
+  </div>
+</section>
+
+<section class="a-sec" id="limits">
+  <div class="wrap">
+    <div class="a-head">
+      <h2>Every wait has a limit</h2>
+      <p>A connection is always waiting on someone: the client or a backend. Each of those waits has its own limit, so a peer that goes quiet can not hold a connection, a buffer or a backend slot.</p>
+    </div>
+    <figure class="dia">
+      <div class="dia-scroll">
+      <svg viewBox="0 0 880 210" role="img" aria-labelledby="d4-t d4-d">
+        <title id="d4-t">The limit that guards each phase of a connection</title>
+        <desc id="d4-d">TLS handshake 10 seconds. Request head, read_header, 30 seconds. Request body, read_body, 60 seconds without progress. Backend, read_idle_timeout, 5 minutes of silence. Response, write, 30 seconds stalled. Keep alive, idle, 2 minutes.</desc>
+        <g class="who">
+          <text class="t-m" x="85" y="24" text-anchor="middle">waiting on the client</text>
+          <text class="t-m" x="231" y="24" text-anchor="middle">client</text>
+          <text class="t-m" x="379" y="24" text-anchor="middle">client</text>
+          <text class="t-b" x="527" y="24" text-anchor="middle">backend</text>
+          <text class="t-m" x="675" y="24" text-anchor="middle">client</text>
+          <text class="t-m" x="806" y="24" text-anchor="middle">client</text>
+        </g>
+        <g class="phase">
+          <rect class="bx-ink" x="20" y="40" width="130" height="50" rx="8"/><text class="t" x="85" y="70" text-anchor="middle">TLS handshake</text>
+          <rect class="bx-ink" x="158" y="40" width="146" height="50" rx="8"/><text class="t" x="231" y="70" text-anchor="middle">Request head</text>
+          <rect class="bx-ink" x="312" y="40" width="134" height="50" rx="8"/><text class="t" x="379" y="70" text-anchor="middle">Request body</text>
+          <rect class="bx-hot" x="454" y="40" width="146" height="50" rx="8"/><text class="t" x="527" y="70" text-anchor="middle">Backend answers</text>
+          <rect class="bx-ink" x="608" y="40" width="134" height="50" rx="8"/><text class="t" x="675" y="70" text-anchor="middle">Response</text>
+          <rect class="bx-ink" x="750" y="40" width="110" height="50" rx="8"/><text class="t" x="805" y="70" text-anchor="middle">Keep alive</text>
+        </g>
+        <g class="tick"><path d="M85 90v18"/><path d="M231 90v18"/><path d="M379 90v18"/><path d="M527 90v18"/><path d="M675 90v18"/><path d="M805 90v18"/></g>
+        <g>
+          <text class="t-c" x="85" y="130" text-anchor="middle">fixed</text><text class="t-b" x="85" y="156" text-anchor="middle">10 s</text>
+          <text class="t-c" x="231" y="130" text-anchor="middle">read_header</text><text class="t-b" x="231" y="156" text-anchor="middle">30 s</text>
+          <text class="t-c" x="379" y="130" text-anchor="middle">read_body</text><text class="t-b" x="379" y="156" text-anchor="middle">60 s</text>
+          <text class="t-c" x="527" y="130" text-anchor="middle">read_idle_timeout</text><text class="t-b" x="527" y="156" text-anchor="middle">5 min</text>
+          <text class="t-c" x="675" y="130" text-anchor="middle">write</text><text class="t-b" x="675" y="156" text-anchor="middle">30 s</text>
+          <text class="t-c" x="805" y="130" text-anchor="middle">idle</text><text class="t-b" x="805" y="156" text-anchor="middle">2 min</text>
+        </g>
+        <g>
+          <text class="t-m" x="85" y="182" text-anchor="middle">in total</text>
+          <text class="t-m" x="231" y="182" text-anchor="middle">in total</text>
+          <text class="t-m" x="379" y="182" text-anchor="middle">without progress</text>
+          <text class="t-m" x="527" y="182" text-anchor="middle">of silence</text>
+          <text class="t-m" x="675" y="182" text-anchor="middle">not reading</text>
+          <text class="t-m" x="805" y="182" text-anchor="middle">between requests</text>
+        </g>
+      </svg>
+      </div>
+      <figcaption>The life of one connection, left to right, with the default for each limit.</figcaption>
+    </figure>
+    <dl class="list a-facts">
+      <div><dt>Slow is not silent</dt><dd>The body and backend limits measure silence, not total time. A large upload or a slow stream is fine as long as bytes keep moving.</dd></div>
+      <div><dt>504 or a clean cut</dt><dd>A backend that goes silent before answering gets the client a 504. If the answer had started, it is cut there and still logged.</dd></div>
+      <div><dt>Limits follow a reload</dt><dd>A changed write limit applies to connections that are already open.</dd></div>
+      <div><dt>Limits on count too</dt><dd><code>max_connections</code> sheds load and <code>max_connections_per_ip</code> caps what one address can hold, WebSocket tunnels included.</dd></div>
+    </dl>
+  </div>
+</section>
+
+<section class="a-sec" id="reload">
+  <div class="wrap">
+    <div class="a-head">
+      <h2>A reload swaps one pointer</h2>
+      <p>The new config is read completely and checked. Only then does one pointer move. No process starts, no socket is rebound and no connection is closed. Requests in flight finish under the config they started with.</p>
+    </div>
+    <div class="swap" data-swap>
+      <figure class="dia">
+        <div class="dia-scroll">
+        <svg viewBox="0 0 880 280" role="img" aria-labelledby="d6-t d6-d" data-on="1">
+          <title id="d6-t">Reload</title>
+          <desc id="d6-d">A pointer named current points at config version 1. Four workers each hold a snapshot of it. On reload the pointer moves to version 2 and each worker picks it up. The number of open connections stays the same.</desc>
+          <defs><marker id="d6-a" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M1 1 9 5 1 9" class="ah hot-ah"/></marker></defs>
+          <g class="cfg c1"><rect x="40" y="24" width="200" height="64" rx="10"/><text class="t-b" x="58" y="52">Nginrfile v1</text><text class="t-m st" x="58" y="74">in use</text></g>
+          <g class="cfg c2"><rect x="640" y="24" width="200" height="64" rx="10"/><text class="t-b" x="658" y="52">Nginrfile v2</text><text class="t-m st" x="658" y="74">on disk</text></g>
+          <rect class="bx-ink" x="380" y="36" width="120" height="40" rx="20"/><text class="t-b" x="440" y="61" text-anchor="middle">current</text>
+          <path class="hot ptr p1" d="M380 56H244" marker-end="url(#d6-a)"/>
+          <path class="hot ptr p2" d="M500 56H636" marker-end="url(#d6-a)"/>
+          <g class="ln-m"><path d="M440 76V120"/><path d="M125 120H755"/><path d="M125 120V158"/><path d="M335 120V158"/><path d="M545 120V158"/><path d="M755 120V158"/></g>
+          <g class="w"><rect class="bx" x="40" y="160" width="170" height="56" rx="10"/><text class="t" x="58" y="193">Worker 0</text><text class="tag" x="192" y="193" text-anchor="end">v1</text></g>
+          <g class="w"><rect class="bx" x="250" y="160" width="170" height="56" rx="10"/><text class="t" x="268" y="193">Worker 1</text><text class="tag" x="402" y="193" text-anchor="end">v1</text></g>
+          <g class="w"><rect class="bx" x="460" y="160" width="170" height="56" rx="10"/><text class="t" x="478" y="193">Worker 2</text><text class="tag" x="612" y="193" text-anchor="end">v1</text></g>
+          <g class="w"><rect class="bx" x="670" y="160" width="170" height="56" rx="10"/><text class="t" x="688" y="193">Worker 3</text><text class="tag" x="822" y="193" text-anchor="end">v1</text></g>
+          <text class="t" x="440" y="258" text-anchor="middle"><tspan class="t-b">3,208</tspan> open connections</text>
+        </svg>
+        </div>
+      </figure>
+      <div class="swap-bar">
+        <button type="button" class="btn plain" data-run="ok">Reload</button>
+        <button type="button" class="btn plain" data-run="bad">Reload a broken file</button>
+        <p data-status aria-live="polite">Serving with v1.</p>
+      </div>
+    </div>
+    <dl class="list a-facts">
+      <div><dt>A broken file changes nothing</dt><dd>It is rejected with the file and line of the error. The config in use keeps serving.</dd></div>
+      <div><dt>Listeners persist</dt><dd>Only addresses you added or removed are bound or closed.</dd></div>
+      <div><dt>Long connections survive</dt><dd>A WebSocket opened before a reload is still open after it.</dd></div>
+      <div><dt>Tested under load</dt><dd>A test reloads 150 times while clients keep connecting and sending. Not one request may fail.</dd></div>
+      <div><dt>Replacing the binary</dt><dd><code>nginr upgrade</code> starts the new binary and passes it the listening sockets. The running process finishes its connections and exits.</dd></div>
+    </dl>
+  </div>
+</section>
+
+<section class="a-sec" id="trade">
+  <div class="wrap">
+    <div class="a-head">
+      <h2>Trade offs</h2>
+      <p>Every design above gives something up. These are the choices and what they cost.</p>
+    </div>
+
+    <h3 class="a-sub">Shared on purpose</h3>
+    <p class="a-note">Some values are only correct when every worker sees the same one. These are shared and built to be cheap to share: rate limit counters, backend health and load, the response cache, metrics and the count of open connections per address.</p>
+
+    <h3 class="a-sub">Next to nginx</h3>
+    <div class="scroll">
+      <table class="a-table">
+        <thead><tr><th></th><th>nginx</th><th>nginr</th></tr></thead>
+        <tbody>
+          <tr><td>Shape</td><td>A master process and worker processes</td><td>One process with worker threads</td></tr>
+          <tr><td>Spreading connections</td><td>Shared sockets, or one per worker with <code>reuseport</code></td><td>One socket per worker, chosen by the CPU the packet arrived on</td></tr>
+          <tr><td>Reload</td><td>New workers start and the others drain</td><td>A pointer swap inside the same workers</td></tr>
+          <tr><td>Simple requests</td><td>One code path for everything</td><td>A short lane for files and plain proxying</td></tr>
+          <tr><td>Language</td><td>C</td><td>Safe Rust</td></tr>
+          <tr><td>A crash</td><td>The master starts a new worker</td><td>The whole process goes down and the service manager must restart it</td></tr>
+        </tbody>
+      </table>
+    </div>
+    <p class="a-note">The last row is a real cost. One process is simpler and reloads cleanly, but nothing inside it watches over it. Run nginr under systemd or a container runtime.</p>
+
+    <h3 class="a-sub">What it does not do</h3>
+    <dl class="list a-facts">
+      <div><dt>No HTTP/3</dt><dd>nginr speaks HTTP/1.1 and HTTP/2.</dd></div>
+      <div><dt>No <code>sendfile</code> and no <code>io_uring</code></dt><dd>Files over 1 MB are read and written in user space by the full pipeline.</dd></div>
+      <div><dt>A cache miss reads the disk on the worker</dt><dd>Cached files are at most 1 MB so the pause is short. On a slow disk it is real.</dd></div>
+      <div><dt>The response cache is in memory only</dt><dd>It is empty after a restart.</dd></div>
+      <div><dt>Log lines can be out of order</dt><dd>Lines from different workers may be up to 100 ms apart. Every line carries a timestamp.</dd></div>
+      <div><dt>The fast lane is not the whole server</dt><dd>The benchmark numbers for files and plain proxying come from the fast lane. A site on the full pipeline is served correctly, at lower numbers.</dd></div>
+    </dl>
+    <div class="next"><a href="../docs/#benchmarks">Benchmarks</a><a href="../docs/">Docs</a><a href="https://github.com/svviitzerland/nginr/tree/main/src">Read the source</a></div>
+  </div>
+</section>
+
 </main>
 
 <footer>
