@@ -24,6 +24,7 @@
   <a href="https://github.com/svviitzerland/nginr/actions/workflows/ci.yml"><img alt="CI" src="https://github.com/svviitzerland/nginr/actions/workflows/ci.yml/badge.svg?branch=main"></a>
   <img alt="Rust" src="https://img.shields.io/badge/rust-2024-B7410E?logo=rust">
   <img alt="Status" src="https://img.shields.io/badge/status-early-555">
+  <a href="https://rustyard.store/apps/nginr/"><img alt="Listed on Rustyard" src="https://rustyard.store/badge.svg"></a>
 </p>
 
 nginr (say "engine rust") is a web server, reverse proxy and load balancer written in Rust.
@@ -32,7 +33,7 @@ It takes the best ideas in web serving and puts them in one small binary.
 
 * **Fast, from nginx:** the worker model. One worker per CPU core, each with its own sockets, caches and upstream pool. Nothing on the request path is shared between cores.
 * **Easy, from Caddy:** HTTPS is automatic. The config is a few readable lines. Errors tell you the file and line.
-* **Secure, from Pingora:** Cloudflare moved off nginx to a Rust proxy to get memory safety at the edge. nginr brings that same Rust foundation to everyone, with safe defaults on top.
+* **Secure, inspired by Pingora:** Cloudflare moved off nginx to a Rust proxy to get memory safety at the edge. nginr makes the same choice of language, with its own code and safe defaults on top.
 
 ## Why nginr
 
@@ -41,13 +42,15 @@ You should not have to choose between fast, easy and secure.
 | | nginx | Caddy | Pingora | **nginr** |
 |---|:---:|:---:|:---:|:---:|
 | Thread per core, shared nothing | ✅ | | | ✅ |
-| Automatic HTTPS | | ✅ | | ✅ |
+| Automatic HTTPS | module | ✅ | | ✅ |
 | Simple config file | | ✅ | | ✅ |
 | Memory safe | | ✅ | ✅ | ✅ |
 | No garbage collector pauses | ✅ | | ✅ | ✅ |
 | Active health checks for free | paid | ✅ | ✅ | ✅ |
 | Built in rate limiting | ✅ | plugin | ✅ | ✅ |
 | Built in response cache | ✅ | plugin | ✅ | ✅ |
+| Built in web application firewall | module | plugin | | ✅ |
+| Built in bans for repeat offenders | | | | ✅ |
 | TCP (L4) proxy | ✅ | plugin | ✅ | ✅ |
 | Zero downtime binary upgrade | ✅ | | ✅ | ✅ |
 | Reload without restarting workers | | ✅ | | ✅ |
@@ -55,18 +58,51 @@ You should not have to choose between fast, easy and secure.
 
 ## Security
 
-Most web server CVEs are memory bugs in C code. nginr is written in safe Rust, so that whole class of bugs is gone. The few lines of `unsafe` are direct system calls: handing sockets to a new process during upgrades, pinning workers to cores and steering connections to them.
+nginr is written in Rust, so its own parsers and handlers can not overflow a buffer or use freed memory. The few lines of `unsafe` are direct system calls: handing sockets to a new process during upgrades, pinning workers to cores and steering connections to them. Some libraries below it are still C, mainly AWS-LC for cryptography, zstd and the memory allocator.
 
-Safe defaults, with nothing to turn on:
+On by default:
 
 * **HTTPS everywhere.** Certificates are issued and renewed for you. HTTP redirects to HTTPS.
 * **Modern TLS only.** TLS 1.2 and 1.3 through rustls and AWS-LC, with post-quantum key exchange (X25519MLKEM768) preferred.
-* **No path traversal.** File paths are resolved inside the site root and can not escape it.
+* **No path traversal.** `..` and its encoded forms can not leave the site root. Symbolic links you put there are followed.
+* **No leaked dotfiles.** `.git`, `.env` and other hidden files answer 404. `.well-known` still works.
+* **One path, one rule.** `/%61dmin`, `//admin` and `/x/../admin` are all `/admin` to your access rules.
 * **No spoofed client IPs.** `X-Forwarded-For` from clients is replaced unless they are a trusted proxy.
-* **Slowloris resistant.** Header read timeouts, TLS handshake timeouts, size limits and connection load shedding.
+* **Slowloris resistant.** Time limits on headers, bodies, responses and TLS handshakes.
 * **Locked admin API.** It listens on localhost only and blocks DNS rebinding and cross-site requests.
 * **Safe passwords.** Basic auth only accepts bcrypt hashes, checked off the request path.
-* **Built in protection.** Rate limiting, IP allow and deny lists and request body limits, with no plugins.
+
+One line away, with no plugins:
+
+* **`waf`** inspects paths, queries, cookies, forms, JSON and uploads for SQL injection, XSS, command injection, path traversal and more.
+* **`ban`** shuts out clients that keep failing, like fail2ban without the log parsing.
+* **`rate_limit`**, **`allow`**, **`deny`** and **`request_body`** limit who gets in and how much they send.
+* **`max_connections`** and **`max_connections_per_ip`** shed load.
+
+### The firewall
+
+```
+example.com {
+	waf
+	ban 10 in 1m for 1h
+	reverse_proxy localhost:3000
+}
+```
+
+We measured it on public test sets. Read these numbers together, because a filter that blocks everything also detects everything.
+
+| Test set | Result |
+|---|---:|
+| Attacks from [open-appsec](https://github.com/openappsec/waf-comparison-project), 73,924 requests | 95.9% blocked |
+| Attacks from [GoTestWAF](https://github.com/wallarm/gotestwaf), OWASP set, 234 requests | 94.9% blocked |
+| [OWASP CRS](https://github.com/coreruleset/coreruleset) regression tests, level 1, 2,085 requests | 27.6% blocked |
+| Normal browsing from open-appsec, 104,113 requests | 0.34% blocked |
+
+The rules were tuned with the first two sets, so expect less on attacks nobody has seen. The browsing sample was not used for tuning. The CRS row is low because CRS also reacts to single words such as a Java class name, and nginr does not.
+
+This is a small set of precise rules. It is not the OWASP Core Rule Set and it does not replace Cloudflare. A server can not absorb a flood larger than its own network link, and it does not know which addresses attacked someone else a minute ago. If you need that, put a CDN in front and keep `waf` on behind it. Start with `waf detect` to see what it would block.
+
+It is also cheap. On a 4 vCPU Graviton3 server `waf` cost 6% of the throughput for static files, 3% for a plain proxy and 11% for proxied requests with the headers, cookies and query of a real browser. Memory grew by 11 MB. Without `waf` in the config nothing changes.
 
 Releases are built in GitHub Actions with signed build provenance and SHA-256 checksums. The installer verifies the checksum before it installs anything. Found a problem? See [SECURITY.md](SECURITY.md).
 
@@ -122,6 +158,18 @@ sudo install -m 755 nginr-v0.1.1-x86_64-unknown-linux-gnu/nginr /usr/local/bin/
 ```
 
 Building from source works too: `cargo build --release`.
+
+### Docker
+
+The image is 6 MB. It holds one static binary and nothing else, runs without root and works on a read only disk.
+
+```sh
+docker run -d --name nginr -p 80:80 -p 443:443 \
+  -v ./Nginrfile:/etc/nginr/Nginrfile:ro -v ./public:/srv:ro -v nginr:/data \
+  ghcr.io/svviitzerland/nginr
+```
+
+Certificates are kept in `/data`. After you change the config run `docker exec nginr nginr reload`. There is a [compose file](docker/compose.yaml) to copy from.
 
 ## Quick start
 
@@ -180,6 +228,7 @@ That is a full production setup. Both sites get certificates from Let's Encrypt,
 **Security**
 * Automatic HTTPS with ACME, plus a local CA for `localhost` and `*.test`
 * TLS 1.3 with post-quantum key exchange (X25519MLKEM768)
+* Web application firewall and automatic bans
 * Basic auth, IP allow and deny lists, rate limiting and request size limits
 
 **Operations**
@@ -196,7 +245,7 @@ nginr adapt --nginx /etc/nginx/nginx.conf --out Nginrfile
 
 nginr reads your `server`, `location`, `upstream`, `proxy_pass`, `try_files`, `return`, `rewrite`, `gzip` and more. Anything it can not convert is kept as a `TODO` comment so nothing is lost silently.
 
-Location matching follows the nginx rules exactly. `=` first, then the longest prefix, then `^~`, then regex in order.
+Location matching follows the nginx rules. `=` first, then the longest prefix, then `^~`, then regex in order. One thing differs on purpose: `allow` and `deny` inside a location add to the outer ones, where nginx would drop the outer ones. The converter warns when your config depends on that.
 
 ## Coming from Caddy
 
@@ -212,6 +261,7 @@ Your `Caddyfile` mostly works as it is. nginr looks for a `Nginrfile` first and 
 | `nginr reload` | Load a new config with zero downtime |
 | `nginr upgrade` | Swap the binary with zero downtime |
 | `nginr stop` | Stop gracefully |
+| `nginr health` | Check that a server is up, for containers |
 | `nginr adapt` | Convert an nginx config |
 | `nginr hash-password` | Make a bcrypt hash for basic auth |
 | `nginr trust` | Trust the local CA |

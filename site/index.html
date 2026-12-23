@@ -141,6 +141,8 @@ nginr reverse-proxy --from example.com --to :3000</code></pre>
       <div><dt>Zero downtime</dt><dd>Reload the config or swap the binary while traffic flows. No dropped connections.</dd></div>
       <div><dt>Health checks and a status page</dt><dd>Active and passive checks with live upstream state. nginx keeps active checks for its paid edition.</dd></div>
       <div><dt>Rate limits, cache and access rules</dt><dd>Request limits, a response cache, IP allow and deny lists and basic auth, all built in.</dd></div>
+      <div><dt>Firewall and bans</dt><dd>Inspect requests for attacks and shut out clients that keep failing. No plugin and no rule files to update.</dd></div>
+      <div><dt>A 6 MB container</dt><dd>One static binary, no shell, no root. Runs on a read only disk.</dd></div>
       <div><dt>TCP proxy</dt><dd>Balance databases and other raw TCP services with the same config file.</dd></div>
       <div><dt>Moves in from nginx</dt><dd><code>nginr adapt</code> converts your nginx.conf and marks anything it can not translate.</dd></div>
     </dl>
@@ -151,13 +153,14 @@ nginr reverse-proxy --from example.com --to :3000</code></pre>
   <div class="wrap split">
     <div>
       <h2>Secure without a hardening guide</h2>
-      <p class="intro">Most web server CVEs are memory bugs in C. nginr is written in safe Rust, so that class of bug can not happen. Its HTTP/2 engine passes all 146 h2spec conformance tests.</p>
+      <p class="intro">nginr is written in Rust, so its parsers can not overflow a buffer or use freed memory. Its HTTP/2 engine has no failures in the h2spec conformance suite.</p>
       <a class="more" href="./docs/#security">How nginr stays secure</a>
     </div>
     <dl class="list">
       <div><dt>Modern TLS only</dt><dd>TLS 1.2 and 1.3 on rustls and AWS-LC, with post-quantum key exchange preferred.</dd></div>
       <div><dt>Strict parsing</dt><dd>Ambiguous requests are refused, which closes the door on request smuggling.</dd></div>
-      <div><dt>Safe defaults</dt><dd>No path traversal, no spoofed X-Forwarded-For and timeouts against slow clients.</dd></div>
+      <div><dt>Safe defaults</dt><dd>No path traversal, no served <code>.git</code> or <code>.env</code>, no spoofed X-Forwarded-For and timeouts against slow clients.</dd></div>
+      <div><dt>A firewall in one line</dt><dd><code>waf</code> stops common injection attacks and <code>ban</code> shuts out repeat offenders. <a href="./docs/#waf">Measured results</a></dd></div>
       <div><dt>Locked admin API</dt><dd>Localhost only, with DNS rebinding and cross-site requests blocked.</dd></div>
       <div><dt>Verifiable releases</dt><dd>Built in GitHub Actions with signed provenance and SHA-256 checksums.</dd></div>
     </dl>
@@ -171,7 +174,7 @@ nginr reverse-proxy --from example.com --to :3000</code></pre>
     <div class="body three">
       <div><h3>From nginx, the worker model</h3><p>One worker per CPU core with its own sockets, caches and connection pools. Nothing is shared on the request path.</p></div>
       <div><h3>From Caddy, the experience</h3><p>Automatic HTTPS, a config that reads like plain text and a reload that takes one command.</p></div>
-      <div><h3>From Pingora, the safety</h3><p>Cloudflare left nginx for Rust to get memory safety and better connection reuse. nginr follows the same path.</p></div>
+      <div><h3>From Pingora, the safety</h3><p>Cloudflare left nginx for Rust to get memory safety and better connection reuse. nginr makes the same choice of language, with its own code.</p></div>
     </div>
   </div>
 </section>
