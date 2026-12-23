@@ -1,0 +1,50 @@
+# Copies a released image from GHCR to Docker Hub, byte for byte.
+#
+# Needs the repository variable DOCKERHUB_USERNAME and the secret DOCKERHUB_TOKEN, an
+# access token with read and write access. Without the variable nothing happens.
+name: dockerhub
+
+on:
+  workflow_call:
+    inputs:
+      version:
+        type: string
+        required: true
+    secrets:
+      DOCKERHUB_TOKEN:
+        required: false
+  workflow_dispatch:
+    inputs:
+      version:
+        description: Version to copy, such as 0.1.2
+        type: string
+        required: true
+
+permissions:
+  contents: read
+  packages: read
+
+jobs:
+  copy:
+    if: vars.DOCKERHUB_USERNAME != ''
+    runs-on: ubuntu-latest
+    env:
+      FROM: ghcr.io/${{ github.repository }}
+      TO: docker.io/${{ vars.DOCKERHUB_USERNAME }}/nginr
+      VERSION: ${{ inputs.version }}
+    steps:
+      - uses: docker/setup-buildx-action@v3
+      - name: Log in
+        env:
+          GHCR_TOKEN: ${{ github.token }}
+          HUB_USER: ${{ vars.DOCKERHUB_USERNAME }}
+          HUB_TOKEN: ${{ secrets.DOCKERHUB_TOKEN }}
+        run: |
+          echo "$GHCR_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          echo "$HUB_TOKEN" | docker login -u "$HUB_USER" --password-stdin
+      - name: Copy
+        run: |
+          for tag in "$VERSION" "${VERSION%.*}" latest; do
+            docker buildx imagetools create -t "$TO:$tag" "$FROM:$tag"
+          done
+          docker buildx imagetools inspect "$TO:$VERSION"

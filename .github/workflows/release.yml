@@ -110,6 +110,8 @@ jobs:
       packages: write
       id-token: write
       attestations: write
+    outputs:
+      version: ${{ steps.push.outputs.version }}
     env:
       IMAGE: ghcr.io/${{ github.repository }}
     steps:
@@ -133,6 +135,7 @@ jobs:
         id: push
         run: |
           v=${GITHUB_REF_NAME#v}
+          echo "version=$v" >> "$GITHUB_OUTPUT"
           docker buildx build --platform linux/amd64,linux/arm64 \
             --build-context build-output=bin \
             --label org.opencontainers.image.version="$v" \
@@ -145,6 +148,17 @@ jobs:
           subject-name: ${{ env.IMAGE }}
           subject-digest: ${{ steps.push.outputs.digest }}
           push-to-registry: true
+
+  dockerhub:
+    needs: image
+    permissions:
+      contents: read
+      packages: read
+    uses: ./.github/workflows/dockerhub.yml
+    with:
+      version: ${{ needs.image.outputs.version }}
+    secrets:
+      DOCKERHUB_TOKEN: ${{ secrets.DOCKERHUB_TOKEN }}
 
   publish:
     needs: [build, static]
