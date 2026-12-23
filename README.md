@@ -153,8 +153,8 @@ The script picks the right binary, checks its SHA-256 checksum and installs it t
 Prefer to do it by hand? Download a binary from [Releases](https://github.com/svviitzerland/nginr/releases), check it and put it on your `PATH`.
 
 ```sh
-tar xzf nginr-v0.1.1-x86_64-unknown-linux-gnu.tar.gz
-sudo install -m 755 nginr-v0.1.1-x86_64-unknown-linux-gnu/nginr /usr/local/bin/
+tar xzf nginr-v0.1.2-x86_64-unknown-linux-gnu.tar.gz
+sudo install -m 755 nginr-v0.1.2-x86_64-unknown-linux-gnu/nginr /usr/local/bin/
 ```
 
 Building from source works too: `cargo build --release`.

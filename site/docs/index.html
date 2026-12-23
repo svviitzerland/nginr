@@ -41,7 +41,7 @@
 <pre><code>curl -fsSL https://raw.githubusercontent.com/svviitzerland/nginr/main/install.sh | sh</code></pre>
 <p>The script downloads the right binary from GitHub Releases, verifies its SHA-256 checksum and installs it to <code>/usr/local/bin</code>. On Linux it also allows nginr to bind ports 80 and 443 without root.</p>
 <h3>Options</h3>
-<pre><code>NGINR_VERSION=v0.1.1 sh install.sh          # a specific version
+<pre><code>NGINR_VERSION=v0.1.2 sh install.sh          # a specific version
 NGINR_INSTALL_DIR=$HOME/.local/bin sh install.sh   # another folder</code></pre>
 <h3>Docker</h3>
 <p>The image is 6 MB. It holds one static binary, runs without root and works on a read only disk.</p>
@@ -52,11 +52,11 @@ NGINR_INSTALL_DIR=$HOME/.local/bin sh install.sh   # another folder</code></pre>
 <div class="note"><p>Mount the folder instead of the file if your editor replaces files when it saves. Docker keeps showing the old one otherwise.</p></div>
 <h3>Manual download</h3>
 <p>Grab a tarball from <a href="https://github.com/svviitzerland/nginr/releases">Releases</a>, check it and copy the binary.</p>
-<pre><code>tar xzf nginr-v0.1.1-x86_64-unknown-linux-gnu.tar.gz
-sudo install -m 755 nginr-v0.1.1-x86_64-unknown-linux-gnu/nginr /usr/local/bin/
+<pre><code>tar xzf nginr-v0.1.2-x86_64-unknown-linux-gnu.tar.gz
+sudo install -m 755 nginr-v0.1.2-x86_64-unknown-linux-gnu/nginr /usr/local/bin/
 sudo setcap cap_net_bind_service=+ep /usr/local/bin/nginr</code></pre>
 <h3>Verify a release</h3>
-<pre><code>gh attestation verify nginr-v0.1.1-x86_64-unknown-linux-gnu.tar.gz --repo svviitzerland/nginr</code></pre>
+<pre><code>gh attestation verify nginr-v0.1.2-x86_64-unknown-linux-gnu.tar.gz --repo svviitzerland/nginr</code></pre>
 </section><section id="quick-start"><h2>Quick start</h2>
 <p>No config needed for the common jobs.</p>
 <pre><code># serve the current folder on :8080

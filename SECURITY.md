@@ -14,7 +14,8 @@ Include what you found, how to reproduce it and the version you tested. You will
 
 | Version | Supported |
 |---|---|
-| 0.1.x | ✅ |
+| 0.1.2 and later | ✅ |
+| 0.1.1 and older | Please upgrade |
 
 ## What is in scope
 
@@ -30,5 +31,5 @@ Every release binary is built by GitHub Actions from a tagged commit, with a sig
 To check that a download really came from this repository:
 
 ```sh
-gh attestation verify nginr-v0.1.1-x86_64-unknown-linux-gnu.tar.gz --repo svviitzerland/nginr
+gh attestation verify nginr-v0.1.2-x86_64-unknown-linux-gnu.tar.gz --repo svviitzerland/nginr
 ```
