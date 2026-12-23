@@ -25,6 +25,14 @@ case "$(uname -m)" in
   aarch64 | arm64) arch=aarch64 ;;
   *) fail "unsupported CPU $(uname -m)" ;;
 esac
+# The usual Linux build needs glibc 2.35. Alpine and older systems get the static one.
+if [ "$os" = unknown-linux-gnu ]; then
+  glibc=$(getconf GNU_LIBC_VERSION 2>/dev/null | sed 's/.* //') || glibc=
+  major=${glibc%%.*} minor=${glibc#*.}
+  if [ -z "$glibc" ] || [ "$major" -lt 2 ] || { [ "$major" -eq 2 ] && [ "${minor%%.*}" -lt 35 ]; }; then
+    os=unknown-linux-musl
+  fi
+fi
 target="$arch-$os"
 
 version="${NGINR_VERSION:-}"

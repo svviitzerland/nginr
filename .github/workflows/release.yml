@@ -58,14 +58,103 @@ jobs:
           name: ${{ matrix.target }}
           path: nginr-*.tar.gz*
 
+  # Static binaries for any Linux, Alpine included. The container image is made of them.
+  static:
+    name: static ${{ matrix.arch }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: amd64
+            target: x86_64-unknown-linux-musl
+            os: ubuntu-latest
+          - arch: arm64
+            target: aarch64-unknown-linux-musl
+            os: ubuntu-24.04-arm
+    runs-on: ${{ matrix.os }}
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - run: docker buildx build --target build-output --output type=local,dest=out .
+      - name: Package
+        run: |
+          name=nginr-${GITHUB_REF_NAME}-${{ matrix.target }}
+          mkdir "$name"
+          cp out/${{ matrix.arch }}/nginr README.md "$name"/
+          "$name/nginr" version
+          tar czf "$name.tar.gz" "$name"
+          sha256sum "$name.tar.gz" > "$name.tar.gz.sha256"
+      - name: Attest build provenance
+        uses: actions/attest-build-provenance@v2
+        with:
+          subject-path: nginr-*.tar.gz
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.target }}
+          path: nginr-*.tar.gz*
+      - uses: actions/upload-artifact@v4
+        with:
+          name: image-${{ matrix.arch }}
+          path: out
+
+  image:
+    needs: static
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+      id-token: write
+      attestations: write
+    env:
+      IMAGE: ghcr.io/${{ github.repository }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: image-*
+          path: bin
+          merge-multiple: true
+      # artifacts lose the executable bit
+      - run: chmod 755 bin/*/nginr
+      - uses: docker/setup-buildx-action@v3
+      - name: Log in
+        env:
+          TOKEN: ${{ github.token }}
+        run: echo "$TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+      # nothing is compiled here: the binaries above stand in for the build stage
+      - name: Build and push
+        id: push
+        run: |
+          v=${GITHUB_REF_NAME#v}
+          docker buildx build --platform linux/amd64,linux/arm64 \
+            --build-context build-output=bin \
+            --label org.opencontainers.image.version="$v" \
+            --label org.opencontainers.image.revision="$GITHUB_SHA" \
+            --sbom=true --metadata-file meta.json \
+            -t "$IMAGE:$v" -t "$IMAGE:${v%.*}" -t "$IMAGE:latest" --push .
+          echo "digest=$(jq -r '."containerimage.digest"' meta.json)" >> "$GITHUB_OUTPUT"
+      - uses: actions/attest-build-provenance@v2
+        with:
+          subject-name: ${{ env.IMAGE }}
+          subject-digest: ${{ steps.push.outputs.digest }}
+          push-to-registry: true
+
   publish:
-    needs: build
+    needs: [build, static]
     runs-on: ubuntu-latest
     permissions:
       contents: write
     steps:
       - uses: actions/download-artifact@v4
         with:
+          pattern: "*-*-*"
           path: dist
           merge-multiple: true
       - name: Checksums

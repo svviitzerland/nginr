@@ -40,6 +40,22 @@ jobs:
       - run: cargo clippy --all-targets --locked
       - run: cargo test --locked
 
+  image:
+    name: container image
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - run: docker build -t nginr:ci .
+      - name: Runs without root, privileges or a writable disk
+        run: |
+          docker run -d --name web --read-only --cap-drop ALL --security-opt no-new-privileges -p 8080:80 nginr:ci
+          for i in $(seq 20); do curl -fsS localhost:8080 && break; sleep 0.5; done
+          curl -fsS localhost:8080 | grep "nginr is running"
+          docker exec web nginr health
+          docker stop web && test "$(docker inspect -f '{{.State.ExitCode}}' web)" = 0
+
   audit:
     name: security audit
     runs-on: ubuntu-latest
