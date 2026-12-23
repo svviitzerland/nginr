@@ -7,8 +7,10 @@ use rcgen::{
     KeyUsagePurpose, SanType,
 };
 use rustls::sign::CertifiedKey;
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, LazyLock};
+use std::time::{Duration, SystemTime};
 
 struct Ca {
     cert_pem: String,
@@ -103,16 +105,18 @@ pub fn set_on_demand(names: &[String]) {
 }
 
 /// SNI names we will mint internal certs for on the fly: configured internal names and
-/// their subdomains, plus anything under .localhost.
+/// their subdomains, plus anything under .localhost where `localhost` is served. A public
+/// site mints nothing: every name would be work and memory that a stranger asks for.
 pub fn allowed_on_demand(name: &str) -> bool {
     if CA.lock().is_none() {
         return false;
     }
     let n = name.to_ascii_lowercase();
-    if n == "localhost" || n.ends_with(".localhost") {
+    let names = ON_DEMAND.lock();
+    if n.ends_with(".localhost") && names.iter().any(|d| d == "localhost") {
         return true;
     }
-    ON_DEMAND.lock().iter().any(|d| {
+    names.iter().any(|d| {
         if let Some(base) = d.strip_prefix("*.") {
             n.ends_with(&format!(".{base}"))
                 && n.matches('.').count() == base.matches('.').count() + 1
@@ -120,6 +124,59 @@ pub fn allowed_on_demand(name: &str) -> bool {
             *d == n
         }
     })
+}
+
+/// How long a certificate is used. It is valid for 30 days.
+const RENEW_AFTER: Duration = Duration::from_secs(20 * 86400);
+/// Certificates minted for names that clients came up with.
+const MINTED: usize = 256;
+
+type Issued = (Arc<CertifiedKey>, SystemTime);
+static ON_THE_FLY: LazyLock<Mutex<HashMap<String, Issued>>> = LazyLock::new(Default::default);
+static CONFIGURED: LazyLock<Mutex<HashMap<String, SystemTime>>> = LazyLock::new(Default::default);
+
+fn old(at: SystemTime, now: SystemTime) -> bool {
+    // a clock that was set back counts as old too
+    now.duration_since(at).map_or(true, |d| d >= RENEW_AFTER)
+}
+
+/// The certificate for a name that is not in the config, kept for the next connection.
+pub fn on_demand(name: &str) -> Option<Arc<CertifiedKey>> {
+    let name = name.to_ascii_lowercase();
+    let now = SystemTime::now();
+    if let Some((ck, at)) = ON_THE_FLY.lock().get(&name)
+        && !old(*at, now)
+    {
+        return Some(ck.clone());
+    }
+    let ck = issue(std::slice::from_ref(&name)).ok()?;
+    let mut m = ON_THE_FLY.lock();
+    if m.len() >= MINTED {
+        m.clear();
+    }
+    m.insert(name, (ck.clone(), now));
+    Some(ck)
+}
+
+/// Make sure the names of the config have a certificate that is not about to end.
+pub fn ensure(names: &[String]) -> Result<(), String> {
+    ensure_at(names, SystemTime::now())
+}
+
+fn ensure_at(names: &[String], now: SystemTime) -> Result<(), String> {
+    for n in names {
+        let ours = CONFIGURED.lock().get(n).copied();
+        let fine = match ours {
+            Some(at) => !old(at, now),
+            // from a file or an ACME authority
+            None => super::STORE.has(n),
+        };
+        if !fine || !super::STORE.has(n) {
+            super::STORE.insert(std::slice::from_ref(n), issue(std::slice::from_ref(n))?);
+            CONFIGURED.lock().insert(n.clone(), now);
+        }
+    }
+    Ok(())
 }
 
 /// Issue a short-lived leaf certificate signed by the local CA.
@@ -206,4 +263,37 @@ pub fn trust(storage: &Path) -> Result<(), String> {
 
 fn days_from_now(days: i64) -> time::OffsetDateTime {
     time::OffsetDateTime::now_utc() + time::Duration::days(days)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn certificates_are_renewed_and_bounded() {
+        crate::init_crypto();
+        let d = tempfile::tempdir().unwrap();
+        init(d.path()).unwrap();
+        let name = ["renew.test".to_string()];
+        let serial = || {
+            let ck = super::super::STORE.lookup("renew.test").unwrap();
+            ck.cert[0].to_vec()
+        };
+        ensure(&name).unwrap();
+        let first = serial();
+        ensure(&name).unwrap();
+        assert_eq!(first, serial());
+        ensure_at(&name, SystemTime::now() + RENEW_AFTER).unwrap();
+        assert_ne!(first, serial());
+
+        set_on_demand(&["app.test".into()]);
+        assert!(!allowed_on_demand("a.localhost"));
+        set_on_demand(&["localhost".into()]);
+        assert!(allowed_on_demand("a.localhost"));
+        for i in 0..MINTED + 10 {
+            on_demand(&format!("n{i}.localhost")).unwrap();
+        }
+        assert!(ON_THE_FLY.lock().len() <= MINTED);
+        assert!(!super::super::STORE.has("n1.localhost"));
+    }
 }

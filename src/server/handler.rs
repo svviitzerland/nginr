@@ -32,7 +32,7 @@ where
             .insert(header::CONTENT_TYPE, HeaderValue::from_static("text/plain"));
         return Ok(r);
     }
-    let req = req.map(|b| {
+    let mut req = req.map(|b| {
         if b.is_end_stream() {
             b.map_err(Into::into).boxed_unsync()
         } else {
@@ -70,6 +70,7 @@ where
                 .map(|v| v.as_bytes()),
         );
     }
+    drop_listed(req.headers_mut());
     // Request facts kept for logging and for handle_errors (which needs a request to route).
     let need_snapshot = site.log.is_some() || site.errors.is_some();
     let snapshot = need_snapshot.then(|| crate::http::handlers::headers::snapshot(&req));
@@ -194,6 +195,46 @@ where
         });
     }
     Ok(resp)
+}
+
+/// Remove the fields a client's `Connection` names, before anything else runs. Later on the
+/// same names may be fields that the config has set for the upstream.
+fn drop_listed(h: &mut http::HeaderMap) {
+    let known = |t: &str| {
+        ["close", "keep-alive", "upgrade", "te"]
+            .iter()
+            .any(|k| t.eq_ignore_ascii_case(k))
+    };
+    let mut keep = Vec::new();
+    let mut listed = Vec::new();
+    for v in h.get_all(header::CONNECTION) {
+        for t in v.to_str().unwrap_or("").split(',').map(str::trim) {
+            if known(t) {
+                keep.push(t.to_string());
+            } else if !t.is_empty() {
+                listed.push(t.to_string());
+            }
+        }
+    }
+    if listed.is_empty() {
+        return;
+    }
+    for t in listed {
+        if let Ok(n) = header::HeaderName::from_bytes(t.as_bytes())
+            && !matches!(
+                n,
+                header::HOST | header::CONTENT_LENGTH | header::TRANSFER_ENCODING
+            )
+        {
+            h.remove(n);
+        }
+    }
+    h.remove(header::CONNECTION);
+    if let Ok(v) = HeaderValue::from_str(&keep.join(", "))
+        && !v.is_empty()
+    {
+        h.insert(header::CONNECTION, v);
+    }
 }
 
 fn metrics_observe(resp: &Resp, ctx: &Ctx) {

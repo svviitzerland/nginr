@@ -291,10 +291,10 @@ impl AccessLog {
                     out,
                     "{} - {} [{}] \"{} {} {}\" {} ",
                     r.client_ip.unwrap_or(r.remote_ip),
-                    r.user.unwrap_or("-"),
+                    Quoted(r.user.unwrap_or("-")),
                     t,
                     r.method,
-                    r.uri,
+                    Quoted(r.uri),
                     r.proto,
                     r.status,
                 );
@@ -302,7 +302,12 @@ impl AccessLog {
                     Some(n) => write!(out, "{n}"),
                     None => write!(out, "-"),
                 };
-                let _ = writeln!(out, " \"{}\" \"{}\"", r.referer, r.user_agent);
+                let _ = writeln!(
+                    out,
+                    " \"{}\" \"{}\"",
+                    Quoted(r.referer),
+                    Quoted(r.user_agent)
+                );
             }
             Format::Console => {
                 let _ = write!(
@@ -321,6 +326,22 @@ impl AccessLog {
                 out.push(b'\n');
             }
         }
+    }
+}
+
+/// Text of a client inside quotes, escaped the way nginx does it.
+struct Quoted<'a>(&'a str);
+
+impl std::fmt::Display for Quoted<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        use std::fmt::Write;
+        for c in self.0.chars() {
+            match c {
+                '"' | '\\' | '\0'..='\x1f' | '\x7f' => write!(f, "\\x{:02X}", c as u32)?,
+                c => f.write_char(c)?,
+            }
+        }
+        Ok(())
     }
 }
 

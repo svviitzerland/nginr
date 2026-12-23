@@ -14,7 +14,8 @@ use std::sync::{Arc, LazyLock};
 struct Certs {
     exact: HashMap<String, Arc<CertifiedKey>>,
     wildcard: HashMap<String, Arc<CertifiedKey>>, // key: "example.com" for *.example.com
-    default: Option<Arc<CertifiedKey>>,
+    /// For clients that send no name, or one we do not have: the name it belongs to.
+    default: Option<(String, Arc<CertifiedKey>)>,
 }
 
 /// Process-wide SNI store. Certificates can be swapped in at any time (ACME renewals)
@@ -41,17 +42,33 @@ impl CertStore {
             let mut c = (**cur).clone();
             for n in names {
                 let n = n.to_ascii_lowercase();
+                if c.default.as_ref().is_none_or(|(d, _)| *d == n) {
+                    c.default = Some((n.clone(), ck.clone()));
+                }
                 if let Some(base) = n.strip_prefix("*.") {
                     c.wildcard.insert(base.to_string(), ck.clone());
                 } else {
                     c.exact.insert(n, ck.clone());
                 }
             }
-            if c.default.is_none() {
-                c.default = Some(ck.clone());
-            }
             c
         });
+    }
+
+    /// Make a name of the current config the default one.
+    pub fn set_default(&self, name: &str) {
+        let name = name.to_ascii_lowercase();
+        if let Some(ck) = self.lookup(&name) {
+            self.certs.rcu(|cur| {
+                let mut c = (**cur).clone();
+                c.default = Some((name.clone(), ck.clone()));
+                c
+            });
+        }
+    }
+
+    fn default_cert(&self) -> Option<Arc<CertifiedKey>> {
+        self.certs.load().default.as_ref().map(|(_, ck)| ck.clone())
     }
 
     pub fn has(&self, name: &str) -> bool {
@@ -87,14 +104,12 @@ impl ResolvesServerCert for CertStore {
             Some(n) => self.lookup(n).or_else(|| {
                 // Unknown name on an internal-CA host: mint one on the fly (local dev convenience)
                 if internal::allowed_on_demand(n) {
-                    internal::issue(&[n.to_string()])
-                        .ok()
-                        .inspect(|ck| self.insert(&[n.to_string()], ck.clone()))
+                    internal::on_demand(n)
                 } else {
-                    self.certs.load().default.clone()
+                    self.default_cert()
                 }
             }),
-            None => self.certs.load().default.clone(),
+            None => self.default_cert(),
         }
     }
 }

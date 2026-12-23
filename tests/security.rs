@@ -897,3 +897,222 @@ async fn placeholders_carry_no_syntax() {
     .await;
     assert!(r.to_lowercase().contains("content-type: text/plain"), "{r}");
 }
+
+/// A backend for the ways an upstream and a client can get out of step. It keeps its
+/// connections open and answers by path.
+async fn moody() -> u16 {
+    let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = l.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        while let Ok((mut s, _)) = l.accept().await {
+            tokio::spawn(async move {
+                let mut buf = Vec::new();
+                loop {
+                    let end = loop {
+                        if let Some(i) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                            break i + 4;
+                        }
+                        let mut b = [0u8; 4096];
+                        match s.read(&mut b).await {
+                            Ok(n) if n > 0 => buf.extend_from_slice(&b[..n]),
+                            _ => return,
+                        }
+                    };
+                    let head = String::from_utf8_lossy(&buf[..end]).to_lowercase();
+                    buf.drain(..end);
+                    if head.contains(" /never ") {
+                        tokio::time::sleep(Duration::from_secs(30)).await;
+                    }
+                    if head.contains(" /tunnel ") {
+                        let _ = s
+                            .write_all(b"HTTP/1.1 101 Switching Protocols\r\nConnection: upgrade\r\nUpgrade: websocket\r\n\r\n")
+                            .await;
+                        let mut b = [0u8; 64];
+                        while let Ok(n) = s.read(&mut b).await
+                            && n > 0
+                        {
+                            let _ = s.write_all(&b[..n]).await;
+                        }
+                        return;
+                    }
+                    if head.contains(" /continue ") {
+                        let len: usize = head
+                            .lines()
+                            .find_map(|l| l.strip_prefix("content-length: "))
+                            .and_then(|v| v.parse().ok())
+                            .unwrap();
+                        let _ = s.write_all(b"HTTP/1.1 100 Continue\r\n\r\n").await;
+                        while buf.len() < len {
+                            let mut b = [0u8; 4096];
+                            match s.read(&mut b).await {
+                                Ok(n) if n > 0 => buf.extend_from_slice(&b[..n]),
+                                _ => return,
+                            }
+                        }
+                        buf.clear();
+                    }
+                    // the head it saw, so tests can look at what arrived
+                    let r = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{head}",
+                        head.len()
+                    );
+                    if s.write_all(r.as_bytes()).await.is_err() {
+                        return;
+                    }
+                }
+            });
+        }
+    });
+    port
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_client_that_leaves_frees_its_place() {
+    let up = moody().await;
+    for opts in ["", " {\n\t\theader_up X-A b\n\t}"] {
+        let p = free_port();
+        let _s = start(
+            "",
+            &format!(":{p} {{\n\treverse_proxy 127.0.0.1:{up} max_conns=2{opts}\n}}\n"),
+        )
+        .await;
+        for _ in 0..2 {
+            let mut c = TcpStream::connect(("127.0.0.1", p)).await.unwrap();
+            c.write_all(b"GET /never HTTP/1.1\r\nHost: t\r\n\r\n")
+                .await
+                .unwrap();
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert_eq!(get(p, "/ok").await, 200, "{opts}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_unfinished_body_holds_up_nobody_else() {
+    let up = moody().await;
+    let p = free_port();
+    let _s = start(
+        "",
+        &format!(":{p} {{\n\treverse_proxy 127.0.0.1:{up} {{\n\t\theader_up X-A b\n\t}}\n}}\n"),
+    )
+    .await;
+    let mut open = Vec::new();
+    for _ in 0..24 {
+        let mut c = TcpStream::connect(("127.0.0.1", p)).await.unwrap();
+        c.write_all(
+            b"POST /early HTTP/1.1\r\nHost: t\r\nTransfer-Encoding: chunked\r\n\r\n1\r\nA\r\n",
+        )
+        .await
+        .unwrap();
+        open.push(c);
+    }
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    for _ in 0..24 {
+        let r = tokio::time::timeout(Duration::from_secs(3), get(p, "/ok")).await;
+        assert_eq!(r.expect("held up"), 200);
+    }
+    // a body that is not one is the client's fault, not the upstream's
+    let bad = "POST /a HTTP/1.1\r\nHost: t\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\nzz\r\n";
+    assert_ne!(status(p, bad).await, 502);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn interim_answers_do_not_stop_an_upload() {
+    let up = moody().await;
+    let p = free_port();
+    let _s = start(
+        "",
+        &format!(":{p} {{\n\treverse_proxy 127.0.0.1:{up}\n}}\n"),
+    )
+    .await;
+    let mut c = TcpStream::connect(("127.0.0.1", p)).await.unwrap();
+    c.write_all(b"POST /continue HTTP/1.1\r\nHost: t\r\nContent-Length: 200000\r\nConnection: close\r\n\r\n")
+        .await
+        .unwrap();
+    for _ in 0..20 {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        c.write_all(&[b'x'; 10_000]).await.unwrap();
+    }
+    let mut out = Vec::new();
+    tokio::time::timeout(Duration::from_secs(5), c.read_to_end(&mut out))
+        .await
+        .expect("an answer")
+        .unwrap();
+    assert!(String::from_utf8_lossy(&out).contains("HTTP/1.1 200 OK"));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn what_the_config_sets_reaches_the_upstream() {
+    let up = moody().await;
+    let p = free_port();
+    let _s = start(
+        "\ttrusted_proxies 127.0.0.1/32\n",
+        &format!(":{p} {{\n\trequest_header X-Level low\n\treverse_proxy 127.0.0.1:{up}\n}}\n"),
+    )
+    .await;
+    let ask = |fields: &str| format!("GET /x HTTP/1.1\r\nHost: t\r\n{fields}\r\n");
+    let r = raw(
+        p,
+        ask("Connection: close, X-Level\r\nX-Level: high\r\nX-Forwarded-For: 6.6.6.6\r\nX-Forwarded-For: 203.0.113.9\r\n").as_bytes(),
+    )
+    .await;
+    assert!(r.contains("x-level: low"), "{r}");
+    assert!(
+        r.contains("x-forwarded-for: 6.6.6.6, 203.0.113.9, 127.0.0.1"),
+        "{r}"
+    );
+    // HTTP/2 inside a tunnel would pass every rule unseen
+    let r = raw(
+        p,
+        ask("Connection: Upgrade, HTTP2-Settings\r\nUpgrade: h2c\r\nHTTP2-Settings: AAMAAABk\r\n")
+            .as_bytes(),
+    )
+    .await;
+    assert!(
+        r.contains("200 OK") && !r.contains("upgrade") && !r.contains("http2-settings"),
+        "{r}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_stop_lets_tunnels_finish() {
+    let up = moody().await;
+    let p = free_port();
+    let s = start(
+        "\tgrace_period 5s\n",
+        &format!(":{p} {{\n\treverse_proxy 127.0.0.1:{up}\n}}\n"),
+    )
+    .await;
+    let mut c = TcpStream::connect(("127.0.0.1", p)).await.unwrap();
+    c.write_all(
+        b"GET /tunnel HTTP/1.1\r\nHost: t\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\r\n",
+    )
+    .await
+    .unwrap();
+    let mut b = [0u8; 512];
+    let n = c.read(&mut b).await.unwrap();
+    assert!(b[..n].starts_with(b"HTTP/1.1 101"));
+    s.trigger_shutdown();
+    let stop = tokio::spawn({
+        let s = s.clone();
+        async move { s.wait_shutdown().await }
+    });
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    assert!(!stop.is_finished());
+    c.write_all(b"still here").await.unwrap();
+    let n = c.read(&mut b).await.unwrap();
+    assert_eq!(&b[..n], b"still here");
+    drop(c);
+    tokio::time::timeout(Duration::from_secs(3), stop)
+        .await
+        .expect("stops once the tunnel is closed")
+        .unwrap();
+}
+
+#[test]
+fn a_cut_off_config_is_refused() {
+    for bad in ["garbage {{{", ":80 {\n\trespond x\n", "{\n\tadmin off\n"] {
+        assert!(nginr::config::build::load_str(bad, "t").is_err(), "{bad}");
+    }
+}

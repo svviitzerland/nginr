@@ -58,6 +58,14 @@ async fn start_inner(server: Arc<Server>, want: Option<String>) {
             return;
         }
     };
+    if l.as_ref()
+        .and_then(|l| l.local_addr().ok())
+        .is_some_and(|a| !a.ip().is_loopback())
+    {
+        tracing::warn!(
+            "the admin API on {addr} can be reached from other machines and has no login. Whoever reaches it controls this server"
+        );
+    }
     *RUNNING.lock() = Some((addr.clone(), tok.clone()));
     if l.is_some() {
         tracing::info!("admin API on http://{addr}");
@@ -76,7 +84,14 @@ async fn start_inner(server: Arc<Server>, want: Option<String>) {
         loop {
             let (s, _) = tokio::select! {
                 _ = tok.cancelled() => return,
-                r = l.accept() => match r { Ok(v) => v, Err(_) => continue },
+                r = l.accept() => match r {
+                    Ok(v) => v,
+                    Err(_) => {
+                        // out of file descriptors: trying again at once would spin
+                        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                        continue;
+                    }
+                },
             };
             let server = server.clone();
             tokio::spawn(async move {
@@ -142,13 +157,10 @@ fn allowed(req: &http::Request<Incoming>) -> bool {
         .and_then(|v| v.to_str().ok())
     {
         None => true,
-        Some(o) => {
-            let oh = o.split("://").nth(1).unwrap_or("");
-            matches!(
-                crate::http::strip_port(oh),
-                "localhost" | "127.0.0.1" | "[::1]"
-            )
-        }
+        // only pages of the admin API itself, not of whatever else runs on localhost
+        Some(o) => o
+            .split_once("://")
+            .is_some_and(|(_, o)| o.eq_ignore_ascii_case(host)),
     };
     local && origin_ok
 }

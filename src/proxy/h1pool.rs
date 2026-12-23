@@ -104,7 +104,12 @@ pub async fn send(
 ) -> Result<(http::Response<hyper::body::Incoming>, Sender, Mark), PoolError> {
     let mut req = req;
     if let Some((mut s, mark)) = take_idle(hostport, idle_timeout)
-        && s.ready().await.is_ok()
+        // it is idle, so this is a formality: never wait on it for long
+        && (s.is_ready()
+            || matches!(
+                tokio::time::timeout(Duration::from_millis(250), s.ready()).await,
+                Ok(Ok(()))
+            ))
     {
         *in_use.lock() = Some(mark.clone());
         match s.try_send_request(req).await {

@@ -33,6 +33,20 @@ static INHERITED: LazyLock<parking_lot::Mutex<HashMap<SocketAddr, Vec<i32>>>> =
         parking_lot::Mutex::new(m)
     });
 
+/// Close what the parent handed down for addresses that are no longer in the config. Left
+/// open, they would take connections that nobody answers.
+#[cfg(unix)]
+pub fn close_unused() {
+    use std::os::fd::FromRawFd;
+    for (addr, fds) in INHERITED.lock().drain() {
+        for fd in fds {
+            // SAFETY: as in `bind_group`, and `drain` hands each fd out once.
+            drop(unsafe { std::net::TcpListener::from_raw_fd(fd) });
+        }
+        tracing::info!(%addr, "closed an inherited listener that is not in the config");
+    }
+}
+
 /// One listening socket per worker. On Linux each is its own SO_REUSEPORT socket so the
 /// kernel balances connections across workers (nginx `listen ... reuseport`). Elsewhere the
 /// workers share one socket.
