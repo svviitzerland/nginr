@@ -94,6 +94,7 @@ impl Handler for Access {
         ctx: &'a mut Ctx,
         next: Next<'a>,
     ) -> BoxFut<'a, HandlerResult> {
+        ctx.private = true;
         for r in &self.rules {
             if (r.all || r.nets.contains(ctx.client))
                 && r.matcher.as_ref().is_none_or(|m| m.matches(&req, ctx))

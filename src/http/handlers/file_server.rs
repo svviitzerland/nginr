@@ -113,7 +113,13 @@ fn hot(
     let etag = etag_for(mtime, size, encoding);
     let data = if size <= SMALL_FILE {
         // a cold read of a small file is cheap; avoid the blocking-pool hop
-        Some(Bytes::from(std::fs::read(path).ok()?))
+        let d = std::fs::read(path).ok()?;
+        if d.len() as u64 != size {
+            // it changed since `stat` last looked
+            TL.with(|c| c.borrow_mut().meta.remove(path));
+            return None;
+        }
+        Some(Bytes::from(d))
     } else {
         None
     };
@@ -178,6 +184,12 @@ fn has_dotfile(root: &Path, path: &Path) -> bool {
             let n = c.as_os_str().as_encoded_bytes();
             n.first() == Some(&b'.') && n != b".well-known"
         })
+}
+
+/// Whether a URL path asks for a directory.
+fn names_directory(url_path: &str) -> bool {
+    let p = percent_encoding::percent_decode_str(url_path).decode_utf8_lossy();
+    p.ends_with('/') || p.ends_with("/.")
 }
 
 pub struct FileServer {
@@ -297,10 +309,15 @@ impl FileServer {
         ))
     }
 
-    fn hidden(&self, p: &Path) -> bool {
-        if self.hide.is_empty() {
-            return false;
-        }
+    /// Whether `p` or a directory between it and `root` is on the `hide` list.
+    fn hidden(&self, root: &Path, p: &Path) -> bool {
+        !self.hide.is_empty()
+            && p.ancestors()
+                .take_while(|a| *a != root)
+                .any(|a| self.hides(a))
+    }
+
+    fn hides(&self, p: &Path) -> bool {
         let name = p
             .file_name()
             .map(|f| f.to_string_lossy().to_string())
@@ -332,14 +349,22 @@ impl FileServer {
         let Some(mut path) = safe_join(&root, url_path) else {
             return Some(error_response(StatusCode::NOT_FOUND));
         };
-        if (!self.dotfiles && has_dotfile(&root, &path)) || self.hidden(&path) {
+        if (!self.dotfiles && has_dotfile(&root, &path)) || self.hidden(&root, &path) {
             return None;
         }
         let mut meta = stat(&path)?;
         if meta.is_dir {
             if !url_path.ends_with('/') {
                 // canonical directory URL
-                let mut loc = format!("{url_path}/");
+                // seen from outside: a prefix may have been stripped on the way here
+                let seen = ctx.original_uri.path();
+                let seen = if seen.ends_with(url_path) {
+                    seen
+                } else {
+                    url_path
+                };
+                // `//name/` would lead to another host
+                let mut loc = format!("/{}/", seen.trim_start_matches('/'));
                 if let Some(q) = req.uri.query() {
                     loc.push('?');
                     loc.push_str(q);
@@ -365,11 +390,17 @@ impl FileServer {
                     path = p;
                     meta = m;
                 }
-                None if self.browse => return Some(browse(&path, url_path, req).await),
+                None if self.browse => {
+                    let hidden = |p: &Path| self.hidden(&root, p);
+                    return Some(browse(&path, url_path, req, hidden).await);
+                }
                 None => return None,
             }
+        } else if names_directory(url_path) {
+            // `/page.html/` is not the file, and rules for `/page.html` did not see it
+            return None;
         }
-        if !meta.is_file || self.hidden(&path) {
+        if !meta.is_file || self.hidden(&root, &path) {
             return None;
         }
         Some(self.serve_file(req, &path, meta).await)
@@ -403,11 +434,11 @@ impl FileServer {
                 }
             }
         }
-        let size = file_meta.len;
-        let mtime = file_meta.mtime;
-        let Some(hot) = hot(&file_path, size, mtime, encoding, path) else {
+        let load = |m: &Meta| hot(&file_path, m.len, m.mtime, encoding, path);
+        let Some(hot) = load(&file_meta).or_else(|| load(&stat(&file_path)?)) else {
             return error_response(StatusCode::NOT_FOUND);
         };
+        let (size, mtime) = (hot.size, hot.mtime);
         let etag: &str = &hot.etag_str;
 
         let mut resp = Response::new(crate::http::empty_body());
@@ -567,15 +598,21 @@ impl Handler for FileServer {
 }
 
 pub fn accepts(accept_encoding: &str, enc: &str) -> bool {
-    accept_encoding.split(',').any(|part| {
+    // a name that is listed counts, `*` stands for the ones that are not
+    let mut any = false;
+    for part in accept_encoding.split(',') {
         let mut it = part.split(';');
         let name = it.next().unwrap_or("").trim();
         let q_zero = it.any(|p| {
             let p = p.trim();
             p == "q=0" || p == "q=0.0" || p == "q=0.00" || p == "q=0.000"
         });
-        (name.eq_ignore_ascii_case(enc) || name == "*") && !q_zero
-    })
+        if name.eq_ignore_ascii_case(enc) {
+            return !q_zero;
+        }
+        any |= name == "*" && !q_zero;
+    }
+    any
 }
 
 pub(crate) fn etag_for(mtime: SystemTime, size: u64, enc: Option<&str>) -> String {
@@ -659,12 +696,17 @@ fn html_escape(s: &str) -> String {
         .replace('"', "&quot;")
 }
 
-async fn browse(dir: &Path, url_path: &str, req: &http::request::Parts) -> Resp {
+async fn browse(
+    dir: &Path,
+    url_path: &str,
+    req: &http::request::Parts,
+    hidden: impl Fn(&Path) -> bool,
+) -> Resp {
     let mut entries = Vec::new();
     if let Ok(mut rd) = tokio::fs::read_dir(dir).await {
         while let Ok(Some(e)) = rd.next_entry().await {
             let name = e.file_name().to_string_lossy().to_string();
-            if name.starts_with('.') {
+            if name.starts_with('.') || hidden(&e.path()) {
                 continue;
             }
             let meta = e.metadata().await.ok();

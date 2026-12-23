@@ -143,6 +143,11 @@ pub fn compile_block(nodes: &[Node], b: &mut BuildCtx, sorted: bool) -> Result<V
 
     let mut out = Vec::new();
     let mut i = 0;
+    // Rules about paths are checked again once `rewrite`, `uri` and `try_files` are done:
+    // `deny /secret.html` has to hold for `/secret` too when that serves the same file.
+    let rewrites = |n: &Node| matches!(n.name.as_str(), "rewrite" | "uri" | "try_files");
+    let last_rewrite = items.iter().rposition(|n| sorted && rewrites(n));
+    let mut again = None;
     let res: Result<(), String> = (|| {
         while i < items.len() {
             let n = items[i];
@@ -185,9 +190,14 @@ pub fn compile_block(nodes: &[Node], b: &mut BuildCtx, sorted: bool) -> Result<V
                         .filter(rule)
                         .map(|n| take_matcher(n, b))
                         .collect::<Result<Vec<_>, _>>()?;
+                    let by_path = rules.iter().any(|(m, _)| m.is_some());
+                    let handler: SharedHandler = Arc::new(Access::build(&rules)?);
+                    if by_path && last_rewrite.is_some() {
+                        again = Some(handler.clone());
+                    }
                     out.push(Entry {
                         matcher: None,
-                        handler: Arc::new(Access::build(&rules)?),
+                        handler,
                     });
                 }
                 "route" => {
@@ -209,6 +219,14 @@ pub fn compile_block(nodes: &[Node], b: &mut BuildCtx, sorted: bool) -> Result<V
                         matcher: m,
                         handler: h,
                     });
+                    if last_rewrite == Some(i)
+                        && let Some(handler) = again.take()
+                    {
+                        out.push(Entry {
+                            matcher: None,
+                            handler,
+                        });
+                    }
                     i += 1;
                 }
             }

@@ -325,7 +325,12 @@ pub fn proto_str(v: http::Version) -> &'static str {
 }
 
 pub fn query_param(query: &str, name: &str) -> Option<String> {
-    query.split('&').find_map(|kv| {
+    query_params(query, name).next()
+}
+
+/// Every value a name has. Backends disagree on which one counts.
+pub fn query_params<'a>(query: &'a str, name: &'a str) -> impl Iterator<Item = String> + 'a {
+    query.split('&').filter_map(move |kv| {
         let (k, v) = kv.split_once('=').unwrap_or((kv, ""));
         let k = percent_encoding::percent_decode_str(k).decode_utf8_lossy();
         (k == name).then(|| {

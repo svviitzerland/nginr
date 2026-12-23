@@ -83,6 +83,9 @@ pub struct Ctx {
     pub upstream: Option<std::sync::Arc<str>>,
     pub cache_status: Option<&'static str>,
     pub user: Option<String>,
+    /// The answer depends on who asks: a `cache` around the handler that said so must not
+    /// keep it.
+    pub private: bool,
 }
 
 impl Ctx {
@@ -101,6 +104,7 @@ impl Ctx {
             upstream: None,
             cache_status: None,
             user: None,
+            private: false,
         }
     }
     pub fn scheme(&self) -> &'static str {
@@ -247,7 +251,48 @@ pub fn request_host(req: &Req) -> String {
         .map(|s| s.to_string())
         .or_else(|| req.uri().authority().map(|a| a.as_str().to_string()))
         .unwrap_or_default();
-    strip_port(&raw).to_ascii_lowercase()
+    let host = strip_port(&raw).to_ascii_lowercase();
+    // `example.com.` is the same name written in full
+    match host.strip_suffix('.') {
+        Some(h) => h.to_string(),
+        None => host,
+    }
+}
+
+/// Whether a host name (without port) is one a client may send. It ends up in file paths,
+/// cache keys and redirects through `{host}`, so nothing but names and addresses passes.
+pub fn valid_host(host: &[u8]) -> bool {
+    if let Some(v6) = host.strip_prefix(b"[") {
+        return v6
+            .strip_suffix(b"]")
+            .is_some_and(|a| a.iter().all(|b| b.is_ascii_hexdigit() || b":.".contains(b)));
+    }
+    let mut prev = b'.';
+    for &b in host {
+        let ok = match b {
+            b'.' => prev != b'.',
+            b'-' | b'_' => true,
+            _ => b.is_ascii_alphanumeric(),
+        };
+        if !ok {
+            return false;
+        }
+        prev = b;
+    }
+    true
+}
+
+/// The same for a request: at most one Host field, and a valid one.
+pub fn host_ok<B>(req: &http::Request<B>) -> bool {
+    let mut fields = req.headers().get_all(http::header::HOST).iter();
+    let raw = match fields.next() {
+        Some(h) => match h.to_str() {
+            Ok(h) => h,
+            Err(_) => return false,
+        },
+        None => req.uri().authority().map_or("", |a| a.as_str()),
+    };
+    fields.next().is_none() && valid_host(strip_port(raw).as_bytes())
 }
 
 pub fn strip_port(hostport: &str) -> &str {
@@ -331,7 +376,14 @@ pub fn set_path(req: &mut Req, new_path: &str, new_query: Option<&str>) {
         _ => new_path.to_string(),
     };
     let mut parts = req.uri().clone().into_parts();
-    if let Ok(p) = pq.parse() {
+    let p = pq.parse().or_else(|_| {
+        // Placeholders can bring in characters a URI may not have. Leaving the old path in
+        // place would skip the rewrite, so they are encoded.
+        use percent_encoding::{AsciiSet, CONTROLS, utf8_percent_encode};
+        const BAD: &AsciiSet = &CONTROLS.add(b' ').add(b'"').add(b'#').add(b'<').add(b'>');
+        utf8_percent_encode(&pq, BAD).to_string().parse()
+    });
+    if let Ok(p) = p {
         parts.path_and_query = Some(p);
         if let Ok(u) = http::Uri::from_parts(parts) {
             *req.uri_mut() = u;

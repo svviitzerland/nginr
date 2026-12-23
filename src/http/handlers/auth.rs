@@ -26,10 +26,15 @@ pub struct BasicAuth {
 impl BasicAuth {
     pub fn build(n: &Node) -> Result<BasicAuth, String> {
         let mut realm = "restricted".to_string();
-        for a in &n.args {
-            if a != "bcrypt" {
-                realm = a.clone();
-            }
+        let mut names = n.args.iter().filter(|a| *a != "bcrypt");
+        if let Some(a) = names.next() {
+            realm = a.clone();
+        }
+        if realm.starts_with('/') || names.next().is_some() {
+            return Err(format!(
+                "{}: basic_auth takes one path and one realm. For several paths use a matcher: `@private path /a /b`",
+                n.loc()
+            ));
         }
         let mut users = HashMap::new();
         for c in n.children() {
@@ -107,6 +112,7 @@ impl Handler for BasicAuth {
         ctx: &'a mut Ctx,
         next: Next<'a>,
     ) -> BoxFut<'a, HandlerResult> {
+        ctx.private = true;
         Box::pin(async move {
             // bcrypt is CPU heavy: keep it off the async workers.
             let user = if req.headers().contains_key(header::AUTHORIZATION) {

@@ -1668,7 +1668,7 @@ mod tests {
             ),
             (field("a", "") + &file("a.jpg", &big), At::File),
             (
-                file("a.jpg", &big) + &field("b", "<script>alert(1)</script>"),
+                file("a.jpg", &big) + &field("b", "<script>alert(1)</script>") + "--X--",
                 At::Refused,
             ),
             (file("a.jpg", &big) + &file("a.php", "x"), At::Refused),

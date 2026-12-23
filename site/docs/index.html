@@ -149,6 +149,11 @@ location ~ \.php$ { reverse_proxy php:9000 }</code></pre>
 <p>ETag and Last-Modified, 304 responses, byte ranges and an in memory cache for small hot files are automatic.</p>
 <h3>Single page apps</h3>
 <pre><code>try_files {path} /index.html</code></pre>
+<p>Error pages of your own, for every error or for chosen ones:</p>
+<pre><code>handle_errors 404 5xx {
+	rewrite * /error.html
+	file_server
+}</code></pre>
 </section><section id="compression"><h2>Compression</h2>
 <pre><code>encode zstd br gzip
 encode {
@@ -287,10 +292,10 @@ request_body {
 	skip_fields password html   # fields that may hold anything
 	threshold 5                 # one clear attack is 5
 	max_body 1MB                # how much of a body is inspected
-	oversize block              # or pass. what to do with text bodies above that
+	oversize block              # or pass. what to do with bodies above that
 	block_bots ai               # crawlers that say they collect for AI
 }</code></pre>
-<p>Uploaded files are not inspected, only their names. The same goes for bodies sent as images, video or another binary type, so make sure your app checks the <code>Content-Type</code> before it parses one. Bodies that are compressed are unpacked first. A body nginr can not read, like a broken multipart form, counts as an attack because parsers disagree about it.</p>
+<p>Uploaded files are not inspected, only their names. The same goes for bodies sent as images, video or another binary type, so make sure your app checks the <code>Content-Type</code> before it parses one. A long upload is checked part by part while it passes, so only a single form field has to fit in <code>max_body</code>. An attack found that late ends the upload. Bodies that are compressed are unpacked first. A body nginr can not read, like a broken multipart form, counts as an attack because parsers disagree about it.</p>
 <h3>What it can and can not do</h3>
 <div class="tscroll"><table><tr><th>Test set</th><th>Requests</th><th>Blocked</th></tr>
 <tr><td>open-appsec attacks</td><td>73,924</td><td>95.9%</td></tr>

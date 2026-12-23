@@ -701,3 +701,199 @@ async fn user_limits_run_after_login() {
         assert_eq!(get_with(p, "/", &h).await, 429);
     }
 }
+
+/// The body of an answer.
+async fn text(port: u16, path: &str, extra: &str) -> (u16, String) {
+    let r = raw(
+        port,
+        format!("GET {path} HTTP/1.1\r\nHost: t\r\n{extra}Connection: close\r\n\r\n").as_bytes(),
+    )
+    .await;
+    let code = r.get(9..12).and_then(|c| c.parse().ok()).unwrap_or(0);
+    let body = r.split_once("\r\n\r\n").map_or("", |(_, b)| b);
+    (code, body.to_string())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn host_names_stay_names() {
+    let d = tempfile::tempdir().unwrap();
+    for (p, t) in [("sites/a.test/x.txt", "a"), ("private/x.txt", "secret")] {
+        let p = d.path().join(p);
+        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+        std::fs::write(p, t).unwrap();
+    }
+    for global in ["", "\tfast_lane off\n"] {
+        let (p, h) = (free_port(), free_port());
+        let _s = start(
+            global,
+            &format!(
+                ":{p} {{\n\troot * {0}/sites/{{host}}\n\tfile_server\n}}\n\
+                 :{h} {{\n\troot * {0}/sites/{{header.X-Site}}\n\tfile_server\n}}\n",
+                d.path().display()
+            ),
+        )
+        .await;
+        let ask = |host: &str| {
+            format!("GET /x.txt HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n\r\n")
+        };
+        assert_eq!(status(p, &ask("a.test")).await, 200);
+        assert_eq!(status(p, &ask("A.test.:80")).await, 200);
+        for bad in [
+            "../private",
+            "..",
+            "a.test/../../private",
+            ".",
+            "a..test",
+            "a\\b",
+        ] {
+            assert_eq!(status(p, &ask(bad)).await, 400, "{bad}");
+        }
+        assert_eq!(get_with(h, "/x.txt", "X-Site: a.test\r\n").await, 200);
+        assert_eq!(get_with(h, "/x.txt", "X-Site: ../private\r\n").await, 404);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn rules_hold_for_other_names_of_a_file() {
+    let d = tempfile::tempdir().unwrap();
+    for n in ["secret.html", "dump.sql", "dir/k.txt", "err.html"] {
+        let p = d.path().join(n);
+        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+        std::fs::write(p, "0123456789").unwrap();
+    }
+    let root = d.path().display();
+    for global in ["", "\tfast_lane off\n"] {
+        let (plain, rules, tries, hide, errs) = (
+            free_port(),
+            free_port(),
+            free_port(),
+            free_port(),
+            free_port(),
+        );
+        let _s = start(
+            global,
+            &format!(
+                ":{plain} {{\n\troot * {root}\n\tfile_server\n}}\n\
+                 :{rules} {{\n\troot * {root}\n\t@sql path *.sql\n\trespond @sql no 403\n\tfile_server\n}}\n\
+                 :{tries} {{\n\troot * {root}\n\tdeny /secret.html all\n\ttry_files {{path}} {{path}}.html\n\tfile_server\n}}\n\
+                 :{hide} {{\n\troot * {root}\n\tfile_server {{\n\t\thide dir\n\t\tbrowse\n\t}}\n}}\n\
+                 :{errs} {{\n\troot * {root}\n\t@login path /login\n\terror @login 401\n\thandle_errors 404 {{\n\t\trewrite * /err.html\n\t\tfile_server\n\t}}\n\tfile_server\n}}\n"
+            ),
+        )
+        .await;
+        assert_eq!(get(plain, "/dump.sql").await, 200);
+        for p in ["/dump.sql/", "/dump.sql/."] {
+            assert_eq!(get(plain, p).await, 404, "{p}");
+            assert_ne!(get(rules, p).await, 200, "{p}");
+        }
+        assert_eq!(get(tries, "/err").await, 200);
+        assert_eq!(get(tries, "/secret.html").await, 403);
+        assert_eq!(get(tries, "/secret").await, 403);
+        assert_eq!(get(hide, "/dir/k.txt").await, 404);
+        let (code, list) = text(hide, "/", "").await;
+        assert!(code == 200 && list.contains("err.html") && !list.contains("dir"));
+        // an error page for 404 only, whole, with the status of the error
+        assert_eq!(
+            text(errs, "/none", "Range: bytes=0-3\r\nIf-None-Match: *\r\n").await,
+            (404, "0123456789".into())
+        );
+        assert_eq!(text(errs, "/login", "").await, (401, String::new()));
+    }
+    let bad = "{\n\tadmin off\n}\n:1 {\n\thandle /a* {\n\t\thandle_errors {\n\t\t\trespond x\n\t\t}\n\t}\n}\n";
+    assert!(nginr::config::build::load_str(bad, "t").is_err());
+}
+
+/// A backend that answers with the given fields and says which cookie it saw.
+async fn cookie_echo(fields: &'static str) -> u16 {
+    let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = l.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        while let Ok((mut s, _)) = l.accept().await {
+            tokio::spawn(async move {
+                let mut buf = vec![0; 8192];
+                let n = s.read(&mut buf).await.unwrap_or(0);
+                let head = String::from_utf8_lossy(&buf[..n]).to_lowercase();
+                let who = head
+                    .lines()
+                    .find_map(|l| l.strip_prefix("cookie: ").or(l.strip_prefix("x-user: ")))
+                    .unwrap_or("nobody");
+                let r = format!(
+                    "HTTP/1.1 200 OK\r\n{fields}Content-Length: {}\r\nConnection: close\r\n\r\n{who}",
+                    who.len()
+                );
+                let _ = s.write_all(r.as_bytes()).await;
+            });
+        }
+    });
+    port
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_cache_keeps_nothing_private() {
+    for fields in [
+        "Cache-Control: max-age=60\r\nCache-Control: private\r\n",
+        "Cache-Control: max-age=60\r\nVary: Accept-Encoding\r\nVary: Cookie\r\n",
+        "Cache-Control: private=\"x\",max-age=60\r\n",
+    ] {
+        let up = cookie_echo(fields).await;
+        let p = free_port();
+        let _s = start(
+            "",
+            &format!(":{p} {{\n\tcache {{\n\t\tttl 5m\n\t}}\n\treverse_proxy 127.0.0.1:{up}\n}}\n"),
+        )
+        .await;
+        assert_eq!(text(p, "/", "Cookie: alice\r\n").await.1, "alice");
+        assert_eq!(text(p, "/", "").await.1, "nobody", "{fields}");
+    }
+    let up = cookie_echo("").await;
+    let (inner, user, open) = (free_port(), free_port(), free_port());
+    let hash = bcrypt::hash("pw", 4).unwrap();
+    let _s = start(
+        "\ttrusted_proxies 127.0.0.1/32\n",
+        &format!(
+            ":{inner} {{\n\tcache {{\n\t\tttl 5m\n\t}}\n\thandle {{\n\t\tallow 10.0.0.0/8\n\t\tdeny all\n\t\treverse_proxy 127.0.0.1:{up}\n\t}}\n}}\n\
+             :{user} {{\n\tbasic_auth {{\n\t\tann {hash}\n\t\tbob {hash}\n\t}}\n\trequest_header -Authorization\n\trequest_header X-User {{user}}\n\tcache {{\n\t\tttl 5m\n\t}}\n\treverse_proxy 127.0.0.1:{up}\n}}\n\
+             :{open} {{\n\tcache {{\n\t\tttl 5m\n\t}}\n\treverse_proxy 127.0.0.1:{up}\n}}\n"
+        ),
+    )
+    .await;
+    assert_eq!(
+        get_with(inner, "/", "X-Forwarded-For: 10.1.1.1\r\n").await,
+        200
+    );
+    assert_eq!(
+        get_with(inner, "/", "X-Forwarded-For: 8.8.8.8\r\n").await,
+        403
+    );
+    for (cred, name) in [("YW5uOnB3", "ann"), ("Ym9iOnB3", "bob")] {
+        let h = format!("Authorization: Basic {cred}\r\n");
+        assert_eq!(text(user, "/", &h).await.1, name);
+    }
+    // what is public is still cached
+    assert_eq!(text(open, "/", "Cookie: first\r\n").await.1, "first");
+    assert_eq!(text(open, "/", "").await.1, "first");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn placeholders_carry_no_syntax() {
+    let (up, seen) = recorder().await;
+    let (p, q) = (free_port(), free_port());
+    let _s = start(
+        "",
+        &format!(
+            ":{p} {{\n\t@u path_regexp u ^/u/([^/]+)\n\trequest_header X-From {{header.X-In}}\n\trewrite @u /i?u={{re.u.1}}\n\treverse_proxy 127.0.0.1:{up}\n}}\n\
+             :{q} {{\n\trespond \"{{query.m}} there\"\n}}\n"
+        ),
+    )
+    .await;
+    get_with(p, "/%75/a%26admin=1", "X-In: here\r\n").await;
+    let log = seen.lock().unwrap().join("\n").to_lowercase();
+    assert!(log.contains("get /i?u=a%26admin%3d1 "), "{log}");
+    assert!(log.contains("x-from: here"), "{log}");
+    let r = raw(
+        q,
+        b"GET /?m=%3Cscript%3E HTTP/1.1\r\nHost: t\r\nConnection: close\r\n\r\n",
+    )
+    .await;
+    assert!(r.to_lowercase().contains("content-type: text/plain"), "{r}");
+}

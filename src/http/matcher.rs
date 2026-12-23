@@ -32,7 +32,7 @@ impl PathPattern {
         if stars == 1 && p.starts_with('*') {
             return PathPattern::Suffix(p[1..].to_string());
         }
-        let re = format!("^{}$", regex::escape(p).replace("\\*", ".*"));
+        let re = format!("(?is)^{}$", regex::escape(p).replace("\\*", ".*"));
         PathPattern::Glob(Regex::new(&re).expect("escaped glob is valid regex"))
     }
 
@@ -46,7 +46,7 @@ impl PathPattern {
                 path.len() >= s.len()
                     && path.as_bytes()[path.len() - s.len()..].eq_ignore_ascii_case(s.as_bytes())
             }
-            PathPattern::Glob(r) => r.is_match(&path.to_ascii_lowercase()) || r.is_match(path),
+            PathPattern::Glob(r) => r.is_match(path),
         }
     }
 
@@ -292,22 +292,34 @@ fn cond_matches(c: &Cond, req: &Req, ctx: &mut Ctx) -> bool {
             let raw = req.uri().path();
             let path = super::canonical_path(raw);
             // the canonical path decides, the captures keep the client's spelling if they can
-            let caps = re.captures(&path).map(|c| re.captures(raw).unwrap_or(c));
-            let Some(caps) = caps else {
+            let Some(canonical) = re.captures(&path) else {
                 return false;
+            };
+            let spelled = re.captures(raw);
+            // a capture of the decoded path is encoded again, with what separates a query
+            let decoded = spelled.is_none();
+            let caps = spelled.unwrap_or(canonical);
+            let text = |m: &str| {
+                if !decoded {
+                    return m.to_string();
+                }
+                super::encode_path(m)
+                    .replace('&', "%26")
+                    .replace('+', "%2B")
+                    .replace('=', "%3D")
             };
             {
                 let prefix = cap.as_deref().unwrap_or("0");
                 for (i, m) in caps.iter().enumerate() {
                     if let Some(m) = m {
                         ctx.vars
-                            .insert(format!("re.{prefix}.{i}"), m.as_str().to_string());
+                            .insert(format!("re.{prefix}.{i}"), text(m.as_str()));
                     }
                 }
                 for name in re.capture_names().flatten() {
                     if let Some(m) = caps.name(name) {
                         ctx.vars
-                            .insert(format!("re.{prefix}.{name}"), m.as_str().to_string());
+                            .insert(format!("re.{prefix}.{name}"), text(m.as_str()));
                     }
                 }
                 true
@@ -319,38 +331,49 @@ fn cond_matches(c: &Cond, req: &Req, ctx: &mut Ctx) -> bool {
         }
         Cond::Method(ms) => ms.iter().any(|m| m == req.method()),
         Cond::Header(h, vals) => {
-            let present: Vec<&str> = req
+            let present: Vec<_> = req
                 .headers()
                 .get_all(h)
                 .iter()
-                .filter_map(|v| v.to_str().ok())
+                .map(|v| String::from_utf8_lossy(v.as_bytes()))
                 .collect();
-            if vals.is_empty() {
-                return !present.is_empty();
-            }
-            vals.iter().any(|want| {
-                if let Some(neg) = want.strip_prefix('!') {
-                    return present.is_empty() || present.iter().all(|p| !glob_eq(neg, p));
-                }
-                present.iter().any(|p| glob_eq(want, p))
-            })
+            let hit = if vals.is_empty() {
+                !present.is_empty()
+            } else {
+                vals.iter().any(|want| {
+                    if let Some(neg) = want.strip_prefix('!') {
+                        return present.is_empty() || present.iter().all(|p| !glob_eq(neg, p));
+                    }
+                    present.iter().any(|p| glob_eq(want, p))
+                })
+            };
+            ctx.private |= hit;
+            hit
         }
-        Cond::HeaderRegexp(h, re) => req
-            .headers()
-            .get_all(h)
-            .iter()
-            .filter_map(|v| v.to_str().ok())
-            .any(|v| re.is_match(v)),
+        Cond::HeaderRegexp(h, re) => {
+            let hit = req
+                .headers()
+                .get_all(h)
+                .iter()
+                .any(|v| re.is_match(&String::from_utf8_lossy(v.as_bytes())));
+            ctx.private |= hit;
+            hit
+        }
         Cond::Query(kvs) => {
             let q = req.uri().query().unwrap_or("");
             kvs.iter()
-                .any(|(k, v)| match super::placeholder::query_param(q, k) {
-                    Some(val) => glob_eq(v, &val),
-                    None => false,
-                })
+                .any(|(k, v)| super::placeholder::query_params(q, k).any(|val| glob_eq(v, &val)))
         }
-        Cond::RemoteIp(cs) => cs.iter().any(|c| c.contains(ctx.remote.ip())),
-        Cond::ClientIp(cs) => cs.iter().any(|c| c.contains(ctx.client)),
+        Cond::RemoteIp(cs) => {
+            let hit = cs.iter().any(|c| c.contains(ctx.remote.ip()));
+            ctx.private |= hit;
+            hit
+        }
+        Cond::ClientIp(cs) => {
+            let hit = cs.iter().any(|c| c.contains(ctx.client));
+            ctx.private |= hit;
+            hit
+        }
         Cond::Protocol(p) => match p.as_str() {
             "https" => ctx.tls,
             "http" => !ctx.tls,

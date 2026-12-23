@@ -50,11 +50,15 @@ pub fn parse_op(field: &str, vals: &[String], n: &Node) -> Result<Op, String> {
 pub fn apply(ops: &[Op], h: &mut HeaderMap, req: &Req, ctx: &Ctx) {
     for op in ops {
         match op {
-            Op::Set(k, t) => {
-                if let Ok(v) = HeaderValue::from_str(&t.render(req, ctx)) {
+            Op::Set(k, t) => match HeaderValue::from_str(&t.render(req, ctx)) {
+                Ok(v) => {
                     h.insert(k.clone(), v);
                 }
-            }
+                // not a value a header can have. The one the client sent must not stay.
+                Err(_) => {
+                    h.remove(k);
+                }
+            },
             Op::Add(k, t) => {
                 if let Ok(v) = HeaderValue::from_str(&t.render(req, ctx)) {
                     h.append(k.clone(), v);
@@ -181,7 +185,8 @@ impl Handler for Header {
     ) -> BoxFut<'a, HandlerResult> {
         Box::pin(async move {
             if self.request {
-                let mut h = std::mem::take(req.headers_mut());
+                // placeholders read the request, so it keeps its fields meanwhile
+                let mut h = req.headers().clone();
                 apply(&self.ops, &mut h, &req, ctx);
                 *req.headers_mut() = h;
                 return next.run(req, ctx).await;

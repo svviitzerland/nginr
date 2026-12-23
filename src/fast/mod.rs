@@ -690,6 +690,9 @@ enum Action<'r> {
 /// The host to route on: port stripped, lowercased (in `buf`, only when needed).
 pub(crate) fn route_host<'a>(raw: &'a [u8], buf: &'a mut [u8; 255]) -> Option<&'a str> {
     let host = crate::http::strip_port(std::str::from_utf8(raw).ok()?);
+    if host.ends_with('.') || !crate::http::valid_host(host.as_bytes()) {
+        return None;
+    }
     if !host.bytes().any(|b| b.is_ascii_uppercase()) {
         return Some(host);
     }
