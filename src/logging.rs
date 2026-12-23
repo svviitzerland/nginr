@@ -6,6 +6,7 @@ use parking_lot::Mutex;
 use serde::Serialize;
 use std::cell::{Cell, RefCell};
 use std::io::Write;
+use std::net::IpAddr;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::time::Duration;
@@ -97,7 +98,11 @@ const IDLE_ROUNDS: u8 = 20;
 #[derive(Serialize)]
 pub struct Record<'a> {
     pub ts: f64,
-    pub remote_ip: &'a str,
+    /// The peer of the connection.
+    pub remote_ip: IpAddr,
+    /// The client a trusted proxy reported, when that is someone else.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub client_ip: Option<IpAddr>,
     pub method: &'a str,
     pub host: &'a str,
     pub uri: &'a str,
@@ -285,11 +290,11 @@ impl AccessLog {
                 let _ = write!(
                     out,
                     "{} - {} [{}] \"{} {} {}\" {} ",
-                    r.remote_ip,
-                    r.user.unwrap_or("-"),
+                    r.client_ip.unwrap_or(r.remote_ip),
+                    Quoted(r.user.unwrap_or("-")),
                     t,
                     r.method,
-                    r.uri,
+                    Quoted(r.uri),
                     r.proto,
                     r.status,
                 );
@@ -297,13 +302,23 @@ impl AccessLog {
                     Some(n) => write!(out, "{n}"),
                     None => write!(out, "-"),
                 };
-                let _ = writeln!(out, " \"{}\" \"{}\"", r.referer, r.user_agent);
+                let _ = writeln!(
+                    out,
+                    " \"{}\" \"{}\"",
+                    Quoted(r.referer),
+                    Quoted(r.user_agent)
+                );
             }
             Format::Console => {
                 let _ = write!(
                     out,
                     "{} {} {}{} {} {:.2}ms",
-                    r.remote_ip, r.method, r.host, r.uri, r.status, r.duration_ms,
+                    r.client_ip.unwrap_or(r.remote_ip),
+                    r.method,
+                    r.host,
+                    r.uri,
+                    r.status,
+                    r.duration_ms,
                 );
                 if let Some(u) = r.upstream {
                     let _ = write!(out, " → {u}");
@@ -311,6 +326,22 @@ impl AccessLog {
                 out.push(b'\n');
             }
         }
+    }
+}
+
+/// Text of a client inside quotes, escaped the way nginx does it.
+struct Quoted<'a>(&'a str);
+
+impl std::fmt::Display for Quoted<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        use std::fmt::Write;
+        for c in self.0.chars() {
+            match c {
+                '"' | '\\' | '\0'..='\x1f' | '\x7f' => write!(f, "\\x{:02X}", c as u32)?,
+                c => f.write_char(c)?,
+            }
+        }
+        Ok(())
     }
 }
 

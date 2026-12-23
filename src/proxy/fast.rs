@@ -200,6 +200,68 @@ fn hop(name: &str) -> bool {
 }
 
 /// Parse an upstream response head and write the client's version of it into `out`.
+/// Whether `buf` holds nothing but interim (1xx) responses, the last one perhaps in part.
+fn only_interim(mut buf: &[u8]) -> bool {
+    while !buf.is_empty() {
+        if buf.len() > MAX_RESP_HEAD {
+            return false;
+        }
+        let mut slots = [httparse::EMPTY_HEADER; MAX_RESP_HEADERS];
+        let mut r = httparse::Response::new(&mut slots);
+        match r.parse(buf) {
+            Ok(httparse::Status::Complete(n)) if r.code.is_some_and(|c| c < 200) => {
+                buf = &buf[n..];
+            }
+            Ok(httparse::Status::Partial) => return r.code.is_none_or(|c| c < 200),
+            _ => return false,
+        }
+    }
+    true
+}
+
+/// How much a client may send ahead while its request is being answered.
+const AHEAD: usize = 64 * 1024;
+
+#[derive(Debug)]
+struct ClientGone;
+
+impl std::fmt::Display for ClientGone {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("the client left")
+    }
+}
+
+impl std::error::Error for ClientGone {}
+
+fn client_gone(e: &std::io::Error) -> bool {
+    e.get_ref().is_some_and(|e| e.is::<ClientGone>())
+}
+
+/// Read from the upstream while watching the client. Without that, a request nobody waits
+/// for any more would hold its connections until the upstream answers or times out. What
+/// the client sends meanwhile is its next request and stays in `ahead`.
+async fn upstream_read<S: FastIo>(
+    io: &mut S,
+    ahead: &mut BytesMut,
+    up: &mut TcpStream,
+    buf: &mut BytesMut,
+) -> std::io::Result<usize> {
+    loop {
+        tokio::select! {
+            biased;
+            r = up.read_buf(buf) => return r,
+            r = async {
+                ahead.reserve(1024);
+                io.read_buf(ahead).await
+            }, if ahead.len() < AHEAD => {
+                if !matches!(r, Ok(n) if n > 0) {
+                    return Err(std::io::Error::other(ClientGone));
+                }
+            }
+        }
+    }
+}
+
 fn response_head(
     buf: &[u8],
     out: &mut Vec<u8>,
@@ -338,16 +400,20 @@ fn response_head(
     let bodyless = head_only || status == 204 || status == 304;
     let framing = if chunked {
         // Transfer-Encoding wins and a Content-Length next to it is dropped (RFC 9112 6.3)
-        out.extend_from_slice(b"Transfer-Encoding: chunked\r\n");
+        if status != 204 {
+            out.extend_from_slice(b"Transfer-Encoding: chunked\r\n");
+        }
         if bodyless {
             Framing::None
         } else {
             Framing::Chunked
         }
     } else if let Some(n) = length {
-        out.extend_from_slice(b"Content-Length: ");
-        out.extend_from_slice(n.to_string().as_bytes());
-        out.extend_from_slice(b"\r\n");
+        if status != 204 {
+            out.extend_from_slice(b"Content-Length: ");
+            out.extend_from_slice(n.to_string().as_bytes());
+            out.extend_from_slice(b"\r\n");
+        }
         if bodyless {
             Framing::None
         } else {
@@ -614,13 +680,13 @@ impl ReverseProxy {
             };
             let up = &self.ups[idx];
             let st = &up.state;
-            st.inflight.inc();
+            let busy = super::upstream::BusyRef::new(st);
             st.requests.inc();
             crate::metrics::UPSTREAM_REQUESTS.inc();
             let r = self
                 .attempt(io, w, rbuf, ureq, wbuf, &job, rest, up, seen, attempt == 0)
                 .await;
-            st.inflight.dec();
+            drop(busy);
             match r {
                 Ok((keep, status, done)) => {
                     seen.upstream = Some(idx);
@@ -824,6 +890,9 @@ impl ReverseProxy {
                                 }
                                 match conn.stream.try_read_buf(&mut conn.buf) {
                                     Ok(0) => return Err(upstream_err()),
+                                    // `100 Continue` and its like: the upstream still
+                                    // wants the body. `read_head` passes them on.
+                                    Ok(_) if only_interim(&conn.buf) => {}
                                     Ok(_) => {
                                         early = true;
                                         break 'body;
@@ -865,7 +934,7 @@ impl ReverseProxy {
                 rbuf.advance(take);
                 left -= take as u64;
             }
-            let r = within(deadline, self.read_head(&mut conn, wbuf, job, w))
+            let r = within(deadline, self.read_head(io, rbuf, &mut conn, wbuf, job, w))
                 .await
                 .ok_or(TIMED_OUT)?;
             match r {
@@ -913,10 +982,14 @@ impl ReverseProxy {
                     conn.buf.reserve(RELAY_CHUNK.min(left as usize));
                     match w
                         .pace
-                        .run(self.read_idle, conn.stream.read_buf(&mut conn.buf))
+                        .run(
+                            self.read_idle,
+                            upstream_read(io, rbuf, &mut conn.stream, &mut conn.buf),
+                        )
                         .await
                     {
                         Ok(r) if r > 0 => {}
+                        Err(e) if client_gone(&e) => return Err(Fail::Client),
                         _ => return Err(Fail::Late),
                     }
                 }
@@ -941,10 +1014,14 @@ impl ReverseProxy {
                     conn.buf.reserve(RELAY_CHUNK);
                     match w
                         .pace
-                        .run(self.read_idle, conn.stream.read_buf(&mut conn.buf))
+                        .run(
+                            self.read_idle,
+                            upstream_read(io, rbuf, &mut conn.stream, &mut conn.buf),
+                        )
                         .await
                     {
                         Ok(r) if r > 0 => {}
+                        Err(e) if client_gone(&e) => return Err(Fail::Client),
                         _ => return Err(Fail::Late),
                     }
                 }
@@ -964,11 +1041,15 @@ impl ReverseProxy {
                     conn.buf.reserve(RELAY_CHUNK);
                     match w
                         .pace
-                        .run(self.read_idle, conn.stream.read_buf(&mut conn.buf))
+                        .run(
+                            self.read_idle,
+                            upstream_read(io, rbuf, &mut conn.stream, &mut conn.buf),
+                        )
                         .await
                     {
                         Ok(0) => break,
                         Ok(_) => {}
+                        Err(e) if client_gone(&e) => return Err(Fail::Client),
                         Err(_) => return Err(Fail::Late),
                     }
                 }
@@ -996,8 +1077,10 @@ impl ReverseProxy {
 
     /// Read until a final response head is parsed. Its client form ends up in `wbuf`
     /// (after any interim 1xx responses).
-    async fn read_head(
+    async fn read_head<S: FastIo>(
         &self,
+        io: &mut S,
+        rbuf: &mut BytesMut,
         conn: &mut UpConn,
         wbuf: &mut Vec<u8>,
         job: &Job<'_>,
@@ -1042,7 +1125,10 @@ impl ReverseProxy {
             }
             match w
                 .pace
-                .run(self.read_idle, conn.stream.read_buf(&mut conn.buf))
+                .run(
+                    self.read_idle,
+                    upstream_read(io, rbuf, &mut conn.stream, &mut conn.buf),
+                )
                 .await
             {
                 Ok(n) if n > 0 => {}
@@ -1050,6 +1136,7 @@ impl ReverseProxy {
                     wbuf.clear();
                     return Err(TIMED_OUT);
                 }
+                Err(e) if client_gone(&e) => return Err(Fail::Client),
                 _ => {
                     wbuf.clear();
                     return Err(upstream_err());

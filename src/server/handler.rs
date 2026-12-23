@@ -32,7 +32,7 @@ where
             .insert(header::CONTENT_TYPE, HeaderValue::from_static("text/plain"));
         return Ok(r);
     }
-    let req = req.map(|b| {
+    let mut req = req.map(|b| {
         if b.is_end_stream() {
             b.map_err(Into::into).boxed_unsync()
         } else {
@@ -40,6 +40,11 @@ where
             crate::http::IdleBody::new(b.map_err(Into::into).boxed_unsync(), limit).boxed_unsync()
         }
     });
+    if !crate::http::host_ok(&req) {
+        let r = crate::http::error_response(StatusCode::BAD_REQUEST);
+        metrics_observe(&r, &Ctx::new(remote, local, tls, "/".parse().unwrap()));
+        return Ok(r);
+    }
     let host = crate::http::request_host(&req);
     let Some(ListenerKind::Http(router)) = rt.listeners.get(&key).map(|l| &l.kind) else {
         return Ok(crate::http::error_response(StatusCode::MISDIRECTED_REQUEST));
@@ -55,6 +60,17 @@ where
     };
 
     let mut ctx = Ctx::new(remote, local, tls, req.uri().clone());
+    if !rt.global.trusted_proxies.is_empty() {
+        ctx.client = crate::util::client_ip(
+            &rt.global.trusted_proxies,
+            remote.ip(),
+            req.headers()
+                .get_all("x-forwarded-for")
+                .iter()
+                .map(|v| v.as_bytes()),
+        );
+    }
+    drop_listed(req.headers_mut());
     // Request facts kept for logging and for handle_errors (which needs a request to route).
     let need_snapshot = site.log.is_some() || site.errors.is_some();
     let snapshot = need_snapshot.then(|| crate::http::handlers::headers::snapshot(&req));
@@ -65,22 +81,58 @@ where
     };
     let mut resp = chain.run(req, &mut ctx).await?;
 
-    if let (Some(errors), Some(marker)) = (
-        &site.errors,
-        resp.extensions().get::<ErrorMarker>().copied(),
-    ) {
+    if let Some(marker) = resp.extensions().get::<ErrorMarker>().copied()
+        && let Some(errors) = site
+            .errors
+            .as_ref()
+            .and_then(|e| e.iter().find(|e| e.covers(marker.0.as_u16())))
+    {
         ctx.error_status = Some(marker.0);
         if let Some(snap) = &snapshot {
             let mut ereq = crate::http::handlers::headers::snapshot(snap);
             *ereq.uri_mut() = ctx.original_uri.clone();
+            // The error page is a page of its own: it is fetched, whatever was asked for,
+            // and what the client said about the first answer or its body does not apply.
+            if *ereq.method() != http::Method::HEAD {
+                *ereq.method_mut() = http::Method::GET;
+            }
+            for h in [
+                header::RANGE,
+                header::IF_RANGE,
+                header::IF_MATCH,
+                header::IF_NONE_MATCH,
+                header::IF_MODIFIED_SINCE,
+                header::IF_UNMODIFIED_SINCE,
+                header::CONTENT_LENGTH,
+                header::CONTENT_TYPE,
+                header::CONTENT_ENCODING,
+                header::TRANSFER_ENCODING,
+                header::EXPECT,
+                header::UPGRADE,
+            ] {
+                ereq.headers_mut().remove(h);
+            }
             let n = Next {
-                chain: errors,
+                chain: &errors.entries,
                 parent: None,
             };
             let mut er = n.run(ereq, &mut ctx).await?;
             // keep the original status unless the error route chose one explicitly
             if er.status() == StatusCode::OK || er.extensions().get::<ErrorMarker>().is_some() {
                 *er.status_mut() = marker.0;
+            }
+            // the status means little without these
+            for h in [
+                header::WWW_AUTHENTICATE,
+                header::ALLOW,
+                header::RETRY_AFTER,
+                header::CONTENT_RANGE,
+            ] {
+                if !er.headers().contains_key(&h)
+                    && let Some(v) = resp.headers().get(&h)
+                {
+                    er.headers_mut().insert(h, v.clone());
+                }
             }
             resp = er;
         }
@@ -125,7 +177,8 @@ where
                 .duration_since(std::time::UNIX_EPOCH)
                 .map(|d| d.as_secs_f64())
                 .unwrap_or(0.0),
-            remote_ip: &ctx.remote.ip().to_string(),
+            remote_ip: ctx.remote.ip(),
+            client_ip: (ctx.client != ctx.remote.ip()).then_some(ctx.client),
             method: s.method().as_str(),
             host: &host,
             uri: &uri,
@@ -142,6 +195,46 @@ where
         });
     }
     Ok(resp)
+}
+
+/// Remove the fields a client's `Connection` names, before anything else runs. Later on the
+/// same names may be fields that the config has set for the upstream.
+fn drop_listed(h: &mut http::HeaderMap) {
+    let known = |t: &str| {
+        ["close", "keep-alive", "upgrade", "te"]
+            .iter()
+            .any(|k| t.eq_ignore_ascii_case(k))
+    };
+    let mut keep = Vec::new();
+    let mut listed = Vec::new();
+    for v in h.get_all(header::CONNECTION) {
+        for t in v.to_str().unwrap_or("").split(',').map(str::trim) {
+            if known(t) {
+                keep.push(t.to_string());
+            } else if !t.is_empty() {
+                listed.push(t.to_string());
+            }
+        }
+    }
+    if listed.is_empty() {
+        return;
+    }
+    for t in listed {
+        if let Ok(n) = header::HeaderName::from_bytes(t.as_bytes())
+            && !matches!(
+                n,
+                header::HOST | header::CONTENT_LENGTH | header::TRANSFER_ENCODING
+            )
+        {
+            h.remove(n);
+        }
+    }
+    h.remove(header::CONNECTION);
+    if let Ok(v) = HeaderValue::from_str(&keep.join(", "))
+        && !v.is_empty()
+    {
+        h.insert(header::CONNECTION, v);
+    }
 }
 
 fn metrics_observe(resp: &Resp, ctx: &Ctx) {

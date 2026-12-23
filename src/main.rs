@@ -32,7 +32,7 @@ enum Cmd {
     },
     /// Check a config file for errors without running it
     Validate {
-        #[arg(short, long)]
+        #[arg(short, long, env = "NGINR_CONFIG")]
         config: Option<PathBuf>,
     },
     /// Format a config file (prints to stdout unless --overwrite)
@@ -43,13 +43,18 @@ enum Cmd {
     },
     /// Load the config file into a running server via the admin API (zero downtime)
     Reload {
-        #[arg(short, long)]
+        #[arg(short, long, env = "NGINR_CONFIG")]
         config: Option<PathBuf>,
         #[arg(long, default_value = "localhost:2019")]
         address: String,
     },
     /// Gracefully stop a running server via the admin API
     Stop {
+        #[arg(long, default_value = "localhost:2019")]
+        address: String,
+    },
+    /// Exit with 0 when a running server answers on its admin API (container health checks)
+    Health {
         #[arg(long, default_value = "localhost:2019")]
         address: String,
     },
@@ -124,6 +129,8 @@ fn init_logging(debug: bool, json: bool) {
         .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new(default));
     let b = tracing_subscriber::fmt()
         .with_env_filter(filter)
+        // no colour codes in files, pipes and container logs
+        .with_ansi(std::io::IsTerminal::is_terminal(&std::io::stdout()))
         .with_target(false);
     if json {
         b.json().init();
@@ -224,6 +231,7 @@ fn main() {
             }
         }
         Cmd::Stop { address } => admin_call(&address, "POST", "/stop", None),
+        Cmd::Health { address } => admin_call(&address, "GET", "/health", None),
         Cmd::Upgrade { address } => admin_call(&address, "POST", "/upgrade", None),
         Cmd::ReverseProxy {
             from,

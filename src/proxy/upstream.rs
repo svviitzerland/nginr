@@ -80,6 +80,13 @@ impl UpstreamState {
             .collect()
     }
 
+    /// Count a request in flight until the returned guard is dropped. A guard, because a
+    /// client that disconnects drops the whole request in the middle of any await.
+    pub fn begin(self: &Arc<Self>) -> Busy {
+        self.inflight.inc();
+        Busy(self.clone())
+    }
+
     pub fn passive_down(&self) -> bool {
         self.down_until_ms.load(Ordering::Relaxed) > now_ms()
     }
@@ -104,6 +111,39 @@ impl UpstreamState {
             f.clear();
             tracing::warn!(upstream = %self.addr, "upstream marked down for {:?} after {} failure(s)", window, max_fails);
         }
+    }
+}
+
+/// One request in flight on an upstream.
+pub struct Busy(Arc<UpstreamState>);
+
+impl std::ops::Deref for Busy {
+    type Target = UpstreamState;
+    fn deref(&self) -> &UpstreamState {
+        &self.0
+    }
+}
+
+impl Drop for Busy {
+    fn drop(&mut self) {
+        self.0.inflight.dec();
+    }
+}
+
+/// The same for the fast lane, borrowed: a reference count would be one more value that
+/// every worker writes on every request.
+pub struct BusyRef<'a>(&'a UpstreamState);
+
+impl<'a> BusyRef<'a> {
+    pub fn new(s: &'a UpstreamState) -> Self {
+        s.inflight.inc();
+        BusyRef(s)
+    }
+}
+
+impl Drop for BusyRef<'_> {
+    fn drop(&mut self) {
+        self.0.inflight.dec();
     }
 }
 
@@ -252,7 +292,7 @@ impl Policy {
             Some("random_choose") | Some("p2c") => Policy::PowerOfTwo,
             Some("first") => Policy::First,
             Some("ip_hash") | Some("client_ip_hash") => {
-                Policy::Hash(Template::parse("{remote_host}"), ring())
+                Policy::Hash(Template::parse("{client_ip}"), ring())
             }
             Some("uri_hash") => Policy::Hash(Template::parse("{uri}"), ring()),
             Some("header") => {

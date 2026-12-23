@@ -461,7 +461,7 @@
           <tr><td>Spreading connections</td><td>Shared sockets, or one per worker with <code>reuseport</code></td><td>One socket per worker, chosen by the CPU the packet arrived on</td></tr>
           <tr><td>Reload</td><td>New workers start and the others drain</td><td>A pointer swap inside the same workers</td></tr>
           <tr><td>Simple requests</td><td>One code path for everything</td><td>A short lane for files and plain proxying</td></tr>
-          <tr><td>Language</td><td>C</td><td>Safe Rust</td></tr>
+          <tr><td>Language</td><td>C</td><td>Rust, with C libraries for cryptography and zstd</td></tr>
           <tr><td>A crash</td><td>The master starts a new worker</td><td>The whole process goes down and the service manager must restart it</td></tr>
         </tbody>
       </table>

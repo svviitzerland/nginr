@@ -21,6 +21,7 @@ enum Var {
     Scheme,
     Proto,
     RemoteHost,
+    ClientIp,
     RemotePort,
     RemoteAddr,
     Header(HeaderName),
@@ -110,6 +111,11 @@ impl Template {
         self.parts.iter().all(|p| matches!(p, Part::Lit(_)))
     }
 
+    /// Whether this names the logged in user, which only exists after `basic_auth`.
+    pub fn uses_user(&self) -> bool {
+        self.parts.iter().any(|p| matches!(p, Part::Var(Var::User)))
+    }
+
     pub fn raw(&self) -> &str {
         &self.raw
     }
@@ -145,7 +151,8 @@ fn parse_var(name: &str) -> Option<Var> {
         "method" => Var::Method,
         "scheme" => Var::Scheme,
         "proto" => Var::Proto,
-        "remote_host" | "remote.host" | "client_ip" => Var::RemoteHost,
+        "remote_host" | "remote.host" => Var::RemoteHost,
+        "client_ip" => Var::ClientIp,
         "remote_port" | "remote.port" => Var::RemotePort,
         "remote" | "remote_addr" => Var::RemoteAddr,
         "request_id" | "uuid" => Var::RequestId,
@@ -235,6 +242,9 @@ fn render_var(v: &Var, req: &Req, ctx: &Ctx, out: &mut String) {
         Var::RemoteHost => {
             let _ = write!(out, "{}", ctx.remote.ip());
         }
+        Var::ClientIp => {
+            let _ = write!(out, "{}", ctx.client);
+        }
         Var::RemotePort => {
             let _ = write!(out, "{}", ctx.remote.port());
         }
@@ -315,7 +325,12 @@ pub fn proto_str(v: http::Version) -> &'static str {
 }
 
 pub fn query_param(query: &str, name: &str) -> Option<String> {
-    query.split('&').find_map(|kv| {
+    query_params(query, name).next()
+}
+
+/// Every value a name has. Backends disagree on which one counts.
+pub fn query_params<'a>(query: &'a str, name: &'a str) -> impl Iterator<Item = String> + 'a {
+    query.split('&').filter_map(move |kv| {
         let (k, v) = kv.split_once('=').unwrap_or((kv, ""));
         let k = percent_encoding::percent_decode_str(k).decode_utf8_lossy();
         (k == name).then(|| {

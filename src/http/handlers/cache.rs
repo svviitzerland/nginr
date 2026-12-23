@@ -71,6 +71,21 @@ pub fn purge_all() -> usize {
     z.len()
 }
 
+/// The right to fill one key. Dropping it lets the next request try, whatever became of
+/// this one: a client that disconnects drops its request in the middle of the fetch.
+struct Fill {
+    store: Arc<Store>,
+    key: String,
+    _lock: tokio::sync::OwnedRwLockWriteGuard<()>,
+}
+
+impl Drop for Fill {
+    fn drop(&mut self) {
+        // before the lock opens, so that whoever waited on it finds the key free
+        self.store.locks.lock().remove(&self.key);
+    }
+}
+
 pub struct Cache {
     store: Arc<Store>,
     /// freshness for responses without Cache-Control/Expires; None = don't cache those
@@ -83,14 +98,15 @@ pub struct Cache {
 }
 
 impl Cache {
-    pub fn build(n: &Node, _b: &mut BuildCtx) -> Result<Cache, String> {
+    pub fn build(n: &Node, b: &mut BuildCtx) -> Result<Cache, String> {
         let mut ttl = None;
         let mut max_ttl = Duration::from_secs(86400);
         let mut stale = Duration::from_secs(60);
         let mut max_size = 256 * 1024 * 1024u64;
         let mut max_item = 8 * 1024 * 1024usize;
-        let mut zone = n.loc().to_string();
-        let mut key = "{method}|{scheme}|{host}|{uri}".to_string();
+        // a snippet has one location in every site that imports it
+        let mut zone = format!("{} {}", n.loc(), b.site);
+        let mut key = "{method}|{scheme}|{hostport}|{uri}".to_string();
         let mut lock_timeout = Duration::from_secs(5);
         let dur = |c: &Node| {
             c.args
@@ -149,22 +165,21 @@ impl Cache {
             self.key.render(req, ctx)
         };
         // Vary: Accept-Encoding is common enough to fold into the key.
+        // All that a client accepts, so that it never gets an encoding it did not name.
         let ae = req
             .headers()
             .get(header::ACCEPT_ENCODING)
             .and_then(|v| v.to_str().ok())
             .unwrap_or("");
-        let norm = if ae.contains("zstd") {
-            "zstd"
-        } else if ae.contains("br") {
-            "br"
-        } else if ae.contains("gzip") {
-            "gzip"
-        } else {
-            ""
-        };
         k.push('|');
-        k.push_str(norm);
+        for (enc, c) in [("zstd", 'z'), ("br", 'b'), ("gzip", 'g')] {
+            if super::file_server::accepts(ae, enc) {
+                k.push(c);
+            }
+        }
+        if ae.contains('*') {
+            k.push('*');
+        }
         k
     }
 
@@ -178,21 +193,26 @@ impl Cache {
         if h.contains_key(header::SET_COOKIE) {
             return None;
         }
-        if let Some(v) = h.get(header::VARY).and_then(|v| v.to_str().ok())
-            && v.split(',')
-                .any(|p| !p.trim().eq_ignore_ascii_case("accept-encoding"))
-        {
+        // both may come as several fields, and one that is not text says nothing we can trust
+        let list = |name| {
+            h.get_all(name)
+                .iter()
+                .map(|v| v.to_str().ok())
+                .collect::<Option<Vec<_>>>()
+                .map(|v| v.join(","))
+        };
+        if list(header::VARY)?.split(',').any(|p| {
+            let p = p.trim();
+            !p.is_empty() && !p.eq_ignore_ascii_case("accept-encoding")
+        }) {
             return None;
         }
-        let cc = h
-            .get(header::CACHE_CONTROL)
-            .and_then(|v| v.to_str().ok())
-            .unwrap_or("")
-            .to_ascii_lowercase();
+        let cc = list(header::CACHE_CONTROL)?.to_ascii_lowercase();
         let mut max_age = None;
         let mut s_maxage = None;
         for d in cc.split(',').map(str::trim) {
-            match d {
+            // `private="x"` is about one field, which is more than is worth telling apart
+            match d.split('=').next().unwrap_or("").trim_end() {
                 "no-store" | "private" | "no-cache" => return None,
                 _ => {
                     if let Some(v) = d.strip_prefix("s-maxage=") {
@@ -304,6 +324,7 @@ impl Handler for Cache {
             let m = req.method().clone();
             if (m != Method::GET && m != Method::HEAD)
                 || req.headers().contains_key(header::AUTHORIZATION)
+                || (ctx.user.is_some() && !self.key.uses_user())
             {
                 ctx.cache_status = Some("BYPASS");
                 return next.run(req, ctx).await;
@@ -329,20 +350,25 @@ impl Handler for Cache {
                 if head {
                     break None; // don't fill from HEAD
                 }
-                let (lock, is_writer) = {
+                let (lock, writer) = {
                     let mut locks = self.store.locks.lock();
                     match locks.get(&key) {
-                        Some(l) => (l.clone(), false),
+                        Some(l) => (l.clone(), None),
                         None => {
                             let l = Arc::new(RwLock::new(()));
+                            // taken before anyone else can see it
+                            let g = l.clone().try_write_owned().ok();
                             locks.insert(key.clone(), l.clone());
-                            (l, true)
+                            (l, g)
                         }
                     }
                 };
-                if is_writer {
-                    let g = lock.try_write_owned().expect("fresh lock");
-                    break Some(g);
+                if let Some(g) = writer {
+                    break Some(Fill {
+                        store: self.store.clone(),
+                        key: key.clone(),
+                        _lock: g,
+                    });
                 }
                 if waited {
                     break None; // writer gave up or response uncacheable: go to origin ourselves
@@ -356,39 +382,31 @@ impl Handler for Cache {
                 waited = true;
             };
 
-            let release = |store: &Store, key: &str| {
-                store.locks.lock().remove(key);
-            };
-
             crate::metrics::CACHE_MISSES.inc();
-            let resp = next.run(req, ctx).await;
-            let resp = match resp {
-                Ok(r) => r,
-                Err(e) => {
-                    if guard.is_some() {
-                        release(&self.store, &key);
-                    }
-                    return Err(e);
-                }
-            };
+            // An access rule further in is not asked on a hit, so what it let through stays
+            // out of the cache.
+            let outer = std::mem::replace(&mut ctx.private, false);
+            let resp = next.run(req, ctx).await?;
+            let private = std::mem::replace(&mut ctx.private, outer) || ctx.private;
+            ctx.private |= private;
+            // an error page is made for each request, by `handle_errors`
+            let keep = !private
+                && resp
+                    .extensions()
+                    .get::<crate::http::ErrorMarker>()
+                    .is_none();
             if resp.status().is_server_error() {
-                if guard.is_some() {
-                    release(&self.store, &key);
-                }
                 if let Some(s) = stale {
                     ctx.cache_status = Some("STALE");
                     return Ok(Self::respond(&s, "STALE", head));
                 }
                 return Ok(resp);
             }
-            let Some(fresh_for) = (if guard.is_some() {
+            let Some(fresh_for) = (if guard.is_some() && keep {
                 self.freshness(&resp)
             } else {
                 None
             }) else {
-                if guard.is_some() {
-                    release(&self.store, &key);
-                }
                 ctx.cache_status = Some("MISS");
                 let mut resp = resp;
                 resp.headers_mut()
@@ -416,7 +434,6 @@ impl Handler for Cache {
                 }
                 Err(r) => r,
             };
-            release(&self.store, &key);
             drop(guard);
             ctx.cache_status = Some("MISS");
             Ok(out)

@@ -1,7 +1,7 @@
 #!/bin/sh
 # nginr installer: downloads a release binary, verifies its SHA-256 checksum and installs it.
 #   curl -fsSL https://raw.githubusercontent.com/svviitzerland/nginr/main/install.sh | sh
-# Options (environment): NGINR_VERSION=v0.1.1  NGINR_INSTALL_DIR=/usr/local/bin
+# Options (environment): NGINR_VERSION=v0.1.2  NGINR_INSTALL_DIR=/usr/local/bin
 set -eu
 
 REPO="svviitzerland/nginr"
@@ -25,6 +25,14 @@ case "$(uname -m)" in
   aarch64 | arm64) arch=aarch64 ;;
   *) fail "unsupported CPU $(uname -m)" ;;
 esac
+# The usual Linux build needs glibc 2.35. Alpine and older systems get the static one.
+if [ "$os" = unknown-linux-gnu ]; then
+  glibc=$(getconf GNU_LIBC_VERSION 2>/dev/null | sed 's/.* //') || glibc=
+  major=${glibc%%.*} minor=${glibc#*.}
+  if [ -z "$glibc" ] || [ "$major" -lt 2 ] || { [ "$major" -eq 2 ] && [ "${minor%%.*}" -lt 35 ]; }; then
+    os=unknown-linux-musl
+  fi
+fi
 target="$arch-$os"
 
 version="${NGINR_VERSION:-}"

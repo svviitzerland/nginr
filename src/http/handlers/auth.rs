@@ -8,7 +8,14 @@ use base64::Engine;
 use http::{HeaderValue, Response, StatusCode, header};
 use moka::sync::Cache;
 use std::collections::HashMap;
+use std::sync::LazyLock;
 use std::time::Duration;
+
+/// How many password checks may run at once in the whole process: half the CPUs.
+static BCRYPT_SLOTS: LazyLock<tokio::sync::Semaphore> = LazyLock::new(|| {
+    let cpus = std::thread::available_parallelism().map_or(1, |n| n.get());
+    tokio::sync::Semaphore::new((cpus / 2).max(1))
+});
 
 pub struct BasicAuth {
     realm: String,
@@ -19,10 +26,15 @@ pub struct BasicAuth {
 impl BasicAuth {
     pub fn build(n: &Node) -> Result<BasicAuth, String> {
         let mut realm = "restricted".to_string();
-        for a in &n.args {
-            if a != "bcrypt" {
-                realm = a.clone();
-            }
+        let mut names = n.args.iter().filter(|a| *a != "bcrypt");
+        if let Some(a) = names.next() {
+            realm = a.clone();
+        }
+        if realm.starts_with('/') || names.next().is_some() {
+            return Err(format!(
+                "{}: basic_auth takes one path and one realm. For several paths use a matcher: `@private path /a /b`",
+                n.loc()
+            ));
         }
         let mut users = HashMap::new();
         for c in n.children() {
@@ -65,16 +77,27 @@ impl BasicAuth {
             .ok()?;
         let s = String::from_utf8(decoded).ok()?;
         let (user, pass) = s.split_once(':')?;
-        let hash = self.users.get(user)?.clone();
+        // An unknown user costs the same bcrypt run as a known one. Answering at once would
+        // tell a guesser which names exist.
+        let (hash, known) = match self.users.get(user) {
+            Some(h) => (h.clone(), true),
+            None => (self.users.values().next()?.clone(), false),
+        };
         let key = cache_key(user, pass);
-        if self.ok_cache.contains_key(&key) {
+        if known && self.ok_cache.contains_key(&key) {
             return Some(user.to_string());
         }
         let pass = pass.to_string();
-        let ok = tokio::task::spawn_blocking(move || bcrypt::verify(pass, &hash).unwrap_or(false))
-            .await
-            .unwrap_or(false);
-        if ok {
+        // a flood of guesses may not take every CPU
+        let turn = BCRYPT_SLOTS.acquire().await.ok()?;
+        let ok = tokio::task::spawn_blocking(move || {
+            // held here, because the run goes on when the client gives up
+            let _turn = turn;
+            bcrypt::verify(pass, &hash).unwrap_or(false)
+        })
+        .await
+        .unwrap_or(false);
+        if ok && known {
             self.ok_cache.insert(key, ());
             return Some(user.to_string());
         }
@@ -89,6 +112,7 @@ impl Handler for BasicAuth {
         ctx: &'a mut Ctx,
         next: Next<'a>,
     ) -> BoxFut<'a, HandlerResult> {
+        ctx.private = true;
         Box::pin(async move {
             // bcrypt is CPU heavy: keep it off the async workers.
             let user = if req.headers().contains_key(header::AUTHORIZATION) {

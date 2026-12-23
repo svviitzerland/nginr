@@ -43,21 +43,55 @@ async fn start_inner(server: Arc<Server>, want: Option<String>) {
     } else {
         addr.clone()
     };
+    let tok = CancellationToken::new();
     let l = match tokio::net::TcpListener::bind(&bind).await {
-        Ok(l) => l,
+        Ok(l) => Some(l),
+        // During an upgrade the old process has the address until it starts to drain.
+        Err(e)
+            if e.kind() == std::io::ErrorKind::AddrInUse
+                && std::env::var_os(crate::server::listener::PARENT_ENV).is_some() =>
+        {
+            None
+        }
         Err(e) => {
             tracing::warn!("admin API not started on {addr}: {e}");
             return;
         }
     };
-    let tok = CancellationToken::new();
+    if l.as_ref()
+        .and_then(|l| l.local_addr().ok())
+        .is_some_and(|a| !a.ip().is_loopback())
+    {
+        tracing::warn!(
+            "the admin API on {addr} can be reached from other machines and has no login. Whoever reaches it controls this server"
+        );
+    }
     *RUNNING.lock() = Some((addr.clone(), tok.clone()));
-    tracing::info!("admin API on http://{addr}");
+    if l.is_some() {
+        tracing::info!("admin API on http://{addr}");
+    }
     tokio::spawn(async move {
+        let l = match l {
+            Some(l) => l,
+            None => tokio::select! {
+                _ = tok.cancelled() => return,
+                l = take_over(&bind) => {
+                    tracing::info!("admin API on http://{addr}");
+                    l
+                }
+            },
+        };
         loop {
             let (s, _) = tokio::select! {
                 _ = tok.cancelled() => return,
-                r = l.accept() => match r { Ok(v) => v, Err(_) => continue },
+                r = l.accept() => match r {
+                    Ok(v) => v,
+                    Err(_) => {
+                        // out of file descriptors: trying again at once would spin
+                        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                        continue;
+                    }
+                },
             };
             let server = server.clone();
             tokio::spawn(async move {
@@ -71,6 +105,23 @@ async fn start_inner(server: Arc<Server>, want: Option<String>) {
             });
         }
     });
+}
+
+/// Bind an address another process is about to give up.
+async fn take_over(addr: &str) -> tokio::net::TcpListener {
+    loop {
+        match tokio::net::TcpListener::bind(addr).await {
+            Ok(l) => return l,
+            Err(_) => tokio::time::sleep(std::time::Duration::from_millis(100)).await,
+        }
+    }
+}
+
+/// Give the address up, for the process that takes over.
+pub fn stop() {
+    if let Some((_, tok)) = RUNNING.lock().take() {
+        tok.cancel();
+    }
 }
 
 fn json(status: StatusCode, v: serde_json::Value) -> Resp {
@@ -106,13 +157,10 @@ fn allowed(req: &http::Request<Incoming>) -> bool {
         .and_then(|v| v.to_str().ok())
     {
         None => true,
-        Some(o) => {
-            let oh = o.split("://").nth(1).unwrap_or("");
-            matches!(
-                crate::http::strip_port(oh),
-                "localhost" | "127.0.0.1" | "[::1]"
-            )
-        }
+        // only pages of the admin API itself, not of whatever else runs on localhost
+        Some(o) => o
+            .split_once("://")
+            .is_some_and(|(_, o)| o.eq_ignore_ascii_case(host)),
     };
     local && origin_ok
 }
@@ -132,7 +180,7 @@ async fn route(req: http::Request<Incoming>, server: Arc<Server>) -> Resp {
             serde_json::json!({
                 "server": "nginr", "version": env!("CARGO_PKG_VERSION"),
                 "endpoints": ["GET /config", "GET /config.json", "POST /load", "POST /reload", "POST /stop", "POST /upgrade",
-                              "GET /metrics", "GET /upstreams", "GET /certificates", "DELETE /cache", "GET /status", "GET /health"]
+                              "GET /metrics", "GET /upstreams", "GET /certificates", "DELETE /cache", "GET /bans", "DELETE /bans?ip=<address>", "GET /status", "GET /health"]
             }),
         ),
         (Method::GET, "/health") => text(StatusCode::OK, "ok\n", "text/plain"),
@@ -199,6 +247,26 @@ async fn route(req: http::Request<Incoming>, server: Arc<Server>) -> Resp {
         ),
         (Method::GET, "/certificates") => {
             json(StatusCode::OK, serde_json::json!(crate::tls::STORE.names()))
+        }
+        (Method::GET, "/bans") => json(
+            StatusCode::OK,
+            crate::http::handlers::ban::list()
+                .into_iter()
+                .map(|(ip, left)| serde_json::json!({"client": ip, "seconds_left": left}))
+                .collect(),
+        ),
+        (Method::DELETE, "/bans") => {
+            let ip = crate::http::placeholder::query_param(req.uri().query().unwrap_or(""), "ip");
+            match ip.map(|s| s.parse()).transpose() {
+                Ok(ip) => json(
+                    StatusCode::OK,
+                    serde_json::json!({"lifted": crate::http::handlers::ban::lift(ip)}),
+                ),
+                Err(_) => json(
+                    StatusCode::BAD_REQUEST,
+                    serde_json::json!({"error": "ip is not an address"}),
+                ),
+            }
         }
         (Method::DELETE, "/cache") | (Method::POST, "/cache/purge") => {
             let zones = crate::http::handlers::cache::purge_all();

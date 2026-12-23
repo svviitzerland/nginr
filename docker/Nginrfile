@@ -1,0 +1,7 @@
+# The default config of the container image: serves /srv.
+# Replace it by mounting your own over /etc/nginr/Nginrfile.
+:80 {
+	encode zstd gzip
+	root * /srv
+	file_server
+}

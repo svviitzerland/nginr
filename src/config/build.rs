@@ -240,6 +240,8 @@ pub struct BuildCtx {
     pub global: GlobalOptions,
     pub matchers: HashMap<String, Arc<MatcherSet>>,
     pub tasks: Vec<Task>,
+    /// The addresses of the site being built.
+    pub site: String,
 }
 
 impl BuildCtx {
@@ -248,6 +250,7 @@ impl BuildCtx {
             global,
             matchers: HashMap::new(),
             tasks: vec![],
+            site: String::new(),
         }
     }
     pub fn detached() -> Self {
@@ -272,10 +275,56 @@ pub enum TlsMode {
     },
 }
 
+/// A `handle_errors [<code>|4xx|5xx ...]` block.
+pub struct ErrorRoute {
+    /// Inclusive ranges. Empty: every error.
+    codes: Vec<(u16, u16)>,
+    pub entries: Vec<Entry>,
+}
+
+impl ErrorRoute {
+    fn build(d: &Node, b: &mut BuildCtx) -> Result<ErrorRoute, String> {
+        let codes = d
+            .args
+            .iter()
+            .map(|a| match a.as_str() {
+                "4xx" => Ok((400, 499)),
+                "5xx" => Ok((500, 599)),
+                _ => a
+                    .parse::<u16>()
+                    .ok()
+                    .filter(|c| (400..600).contains(c))
+                    .map(|c| (c, c))
+                    .ok_or_else(|| {
+                        format!(
+                            "{}: handle_errors takes codes such as 404, 4xx or 5xx, not '{a}'",
+                            d.loc()
+                        )
+                    }),
+            })
+            .collect::<Result<_, _>>()?;
+        Ok(ErrorRoute {
+            codes,
+            entries: compile_block(d.children(), b, true)?,
+        })
+    }
+
+    pub fn covers(&self, status: u16) -> bool {
+        self.codes.is_empty() || self.codes.iter().any(|(a, z)| (*a..=*z).contains(&status))
+    }
+}
+
+fn nested_errors(n: &Node) -> Option<&Node> {
+    if n.name == "handle_errors" {
+        return Some(n);
+    }
+    n.children().iter().find_map(nested_errors)
+}
+
 pub struct Site {
     pub hosts: Vec<HostPattern>,
     pub entries: Vec<Entry>,
-    pub errors: Option<Vec<Entry>>,
+    pub errors: Option<Arc<Vec<ErrorRoute>>>,
     pub log: Option<Arc<AccessLog>>,
     pub label: String,
     /// Request counters, shared with earlier generations of the same site.
@@ -551,11 +600,22 @@ pub fn build(doc: Document, source: String) -> Result<Runtime, String> {
 
         // Compile the route once per site block.
         b.matchers.clear();
+        b.site = site.addresses.join(",");
         let entries = compile_block(&site.directives, &mut b, true)?;
-        let errors = match site.directives.iter().find(|d| d.name == "handle_errors") {
-            Some(d) => Some(compile_block(d.children(), &mut b, true)?),
-            None => None,
-        };
+        let mut errors = Vec::new();
+        for d in &site.directives {
+            if d.name == "handle_errors" {
+                errors.push(ErrorRoute::build(d, &mut b)?);
+            } else if let Some(n) = d.children().iter().find_map(nested_errors) {
+                return Err(format!(
+                    "{}: handle_errors belongs to the site, not into another block",
+                    n.loc()
+                ));
+            }
+        }
+        // the ones for chosen codes come before the one for the rest
+        errors.sort_by_key(|e| e.codes.is_empty());
+        let errors = (!errors.is_empty()).then_some(errors);
         let log = match site.directives.iter().find(|d| d.name == "log") {
             Some(d) => Some(Arc::new(AccessLog::build(d)?)),
             None => None,
@@ -651,12 +711,7 @@ pub fn build(doc: Document, source: String) -> Result<Runtime, String> {
                     matcher: None,
                     handler: Arc::new(SharedRoute(entries.clone())),
                 }],
-                errors: errors.as_ref().map(|e| {
-                    vec![Entry {
-                        matcher: None,
-                        handler: Arc::new(SharedRoute(e.clone())),
-                    }]
-                }),
+                errors: errors.clone(),
                 log: log.clone(),
                 stats: crate::metrics::site(&site.addresses.join(", ")),
                 label: site.addresses.join(", "),

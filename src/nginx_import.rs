@@ -727,7 +727,29 @@ fn is_redirect_only(dirs: &[Dir]) -> bool {
     found
 }
 
+/// The line of the first location in `d`, itself included, with a directive that matches.
+fn nested(d: &Dir, f: &dyn Fn(&Dir) -> bool) -> Option<usize> {
+    if d.name != "location" {
+        return None;
+    }
+    let inner = d.block.as_deref()?;
+    inner
+        .iter()
+        .any(f)
+        .then_some(d.line)
+        .or_else(|| inner.iter().find_map(|d| nested(d, f)))
+}
+
 fn http_server(ctx: &mut Ctx, own: &[Dir], inherited: &[Dir]) -> Option<String> {
+    // nginx drops the outer list where an inner one begins, nginr applies both
+    let rules = |d: &Dir| matches!(d.name.as_str(), "allow" | "deny");
+    if own.iter().chain(inherited).any(rules)
+        && let Some(l) = own.iter().find_map(|d| nested(d, &rules))
+    {
+        ctx.warn(format!(
+            "line {l}: this location has its own allow and deny list. nginx uses it instead of the outer list, nginr applies both"
+        ));
+    }
     ctx.servers_seen += 1;
     let mut dirs: Vec<Dir> = inherited
         .iter()
@@ -1771,6 +1793,10 @@ mod tests {
         }
         assert!(c.warnings.iter().any(|w| w.contains("htpasswd")));
         assert!(c.warnings.iter().any(|w| w.contains("error_page")));
+        assert!(!c.warnings.iter().any(|w| w.contains("applies both")));
+        let c =
+            conv("server { listen 80; deny all; location /a { location /a/b { allow all; } } }");
+        assert!(c.warnings.iter().any(|w| w.contains("applies both")));
     }
 
     #[test]

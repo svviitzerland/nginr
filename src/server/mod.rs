@@ -35,6 +35,8 @@ use tokio_util::task::TaskTracker;
 pub struct ConnSlot {
     server: Arc<Server>,
     per_ip: Option<std::net::IpAddr>,
+    /// A stop waits for it, within the grace period.
+    _open: tokio_util::task::task_tracker::TaskTrackerToken,
 }
 
 impl Drop for ConnSlot {
@@ -120,7 +122,9 @@ impl Server {
     pub async fn start(self: &Arc<Self>) -> Result<(), String> {
         let rt = self.current.load_full();
         prepare_tls(&rt)?;
-        self.sync_listeners(&rt)?;
+        self.sync_listeners(&rt, || {})?;
+        #[cfg(unix)]
+        listener::close_unused();
         self.start_tasks(&rt);
         crate::admin::start(self.clone(), &rt).await;
         for (addr, l) in &rt.listeners {
@@ -148,6 +152,22 @@ impl Server {
                 }
             });
         }
+        if !rt.certs.internal.is_empty() {
+            let names = rt.certs.internal.clone();
+            let tok = token.clone();
+            tokio::spawn(async move {
+                let mut tick = tokio::time::interval(Duration::from_secs(6 * 3600));
+                loop {
+                    tokio::select! {
+                        _ = tok.cancelled() => return,
+                        _ = tick.tick() => {}
+                    }
+                    if let Err(e) = crate::tls::internal::ensure(&names) {
+                        tracing::error!("renewing local certificates: {e}");
+                    }
+                }
+            });
+        }
         if !rt.certs.acme.is_empty() {
             let cfg = crate::tls::acme::AcmeCfg {
                 ca: rt.global.acme_ca.clone(),
@@ -165,7 +185,8 @@ impl Server {
         }
     }
 
-    fn sync_listeners(self: &Arc<Self>, rt: &Runtime) -> Result<(), String> {
+    /// `commit` runs once nothing can fail any more and before a new socket accepts.
+    fn sync_listeners(self: &Arc<Self>, rt: &Runtime, commit: impl FnOnce()) -> Result<(), String> {
         let mut ls = self.listeners.lock();
         // bind new first so a failure leaves the old config untouched
         let mut fresh = Vec::new();
@@ -178,6 +199,7 @@ impl Server {
                 }
             }
         }
+        commit();
         let removed: Vec<SocketAddr> = ls
             .keys()
             .filter(|a| !rt.listeners.contains_key(a))
@@ -269,6 +291,7 @@ impl Server {
                     let slot = ConnSlot {
                         server: self.clone(),
                         per_ip: (per_ip > 0).then(|| remote.ip()),
+                        _open: self.conns.token(),
                     };
                     self.conns
                         .spawn(Self::connection(stream, addr, remote, local, rt, slot));
@@ -414,7 +437,22 @@ impl Server {
                     // a tunnel outlives this function: it keeps the slot
                     req.extensions_mut().insert(slot.clone());
                 }
-                async move { handler::handle(req, rt, key, remote, local, tls).await }
+                let me = me.clone();
+                async move {
+                    let h1 = req.version() < hyper::Version::HTTP_2;
+                    let mut r = handler::handle(req, rt, key, remote, local, tls).await;
+                    if h1
+                        && me.stopping.load(Ordering::Relaxed)
+                        && let Ok(r) = &mut r
+                        && r.status() != hyper::StatusCode::SWITCHING_PROTOCOLS
+                    {
+                        r.headers_mut().insert(
+                            hyper::header::CONNECTION,
+                            hyper::header::HeaderValue::from_static("close"),
+                        );
+                    }
+                    r
+                }
             });
         let io = TokioIo::new(crate::fast::Rewind::new(pre, stream, self.clone()));
         if tls || rt.global.h2c {
@@ -435,8 +473,13 @@ impl Server {
         })
         .await
         {
-            conn.as_mut().graceful_shutdown();
-            let _ = tokio::time::timeout(self.current.load().global.grace_period, conn).await;
+            let grace = self.current.load().global.grace_period;
+            // a request on its way is still answered, with `Connection: close`
+            let linger = grace.min(crate::fast::LINGER);
+            if tokio::time::timeout(linger, conn.as_mut()).await.is_err() {
+                conn.as_mut().graceful_shutdown();
+                let _ = tokio::time::timeout(grace - linger, conn).await;
+            }
         }
     }
 
@@ -499,8 +542,12 @@ impl Server {
             return;
         }
         // graceful: finish in-flight requests, refuse new ones on this connection
-        conn.as_mut().graceful_shutdown();
-        let _ = tokio::time::timeout(self.current.load().global.grace_period, conn).await;
+        let grace = self.current.load().global.grace_period;
+        let linger = grace.min(crate::fast::LINGER);
+        if tokio::time::timeout(linger, conn.as_mut()).await.is_err() {
+            conn.as_mut().graceful_shutdown();
+            let _ = tokio::time::timeout(grace - linger, conn).await;
+        }
     }
 
     async fn shutdown_deadline(&self) {
@@ -512,11 +559,23 @@ impl Server {
     pub async fn apply(self: &Arc<Self>, rt: Runtime) -> Result<(), String> {
         let _g = self.reload_lock.lock().await;
         prepare_tls(&rt)?;
-        self.sync_listeners(&rt)?;
-        self.start_tasks(&rt);
         let rt = Arc::new(rt);
-        self.current.store(rt.clone());
-        self.cfg_gen.fetch_add(1, Ordering::Release);
+        self.sync_listeners(&rt, || {
+            self.current.store(rt.clone());
+            self.cfg_gen.fetch_add(1, Ordering::Release);
+        })?;
+        self.start_tasks(&rt);
+        let certs = &rt.certs;
+        if let Some(n) = certs
+            .manual
+            .iter()
+            .flat_map(|m| m.0.first())
+            .chain(&certs.acme)
+            .chain(&certs.internal)
+            .next()
+        {
+            crate::tls::STORE.set_default(n);
+        }
         crate::admin::start(self.clone(), &rt).await;
         metrics::CONFIG_RELOADS.inc();
         tracing::info!("configuration reloaded");
@@ -542,6 +601,7 @@ impl Server {
     pub async fn wait_shutdown(&self) {
         self.shutdown.cancelled().await;
         self.generation.lock().cancel();
+        crate::admin::stop();
         self.conns.close();
         let grace = self.current.load().global.grace_period;
         let n = self.active.load(Ordering::Relaxed);
@@ -571,7 +631,7 @@ impl Server {
         }
         let exe = std::env::current_exe().map_err(|e| e.to_string())?;
         let args: Vec<String> = std::env::args().skip(1).collect();
-        let child = std::process::Command::new(exe)
+        let mut child = std::process::Command::new(exe)
             .args(&args)
             .env(listener::INHERIT_ENV, spec)
             .env(listener::PARENT_ENV, std::process::id().to_string())
@@ -586,7 +646,14 @@ impl Server {
             pid = child.id(),
             "started new process for upgrade; waiting for it to take over"
         );
-        Ok(child.id())
+        let pid = child.id();
+        // Collect it if it ends while we are still here, which means it did not take over.
+        std::thread::spawn(move || {
+            if let Ok(st) = child.wait() {
+                tracing::error!(pid, "the new process ended ({st}), this one keeps serving");
+            }
+        });
+        Ok(pid)
     }
 
     pub fn active_connections(&self) -> usize {
@@ -677,12 +744,7 @@ pub fn prepare_tls(rt: &Runtime) -> Result<(), String> {
         crate::tls::internal::init(&rt.global.storage)?;
     }
     crate::tls::internal::set_on_demand(&rt.certs.internal);
-    for n in &rt.certs.internal {
-        if !crate::tls::STORE.has(n) {
-            let ck = crate::tls::internal::issue(std::slice::from_ref(n))?;
-            crate::tls::STORE.insert(std::slice::from_ref(n), ck);
-        }
-    }
+    crate::tls::internal::ensure(&rt.certs.internal)?;
     for (names, cert, key) in &rt.certs.manual {
         let ck = crate::tls::load_manual(cert, key)?;
         crate::tls::STORE.insert(names, ck);

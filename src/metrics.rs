@@ -72,6 +72,10 @@ pub static UPSTREAM_ERRORS: Counter = Counter::new();
 pub static CACHE_HITS: Counter = Counter::new();
 pub static CACHE_MISSES: Counter = Counter::new();
 pub static RATE_LIMITED: Counter = Counter::new();
+pub static WAF_BLOCKED: Counter = Counter::new();
+pub static WAF_DETECTED: Counter = Counter::new();
+pub static WAF_PARTIAL: Counter = Counter::new();
+pub static BANS: Counter = Counter::new();
 pub static CONFIG_RELOADS: Counter = Counter::new();
 
 /// Latency histogram buckets (seconds).
@@ -214,6 +218,30 @@ pub fn render() -> String {
         "Requests rejected by rate_limit",
         "counter",
         RATE_LIMITED.get(),
+    );
+    c(
+        "nginr_waf_blocked_total",
+        "Requests refused by waf",
+        "counter",
+        WAF_BLOCKED.get(),
+    );
+    c(
+        "nginr_waf_detected_total",
+        "Requests waf would refuse outside detect mode",
+        "counter",
+        WAF_DETECTED.get(),
+    );
+    c(
+        "nginr_waf_partial_total",
+        "Request bodies waf could not inspect to the end",
+        "counter",
+        WAF_PARTIAL.get(),
+    );
+    c(
+        "nginr_bans_total",
+        "Clients shut out by ban",
+        "counter",
+        BANS.get(),
     );
     c(
         "nginr_config_reloads_total",

@@ -1,12 +1,14 @@
 //! Directive registry and the small built-in handlers.
 
 pub mod auth;
+pub mod ban;
 pub mod cache;
 pub mod encode;
 pub mod file_server;
 pub mod headers;
 pub mod limits;
 pub mod rewrite;
+pub mod waf;
 
 use super::placeholder::Template;
 use super::{BoxFut, Ctx, Handler, HandlerResult, Next, Req, SharedHandler, error_response};
@@ -23,6 +25,8 @@ const KNOWN: &[&str] = &[
     "header",
     "request_header",
     "request_body",
+    "ban",
+    "waf",
     "redir",
     "rewrite",
     "uri",
@@ -61,7 +65,9 @@ pub fn build(n: &Node, b: &mut BuildCtx) -> Result<SharedHandler, String> {
         "rewrite" => Arc::new(rewrite::Rewrite::build(n)?),
         "uri" => Arc::new(rewrite::Uri::build(n)?),
         "try_files" => Arc::new(rewrite::TryFiles::build(n)?),
-        "allow" | "deny" => Arc::new(limits::Access::build(n)?),
+        "allow" | "deny" => Arc::new(limits::Access::build(&[(None, n.clone())])?),
+        "ban" => Arc::new(ban::Ban::build(n, b)?),
+        "waf" => Arc::new(waf::Waf::build(n)?),
         "request_body" => Arc::new(limits::RequestBody::build(n)?),
         "rate_limit" => Arc::new(limits::RateLimit::build(n)?),
         "basic_auth" | "basicauth" => Arc::new(auth::BasicAuth::build(n)?),
@@ -85,7 +91,21 @@ fn parse_status(s: &str, n: &Node) -> Result<StatusCode, String> {
 pub struct Respond {
     status: StatusCode,
     body: Option<Template>,
+    /// Decided by what the config says, never by what a client puts into a placeholder.
+    ctype: &'static str,
     close: bool,
+}
+
+fn respond_type(body: &str) -> &'static str {
+    let b = body.trim_start();
+    let next = b.get(1..).unwrap_or("").trim_start();
+    if b.starts_with('<') {
+        "text/html; charset=utf-8"
+    } else if b.starts_with('[') || (b.starts_with('{') && next.starts_with(['"', '}'])) {
+        "application/json"
+    } else {
+        "text/plain; charset=utf-8"
+    }
 }
 
 impl Respond {
@@ -122,6 +142,7 @@ impl Respond {
         }
         Ok(Respond {
             status,
+            ctype: respond_type(body.as_ref().map_or("", |b| b.raw())),
             body,
             close,
         })
@@ -143,15 +164,10 @@ impl Handler for Respond {
         let mut r = Response::new(super::full_body(body.clone()));
         *r.status_mut() = self.status;
         if !body.is_empty() {
-            let ct = if body.trim_start().starts_with('<') {
-                "text/html; charset=utf-8"
-            } else if body.trim_start().starts_with('{') || body.trim_start().starts_with('[') {
-                "application/json"
-            } else {
-                "text/plain; charset=utf-8"
-            };
-            r.headers_mut()
-                .insert(http::header::CONTENT_TYPE, HeaderValue::from_static(ct));
+            r.headers_mut().insert(
+                http::header::CONTENT_TYPE,
+                HeaderValue::from_static(self.ctype),
+            );
         }
         if self.close {
             r.headers_mut()
@@ -287,7 +303,14 @@ pub struct Root {
     path: Template,
     /// Set when the path has no placeholders.
     fixed: Option<std::path::PathBuf>,
+    /// How many `..` the config itself has in the path.
+    ups: usize,
 }
+
+fn ups(path: &str) -> usize {
+    path.split(['/', '\\']).filter(|c| *c == "..").count()
+}
+
 impl Root {
     fn build(n: &Node) -> Result<Root, String> {
         let p = n
@@ -296,7 +319,11 @@ impl Root {
             .ok_or_else(|| format!("{}: root needs a path", n.loc()))?;
         let path = Template::parse(p);
         let fixed = (path.is_static() && !p.contains('\\')).then(|| p.into());
-        Ok(Root { path, fixed })
+        Ok(Root {
+            path,
+            fixed,
+            ups: ups(p),
+        })
     }
 }
 impl Handler for Root {
@@ -306,7 +333,12 @@ impl Handler for Root {
         ctx: &'a mut Ctx,
         next: Next<'a>,
     ) -> BoxFut<'a, HandlerResult> {
-        ctx.root = Some(self.path.render(&req, ctx).into());
+        let root = self.path.render(&req, ctx);
+        // a placeholder may pick a directory below the path, not climb out of it
+        if self.fixed.is_none() && (ups(&root) != self.ups || root.contains('\0')) {
+            return Box::pin(async { Ok(super::not_found()) });
+        }
+        ctx.root = Some(root.into());
         next.run(req, ctx)
     }
     fn fast(&self) -> Option<super::FastKind<'_>> {

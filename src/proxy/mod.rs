@@ -25,7 +25,7 @@ use std::sync::atomic::Ordering;
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 use transport::{Client, TransportCfg};
-use upstream::{Policy, Scheme, Upstream, UpstreamState};
+use upstream::{Policy, Scheme, Upstream};
 
 static XFF: HeaderName = HeaderName::from_static("x-forwarded-for");
 static XFP: HeaderName = HeaderName::from_static("x-forwarded-proto");
@@ -105,10 +105,21 @@ fn strip_hop(h: &mut HeaderMap, keep_upgrade: bool) {
     }
     h.remove("keep-alive");
     h.remove("proxy-connection");
+    h.remove("http2-settings");
 }
 
 fn is_upgrade(req: &Req) -> bool {
-    req.headers().contains_key(header::UPGRADE)
+    // A tunnel to HTTP/2 would carry requests that no rule here gets to see.
+    let h2 = |v: &HeaderValue| {
+        v.as_bytes().split(|b| *b == b',').any(|t| {
+            t.trim_ascii()
+                .get(..2)
+                .is_some_and(|t| t.eq_ignore_ascii_case(b"h2"))
+        })
+    };
+    let to = req.headers().get_all(header::UPGRADE);
+    to.iter().next().is_some()
+        && !to.iter().any(h2)
         && req
             .headers()
             .get_all(header::CONNECTION)
@@ -168,7 +179,12 @@ impl ReverseProxy {
                 "lb_try_duration" => try_duration = dur(c)?,
                 "lb_try_interval" => {}
                 "health_uri" | "health_path" => health.uri = c.args.first().cloned(),
-                "health_interval" => health.interval = dur(c)?,
+                "health_interval" => {
+                    health.interval = dur(c)?;
+                    if health.interval.is_zero() {
+                        return Err(format!("{}: health_interval must be above 0", c.loc()));
+                    }
+                }
                 "health_timeout" => health.timeout = dur(c)?,
                 "health_status" => health.status = c.args.first().cloned(),
                 "health_port" => health.port = c.args.first().and_then(|v| v.parse().ok()),
@@ -290,6 +306,14 @@ impl ReverseProxy {
             let ups2 = ups.clone();
             let client2 = client.clone();
             b.spawn(async move { active_health(ups2, client2, health).await });
+        } else {
+            // a verdict of a check that an earlier config had would never be lifted
+            let ups = ups.clone();
+            b.spawn(async move {
+                for u in ups.iter() {
+                    u.state.healthy.store(true, Ordering::Relaxed);
+                }
+            });
         }
         // Retry on connect failure by default when there is somewhere else to go.
         let retries = retries.unwrap_or(if ups.len() > 1 { 1 } else { 0 });
@@ -353,7 +377,14 @@ impl ReverseProxy {
                 .authority()
                 .and_then(|a| HeaderValue::from_str(a.as_str()).ok())
         });
-        let incoming_xff = parts.headers.get(&XFF).cloned();
+        // a proxy may add a field of its own instead of extending the one it got
+        let incoming_xff = parts
+            .headers
+            .get_all(&XFF)
+            .iter()
+            .filter_map(|v| v.to_str().ok())
+            .collect::<Vec<_>>()
+            .join(", ");
         let incoming_xfp = parts.headers.get(&XFP).cloned();
         let incoming_xfh = parts.headers.get(&XFH).cloned();
         let p = parts;
@@ -392,9 +423,10 @@ impl ReverseProxy {
             let _ = write!(client_ip, "{}", ctx.remote.ip());
         }
         let trusted = self.trusted.iter().any(|c| c.contains(ctx.remote.ip()));
-        let xff = match (trusted, incoming_xff.as_ref().and_then(|v| v.to_str().ok())) {
-            (true, Some(prev)) => format!("{prev}, {client_ip}"),
-            _ => client_ip,
+        let xff = if trusted && !incoming_xff.is_empty() {
+            format!("{incoming_xff}, {client_ip}")
+        } else {
+            client_ip
         };
         if let Ok(v) = HeaderValue::from_str(&xff) {
             p.headers.insert(XFF.clone(), v);
@@ -515,14 +547,26 @@ impl Handler for ReverseProxy {
                 // The upstream may be silent while the request body is still on its way
                 // to it, but not after: the body reports its progress to the wait below.
                 let progress = Arc::new(std::sync::atomic::AtomicU64::new(watch::now_ms()));
+                let sent = Arc::new(Sent::default());
                 let b = Tracked {
                     inner: b,
                     at: progress.clone(),
+                    sent: sent.clone(),
                 }
                 .boxed_unsync();
                 let mut out_req = Request::from_parts(p, b);
-                let st = up.state.clone();
-                st.inflight.inc();
+                // hyper sends no body with these unless it is told how long it is
+                if pooled
+                    && matches!(*out_req.method(), http::Method::GET | http::Method::HEAD)
+                    && !out_req.body().is_end_stream()
+                    && !out_req.headers().contains_key(header::CONTENT_LENGTH)
+                {
+                    out_req.headers_mut().insert(
+                        header::TRANSFER_ENCODING,
+                        HeaderValue::from_static("chunked"),
+                    );
+                }
+                let st = up.state.begin();
                 st.requests.inc();
                 crate::metrics::UPSTREAM_REQUESTS.inc();
                 let t0 = Instant::now();
@@ -596,13 +640,13 @@ impl Handler for ReverseProxy {
                             st.record_failure(self.max_fails, self.fail_duration);
                         }
                         if upgrade && resp.status() == StatusCode::SWITCHING_PROTOCOLS {
-                            st.inflight.dec();
                             let up_upgrade = hyper::upgrade::on(&mut resp);
                             let (rparts, _) = resp.into_parts();
                             if let Some(su) = server_upgrade {
                                 let slot = slot.clone();
                                 tokio::spawn(async move {
                                     let _slot = slot;
+                                    let _busy = st;
                                     match tokio::try_join!(su, up_upgrade) {
                                         Ok((a, b)) => {
                                             let mut a = hyper_util::rt::TokioIo::new(a);
@@ -625,7 +669,8 @@ impl Handler for ReverseProxy {
                             apply(&self.header_down, &mut rparts.headers, &snapshot, ctx);
                         }
                         let pool = pooled_sender.map(|(s, mark)| {
-                            (s, mark, up.hostport.clone(), self.tcfg.max_idle_per_host)
+                            let key = up.hostport.clone();
+                            (s, mark, key, self.tcfg.max_idle_per_host, sent)
                         });
                         let guarded = GuardedBody {
                             inner: rbody,
@@ -637,9 +682,15 @@ impl Handler for ReverseProxy {
                         };
                         return Ok(http::Response::from_parts(rparts, guarded.boxed_unsync()));
                     }
+                    Err(_) if sent.client_failed.load(Ordering::Acquire) => {
+                        // the client broke off or sent nonsense: no fault of the upstream
+                        ctx.error_status = Some(StatusCode::BAD_REQUEST);
+                        return Ok(error_response(StatusCode::BAD_REQUEST));
+                    }
                     Err(err) => {
-                        st.inflight.dec();
                         st.record_failure(self.max_fails, self.fail_duration);
+                        // the slot is free while this request waits for its next try
+                        drop(st);
                         crate::metrics::UPSTREAM_ERRORS.inc();
                         let (status, connect) = match &err {
                             None => (StatusCode::GATEWAY_TIMEOUT, false),
@@ -704,6 +755,23 @@ struct Tracked {
     inner: crate::http::Body,
     /// When the body last moved, on the clock of [`watch::now_ms`].
     at: Arc<std::sync::atomic::AtomicU64>,
+    sent: Arc<Sent>,
+}
+
+/// What became of a request body.
+#[derive(Default)]
+struct Sent {
+    /// The connection is done with it. Only then may another request use the connection:
+    /// an upstream can answer long before a client has sent everything.
+    done: std::sync::atomic::AtomicBool,
+    /// Reading it from the client failed.
+    client_failed: std::sync::atomic::AtomicBool,
+}
+
+impl Drop for Tracked {
+    fn drop(&mut self) {
+        self.sent.done.store(true, Ordering::Release);
+    }
 }
 
 impl HttpBody for Tracked {
@@ -716,6 +784,9 @@ impl HttpBody for Tracked {
         let r = Pin::new(&mut self.inner).poll_frame(cx);
         if r.is_ready() {
             self.at.store(watch::now_ms(), Ordering::Relaxed);
+        }
+        if let Poll::Ready(Some(Err(_))) = &r {
+            self.sent.client_failed.store(true, Ordering::Release);
         }
         r
     }
@@ -796,12 +867,13 @@ impl<P: Fn() -> Probe> HeadWait<P> {
 
 struct GuardedBody {
     inner: hyper::body::Incoming,
-    state: Option<Arc<UpstreamState>>,
+    state: Option<upstream::Busy>,
     pool: Option<(
         hyper::client::conn::http1::SendRequest<crate::http::Body>,
         watch::Mark,
         Arc<str>,
         usize,
+        Arc<Sent>,
     )>,
     /// Runs while the upstream is silent in the middle of a response.
     idle: Option<Pin<Box<tokio::time::Sleep>>>,
@@ -812,12 +884,11 @@ struct GuardedBody {
 
 impl Drop for GuardedBody {
     fn drop(&mut self) {
-        if let Some(s) = self.state.take() {
-            s.inflight.dec();
-        }
+        self.state = None;
         // an empty body (204, 304, HEAD) is never polled, but its connection is reusable
         if self.inner.is_end_stream()
-            && let Some((sender, mark, key, max)) = self.pool.take()
+            && let Some((sender, mark, key, max, sent)) = self.pool.take()
+            && sent.done.load(Ordering::Acquire)
         {
             h1pool::put_idle(&key, sender, mark, max);
         }
@@ -852,10 +923,10 @@ impl HttpBody for GuardedBody {
         }
         match r {
             Poll::Ready(None) => {
-                if let Some(s) = self.state.take() {
-                    s.inflight.dec();
-                }
-                if let Some((sender, mark, key, max)) = self.pool.take() {
+                self.state = None;
+                if let Some((sender, mark, key, max, sent)) = self.pool.take()
+                    && sent.done.load(Ordering::Acquire)
+                {
                     h1pool::put_idle(&key, sender, mark, max);
                 }
                 Poll::Ready(None)

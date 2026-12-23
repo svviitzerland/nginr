@@ -168,6 +168,14 @@ impl<'a> Parser<'a> {
                         self.next();
                         for part in a.text.split(',') {
                             let part = part.trim();
+                            if part.contains(['{', '}']) {
+                                return Err(perr(
+                                    &a,
+                                    format!(
+                                        "'{part}' is not an address, a brace needs a space before it"
+                                    ),
+                                ));
+                            }
                             if !part.is_empty() {
                                 addresses.push(part.to_string());
                             }

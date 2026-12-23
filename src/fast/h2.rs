@@ -11,7 +11,7 @@
 //! settings, empty frames, header continuations) is counted and ends the connection.
 
 use super::hpack::{self, Decoder, Fields};
-use super::{ConnCx, FastIo, Plan, files};
+use super::{ConnCx, FastIo, files};
 use crate::config::build::ListenerKind;
 use bytes::{Buf, Bytes, BytesMut};
 use http_body_util::BodyExt;
@@ -45,6 +45,9 @@ const STREAM_BUFFER: usize = 256 * 1024;
 /// A request body with a declared length up to this is received and checked in full
 /// before the request runs, so a handler or upstream never sees one that is malformed.
 const HOLD_BODY: u64 = 16 * 1024;
+/// Pieces of request bodies that may wait for their handlers on one connection. The flow
+/// control window counts bytes, and a piece of one byte costs far more than that.
+const MAX_PARTS: usize = 16 * 1024;
 /// How much of a request body is still accepted after its response is complete.
 const DRAIN_LIMIT: usize = 256 * 1024;
 /// Control frames allowed per second before the connection is closed.
@@ -101,6 +104,8 @@ struct Stream {
     shared: Option<Arc<Shared>>,
     /// A request waiting for the rest of its body before it runs.
     held: Option<Box<Held>>,
+    /// The body of a held request so far.
+    hold: Vec<u8>,
     /// When a held request's body last moved.
     body_at: Option<Instant>,
     /// The response is complete: the rest of the request body is read and discarded.
@@ -139,6 +144,7 @@ impl Stream {
             remote_closed: true,
             shared: None,
             held: None,
+            hold: Vec::new(),
             body_at: None,
             draining: false,
             drained: 0,
@@ -194,6 +200,8 @@ struct Conn<'a> {
     provoked: u32,
     /// How many requests are held back waiting for their body.
     held_n: usize,
+    /// Pieces of request bodies that no handler has taken yet, of all streams together.
+    parts: Arc<AtomicUsize>,
     /// Streams opened lately, and streams we reset lately. Finished streams keep no
     /// state, so these tell a frame for a closed stream from one for a stream that never
     /// existed, and frames that were already in flight when we reset from misbehaviour.
@@ -623,15 +631,28 @@ impl<'a> Conn<'a> {
             if s.held.is_some() && !data.is_empty() {
                 s.body_at = Some(self.now);
             }
-            if !data.is_empty()
+            if s.held.is_some() {
+                // in one piece: a frame may carry a single byte
+                s.hold.extend_from_slice(data);
+            } else if !data.is_empty()
                 && let Some(tx) = &s.body_tx
             {
+                if self.parts.fetch_add(1, Ordering::Relaxed) >= MAX_PARTS {
+                    self.parts.fetch_sub(1, Ordering::Relaxed);
+                    self.rst(id, ENHANCE_YOUR_CALM);
+                    self.drop_stream(id);
+                    return Ok(());
+                }
                 let _ = tx.send(Part::Data(Bytes::copy_from_slice(data)));
             }
         }
         let mut run = None;
         if end {
             if let Some(tx) = s.body_tx.take() {
+                if !s.hold.is_empty() {
+                    self.parts.fetch_add(1, Ordering::Relaxed);
+                    let _ = tx.send(Part::Data(std::mem::take(&mut s.hold).into()));
+                }
                 let _ = tx.send(Part::End);
             }
             s.remote_closed = true;
@@ -703,6 +724,10 @@ impl<'a> Conn<'a> {
                 trailers.append(n, v);
             }
             if let Some(tx) = s.body_tx.take() {
+                if !s.hold.is_empty() {
+                    self.parts.fetch_add(1, Ordering::Relaxed);
+                    let _ = tx.send(Part::Data(std::mem::take(&mut s.hold).into()));
+                }
                 let _ = tx.send(if trailers.is_empty() {
                     Part::End
                 } else {
@@ -792,8 +817,10 @@ impl<'a> Conn<'a> {
                 b"user-agent" => user_agent = v,
                 b"referer" => referer = v,
                 b"content-length" => {
+                    // digits only: `parse` alone would take `+5`, which others read differently
                     let n = std::str::from_utf8(v)
                         .ok()
+                        .filter(|s| s.bytes().all(|b| b.is_ascii_digit()))
                         .and_then(|s| s.parse::<u64>().ok());
                     match (n, length) {
                         (Some(n), None) => length = Some(n),
@@ -809,7 +836,7 @@ impl<'a> Conn<'a> {
             return Ok(());
         };
         if malformed
-            || path.is_empty()
+            || path.first() != Some(&b'/')
             || method == b"CONNECT"
             || (end_stream && length.is_some_and(|l| l != 0))
         {
@@ -825,7 +852,7 @@ impl<'a> Conn<'a> {
             return Ok(());
         }
         let authority = authority.or(host).unwrap_or(b"");
-        if authority.contains(&b'@') {
+        if authority.iter().any(|b| b"@/?#\\".contains(b)) {
             self.rst(id, PROTOCOL_ERROR);
             return Ok(());
         }
@@ -842,12 +869,17 @@ impl<'a> Conn<'a> {
             && let Some(ListenerKind::Http(router)) =
                 rt.listeners.get(&self.cx.key).map(|l| &l.kind)
             && let Some(site) = router.route(h)
-            && let Some(Plan::Files(plan)) = &site.fast
+            && let Some(plan) = &site.fast
+            && let super::Serve::Files(files) = &plan.serve
+            && let client = super::client_of(&rt, self.cx.remote.ip(), fields.iter())
+            && plan
+                .gate
+                .passes(p, user_agent, client, false, fields.iter())
         {
             q.path = p.split('?').next().unwrap_or("/");
             let start = self.now;
             let server_header = rt.global.server_header;
-            if let Some((status, size)) = files::lookup(plan, &q, start, |hit| {
+            if let Some((status, size)) = files::lookup(files, &q, start, |hit| {
                 let seen = (hit.status, hit.length);
                 self.file_response(id, hit, server_header, start);
                 seen
@@ -855,11 +887,13 @@ impl<'a> Conn<'a> {
                 self.now = Instant::now();
                 site.stats
                     .observe(status, self.now.duration_since(start).as_secs_f64());
+                plan.gate.count(client, status);
                 if let Some(l) = &site.log {
                     super::log(
                         l,
                         super::Line {
                             remote: self.cx.remote.ip(),
+                            client,
                             method: if q.head_only { "HEAD" } else { "GET" },
                             host: h,
                             uri: p,
@@ -967,12 +1001,17 @@ impl<'a> Conn<'a> {
             .version(http::Version::HTTP_2);
         // HTTP/2 may split Cookie into one field per pair. HTTP/1 backends expect one line.
         let mut cookie: Vec<u8> = Vec::new();
+        let mut sized = false;
         for (n, v) in fields.iter().filter(|(n, _)| n.first() != Some(&b':')) {
             if n == b"cookie" {
                 if !cookie.is_empty() {
                     cookie.extend_from_slice(b"; ");
                 }
                 cookie.extend_from_slice(v);
+                continue;
+            }
+            // repeated with the same value: one is enough
+            if n == b"content-length" && std::mem::replace(&mut sized, true) {
                 continue;
             }
             b = b.header(n, v);
@@ -990,6 +1029,7 @@ impl<'a> Conn<'a> {
             rx: body_rx,
             ev: self.ev_tx.clone(),
             id,
+            parts: self.parts.clone(),
         };
         let Ok(req) = b.body(body) else {
             self.rst(id, PROTOCOL_ERROR);
@@ -1199,6 +1239,19 @@ struct ChanBody {
     rx: Option<mpsc::UnboundedReceiver<Part>>,
     ev: mpsc::UnboundedSender<Ev>,
     id: u32,
+    parts: Arc<AtomicUsize>,
+}
+
+impl Drop for ChanBody {
+    fn drop(&mut self) {
+        let Some(rx) = &mut self.rx else { return };
+        rx.close();
+        while let Ok(p) = rx.try_recv() {
+            if matches!(p, Part::Data(_)) {
+                self.parts.fetch_sub(1, Ordering::Relaxed);
+            }
+        }
+    }
 }
 
 impl http_body::Body for ChanBody {
@@ -1213,6 +1266,7 @@ impl http_body::Body for ChanBody {
         };
         match rx.poll_recv(cx) {
             Poll::Ready(Some(Part::Data(b))) => {
+                self.parts.fetch_sub(1, Ordering::Relaxed);
                 let _ = self.ev.send(Ev::Consumed {
                     id: self.id,
                     n: b.len() as u32,
@@ -1350,6 +1404,7 @@ pub async fn serve<S: FastIo>(io: &mut S, cx: ConnCx<'_>, local: SocketAddr) {
         control_n: 0,
         provoked: 0,
         held_n: 0,
+        parts: Arc::new(AtomicUsize::new(0)),
         opened: [0; 32],
         opened_at: 0,
         resets: [0; 16],

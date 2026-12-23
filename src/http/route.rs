@@ -1,7 +1,9 @@
 //! Compiles directive blocks into handler chains, including Caddy's directive ordering,
 //! mutually-exclusive `handle` groups and nginx's `location` selection algorithm.
 
+use super::handlers::limits::Access;
 use super::matcher::{MatcherSet, PathPattern};
+use super::placeholder::Template;
 use super::{BoxFut, Ctx, Handler, HandlerResult, Next, Req, SharedHandler};
 use crate::config::build::BuildCtx;
 use crate::config::parser::Node;
@@ -23,12 +25,15 @@ pub const ORDER: &[&str] = &[
     "deny",
     "header",
     "request_body",
+    "ban",
+    "waf",
     "redir",
     "rewrite",
     "uri",
     "try_files",
-    "basic_auth",
+    // before basic_auth, so that guessing passwords is limited too
     "rate_limit",
+    "basic_auth",
     "request_header",
     "encode",
     "cache",
@@ -46,13 +51,28 @@ pub const ORDER: &[&str] = &[
 /// Directives handled elsewhere (site-level) and skipped in routes.
 const SITE_LEVEL: &[&str] = &["tls", "log", "handle_errors", "bind"];
 
-fn order_of(name: &str) -> usize {
+fn order_of(n: &Node) -> usize {
+    // a limit per user can only run once the user is known
+    if n.name == "rate_limit"
+        && n.children()
+            .iter()
+            .any(|c| c.name == "key" && Template::parse(&c.args.join(" ")).uses_user())
+    {
+        return order_of_name("basic_auth") + 1;
+    }
+    order_of_name(&n.name)
+}
+
+fn order_of_name(name: &str) -> usize {
     let n = match name {
+        // one list, checked in the order it is written
+        "deny" => "allow",
         "handle_path" => "handle",
         "basicauth" => "basic_auth",
         other => other,
     };
-    ORDER.iter().position(|o| *o == n).unwrap_or(ORDER.len())
+    // steps of two leave room for what has to come right after another directive
+    2 * ORDER.iter().position(|o| *o == n).unwrap_or(ORDER.len())
 }
 
 /// Whether args[0] should be read as a matcher for this directive.
@@ -113,16 +133,21 @@ pub fn compile_block(nodes: &[Node], b: &mut BuildCtx, sorted: bool) -> Result<V
         .collect();
     if sorted {
         for n in &items {
-            if order_of(&n.name) == ORDER.len() && !crate::http::handlers::is_known(&n.name) {
+            if order_of(n) == 2 * ORDER.len() && !crate::http::handlers::is_known(&n.name) {
                 b.matchers = saved;
                 return Err(format!("{}: unknown directive '{}'", n.loc(), n.name));
             }
         }
-        items.sort_by_key(|n| order_of(&n.name)); // stable: keeps relative order
+        items.sort_by_key(|n| order_of(n)); // stable: keeps relative order
     }
 
     let mut out = Vec::new();
     let mut i = 0;
+    // Rules about paths are checked again once `rewrite`, `uri` and `try_files` are done:
+    // `deny /secret.html` has to hold for `/secret` too when that serves the same file.
+    let rewrites = |n: &Node| matches!(n.name.as_str(), "rewrite" | "uri" | "try_files");
+    let last_rewrite = items.iter().rposition(|n| sorted && rewrites(n));
+    let mut again = None;
     let res: Result<(), String> = (|| {
         while i < items.len() {
             let n = items[i];
@@ -151,6 +176,30 @@ pub fn compile_block(nodes: &[Node], b: &mut BuildCtx, sorted: bool) -> Result<V
                         handler: Arc::new(LocationGroup::build(&group, b)?),
                     });
                 }
+                "allow" | "deny" => {
+                    // Rules in a row are one list. In a `route` something between two of
+                    // them may change the request, so the list is checked again there, with
+                    // the rules written so far.
+                    let rule = |n: &&Node| matches!(n.name.as_str(), "allow" | "deny");
+                    while i < items.len() && rule(&items[i]) {
+                        i += 1;
+                    }
+                    let rules = items[..i]
+                        .iter()
+                        .copied()
+                        .filter(rule)
+                        .map(|n| take_matcher(n, b))
+                        .collect::<Result<Vec<_>, _>>()?;
+                    let by_path = rules.iter().any(|(m, _)| m.is_some());
+                    let handler: SharedHandler = Arc::new(Access::build(&rules)?);
+                    if by_path && last_rewrite.is_some() {
+                        again = Some(handler.clone());
+                    }
+                    out.push(Entry {
+                        matcher: None,
+                        handler,
+                    });
+                }
                 "route" => {
                     let (m, rest) = take_matcher(n, b)?;
                     let entries = compile_block(rest.children(), b, false)?;
@@ -170,6 +219,14 @@ pub fn compile_block(nodes: &[Node], b: &mut BuildCtx, sorted: bool) -> Result<V
                         matcher: m,
                         handler: h,
                     });
+                    if last_rewrite == Some(i)
+                        && let Some(handler) = again.take()
+                    {
+                        out.push(Entry {
+                            matcher: None,
+                            handler,
+                        });
+                    }
                     i += 1;
                 }
             }
@@ -208,14 +265,24 @@ impl Handler for Subroute {
 }
 
 pub fn strip_path_prefix(req: &mut Req, pre: &str) {
-    let path = req.uri().path();
-    if path.len() >= pre.len() && path[..pre.len()].eq_ignore_ascii_case(pre) {
-        let mut np = path[pre.len()..].to_string();
-        if !np.starts_with('/') {
-            np.insert(0, '/');
+    let starts = |p: &str| {
+        p.len() >= pre.len() && p.as_bytes()[..pre.len()].eq_ignore_ascii_case(pre.as_bytes())
+    };
+    let raw = req.uri().path();
+    let mut np = if starts(raw) {
+        raw[pre.len()..].to_string()
+    } else {
+        // the block matched another spelling of the prefix
+        let path = super::canonical_path(raw);
+        match path.get(pre.len()..) {
+            Some(rest) if starts(&path) => super::encode_path(rest).to_string(),
+            _ => return,
         }
-        super::set_path(req, &np, None);
+    };
+    if !np.starts_with('/') {
+        np.insert(0, '/');
     }
+    super::set_path(req, &np, None);
 }
 
 /// Caddy `handle`: the first matching block (most specific path first) runs, the rest are skipped.
@@ -410,7 +477,8 @@ impl Handler for LocationGroup {
         next: Next<'a>,
     ) -> BoxFut<'a, HandlerResult> {
         Box::pin(async move {
-            let path = req.uri().path().to_string();
+            // nginx selects on the decoded, normalised path
+            let path = super::canonical_path(req.uri().path()).into_owned();
             match self.select(&path, ctx) {
                 Some(i) => self.locs[i].1.handle(req, ctx, next).await,
                 None => next.run(req, ctx).await,

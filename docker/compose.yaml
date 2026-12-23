@@ -1,0 +1,21 @@
+# docker compose up -d
+# Reload after a change: docker compose exec nginr nginr reload
+services:
+  nginr:
+    image: svviitzerland/nginr:latest
+    restart: unless-stopped
+    ports:
+      - "80:80"
+      - "443:443"
+    volumes:
+      # a folder with your Nginrfile in it
+      - ./config:/etc/nginr:ro
+      - ./public:/srv:ro
+      # certificates
+      - data:/data
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+
+volumes:
+  data:

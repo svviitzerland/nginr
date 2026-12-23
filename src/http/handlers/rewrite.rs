@@ -108,13 +108,9 @@ impl Handler for Uri {
                 } else {
                     format!("/{p}")
                 };
-                path.strip_prefix(p.as_str()).map(|r| {
-                    if r.starts_with('/') {
-                        r.to_string()
-                    } else {
-                        format!("/{r}")
-                    }
-                })
+                // like the matchers, whatever way the prefix is spelled
+                crate::http::route::strip_path_prefix(&mut req, &p);
+                None
             }
             UriOp::StripSuffix(s) => path.strip_suffix(s.as_str()).map(str::to_string),
             UriOp::Replace(f, r, limit) => Some(match limit {

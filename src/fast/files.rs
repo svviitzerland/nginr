@@ -138,6 +138,8 @@ fn load(plan: &FilesPlan, url_path: &str) -> Option<Entry> {
         }
         (path, meta) = found?;
         via_index = true;
+    } else if url_path.ends_with('/') {
+        return None;
     }
     if !meta.is_file() || meta.len() > SMALL_FILE {
         return None;
