@@ -79,7 +79,7 @@ impl Gate {
 
     /// Tell `ban` how a request was answered.
     #[inline]
-    fn count(&self, client: IpAddr, status: u16) {
+    pub(crate) fn count(&self, client: IpAddr, status: u16) {
         if let Some(h) = &self.ban
             && let Some(FastKind::Ban(b)) = h.fast()
         {
@@ -827,6 +827,7 @@ fn step<'r>(buf: &[u8], rt: &'r Runtime, cx: &ConnCx<'_>, s: &mut Scratch<'_>) -
                     *s.now = Some(end);
                     site.stats
                         .observe(status, end.duration_since(start).as_secs_f64());
+                    plan.gate.count(client, status);
                     if let Some(l) = &site.log {
                         log(
                             l,

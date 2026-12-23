@@ -173,8 +173,15 @@ pub async fn obtain(cfg: &AcmeCfg, domain: &str) -> Result<(), String> {
     if let Some(d) = cp.parent() {
         std::fs::create_dir_all(d).map_err(|e| e.to_string())?;
     }
+    let old_key = std::fs::read_to_string(&kp).ok();
     super::internal::write_private(&kp, &key_pem)?;
-    std::fs::write(&cp, &chain).map_err(|e| e.to_string())?;
+    if let Err(e) = super::internal::write_atomic(&cp, &chain, 0o644) {
+        // the certificate on disk still belongs to the old key
+        if let Some(k) = old_key {
+            super::internal::write_private(&kp, &k)?;
+        }
+        return Err(e);
+    }
     STORE.insert(&[domain.to_string()], ck);
     tracing::info!(%domain, "certificate obtained");
     Ok(())

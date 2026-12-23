@@ -596,3 +596,108 @@ async fn waf_stops_attacks_before_the_upstream() {
     assert!(!seen.contains("/bad"), "{seen}");
     assert!(seen.contains("/seen"));
 }
+
+/// Attacks behind a long first part, and uploads that have to arrive unchanged.
+#[tokio::test(flavor = "multi_thread")]
+async fn waf_reads_uploads_to_the_end() {
+    let (up, seen) = recorder().await;
+    let (block, detect) = (free_port(), free_port());
+    let _s = start(
+        "",
+        &format!(
+            ":{block} {{\n\twaf {{\n\t\tmax_body 4KB\n\t}}\n\treverse_proxy 127.0.0.1:{up}\n}}\n\
+             :{detect} {{\n\twaf detect {{\n\t\tmax_body 4KB\n\t\tblock_bots ai\n\t}}\n\treverse_proxy 127.0.0.1:{up}\n}}\n"
+        ),
+    )
+    .await;
+    let part = |head: &str, v: &str| {
+        format!("--X\r\nContent-Disposition: form-data; {head}\r\n\r\n{v}\r\n")
+    };
+    let post = |b: &str| {
+        format!(
+            "POST /up HTTP/1.1\r\nHost: t\r\nContent-Type: multipart/form-data; boundary=X\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{b}",
+            b.len()
+        )
+    };
+    let photo = part("name=f; filename=a.jpg", &"p".repeat(200_000));
+    let good = format!("{photo}{}--X--\r\n", part("name=t", "hello"));
+    let xss = format!(
+        "{photo}{}--X--\r\n",
+        part("name=t", "<script>alert(1)</script>")
+    );
+    let php = format!("{photo}{}--X--\r\n", part("name=g; filename=a.php", "x"));
+    let long = format!("{}--X--\r\n", part("name=t", &"x".repeat(9000)));
+    assert_eq!(status(block, &post(&good)).await, 200);
+    for bad in [&xss, &php, &long] {
+        assert_ne!(status(block, &post(bad)).await, 200);
+        assert_eq!(status(detect, &post(bad)).await, 200);
+    }
+    assert_eq!(
+        get_with(detect, "/bot", "User-Agent: GPTBot/1\r\n").await,
+        200
+    );
+    assert!(seen.lock().unwrap().join("\n").contains("/bot"));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn decoded_paths_and_rule_positions() {
+    let d = site_files();
+    let (suffix, route, prefix, files) = (free_port(), free_port(), free_port(), free_port());
+    let _s = start(
+        "",
+        &format!(
+            ":{suffix} {{\n\t@s path *.x\n\trespond @s no 418\n\trespond yes\n}}\n\
+             :{route} {{\n\troute {{\n\t\tdeny /blocked all\n\t\trewrite /public /admin\n\t\tdeny /admin all\n\t\trespond secret\n\t}}\n}}\n\
+             :{prefix} {{\n\thandle_path /caf\u{e9}/* {{\n\t\trespond {{path}}\n\t}}\n}}\n\
+             :{files} {{\n\tban 2 in 1m for 1h {{\n\t\tstatus 200\n\t}}\n\troot * {}\n\tfile_server\n}}\n",
+            d.path().display()
+        ),
+    )
+    .await;
+    // the suffix starts inside a character
+    assert_eq!(get(suffix, "/%C3%A9a").await, 200);
+    assert_eq!(get(suffix, "/%C3%A9.X").await, 418);
+    for (path, want) in [
+        ("/blocked", 403),
+        ("/admin", 403),
+        ("/public", 403),
+        ("/x", 200),
+    ] {
+        assert_eq!(get(route, path).await, want, "{path}");
+    }
+    let r = raw(
+        prefix,
+        b"GET /caf%C3%A9/x HTTP/1.1\r\nHost: t\r\nConnection: close\r\n\r\n",
+    )
+    .await;
+    assert!(r.ends_with("\r\n\r\n/x"), "{r}");
+    let codes = [
+        get(files, "/index.html").await,
+        get(files, "/index.html").await,
+        get(files, "/index.html").await,
+    ];
+    assert_eq!(codes, [200, 200, 403]);
+}
+
+/// A limit per user must not see the user as empty, wherever it is written.
+#[tokio::test(flavor = "multi_thread")]
+async fn user_limits_run_after_login() {
+    let p = free_port();
+    let hash = bcrypt::hash("pw", 4).unwrap();
+    let _s = start(
+        "",
+        &format!(
+            ":{p} {{\n\trate_limit 1/m {{\n\t\tkey {{user}}\n\t}}\n\tbasic_auth {{\n\t\tann {hash}\n\t\tbob {hash}\n\t}}\n\trespond ok\n}}\n"
+        ),
+    )
+    .await;
+    for _ in 0..3 {
+        assert_eq!(get(p, "/").await, 401);
+    }
+    // ann:pw and bob:pw
+    for user in ["YW5uOnB3", "Ym9iOnB3"] {
+        let h = format!("Authorization: Basic {user}\r\n");
+        assert_eq!(get_with(p, "/", &h).await, 200);
+        assert_eq!(get_with(p, "/", &h).await, 429);
+    }
+}

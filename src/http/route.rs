@@ -58,7 +58,7 @@ fn order_of(n: &Node) -> usize {
             .iter()
             .any(|c| c.name == "key" && Template::parse(&c.args.join(" ")).uses_user())
     {
-        return order_of_name("basic_auth");
+        return order_of_name("basic_auth") + 1;
     }
     order_of_name(&n.name)
 }
@@ -71,7 +71,8 @@ fn order_of_name(name: &str) -> usize {
         "basicauth" => "basic_auth",
         other => other,
     };
-    ORDER.iter().position(|o| *o == n).unwrap_or(ORDER.len())
+    // steps of two leave room for what has to come right after another directive
+    2 * ORDER.iter().position(|o| *o == n).unwrap_or(ORDER.len())
 }
 
 /// Whether args[0] should be read as a matcher for this directive.
@@ -132,7 +133,7 @@ pub fn compile_block(nodes: &[Node], b: &mut BuildCtx, sorted: bool) -> Result<V
         .collect();
     if sorted {
         for n in &items {
-            if order_of(n) == ORDER.len() && !crate::http::handlers::is_known(&n.name) {
+            if order_of(n) == 2 * ORDER.len() && !crate::http::handlers::is_known(&n.name) {
                 b.matchers = saved;
                 return Err(format!("{}: unknown directive '{}'", n.loc(), n.name));
             }
@@ -142,7 +143,6 @@ pub fn compile_block(nodes: &[Node], b: &mut BuildCtx, sorted: bool) -> Result<V
 
     let mut out = Vec::new();
     let mut i = 0;
-    let mut access_done = false;
     let res: Result<(), String> = (|| {
         while i < items.len() {
             let n = items[i];
@@ -172,21 +172,23 @@ pub fn compile_block(nodes: &[Node], b: &mut BuildCtx, sorted: bool) -> Result<V
                     });
                 }
                 "allow" | "deny" => {
-                    // All of a block's rules act where the first one stands. In a `route`
-                    // that can be earlier than written, which only refuses more.
-                    if !access_done {
-                        access_done = true;
-                        let rules = items
-                            .iter()
-                            .filter(|n| matches!(n.name.as_str(), "allow" | "deny"))
-                            .map(|n| take_matcher(n, b))
-                            .collect::<Result<Vec<_>, _>>()?;
-                        out.push(Entry {
-                            matcher: None,
-                            handler: Arc::new(Access::build(&rules)?),
-                        });
+                    // Rules in a row are one list. In a `route` something between two of
+                    // them may change the request, so the list is checked again there, with
+                    // the rules written so far.
+                    let rule = |n: &&Node| matches!(n.name.as_str(), "allow" | "deny");
+                    while i < items.len() && rule(&items[i]) {
+                        i += 1;
                     }
-                    i += 1;
+                    let rules = items[..i]
+                        .iter()
+                        .copied()
+                        .filter(rule)
+                        .map(|n| take_matcher(n, b))
+                        .collect::<Result<Vec<_>, _>>()?;
+                    out.push(Entry {
+                        matcher: None,
+                        handler: Arc::new(Access::build(&rules)?),
+                    });
                 }
                 "route" => {
                     let (m, rest) = take_matcher(n, b)?;
@@ -249,19 +251,20 @@ pub fn strip_path_prefix(req: &mut Req, pre: &str) {
         p.len() >= pre.len() && p.as_bytes()[..pre.len()].eq_ignore_ascii_case(pre.as_bytes())
     };
     let raw = req.uri().path();
-    let path = if starts(raw) {
-        raw.to_string()
+    let mut np = if starts(raw) {
+        raw[pre.len()..].to_string()
     } else {
         // the block matched another spelling of the prefix
-        super::encode_path(&super::canonical_path(raw))
-    };
-    if starts(&path) {
-        let mut np = path[pre.len()..].to_string();
-        if !np.starts_with('/') {
-            np.insert(0, '/');
+        let path = super::canonical_path(raw);
+        match path.get(pre.len()..) {
+            Some(rest) if starts(&path) => super::encode_path(rest).to_string(),
+            _ => return,
         }
-        super::set_path(req, &np, None);
+    };
+    if !np.starts_with('/') {
+        np.insert(0, '/');
     }
+    super::set_path(req, &np, None);
 }
 
 /// Caddy `handle`: the first matching block (most specific path first) runs, the rest are skipped.

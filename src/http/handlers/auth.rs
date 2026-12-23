@@ -84,10 +84,14 @@ impl BasicAuth {
         }
         let pass = pass.to_string();
         // a flood of guesses may not take every CPU
-        let _turn = BCRYPT_SLOTS.acquire().await.ok()?;
-        let ok = tokio::task::spawn_blocking(move || bcrypt::verify(pass, &hash).unwrap_or(false))
-            .await
-            .unwrap_or(false);
+        let turn = BCRYPT_SLOTS.acquire().await.ok()?;
+        let ok = tokio::task::spawn_blocking(move || {
+            // held here, because the run goes on when the client gives up
+            let _turn = turn;
+            bcrypt::verify(pass, &hash).unwrap_or(false)
+        })
+        .await
+        .unwrap_or(false);
         if ok && known {
             self.ok_cache.insert(key, ());
             return Some(user.to_string());

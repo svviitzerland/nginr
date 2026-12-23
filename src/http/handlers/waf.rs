@@ -4,7 +4,7 @@
 //! waf [<matcher>] [detect] {
 //!     threshold 5               # score at which a request is refused
 //!     max_body 1MB              # how much of a body is read and inspected
-//!     oversize block|pass       # form and JSON bodies longer than that
+//!     oversize block|pass       # bodies longer than that, uploaded files aside
 //!     exclude 2004 sqli         # rule numbers or whole categories
 //!     skip_fields password bio  # fields that are never inspected
 //!     block_bots ai
@@ -212,6 +212,7 @@ impl Hits {
 
 const _: () = assert!(TOTAL <= 128);
 
+#[derive(Clone)]
 pub struct Waf {
     detect: bool,
     threshold: u32,
@@ -267,14 +268,15 @@ impl Waf {
                 "exclude" => {
                     one()?;
                     for a in &c.args {
-                        let before = w.off;
+                        let mut known = false;
                         for i in 0..TOTAL {
                             let (id, category, _) = meta(i);
                             if a == category || a.parse() == Ok(id) {
                                 w.off |= 1 << i;
+                                known = true;
                             }
                         }
-                        if w.off == before && !(0..TOTAL).any(|i| a == meta(i).1) {
+                        if !known {
                             return Err(format!("{}: no waf rule or category '{a}'", c.loc()));
                         }
                     }
@@ -516,6 +518,7 @@ impl Waf {
         };
         let mut next = b"\r\n".to_vec();
         next.extend_from_slice(&delim);
+        let mut read_as_text = false;
         loop {
             if rest.starts_with(b"--") {
                 return true;
@@ -530,7 +533,10 @@ impl Waf {
             // An empty part whose delimiter follows at once. Some parsers take that for
             // content, so what comes after is read as text too.
             if let Some(after) = body.strip_prefix(delim.as_slice()) {
-                self.value(&ENGINE.arg, body, "body", hits);
+                // once: that covers everything behind it, later empty parts included
+                if !std::mem::replace(&mut read_as_text, true) {
+                    self.value(&ENGINE.arg, body, "body", hits);
+                }
                 rest = after;
                 continue;
             }
@@ -554,14 +560,7 @@ impl Waf {
     }
 
     fn report(&self, hits: &Hits, score: u32, req: &Req, ctx: &Ctx) {
-        // under attack the log must not become the bottleneck
-        static SECOND: AtomicU64 = AtomicU64::new(0);
-        static LINES: AtomicU64 = AtomicU64::new(0);
-        let now = crate::proxy::watch::now_ms() / 1000;
-        if SECOND.swap(now, Ordering::Relaxed) != now {
-            LINES.store(0, Ordering::Relaxed);
-        }
-        if LINES.fetch_add(1, Ordering::Relaxed) >= 50 {
+        if !log_allowed() {
             return;
         }
         let ids: Vec<String> = (0..TOTAL)
@@ -617,8 +616,11 @@ impl Handler for Waf {
                 && AI.is_match(ua.as_bytes())
                 && req.uri().path() != "/robots.txt"
             {
-                crate::metrics::WAF_BLOCKED.inc();
-                return Ok(self.refuse(StatusCode::FORBIDDEN, ctx));
+                if !self.detect {
+                    crate::metrics::WAF_BLOCKED.inc();
+                    return Ok(self.refuse(StatusCode::FORBIDDEN, ctx));
+                }
+                crate::metrics::WAF_DETECTED.inc();
             }
             let mut hits = Hits::default();
             self.head(
@@ -636,7 +638,7 @@ impl Handler for Waf {
                 let kind = self.body_kind(req.headers(), &mut hits);
                 if !matches!(kind, Kind::Binary) {
                     let (parts, body) = req.into_parts();
-                    let (data, replay, whole) = match read(body, self.max_body).await {
+                    let (data, mut replay, whole) = match read(body, self.max_body).await {
                         Ok(v) => v,
                         Err(e) => {
                             let s = if e.is::<http_body_util::LengthLimitError>() {
@@ -647,23 +649,46 @@ impl Handler for Waf {
                             return Ok(error_response(s));
                         }
                     };
-                    req = http::Request::from_parts(parts, replay);
-                    let (data, full) =
-                        match plain_body(req.headers(), data, whole, self.max_body).await {
-                            Some(v) => v,
-                            // an encoding we can not undo
-                            None => (Bytes::new(), false),
-                        };
-                    self.body(&kind, &data, full, &mut hits);
-                    if !full {
-                        crate::metrics::WAF_PARTIAL.inc();
-                        // Padding an attack until it is out of reach is the oldest way
-                        // round a WAF. Uploads are long by nature, the others are not.
-                        if self.oversize_block
-                            && !self.detect
-                            && !matches!(kind, Kind::Multipart(_))
-                        {
-                            return Ok(self.refuse(StatusCode::PAYLOAD_TOO_LARGE, ctx));
+                    let encoded = parts.headers.contains_key(header::CONTENT_ENCODING);
+                    let mut followed = false;
+                    // A long upload is inspected to its end, part by part, while it passes.
+                    if let Kind::Multipart(Some(b)) = &kind
+                        && !whole
+                        && !encoded
+                        && self.oversize_block
+                    {
+                        let mut f = Follow::new(self, b, std::mem::take(&mut hits), &parts, ctx);
+                        for d in replay.frames.iter().filter_map(|f| f.data_ref()) {
+                            f.feed(d);
+                        }
+                        hits = std::mem::take(&mut f.hits);
+                        if f.state == At::Refused {
+                            if f.too_long && !self.detect {
+                                crate::metrics::WAF_PARTIAL.inc();
+                                return Ok(self.refuse(StatusCode::PAYLOAD_TOO_LARGE, ctx));
+                            }
+                        } else {
+                            f.hits.rules = hits.rules;
+                            replay.follow = Some(Box::new(f));
+                        }
+                        followed = true;
+                    }
+                    req = http::Request::from_parts(parts, replay.boxed_unsync());
+                    if !followed {
+                        let (data, full) =
+                            match plain_body(req.headers(), data, whole, self.max_body).await {
+                                Some(v) => v,
+                                // an encoding we can not undo
+                                None => (Bytes::new(), false),
+                            };
+                        self.body(&kind, &data, full, &mut hits);
+                        if !full {
+                            crate::metrics::WAF_PARTIAL.inc();
+                            // Padding an attack until it is out of reach is the oldest way
+                            // round a WAF.
+                            if self.oversize_block && !self.detect {
+                                return Ok(self.refuse(StatusCode::PAYLOAD_TOO_LARGE, ctx));
+                            }
                         }
                     }
                 }
@@ -687,7 +712,7 @@ impl Handler for Waf {
 }
 
 /// The start of a body, up to `max`, and a body that sends all of it again.
-async fn read(mut body: Body, max: usize) -> Result<(Bytes, Body, bool), crate::http::BoxError> {
+async fn read(mut body: Body, max: usize) -> Result<(Bytes, Replay, bool), crate::http::BoxError> {
     let mut frames = VecDeque::new();
     let mut len = 0;
     let mut whole = false;
@@ -713,13 +738,254 @@ async fn read(mut body: Body, max: usize) -> Result<(Bytes, Body, bool), crate::
     let replay = Replay {
         frames,
         rest: (!whole).then_some(body),
+        follow: None,
     };
-    Ok((data.into(), replay.boxed_unsync(), whole))
+    Ok((data.into(), replay, whole))
 }
 
 struct Replay {
     frames: VecDeque<http_body::Frame<Bytes>>,
     rest: Option<Body>,
+    follow: Option<Box<Follow>>,
+}
+
+/// Where in a multipart body `Follow` is.
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum At {
+    Start,
+    Delimiter,
+    Head,
+    Content,
+    Field,
+    File,
+    Done,
+    Refused,
+}
+
+/// Reads a multipart body of any length as it passes. A part's head and the content of a
+/// field are held back until they are judged. The content of a file is not read and passes
+/// at once, so an upload needs no more memory than its largest field, which `max_body`
+/// limits.
+struct Follow {
+    waf: Waf,
+    /// CR LF and the delimiter
+    next: Vec<u8>,
+    buf: Vec<u8>,
+    /// `buf` up to here has been searched for what ends the current state
+    seen: usize,
+    state: At,
+    too_long: bool,
+    name: Vec<u8>,
+    hits: Hits,
+    client: std::net::IpAddr,
+    path: String,
+    id: u64,
+}
+
+/// More than any client writes in front of a part.
+const PART_HEAD: usize = 16 * 1024;
+
+impl Follow {
+    fn new(
+        waf: &Waf,
+        boundary: &[u8],
+        hits: Hits,
+        req: &http::request::Parts,
+        ctx: &Ctx,
+    ) -> Follow {
+        Follow {
+            waf: waf.clone(),
+            next: [b"\r\n--", boundary].concat(),
+            buf: Vec::new(),
+            seen: 0,
+            state: At::Start,
+            too_long: false,
+            name: Vec::new(),
+            hits,
+            client: ctx.client,
+            path: req.uri.path().to_string(),
+            id: ctx.request_id,
+        }
+    }
+
+    /// Whether everything that was fed may go on to the upstream.
+    fn clear(&self) -> bool {
+        matches!(self.state, At::File | At::Done)
+    }
+
+    fn feed(&mut self, d: &[u8]) {
+        if matches!(self.state, At::Done | At::Refused) {
+            return;
+        }
+        let mut buf = std::mem::take(&mut self.buf);
+        buf.extend_from_slice(d);
+        let used = self.parse(&buf);
+        buf.drain(..used);
+        self.buf = buf;
+        if self.waf.score(&self.hits) >= self.waf.threshold {
+            self.state = At::Refused;
+        }
+    }
+
+    /// Returns how much of `buf` is done with.
+    fn parse(&mut self, buf: &[u8]) -> usize {
+        let mut pos = 0;
+        loop {
+            let b = &buf[pos..];
+            // where the search for `needle` ends, or where the next one has to begin
+            let search = |seen: usize, needle: &[u8]| {
+                find(&b[seen..], needle)
+                    .map(|i| seen + i)
+                    .ok_or((b.len() + 1).saturating_sub(needle.len()).max(seen))
+            };
+            match self.state {
+                At::Start | At::Content => {
+                    let delim = &self.next[2..];
+                    let n = b.len().min(delim.len());
+                    let same = b[..n] == delim[..n];
+                    if same && n < delim.len() {
+                        return pos;
+                    }
+                    if self.state == At::Start {
+                        if !same {
+                            return self.bad(pos);
+                        }
+                        pos += n;
+                        self.state = At::Delimiter;
+                    } else if same {
+                        // a delimiter without its line break: parsers disagree on it
+                        return self.bad(pos);
+                    } else {
+                        self.state = At::Field;
+                    }
+                }
+                At::Delimiter => match b {
+                    [b'-', b'-', ..] => {
+                        self.state = At::Done;
+                        return buf.len();
+                    }
+                    [b'\r', b'\n', ..] => {
+                        pos += 2;
+                        self.state = At::Head;
+                    }
+                    [] | [b'-'] | [b'\r'] => return pos,
+                    _ => return self.bad(pos),
+                },
+                At::Head => {
+                    let h = match search(self.seen, b"\r\n\r\n") {
+                        Ok(h) => h,
+                        Err(seen) => {
+                            self.seen = seen;
+                            if b.len() > PART_HEAD {
+                                self.long();
+                            }
+                            return pos;
+                        }
+                    };
+                    self.seen = 0;
+                    let Some((name, file)) = disposition(&b[..h]) else {
+                        return self.bad(pos);
+                    };
+                    let label = String::from_utf8_lossy(&name);
+                    self.waf.value(&ENGINE.arg, &name, &label, &mut self.hits);
+                    self.state = match file {
+                        Some(f) => {
+                            self.waf
+                                .scan(&ENGINE.file, &tidy(&f), &label, &mut self.hits);
+                            At::File
+                        }
+                        None => At::Content,
+                    };
+                    self.name = name;
+                    pos += h + 4;
+                }
+                At::Field => {
+                    let e = match search(self.seen, &self.next) {
+                        Ok(e) => e,
+                        Err(seen) => {
+                            self.seen = seen;
+                            if b.len() > self.waf.max_body {
+                                self.long();
+                            }
+                            return pos;
+                        }
+                    };
+                    self.seen = 0;
+                    if !self.waf.skipped(&self.name) {
+                        let label = String::from_utf8_lossy(&self.name);
+                        self.waf.value(&ENGINE.arg, &b[..e], &label, &mut self.hits);
+                    }
+                    pos += e + self.next.len();
+                    self.state = At::Delimiter;
+                }
+                At::File => match search(0, &self.next) {
+                    Ok(e) => {
+                        pos += e + self.next.len();
+                        self.state = At::Delimiter;
+                    }
+                    Err(seen) => return pos + seen,
+                },
+                At::Done | At::Refused => return buf.len(),
+            }
+        }
+    }
+
+    fn bad(&mut self, pos: usize) -> usize {
+        self.hits.add(BAD_MULTIPART, "body");
+        self.state = At::Refused;
+        pos
+    }
+
+    fn long(&mut self) {
+        self.too_long = true;
+        self.state = At::Refused;
+    }
+}
+
+impl Replay {
+    /// None when the frames may pass. In detect mode they always do in the end.
+    fn verdict(&mut self) -> Option<crate::http::BoxError> {
+        let f = self.follow.as_ref()?;
+        if f.state != At::Refused {
+            return None;
+        }
+        let ids: Vec<String> = (0..TOTAL)
+            .filter(|i| (f.hits.rules & !f.waf.off) >> i & 1 == 1)
+            .map(|i| format!("{}/{}", meta(i).1, meta(i).0))
+            .collect();
+        if log_allowed() {
+            tracing::warn!(
+                client = %f.client,
+                path = %f.path,
+                rules = %ids.join(","),
+                field = %String::from_utf8_lossy(&f.name).chars().take(64).collect::<String>().escape_default(),
+                too_long = f.too_long,
+                id = %format!("{:016x}", f.id),
+                "waf: {}",
+                if f.waf.detect { "attack detected in an upload" } else { "upload stopped" }
+            );
+        }
+        if f.waf.detect {
+            crate::metrics::WAF_DETECTED.inc();
+            self.follow = None;
+            return None;
+        }
+        crate::metrics::WAF_BLOCKED.inc();
+        self.frames.clear();
+        self.rest = None;
+        Some("upload stopped by the waf".into())
+    }
+}
+
+/// Under attack the log must not become the bottleneck.
+fn log_allowed() -> bool {
+    static SECOND: AtomicU64 = AtomicU64::new(0);
+    static LINES: AtomicU64 = AtomicU64::new(0);
+    let now = crate::proxy::watch::now_ms() / 1000;
+    if SECOND.swap(now, Ordering::Relaxed) != now {
+        LINES.store(0, Ordering::Relaxed);
+    }
+    LINES.fetch_add(1, Ordering::Relaxed) < 50
 }
 
 impl http_body::Body for Replay {
@@ -729,12 +995,39 @@ impl http_body::Body for Replay {
         mut self: Pin<&mut Self>,
         cx: &mut Context<'_>,
     ) -> Poll<Option<Result<http_body::Frame<Bytes>, Self::Error>>> {
-        if let Some(f) = self.frames.pop_front() {
-            return Poll::Ready(Some(Ok(f)));
-        }
-        match &mut self.rest {
-            Some(b) => Pin::new(b).poll_frame(cx),
-            None => Poll::Ready(None),
+        let this = &mut *self;
+        loop {
+            if this.follow.as_ref().is_none_or(|f| f.clear())
+                && let Some(f) = this.frames.pop_front()
+            {
+                return Poll::Ready(Some(Ok(f)));
+            }
+            let Some(b) = &mut this.rest else {
+                return Poll::Ready(None);
+            };
+            let f = std::task::ready!(Pin::new(b).poll_frame(cx));
+            let Some(follow) = &mut this.follow else {
+                return Poll::Ready(f);
+            };
+            match f {
+                Some(Ok(f)) => {
+                    if let Some(d) = f.data_ref() {
+                        follow.feed(d);
+                    }
+                    this.frames.push_back(f);
+                }
+                Some(Err(e)) => return Poll::Ready(Some(Err(e))),
+                None => {
+                    this.rest = None;
+                    // cut off in the middle of a part
+                    if !follow.clear() && follow.state != At::Refused {
+                        follow.bad(0);
+                    }
+                }
+            }
+            if let Some(e) = this.verdict() {
+                return Poll::Ready(Some(Err(e)));
+            }
         }
     }
     fn is_end_stream(&self) -> bool {
@@ -989,6 +1282,8 @@ fn form_decode(v: &[u8]) -> Cow<'_, [u8]> {
 fn tidy(v: &[u8]) -> Vec<u8> {
     let mut out = Vec::with_capacity(v.len());
     let mut i = 0;
+    // whether a comment that starts here can still end: looked up once, not per `/*`
+    let mut closes = true;
     while i < v.len() {
         let b = v[i];
         match b {
@@ -1005,7 +1300,7 @@ fn tidy(v: &[u8]) -> Vec<u8> {
                 }
             }
             0..=0x1f | 0x7f => {}
-            b'/' if v[i..].starts_with(b"/*") && v.get(i + 2) != Some(&b'!') => {
+            b'/' if closes && v[i..].starts_with(b"/*") && v.get(i + 2) != Some(&b'!') => {
                 match find(&v[i + 2..], b"*/") {
                     Some(e) => {
                         if out.last() != Some(&b' ') {
@@ -1014,7 +1309,10 @@ fn tidy(v: &[u8]) -> Vec<u8> {
                         i += e + 4;
                         continue;
                     }
-                    None => out.push(b),
+                    None => {
+                        closes = false;
+                        out.push(b);
+                    }
                 }
             }
             // U+FF01 to U+FF5E
@@ -1331,6 +1629,70 @@ mod tests {
         assert!(query(&waf("exclude xss"), "q=%3Cscript%3E") < 5);
         assert!(query(&waf("exclude 2001"), "q=%3Cscript%3E") < 5);
         assert!(query(&waf("exclude sqli"), "q=%3Cscript%3E") >= 5);
+    }
+
+    #[test]
+    fn exclusions_may_overlap() {
+        for opts in ["exclude xss 2001", "exclude 2001 xss"] {
+            waf(opts);
+        }
+    }
+
+    #[test]
+    fn openers_without_an_end_stay_cheap() {
+        let w = waf("");
+        let t = std::time::Instant::now();
+        body(&w, "text/plain", &b"/*a".repeat(300_000));
+        let part = b"\r\nContent-Disposition: form-data; name=a\r\n\r\n--X";
+        let b = [b"--X".to_vec(), part.repeat(15_000)].concat();
+        body(&w, "multipart/form-data; boundary=X", &b);
+        // quadratic work took minutes here
+        assert!(t.elapsed().as_secs() < 10, "{:?}", t.elapsed());
+    }
+
+    #[test]
+    fn long_uploads_are_followed() {
+        let field = |n: &str, v: &str| {
+            format!("--X\r\nContent-Disposition: form-data; name=\"{n}\"\r\n\r\n{v}\r\n")
+        };
+        let file = |n: &str, v: &str| {
+            format!(
+                "--X\r\nContent-Disposition: form-data; name=\"f\"; filename=\"{n}\"\r\n\r\n{v}\r\n"
+            )
+        };
+        let big = "z\r\n--".repeat(4000);
+        let cases = [
+            (
+                file("a.jpg", &big) + &field("b", "hello") + "--X--\r\n",
+                At::Done,
+            ),
+            (field("a", "") + &file("a.jpg", &big), At::File),
+            (
+                file("a.jpg", &big) + &field("b", "<script>alert(1)</script>"),
+                At::Refused,
+            ),
+            (file("a.jpg", &big) + &file("a.php", "x"), At::Refused),
+            (field("a", &big), At::Refused),
+            ("--Y\r\n".into(), At::Refused),
+        ];
+        let w = waf("max_body 4KB");
+        let (parts, _) = http::Request::new(()).into_parts();
+        let ctx = Ctx::new(
+            ([127, 0, 0, 1], 1).into(),
+            ([127, 0, 0, 1], 2).into(),
+            false,
+            "/".parse().unwrap(),
+        );
+        for (b, want) in cases {
+            for step in [1, 7, 1000, b.len()] {
+                let mut f = Follow::new(&w, b"X", Hits::default(), &parts, &ctx);
+                for c in b.as_bytes().chunks(step) {
+                    f.feed(c);
+                    assert!(f.buf.len() <= PART_HEAD + 1000 + step);
+                }
+                assert_eq!(f.state, want, "step {step}: {}", &b[..60.min(b.len())]);
+            }
+        }
     }
 
     #[test]

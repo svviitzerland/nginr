@@ -42,7 +42,9 @@ impl PathPattern {
             PathPattern::Exact(e) => eq_path(path, e),
             PathPattern::Prefix(pre) => starts_with_ci(path, pre),
             PathPattern::Suffix(s) => {
-                path.len() >= s.len() && path[path.len() - s.len()..].eq_ignore_ascii_case(s)
+                // bytes: a decoded path may have a longer character where the suffix starts
+                path.len() >= s.len()
+                    && path.as_bytes()[path.len() - s.len()..].eq_ignore_ascii_case(s.as_bytes())
             }
             PathPattern::Glob(r) => r.is_match(&path.to_ascii_lowercase()) || r.is_match(path),
         }

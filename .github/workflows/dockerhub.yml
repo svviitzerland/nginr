@@ -44,7 +44,11 @@ jobs:
           echo "$HUB_TOKEN" | docker login -u "$HUB_USER" --password-stdin
       - name: Copy
         run: |
-          for tag in "$VERSION" "${VERSION%.*}" latest; do
-            docker buildx imagetools create -t "$TO:$tag" "$FROM:$tag"
-          done
+          # one source for every tag, and a manual copy of an older version does not move
+          # the tags that follow the newest one
+          tags=(-t "$TO:$VERSION")
+          if [ "$GITHUB_EVENT_NAME" = push ]; then
+            tags+=(-t "$TO:${VERSION%.*}" -t "$TO:latest")
+          fi
+          docker buildx imagetools create "${tags[@]}" "$FROM:$VERSION"
           docker buildx imagetools inspect "$TO:$VERSION"

@@ -860,6 +860,7 @@ impl<'a> Conn<'a> {
                 self.now = Instant::now();
                 site.stats
                     .observe(status, self.now.duration_since(start).as_secs_f64());
+                plan.gate.count(client, status);
                 if let Some(l) = &site.log {
                     super::log(
                         l,

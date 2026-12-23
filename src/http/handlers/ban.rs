@@ -69,6 +69,7 @@ pub fn list() -> Vec<(IpAddr, u64)> {
 
 /// Lift one ban, or all of them. Returns how many there were.
 pub fn lift(ip: Option<IpAddr>) -> usize {
+    let ip = ip.map(|ip| ip.to_canonical());
     let mut n = 0;
     for s in TABLE.iter() {
         s.lock().retain(|k, s| {
@@ -131,7 +132,7 @@ impl Ban {
 
     /// Seconds until `ip` may come back.
     pub fn banned(&self, ip: IpAddr) -> Option<u64> {
-        if BANNED.load(Ordering::Relaxed) == 0 {
+        if BANNED.load(Ordering::Relaxed) == 0 || self.spare.contains(ip) {
             return None;
         }
         let key = client_key(ip);

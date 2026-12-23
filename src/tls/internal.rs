@@ -65,22 +65,37 @@ pub fn init(storage: &Path) -> Result<PathBuf, String> {
 /// Write a secret that only this user may read, from the moment the file exists. Replacing
 /// it is atomic: a crash leaves the old file or the new one.
 pub(super) fn write_private(p: &Path, s: &str) -> Result<(), String> {
+    write_atomic(p, s, 0o600)
+}
+
+pub(super) fn write_atomic(p: &Path, s: &str, mode: u32) -> Result<(), String> {
     use std::io::Write;
+    static NEXT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    // a name of its own: during an upgrade two processes may write the same file
     let mut tmp = p.as_os_str().to_owned();
-    tmp.push(".tmp");
+    tmp.push(format!(
+        ".{}-{}-{:08x}.tmp",
+        std::process::id(),
+        NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+        fastrand::u32(..)
+    ));
     let tmp = PathBuf::from(tmp);
-    let _ = std::fs::remove_file(&tmp);
     let mut o = std::fs::OpenOptions::new();
     o.write(true).create_new(true);
     #[cfg(unix)]
-    std::os::unix::fs::OpenOptionsExt::mode(&mut o, 0o600);
+    std::os::unix::fs::OpenOptionsExt::mode(&mut o, mode);
+    #[cfg(not(unix))]
+    let _ = mode;
     let run = || {
         let mut f = o.open(&tmp)?;
         f.write_all(s.as_bytes())?;
         f.sync_all()?;
         std::fs::rename(&tmp, p)
     };
-    run().map_err(|e| format!("writing {}: {e}", p.display()))
+    run().map_err(|e| {
+        let _ = std::fs::remove_file(&tmp);
+        format!("writing {}: {e}", p.display())
+    })
 }
 
 pub fn set_on_demand(names: &[String]) {

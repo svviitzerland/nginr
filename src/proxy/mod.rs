@@ -638,6 +638,8 @@ impl Handler for ReverseProxy {
                     }
                     Err(err) => {
                         st.record_failure(self.max_fails, self.fail_duration);
+                        // the slot is free while this request waits for its next try
+                        drop(st);
                         crate::metrics::UPSTREAM_ERRORS.inc();
                         let (status, connect) = match &err {
                             None => (StatusCode::GATEWAY_TIMEOUT, false),
