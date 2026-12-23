@@ -60,6 +60,92 @@ impl Cidr {
     }
 }
 
+/// A set of addresses that stays fast with a hundred thousand entries: sorted ranges that
+/// do not overlap, found by binary search. IPv4 and IPv6 are kept apart.
+#[derive(Debug, Default, Clone)]
+pub struct IpSet {
+    v4: Vec<(u32, u32)>,
+    v6: Vec<(u128, u128)>,
+}
+
+fn merge<T: Ord + Copy>(mut v: Vec<(T, T)>) -> Vec<(T, T)> {
+    v.sort_unstable();
+    let mut out: Vec<(T, T)> = Vec::with_capacity(v.len());
+    for (a, b) in v {
+        match out.last_mut() {
+            Some(l) if a <= l.1 => l.1 = l.1.max(b),
+            _ => out.push((a, b)),
+        }
+    }
+    out.shrink_to_fit();
+    out
+}
+
+fn within<T: Ord + Copy>(v: &[(T, T)], x: T) -> bool {
+    let i = v.partition_point(|r| r.0 <= x);
+    i > 0 && x <= v[i - 1].1
+}
+
+impl IpSet {
+    pub fn new(nets: &[Cidr]) -> IpSet {
+        let (mut v4, mut v6) = (Vec::new(), Vec::new());
+        for c in nets {
+            match c.net {
+                IpAddr::V4(n) => {
+                    let host = u32::MAX.checked_shr(c.bits as u32).unwrap_or(0);
+                    v4.push((u32::from(n) & !host, u32::from(n) | host));
+                }
+                IpAddr::V6(n) => {
+                    let host = u128::MAX.checked_shr(c.bits as u32).unwrap_or(0);
+                    v6.push((u128::from(n) & !host, u128::from(n) | host));
+                }
+            }
+        }
+        IpSet {
+            v4: merge(v4),
+            v6: merge(v6),
+        }
+    }
+    pub fn contains(&self, ip: IpAddr) -> bool {
+        match ip.to_canonical() {
+            IpAddr::V4(a) => within(&self.v4, u32::from(a)),
+            IpAddr::V6(a) => within(&self.v6, u128::from(a)),
+        }
+    }
+}
+
+/// The client behind `peer`. When the peer is a trusted proxy, X-Forwarded-For is read
+/// from the right and the first address that is not itself a trusted proxy is the client.
+/// Everything left of that was written by the client and proves nothing.
+pub fn client_ip<'a>(
+    trusted: &[Cidr],
+    peer: IpAddr,
+    forwarded: impl DoubleEndedIterator<Item = &'a [u8]>,
+) -> IpAddr {
+    let known = |ip: IpAddr| trusted.iter().any(|c| c.contains(ip));
+    if trusted.is_empty() || !known(peer) {
+        return peer;
+    }
+    let mut client = peer;
+    for line in forwarded.rev() {
+        for item in line.rsplit(|b| *b == b',') {
+            let text = std::str::from_utf8(item).unwrap_or("").trim();
+            let ip = text.parse::<IpAddr>().ok().or_else(|| {
+                // some proxies add the port
+                text.parse::<std::net::SocketAddr>().ok().map(|a| a.ip())
+            });
+            let Some(ip) = ip.map(|i| i.to_canonical()) else {
+                return client;
+            };
+            client = ip;
+            if !known(ip) {
+                return client;
+            }
+        }
+    }
+    client
+}
+
 /// Parse durations like `500ms`, `30s`, `5m`, `1h`, `1d`, `1h30m`, or a bare number of seconds.
 pub fn parse_duration(s: &str) -> Option<Duration> {
     if let Ok(n) = s.parse::<u64>() {
@@ -138,6 +224,52 @@ mod tests {
                 .unwrap()
                 .contains("8.8.8.8".parse().unwrap())
         );
+    }
+
+    #[test]
+    fn ip_sets() {
+        let nets: Vec<Cidr> = [
+            "10.0.0.0/8",
+            "10.2.0.0/16",
+            "1.2.3.4",
+            "2001:db8::/32",
+            "192.168.1.0/24",
+        ]
+        .iter()
+        .map(|s| Cidr::parse(s).unwrap())
+        .collect();
+        let s = IpSet::new(&nets);
+        for (ip, want) in [
+            ("10.255.0.1", true),
+            ("1.2.3.4", true),
+            ("1.2.3.5", false),
+            ("::ffff:192.168.1.255", true),
+            ("192.168.2.0", false),
+            ("2001:db8:1::1", true),
+            ("2001:db9::1", false),
+        ] {
+            assert_eq!(s.contains(ip.parse().unwrap()), want, "{ip}");
+        }
+        let all = IpSet::new(&[Cidr::parse("0.0.0.0/0").unwrap()]);
+        assert!(all.contains("255.255.255.255".parse().unwrap()));
+        assert!(!all.contains("::1".parse().unwrap()));
+    }
+
+    #[test]
+    fn client_behind_proxies() {
+        let t = [Cidr::parse("10.0.0.0/8").unwrap()];
+        let ask = |peer: &str, xff: &[&str]| {
+            client_ip(&t, peer.parse().unwrap(), xff.iter().map(|s| s.as_bytes())).to_string()
+        };
+        // an untrusted peer can write what it likes
+        assert_eq!(ask("9.9.9.9", &["1.1.1.1"]), "9.9.9.9");
+        assert_eq!(ask("10.0.0.1", &["1.1.1.1"]), "1.1.1.1");
+        // the left part is what the client sent
+        assert_eq!(ask("10.0.0.1", &["6.6.6.6, 1.1.1.1, 10.0.0.2"]), "1.1.1.1");
+        assert_eq!(ask("10.0.0.1", &["6.6.6.6", "1.1.1.1"]), "1.1.1.1");
+        assert_eq!(ask("10.0.0.1", &["junk"]), "10.0.0.1");
+        assert_eq!(ask("10.0.0.1", &["1.1.1.1:5000"]), "1.1.1.1");
+        assert_eq!(ask("10.0.0.1", &[]), "10.0.0.1");
     }
 
     #[test]

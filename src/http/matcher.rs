@@ -105,7 +105,10 @@ pub enum Cond {
     Header(HeaderName, Vec<String>),
     HeaderRegexp(HeaderName, Regex),
     Query(Vec<(String, String)>),
+    /// The peer of the connection.
     RemoteIp(Vec<Cidr>),
+    /// The client, seen through trusted proxies.
+    ClientIp(Vec<Cidr>),
     Protocol(String),
     Not(Box<MatcherSet>),
 }
@@ -239,7 +242,11 @@ fn parse_cond(name: &str, args: &[String], n: &Node) -> Result<Cond, String> {
                     cs.push(Cidr::parse(a).ok_or_else(|| format!("{}: bad CIDR {a}", n.loc()))?);
                 }
             }
-            Cond::RemoteIp(cs)
+            if name == "client_ip" {
+                Cond::ClientIp(cs)
+            } else {
+                Cond::RemoteIp(cs)
+            }
         }
         "protocol" => {
             need(1)?;
@@ -276,11 +283,18 @@ fn glob_eq(pat: &str, v: &str) -> bool {
 fn cond_matches(c: &Cond, req: &Req, ctx: &mut Ctx) -> bool {
     match c {
         Cond::Path(ps) => {
-            let path = req.uri().path();
-            ps.iter().any(|p| p.matches(path))
+            let path = super::canonical_path(req.uri().path());
+            ps.iter().any(|p| p.matches(&path))
         }
-        Cond::PathRegexp(cap, re) => match re.captures(req.uri().path()) {
-            Some(caps) => {
+        Cond::PathRegexp(cap, re) => {
+            let raw = req.uri().path();
+            let path = super::canonical_path(raw);
+            // the canonical path decides, the captures keep the client's spelling if they can
+            let caps = re.captures(&path).map(|c| re.captures(raw).unwrap_or(c));
+            let Some(caps) = caps else {
+                return false;
+            };
+            {
                 let prefix = cap.as_deref().unwrap_or("0");
                 for (i, m) in caps.iter().enumerate() {
                     if let Some(m) = m {
@@ -296,8 +310,7 @@ fn cond_matches(c: &Cond, req: &Req, ctx: &mut Ctx) -> bool {
                 }
                 true
             }
-            None => false,
-        },
+        }
         Cond::Host(hs) => {
             let host = super::request_host(req);
             hs.iter().any(|h| h.matches(&host))
@@ -335,6 +348,7 @@ fn cond_matches(c: &Cond, req: &Req, ctx: &mut Ctx) -> bool {
                 })
         }
         Cond::RemoteIp(cs) => cs.iter().any(|c| c.contains(ctx.remote.ip())),
+        Cond::ClientIp(cs) => cs.iter().any(|c| c.contains(ctx.client)),
         Cond::Protocol(p) => match p.as_str() {
             "https" => ctx.tls,
             "http" => !ctx.tls,

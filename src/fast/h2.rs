@@ -11,7 +11,7 @@
 //! settings, empty frames, header continuations) is counted and ends the connection.
 
 use super::hpack::{self, Decoder, Fields};
-use super::{ConnCx, FastIo, Plan, files};
+use super::{ConnCx, FastIo, files};
 use crate::config::build::ListenerKind;
 use bytes::{Buf, Bytes, BytesMut};
 use http_body_util::BodyExt;
@@ -842,12 +842,17 @@ impl<'a> Conn<'a> {
             && let Some(ListenerKind::Http(router)) =
                 rt.listeners.get(&self.cx.key).map(|l| &l.kind)
             && let Some(site) = router.route(h)
-            && let Some(Plan::Files(plan)) = &site.fast
+            && let Some(plan) = &site.fast
+            && let super::Serve::Files(files) = &plan.serve
+            && let client = super::client_of(&rt, self.cx.remote.ip(), fields.iter())
+            && plan
+                .gate
+                .passes(p, user_agent, client, false, fields.iter())
         {
             q.path = p.split('?').next().unwrap_or("/");
             let start = self.now;
             let server_header = rt.global.server_header;
-            if let Some((status, size)) = files::lookup(plan, &q, start, |hit| {
+            if let Some((status, size)) = files::lookup(files, &q, start, |hit| {
                 let seen = (hit.status, hit.length);
                 self.file_response(id, hit, server_header, start);
                 seen
@@ -860,6 +865,7 @@ impl<'a> Conn<'a> {
                         l,
                         super::Line {
                             remote: self.cx.remote.ip(),
+                            client,
                             method: if q.head_only { "HEAD" } else { "GET" },
                             host: h,
                             uri: p,

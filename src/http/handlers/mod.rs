@@ -1,12 +1,14 @@
 //! Directive registry and the small built-in handlers.
 
 pub mod auth;
+pub mod ban;
 pub mod cache;
 pub mod encode;
 pub mod file_server;
 pub mod headers;
 pub mod limits;
 pub mod rewrite;
+pub mod waf;
 
 use super::placeholder::Template;
 use super::{BoxFut, Ctx, Handler, HandlerResult, Next, Req, SharedHandler, error_response};
@@ -23,6 +25,8 @@ const KNOWN: &[&str] = &[
     "header",
     "request_header",
     "request_body",
+    "ban",
+    "waf",
     "redir",
     "rewrite",
     "uri",
@@ -61,7 +65,9 @@ pub fn build(n: &Node, b: &mut BuildCtx) -> Result<SharedHandler, String> {
         "rewrite" => Arc::new(rewrite::Rewrite::build(n)?),
         "uri" => Arc::new(rewrite::Uri::build(n)?),
         "try_files" => Arc::new(rewrite::TryFiles::build(n)?),
-        "allow" | "deny" => Arc::new(limits::Access::build(n)?),
+        "allow" | "deny" => Arc::new(limits::Access::build(&[(None, n.clone())])?),
+        "ban" => Arc::new(ban::Ban::build(n, b)?),
+        "waf" => Arc::new(waf::Waf::build(n)?),
         "request_body" => Arc::new(limits::RequestBody::build(n)?),
         "rate_limit" => Arc::new(limits::RateLimit::build(n)?),
         "basic_auth" | "basicauth" => Arc::new(auth::BasicAuth::build(n)?),

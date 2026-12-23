@@ -414,7 +414,22 @@ impl Server {
                     // a tunnel outlives this function: it keeps the slot
                     req.extensions_mut().insert(slot.clone());
                 }
-                async move { handler::handle(req, rt, key, remote, local, tls).await }
+                let me = me.clone();
+                async move {
+                    let h1 = req.version() < hyper::Version::HTTP_2;
+                    let mut r = handler::handle(req, rt, key, remote, local, tls).await;
+                    if h1
+                        && me.stopping.load(Ordering::Relaxed)
+                        && let Ok(r) = &mut r
+                        && r.status() != hyper::StatusCode::SWITCHING_PROTOCOLS
+                    {
+                        r.headers_mut().insert(
+                            hyper::header::CONNECTION,
+                            hyper::header::HeaderValue::from_static("close"),
+                        );
+                    }
+                    r
+                }
             });
         let io = TokioIo::new(crate::fast::Rewind::new(pre, stream, self.clone()));
         if tls || rt.global.h2c {
@@ -435,8 +450,13 @@ impl Server {
         })
         .await
         {
-            conn.as_mut().graceful_shutdown();
-            let _ = tokio::time::timeout(self.current.load().global.grace_period, conn).await;
+            let grace = self.current.load().global.grace_period;
+            // a request on its way is still answered, with `Connection: close`
+            let linger = grace.min(crate::fast::LINGER);
+            if tokio::time::timeout(linger, conn.as_mut()).await.is_err() {
+                conn.as_mut().graceful_shutdown();
+                let _ = tokio::time::timeout(grace - linger, conn).await;
+            }
         }
     }
 
@@ -499,8 +519,12 @@ impl Server {
             return;
         }
         // graceful: finish in-flight requests, refuse new ones on this connection
-        conn.as_mut().graceful_shutdown();
-        let _ = tokio::time::timeout(self.current.load().global.grace_period, conn).await;
+        let grace = self.current.load().global.grace_period;
+        let linger = grace.min(crate::fast::LINGER);
+        if tokio::time::timeout(linger, conn.as_mut()).await.is_err() {
+            conn.as_mut().graceful_shutdown();
+            let _ = tokio::time::timeout(grace - linger, conn).await;
+        }
     }
 
     async fn shutdown_deadline(&self) {
@@ -542,6 +566,7 @@ impl Server {
     pub async fn wait_shutdown(&self) {
         self.shutdown.cancelled().await;
         self.generation.lock().cancel();
+        crate::admin::stop();
         self.conns.close();
         let grace = self.current.load().global.grace_period;
         let n = self.active.load(Ordering::Relaxed);

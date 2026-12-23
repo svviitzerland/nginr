@@ -55,6 +55,16 @@ where
     };
 
     let mut ctx = Ctx::new(remote, local, tls, req.uri().clone());
+    if !rt.global.trusted_proxies.is_empty() {
+        ctx.client = crate::util::client_ip(
+            &rt.global.trusted_proxies,
+            remote.ip(),
+            req.headers()
+                .get_all("x-forwarded-for")
+                .iter()
+                .map(|v| v.as_bytes()),
+        );
+    }
     // Request facts kept for logging and for handle_errors (which needs a request to route).
     let need_snapshot = site.log.is_some() || site.errors.is_some();
     let snapshot = need_snapshot.then(|| crate::http::handlers::headers::snapshot(&req));
@@ -125,7 +135,8 @@ where
                 .duration_since(std::time::UNIX_EPOCH)
                 .map(|d| d.as_secs_f64())
                 .unwrap_or(0.0),
-            remote_ip: &ctx.remote.ip().to_string(),
+            remote_ip: ctx.remote.ip(),
+            client_ip: (ctx.client != ctx.remote.ip()).then_some(ctx.client),
             method: s.method().as_str(),
             host: &host,
             uri: &uri,

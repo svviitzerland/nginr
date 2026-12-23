@@ -1,50 +1,90 @@
 //! `allow`/`deny` (nginx access module), `request_body`, `rate_limit`.
 
 use crate::config::parser::Node;
+use crate::http::matcher::MatcherSet;
 use crate::http::placeholder::Template;
 use crate::http::{BoxFut, Ctx, Handler, HandlerResult, Next, Req, error_response};
 use crate::limits::Rate;
-use crate::util::Cidr;
+use crate::util::{Cidr, IpSet};
 use http::{HeaderValue, StatusCode, header};
 use http_body_util::{BodyExt, Limited};
+use std::net::IpAddr;
+use std::sync::Arc;
 use std::time::Duration;
 
-const ACCESS_FLAG: &str = "__access_allowed";
-
-/// nginx semantics: rules are checked in order and the first match wins.
-/// `allow 10.0.0.0/8` + `deny all` admits only 10/8.
-pub struct Access {
+/// One `allow` or `deny` line.
+struct Rule {
+    matcher: Option<Arc<MatcherSet>>,
     allow: bool,
-    nets: Vec<Cidr>,
+    nets: IpSet,
     all: bool,
 }
 
+/// The `allow` and `deny` lines of one block, with nginx semantics: rules are checked in
+/// the order they are written and the first match wins. `allow 10.0.0.0/8` + `deny all`
+/// admits only 10/8, `deny 10.0.0.5` + `allow 10.0.0.0/8` + `deny all` admits the rest of
+/// it. A nested block adds its own rules to those around it, it never lifts them.
+pub struct Access {
+    rules: Vec<Rule>,
+}
+
 impl Access {
-    pub fn build(n: &Node) -> Result<Access, String> {
-        if n.args.is_empty() {
-            return Err(format!(
-                "{}: {} needs an address, CIDR or 'all'",
-                n.loc(),
-                n.name
-            ));
-        }
-        let mut nets = Vec::new();
-        let mut all = false;
-        for a in &n.args {
-            match a.as_str() {
-                "all" => all = true,
-                "private_ranges" => nets.extend(Cidr::private_ranges()),
-                _ => nets.push(
-                    Cidr::parse(a).ok_or_else(|| format!("{}: invalid address '{a}'", n.loc()))?,
-                ),
+    pub fn build(nodes: &[(Option<Arc<MatcherSet>>, Node)]) -> Result<Access, String> {
+        let mut rules = Vec::new();
+        for (matcher, n) in nodes {
+            let usage = || {
+                format!(
+                    "{}: {} needs an address, CIDR, 'all' or 'file <path>'",
+                    n.loc(),
+                    n.name
+                )
+            };
+            let mut nets = Vec::new();
+            let mut all = false;
+            let mut args = n.args.iter();
+            if n.args.is_empty() {
+                return Err(usage());
             }
+            while let Some(a) = args.next() {
+                match a.as_str() {
+                    "all" => all = true,
+                    "private_ranges" => nets.extend(Cidr::private_ranges()),
+                    "file" => {
+                        let p = args.next().ok_or_else(usage)?;
+                        nets.extend(read_list(p).map_err(|e| format!("{}: {e}", n.loc()))?);
+                    }
+                    _ => nets.push(
+                        Cidr::parse(a)
+                            .ok_or_else(|| format!("{}: invalid address '{a}'", n.loc()))?,
+                    ),
+                }
+            }
+            rules.push(Rule {
+                matcher: matcher.clone(),
+                allow: n.name == "allow",
+                nets: IpSet::new(&nets),
+                all,
+            });
         }
-        Ok(Access {
-            allow: n.name == "allow",
-            nets,
-            all,
-        })
+        Ok(Access { rules })
     }
+}
+
+/// An address list as blocklist publishers ship them: one address or CIDR per line, with
+/// `#` or `;` starting a comment.
+fn read_list(path: &str) -> Result<Vec<Cidr>, String> {
+    let text = std::fs::read_to_string(path).map_err(|e| format!("reading {path}: {e}"))?;
+    let mut out = Vec::new();
+    for (i, line) in text.lines().enumerate() {
+        let entry = line.split(['#', ';']).next().unwrap_or("").trim();
+        if entry.is_empty() {
+            continue;
+        }
+        out.push(
+            Cidr::parse(entry).ok_or_else(|| format!("{path}:{}: bad address '{entry}'", i + 1))?,
+        );
+    }
+    Ok(out)
 }
 
 impl Handler for Access {
@@ -54,15 +94,14 @@ impl Handler for Access {
         ctx: &'a mut Ctx,
         next: Next<'a>,
     ) -> BoxFut<'a, HandlerResult> {
-        if ctx.vars.contains_key(ACCESS_FLAG) {
-            return next.run(req, ctx);
-        }
-        let hit = self.all || self.nets.iter().any(|c| c.contains(ctx.remote.ip()));
-        if hit {
-            if self.allow {
-                ctx.vars.insert(ACCESS_FLAG.into(), "1".into());
-            } else {
-                return Box::pin(async { Ok(error_response(StatusCode::FORBIDDEN)) });
+        for r in &self.rules {
+            if (r.all || r.nets.contains(ctx.client))
+                && r.matcher.as_ref().is_none_or(|m| m.matches(&req, ctx))
+            {
+                if !r.allow {
+                    return Box::pin(async { Ok(error_response(StatusCode::FORBIDDEN)) });
+                }
+                break;
             }
         }
         next.run(req, ctx)
@@ -124,8 +163,18 @@ impl Handler for RequestBody {
 pub struct RateLimit {
     rate: Rate,
     limit: f64,
-    key: Template,
+    /// None: the client address, IPv6 by /64.
+    key: Option<Template>,
     window: Duration,
+}
+
+/// What one client is counted by. An IPv6 customer owns a whole /64 and can change
+/// address for every request.
+pub fn client_key(ip: IpAddr) -> u128 {
+    match ip {
+        IpAddr::V4(a) => u32::from(a) as u128,
+        IpAddr::V6(a) => u128::from(a) >> 64 << 64,
+    }
 }
 
 pub fn parse_rate(s: &str) -> Option<(f64, Duration)> {
@@ -145,7 +194,7 @@ impl RateLimit {
     pub fn build(n: &Node) -> Result<RateLimit, String> {
         let mut spec = n.args.first().cloned();
         let mut burst = 0.0;
-        let mut key = "{remote_host}".to_string();
+        let mut key = None;
         let mut i = 1;
         while i < n.args.len() {
             if n.args[i] == "burst" {
@@ -165,7 +214,7 @@ impl RateLimit {
         }
         for c in n.children() {
             match c.name.as_str() {
-                "key" => key = c.args.join(" "),
+                "key" => key = Some(Template::parse(&c.args.join(" "))),
                 "rate" => spec = c.args.first().cloned(),
                 "burst" => burst = c.args.first().and_then(|v| v.parse().ok()).unwrap_or(0.0),
                 other => return Err(format!("{}: unknown rate_limit option '{other}'", c.loc())),
@@ -182,7 +231,7 @@ impl RateLimit {
         Ok(RateLimit {
             rate: Rate::new(window),
             limit: limit + burst,
-            key: Template::parse(&key),
+            key,
             window,
         })
     }
@@ -195,8 +244,10 @@ impl Handler for RateLimit {
         ctx: &'a mut Ctx,
         next: Next<'a>,
     ) -> BoxFut<'a, HandlerResult> {
-        let key = self.key.render(&req, ctx);
-        let est = self.rate.observe(&key, 1);
+        let est = match &self.key {
+            Some(k) => self.rate.observe(&k.render(&req, ctx), 1),
+            None => self.rate.observe(&client_key(ctx.client), 1),
+        };
         if est > self.limit {
             crate::metrics::RATE_LIMITED.inc();
             let mut r = error_response(StatusCode::TOO_MANY_REQUESTS);

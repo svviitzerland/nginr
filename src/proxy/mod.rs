@@ -25,7 +25,7 @@ use std::sync::atomic::Ordering;
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 use transport::{Client, TransportCfg};
-use upstream::{Policy, Scheme, Upstream, UpstreamState};
+use upstream::{Policy, Scheme, Upstream};
 
 static XFF: HeaderName = HeaderName::from_static("x-forwarded-for");
 static XFP: HeaderName = HeaderName::from_static("x-forwarded-proto");
@@ -521,8 +521,7 @@ impl Handler for ReverseProxy {
                 }
                 .boxed_unsync();
                 let mut out_req = Request::from_parts(p, b);
-                let st = up.state.clone();
-                st.inflight.inc();
+                let st = up.state.begin();
                 st.requests.inc();
                 crate::metrics::UPSTREAM_REQUESTS.inc();
                 let t0 = Instant::now();
@@ -596,13 +595,13 @@ impl Handler for ReverseProxy {
                             st.record_failure(self.max_fails, self.fail_duration);
                         }
                         if upgrade && resp.status() == StatusCode::SWITCHING_PROTOCOLS {
-                            st.inflight.dec();
                             let up_upgrade = hyper::upgrade::on(&mut resp);
                             let (rparts, _) = resp.into_parts();
                             if let Some(su) = server_upgrade {
                                 let slot = slot.clone();
                                 tokio::spawn(async move {
                                     let _slot = slot;
+                                    let _busy = st;
                                     match tokio::try_join!(su, up_upgrade) {
                                         Ok((a, b)) => {
                                             let mut a = hyper_util::rt::TokioIo::new(a);
@@ -638,7 +637,6 @@ impl Handler for ReverseProxy {
                         return Ok(http::Response::from_parts(rparts, guarded.boxed_unsync()));
                     }
                     Err(err) => {
-                        st.inflight.dec();
                         st.record_failure(self.max_fails, self.fail_duration);
                         crate::metrics::UPSTREAM_ERRORS.inc();
                         let (status, connect) = match &err {
@@ -796,7 +794,7 @@ impl<P: Fn() -> Probe> HeadWait<P> {
 
 struct GuardedBody {
     inner: hyper::body::Incoming,
-    state: Option<Arc<UpstreamState>>,
+    state: Option<upstream::Busy>,
     pool: Option<(
         hyper::client::conn::http1::SendRequest<crate::http::Body>,
         watch::Mark,
@@ -812,9 +810,7 @@ struct GuardedBody {
 
 impl Drop for GuardedBody {
     fn drop(&mut self) {
-        if let Some(s) = self.state.take() {
-            s.inflight.dec();
-        }
+        self.state = None;
         // an empty body (204, 304, HEAD) is never polled, but its connection is reusable
         if self.inner.is_end_stream()
             && let Some((sender, mark, key, max)) = self.pool.take()
@@ -852,9 +848,7 @@ impl HttpBody for GuardedBody {
         }
         match r {
             Poll::Ready(None) => {
-                if let Some(s) = self.state.take() {
-                    s.inflight.dec();
-                }
+                self.state = None;
                 if let Some((sender, mark, key, max)) = self.pool.take() {
                     h1pool::put_idle(&key, sender, mark, max);
                 }

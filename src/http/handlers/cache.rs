@@ -71,6 +71,21 @@ pub fn purge_all() -> usize {
     z.len()
 }
 
+/// The right to fill one key. Dropping it lets the next request try, whatever became of
+/// this one: a client that disconnects drops its request in the middle of the fetch.
+struct Fill {
+    store: Arc<Store>,
+    key: String,
+    _lock: tokio::sync::OwnedRwLockWriteGuard<()>,
+}
+
+impl Drop for Fill {
+    fn drop(&mut self) {
+        // before the lock opens, so that whoever waited on it finds the key free
+        self.store.locks.lock().remove(&self.key);
+    }
+}
+
 pub struct Cache {
     store: Arc<Store>,
     /// freshness for responses without Cache-Control/Expires; None = don't cache those
@@ -90,7 +105,7 @@ impl Cache {
         let mut max_size = 256 * 1024 * 1024u64;
         let mut max_item = 8 * 1024 * 1024usize;
         let mut zone = n.loc().to_string();
-        let mut key = "{method}|{scheme}|{host}|{uri}".to_string();
+        let mut key = "{method}|{scheme}|{hostport}|{uri}".to_string();
         let mut lock_timeout = Duration::from_secs(5);
         let dur = |c: &Node| {
             c.args
@@ -342,7 +357,11 @@ impl Handler for Cache {
                 };
                 if is_writer {
                     let g = lock.try_write_owned().expect("fresh lock");
-                    break Some(g);
+                    break Some(Fill {
+                        store: self.store.clone(),
+                        key: key.clone(),
+                        _lock: g,
+                    });
                 }
                 if waited {
                     break None; // writer gave up or response uncacheable: go to origin ourselves
@@ -356,25 +375,9 @@ impl Handler for Cache {
                 waited = true;
             };
 
-            let release = |store: &Store, key: &str| {
-                store.locks.lock().remove(key);
-            };
-
             crate::metrics::CACHE_MISSES.inc();
-            let resp = next.run(req, ctx).await;
-            let resp = match resp {
-                Ok(r) => r,
-                Err(e) => {
-                    if guard.is_some() {
-                        release(&self.store, &key);
-                    }
-                    return Err(e);
-                }
-            };
+            let resp = next.run(req, ctx).await?;
             if resp.status().is_server_error() {
-                if guard.is_some() {
-                    release(&self.store, &key);
-                }
                 if let Some(s) = stale {
                     ctx.cache_status = Some("STALE");
                     return Ok(Self::respond(&s, "STALE", head));
@@ -386,9 +389,6 @@ impl Handler for Cache {
             } else {
                 None
             }) else {
-                if guard.is_some() {
-                    release(&self.store, &key);
-                }
                 ctx.cache_status = Some("MISS");
                 let mut resp = resp;
                 resp.headers_mut()
@@ -416,7 +416,6 @@ impl Handler for Cache {
                 }
                 Err(r) => r,
             };
-            release(&self.store, &key);
             drop(guard);
             ctx.cache_status = Some("MISS");
             Ok(out)

@@ -98,12 +98,7 @@ async fn account(cfg: &AcmeCfg) -> Result<Account, String> {
         .map_err(|e| format!("creating ACME account: {e}"))?;
     std::fs::create_dir_all(ca_dir(cfg)).map_err(|e| e.to_string())?;
     let s = serde_json::to_string_pretty(&creds).map_err(|e| e.to_string())?;
-    std::fs::write(&path, s).map_err(|e| e.to_string())?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
-    }
+    super::internal::write_private(&path, &s)?;
     Ok(acct)
 }
 
@@ -178,13 +173,8 @@ pub async fn obtain(cfg: &AcmeCfg, domain: &str) -> Result<(), String> {
     if let Some(d) = cp.parent() {
         std::fs::create_dir_all(d).map_err(|e| e.to_string())?;
     }
+    super::internal::write_private(&kp, &key_pem)?;
     std::fs::write(&cp, &chain).map_err(|e| e.to_string())?;
-    std::fs::write(&kp, &key_pem).map_err(|e| e.to_string())?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(&kp, std::fs::Permissions::from_mode(0o600));
-    }
     STORE.insert(&[domain.to_string()], ck);
     tracing::info!(%domain, "certificate obtained");
     Ok(())

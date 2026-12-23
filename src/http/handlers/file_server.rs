@@ -167,6 +167,19 @@ pub fn safe_join(root: &Path, url_path: &str) -> Option<PathBuf> {
     Some(out)
 }
 
+/// Whether the part of `path` below `root` has a name starting with a dot. `.git`, `.env`
+/// and `.htpasswd` end up in web roots by accident and are what scanners ask for first.
+/// `.well-known` is meant to be public.
+fn has_dotfile(root: &Path, path: &Path) -> bool {
+    path.strip_prefix(root)
+        .unwrap_or(path)
+        .components()
+        .any(|c| {
+            let n = c.as_os_str().as_encoded_bytes();
+            n.first() == Some(&b'.') && n != b".well-known"
+        })
+}
+
 pub struct FileServer {
     root: Option<PathBuf>,
     index: Vec<String>,
@@ -175,6 +188,8 @@ pub struct FileServer {
     precompressed: Vec<(&'static str, &'static str)>, // (encoding, extension)
     pass_thru: bool,
     status: Option<StatusCode>,
+    /// Serve names that start with a dot.
+    dotfiles: bool,
 }
 
 impl FileServer {
@@ -187,6 +202,7 @@ impl FileServer {
             precompressed: vec![],
             pass_thru: false,
             status: None,
+            dotfiles: false,
         };
         for a in &n.args {
             match a.as_str() {
@@ -213,6 +229,7 @@ impl FileServer {
                 "browse" => fs.browse = true,
                 "hide" => fs.hide = c.args.clone(),
                 "pass_thru" => fs.pass_thru = true,
+                "dotfiles" => fs.dotfiles = true,
                 "status" => {
                     fs.status = Some(super::parse_status(
                         c.args.first().map(String::as_str).unwrap_or(""),
@@ -254,6 +271,7 @@ impl FileServer {
             precompressed: vec![("br", "br"), ("zstd", "zst"), ("gzip", "gz")],
             pass_thru: false,
             status: None,
+            dotfiles: false,
         }
     }
 
@@ -314,7 +332,7 @@ impl FileServer {
         let Some(mut path) = safe_join(&root, url_path) else {
             return Some(error_response(StatusCode::NOT_FOUND));
         };
-        if self.hidden(&path) {
+        if (!self.dotfiles && has_dotfile(&root, &path)) || self.hidden(&path) {
             return None;
         }
         let mut meta = stat(&path)?;

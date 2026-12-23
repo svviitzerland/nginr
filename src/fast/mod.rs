@@ -21,7 +21,7 @@ use std::cell::RefCell;
 use std::future::Future;
 use std::io;
 use std::mem::MaybeUninit;
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -40,7 +40,74 @@ const FLUSH_AT: usize = 64 * 1024;
 const READ_CHUNK: usize = 4096;
 
 /// What a site compiles to when the fast lane can serve it.
-pub enum Plan {
+pub struct Plan {
+    pub gate: Gate,
+    pub serve: Serve,
+}
+
+/// The checks a request has to pass before the fast lane answers it. The fast lane never
+/// refuses anything itself: what does not pass goes to the full pipeline.
+#[derive(Default)]
+pub struct Gate {
+    waf: Option<SharedHandler>,
+    ban: Option<SharedHandler>,
+}
+
+impl Gate {
+    #[inline]
+    pub(crate) fn passes<'h>(
+        &self,
+        target: &str,
+        user_agent: &[u8],
+        client: IpAddr,
+        body: bool,
+        headers: impl Iterator<Item = (&'h [u8], &'h [u8])>,
+    ) -> bool {
+        if let Some(h) = &self.ban
+            && let Some(FastKind::Ban(b)) = h.fast()
+            && b.banned(client).is_some()
+        {
+            return false;
+        }
+        if let Some(h) = &self.waf
+            && let Some(FastKind::Waf(w)) = h.fast()
+        {
+            return !body && w.clean_head(target, user_agent, headers);
+        }
+        true
+    }
+
+    /// Tell `ban` how a request was answered.
+    #[inline]
+    fn count(&self, client: IpAddr, status: u16) {
+        if let Some(h) = &self.ban
+            && let Some(FastKind::Ban(b)) = h.fast()
+        {
+            b.count(client, status);
+        }
+    }
+}
+
+/// The client behind the connection, from the X-Forwarded-For fields among `headers`.
+pub(crate) fn client_of<'h>(
+    rt: &Runtime,
+    peer: IpAddr,
+    headers: impl DoubleEndedIterator<Item = (&'h [u8], &'h [u8])>,
+) -> IpAddr {
+    let trusted = &rt.global.trusted_proxies;
+    if trusted.is_empty() {
+        return peer;
+    }
+    crate::util::client_ip(
+        trusted,
+        peer,
+        headers
+            .filter(|(n, _)| n.eq_ignore_ascii_case(b"x-forwarded-for"))
+            .map(|(_, v)| v),
+    )
+}
+
+pub enum Serve {
     Files(files::FilesPlan),
     Proxy(SharedHandler, Extra),
 }
@@ -117,14 +184,26 @@ pub fn plan(entries: &[Entry], has_errors: bool) -> Option<Plan> {
         return None;
     }
     let kinds: Option<Vec<FastKind>> = entries.iter().map(|e| e.handler.fast()).collect();
-    let kinds = kinds?;
-    match kinds.as_slice() {
+    let mut kinds = kinds?;
+    let mut gate = Gate::default();
+    for (k, e) in kinds.iter().zip(entries) {
+        let slot = match k {
+            FastKind::Waf(_) => &mut gate.waf,
+            FastKind::Ban(_) => &mut gate.ban,
+            _ => continue,
+        };
+        if slot.replace(e.handler.clone()).is_some() {
+            return None;
+        }
+    }
+    kinds.retain(|k| !matches!(k, FastKind::Waf(_) | FastKind::Ban(_)));
+    let serve = match kinds.as_slice() {
         [rest @ .., FastKind::Proxy(p)] if p.fast_ok() => {
             if !rest.iter().all(|k| matches!(k, FastKind::Header(_))) {
                 return None;
             }
             let handler = entries[entries.len() - 1].handler.clone();
-            Some(Plan::Proxy(handler, extra(rest, true)?))
+            Serve::Proxy(handler, extra(rest, true)?)
         }
         [rest @ .., FastKind::Files(fs)] => {
             let mut root = None;
@@ -138,10 +217,11 @@ pub fn plan(entries: &[Entry], has_errors: bool) -> Option<Plan> {
                 }
             }
             let extra = extra(rest, false)?;
-            Some(Plan::Files(fs.fast_plan(root, enc)?.with_extra(extra)))
+            Serve::Files(fs.fast_plan(root, enc)?.with_extra(extra))
         }
-        _ => None,
-    }
+        _ => return None,
+    };
+    Some(Plan { gate, serve })
 }
 
 /// One parsed request head. Everything borrows the read buffer.
@@ -369,7 +449,7 @@ impl<F: Future> Future for Guard<'_, F> {
                 }
             };
             if cancelled {
-                // finish what is in flight, close idle connections now
+                // finish what is in flight, then let go
                 me.draining = true;
                 me.st.closing.store(true, Ordering::Relaxed);
                 me.drain_until = Some(Instant::now() + me.grace);
@@ -600,6 +680,8 @@ enum Action<'r> {
     },
     Proxy {
         rp: &'r crate::proxy::ReverseProxy,
+        client: IpAddr,
+        gate: &'r Gate,
         job: crate::proxy::fast::Job<'r>,
         log: Option<&'r crate::logging::AccessLog>,
     },
@@ -655,7 +737,8 @@ impl Kept {
 
 /// One access log line from the fast lane.
 pub(crate) struct Line<'a> {
-    pub remote: std::net::IpAddr,
+    pub remote: IpAddr,
+    pub client: IpAddr,
     pub method: &'a str,
     pub host: &'a str,
     pub uri: &'a str,
@@ -669,13 +752,6 @@ pub(crate) struct Line<'a> {
 }
 
 pub(crate) fn log(log: &crate::logging::AccessLog, l: Line) {
-    use std::io::Write;
-    // the longest address is 45 characters
-    let mut ip = [0u8; 48];
-    let mut w = &mut ip[..];
-    let _ = write!(w, "{}", l.remote);
-    let left = w.len();
-    let n = ip.len() - left;
     // a field value with bytes outside visible ASCII is logged as empty
     fn text(v: &[u8]) -> &str {
         if v.iter().all(|b| (0x20..0x7f).contains(b) || *b == b'\t') {
@@ -689,7 +765,8 @@ pub(crate) fn log(log: &crate::logging::AccessLog, l: Line) {
             .duration_since(SystemTime::UNIX_EPOCH)
             .map(|d| d.as_secs_f64())
             .unwrap_or(0.0),
-        remote_ip: std::str::from_utf8(&ip[..n]).unwrap_or(""),
+        remote_ip: l.remote,
+        client_ip: (l.client != l.remote).then_some(l.client),
         method: l.method,
         host: l.host,
         uri: l.uri,
@@ -708,11 +785,12 @@ pub(crate) fn log(log: &crate::logging::AccessLog, l: Line) {
 
 fn step<'r>(buf: &[u8], rt: &'r Runtime, cx: &ConnCx<'_>, s: &mut Scratch<'_>) -> Action<'r> {
     let mut slots = [MaybeUninit::<httparse::Header>::uninit(); MAX_HEADERS];
-    let head = match parse(buf, &mut slots) {
+    let mut head = match parse(buf, &mut slots) {
         Parsed::Head(h) => h,
         Parsed::Partial => return Action::Partial,
         Parsed::Decline => return Action::Decline,
     };
+    head.close |= cx.st.closing();
     if !cx.tls && head.target.starts_with("/.well-known/acme-challenge/") {
         return Action::Decline;
     }
@@ -726,9 +804,22 @@ fn step<'r>(buf: &[u8], rt: &'r Runtime, cx: &ConnCx<'_>, s: &mut Scratch<'_>) -
     let Some(site) = router.route(host) else {
         return Action::Decline;
     };
-    match &site.fast {
-        None => Action::Decline,
-        Some(Plan::Files(p)) => {
+    let Some(plan) = &site.fast else {
+        return Action::Decline;
+    };
+    let fields = || head.headers.iter().map(|h| (h.name.as_bytes(), h.value));
+    let client = client_of(rt, cx.remote.ip(), fields());
+    if !plan.gate.passes(
+        head.target,
+        head.user_agent,
+        client,
+        head.body > 0,
+        fields(),
+    ) {
+        return Action::Decline;
+    }
+    match &plan.serve {
+        Serve::Files(p) => {
             let start = Instant::now();
             match files::serve(p, &head, s.wbuf, rt.global.server_header, start) {
                 Some(files::Served { status, size, big }) => {
@@ -741,6 +832,7 @@ fn step<'r>(buf: &[u8], rt: &'r Runtime, cx: &ConnCx<'_>, s: &mut Scratch<'_>) -
                             l,
                             Line {
                                 remote: cx.remote.ip(),
+                                client,
                                 method: head.method,
                                 host,
                                 uri: head.target,
@@ -769,7 +861,7 @@ fn step<'r>(buf: &[u8], rt: &'r Runtime, cx: &ConnCx<'_>, s: &mut Scratch<'_>) -
                 None => Action::Decline,
             }
         }
-        Some(Plan::Proxy(h, extra)) => {
+        Serve::Proxy(h, extra) => {
             let Some(FastKind::Proxy(rp)) = h.fast() else {
                 return Action::Decline;
             };
@@ -792,6 +884,8 @@ fn step<'r>(buf: &[u8], rt: &'r Runtime, cx: &ConnCx<'_>, s: &mut Scratch<'_>) -
             }
             Action::Proxy {
                 rp,
+                client,
+                gate: &plan.gate,
                 log: site.log.as_deref(),
                 job: crate::proxy::fast::Job {
                     started: Instant::now(),
@@ -828,22 +922,27 @@ impl<S: FastIo> Future for ReadMore<'_, S> {
     }
 }
 
-/// Waits for the next request on an idle connection, or for shutdown.
+/// How long a connection stays open once the server is draining, for a request that was
+/// already on its way. Its answer says `Connection: close`. Closing at once would lose it.
+pub const LINGER: Duration = Duration::from_secs(1);
+
+/// Waits for the next request on an idle connection.
 struct Idle<'a, S> {
     io: &'a mut S,
     st: &'a ConnState,
     fresh: bool,
+    lingering: bool,
 }
 
 impl<S: FastIo> Future for Idle<'_, S> {
-    /// false: the server is draining, close the connection
-    type Output = io::Result<bool>;
+    type Output = io::Result<()>;
     fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
-        if self.st.closing() {
-            return Poll::Ready(Ok(false));
+        if self.st.closing() && !self.lingering {
+            self.lingering = true;
+            self.st.set(Instant::now() + LINGER);
         }
         let fresh = self.fresh;
-        self.io.poll_idle(cx, fresh).map(|r| r.map(|_| true))
+        self.io.poll_idle(cx, fresh)
     }
 }
 
@@ -1068,10 +1167,10 @@ pub async fn serve<S: FastIo>(io: &mut S, cx: &ConnCx<'_>) -> Outcome {
             io,
             st: cx.st,
             fresh: first,
+            lingering: false,
         };
-        match idle.await {
-            Ok(true) => {}
-            _ => return Outcome::Closed,
+        if idle.await.is_err() {
+            return Outcome::Closed;
         }
         match burst(io, cx, &mut ip, first).await {
             // the burst set the idle deadline on its way out
@@ -1199,7 +1298,7 @@ async fn burst<S: FastIo>(
             Action::Done { consumed, close } => {
                 armed = false;
                 rbuf.advance(consumed);
-                if close || cx.st.closing() {
+                if close {
                     cx.st.park();
                     if write_all(io, w, wbuf).await.is_ok() {
                         finish(io, w).await;
@@ -1227,13 +1326,15 @@ async fn burst<S: FastIo>(
                 if !ok {
                     return Some(Outcome::Closed);
                 }
-                if close || cx.st.closing() {
+                if close {
                     finish(io, w).await;
                     return Some(Outcome::Closed);
                 }
             }
             Action::Proxy {
                 rp,
+                client,
+                gate,
                 job,
                 log: logger,
             } => {
@@ -1253,6 +1354,7 @@ async fn burst<S: FastIo>(
                 // here. It gets its own allocation for the length of the request, so a
                 // connection that is not being proxied right now does not carry it.
                 let r = Box::pin(rp.fast_run(io, w, rbuf, ureq, wbuf, job, &mut seen)).await;
+                gate.count(client, seen.status);
                 if let Some(l) = logger
                     && seen.status != 0
                 {
@@ -1260,6 +1362,7 @@ async fn burst<S: FastIo>(
                         l,
                         Line {
                             remote: cx.remote.ip(),
+                            client,
                             method: kept.text(0),
                             host: kept.text(1),
                             uri: kept.text(2),
@@ -1274,7 +1377,9 @@ async fn burst<S: FastIo>(
                     );
                 }
                 match r {
-                    Ok(true) if !close && !cx.st.closing() => {}
+                    // when the drain began meanwhile the client was not told, so it may
+                    // send one more request
+                    Ok(true) if !close => {}
                     Ok(_) => {
                         finish(io, w).await;
                         return Some(Outcome::Closed);

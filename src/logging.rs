@@ -6,6 +6,7 @@ use parking_lot::Mutex;
 use serde::Serialize;
 use std::cell::{Cell, RefCell};
 use std::io::Write;
+use std::net::IpAddr;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::time::Duration;
@@ -97,7 +98,11 @@ const IDLE_ROUNDS: u8 = 20;
 #[derive(Serialize)]
 pub struct Record<'a> {
     pub ts: f64,
-    pub remote_ip: &'a str,
+    /// The peer of the connection.
+    pub remote_ip: IpAddr,
+    /// The client a trusted proxy reported, when that is someone else.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub client_ip: Option<IpAddr>,
     pub method: &'a str,
     pub host: &'a str,
     pub uri: &'a str,
@@ -285,7 +290,7 @@ impl AccessLog {
                 let _ = write!(
                     out,
                     "{} - {} [{}] \"{} {} {}\" {} ",
-                    r.remote_ip,
+                    r.client_ip.unwrap_or(r.remote_ip),
                     r.user.unwrap_or("-"),
                     t,
                     r.method,
@@ -303,7 +308,12 @@ impl AccessLog {
                 let _ = write!(
                     out,
                     "{} {} {}{} {} {:.2}ms",
-                    r.remote_ip, r.method, r.host, r.uri, r.status, r.duration_ms,
+                    r.client_ip.unwrap_or(r.remote_ip),
+                    r.method,
+                    r.host,
+                    r.uri,
+                    r.status,
+                    r.duration_ms,
                 );
                 if let Some(u) = r.upstream {
                     let _ = write!(out, " → {u}");

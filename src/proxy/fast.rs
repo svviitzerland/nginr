@@ -614,13 +614,13 @@ impl ReverseProxy {
             };
             let up = &self.ups[idx];
             let st = &up.state;
-            st.inflight.inc();
+            let busy = super::upstream::BusyRef::new(st);
             st.requests.inc();
             crate::metrics::UPSTREAM_REQUESTS.inc();
             let r = self
                 .attempt(io, w, rbuf, ureq, wbuf, &job, rest, up, seen, attempt == 0)
                 .await;
-            st.inflight.dec();
+            drop(busy);
             match r {
                 Ok((keep, status, done)) => {
                     seen.upstream = Some(idx);

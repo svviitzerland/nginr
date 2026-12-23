@@ -12,9 +12,10 @@ pub mod route;
 use bytes::Bytes;
 use http::{HeaderValue, Request, Response, StatusCode};
 use http_body_util::{BodyExt, Empty, Full, combinators::UnsyncBoxBody};
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::future::Future;
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::path::PathBuf;
 use std::pin::Pin;
 use std::sync::Arc;
@@ -57,6 +58,8 @@ pub enum FastKind<'a> {
     Files(&'a handlers::file_server::FileServer),
     Proxy(&'a crate::proxy::ReverseProxy),
     Header(&'a handlers::headers::Header),
+    Waf(&'a handlers::waf::Waf),
+    Ban(&'a handlers::ban::Ban),
 }
 
 /// A response produced by an error path; `handle_errors` routes react to it.
@@ -64,7 +67,10 @@ pub enum FastKind<'a> {
 pub struct ErrorMarker(pub StatusCode);
 
 pub struct Ctx {
+    /// The peer of the TCP connection.
     pub remote: SocketAddr,
+    /// The client behind it: the peer itself, or the address a trusted proxy reported.
+    pub client: IpAddr,
     pub local: SocketAddr,
     pub tls: bool,
     pub start: Instant,
@@ -83,6 +89,7 @@ impl Ctx {
     pub fn new(remote: SocketAddr, local: SocketAddr, tls: bool, uri: http::Uri) -> Self {
         Ctx {
             remote,
+            client: remote.ip(),
             local,
             tls,
             start: Instant::now(),
@@ -255,6 +262,62 @@ pub fn strip_port(hostport: &str) -> &str {
         Some((h, p)) if p.chars().all(|c| c.is_ascii_digit()) && !h.contains(':') => h,
         _ => hostport,
     }
+}
+
+/// The path as access rules and routing must see it: percent-decoded once, repeated
+/// slashes merged, `.` and `..` resolved. The file server and most backends resolve these
+/// themselves, so a rule for `/admin/*` that only saw the raw text would miss
+/// `/%61dmin/x`, `//admin/x` and `/x/../admin/x`. A path with nothing to resolve is
+/// returned as it is.
+pub fn canonical_path(raw: &str) -> Cow<'_, str> {
+    let b = raw.as_bytes();
+    let dirty = b.contains(&b'%')
+        || b.windows(2)
+            .any(|w| w[0] == b'/' && matches!(w[1], b'/' | b'.'));
+    if !dirty {
+        return Cow::Borrowed(raw);
+    }
+    let decoded = percent_encoding::percent_decode_str(raw).decode_utf8_lossy();
+    let mut parts: Vec<&str> = Vec::new();
+    for seg in decoded.split('/') {
+        match seg {
+            "" | "." => {}
+            ".." => {
+                parts.pop();
+            }
+            s => parts.push(s),
+        }
+    }
+    let dir = matches!(decoded.rsplit('/').next(), Some("" | "." | ".."));
+    let mut out = String::with_capacity(decoded.len() + 1);
+    for p in &parts {
+        out.push('/');
+        out.push_str(p);
+    }
+    if dir || out.is_empty() {
+        out.push('/');
+    }
+    Cow::Owned(out)
+}
+
+/// Encode a decoded path so it can go back into a URI.
+pub fn encode_path(path: &str) -> String {
+    use percent_encoding::{AsciiSet, CONTROLS};
+    const SET: &AsciiSet = &CONTROLS
+        .add(b' ')
+        .add(b'"')
+        .add(b'#')
+        .add(b'%')
+        .add(b'<')
+        .add(b'>')
+        .add(b'?')
+        .add(b'`')
+        .add(b'{')
+        .add(b'}')
+        .add(b'\\')
+        .add(b'^')
+        .add(b'|');
+    percent_encoding::utf8_percent_encode(path, SET).to_string()
 }
 
 /// Replace the path (keeping the query) of a request URI.

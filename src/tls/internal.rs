@@ -62,14 +62,25 @@ pub fn init(storage: &Path) -> Result<PathBuf, String> {
     Ok(crt)
 }
 
-fn write_private(p: &Path, s: &str) -> Result<(), String> {
-    std::fs::write(p, s).map_err(|e| e.to_string())?;
+/// Write a secret that only this user may read, from the moment the file exists. Replacing
+/// it is atomic: a crash leaves the old file or the new one.
+pub(super) fn write_private(p: &Path, s: &str) -> Result<(), String> {
+    use std::io::Write;
+    let mut tmp = p.as_os_str().to_owned();
+    tmp.push(".tmp");
+    let tmp = PathBuf::from(tmp);
+    let _ = std::fs::remove_file(&tmp);
+    let mut o = std::fs::OpenOptions::new();
+    o.write(true).create_new(true);
     #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(p, std::fs::Permissions::from_mode(0o600));
-    }
-    Ok(())
+    std::os::unix::fs::OpenOptionsExt::mode(&mut o, 0o600);
+    let run = || {
+        let mut f = o.open(&tmp)?;
+        f.write_all(s.as_bytes())?;
+        f.sync_all()?;
+        std::fs::rename(&tmp, p)
+    };
+    run().map_err(|e| format!("writing {}: {e}", p.display()))
 }
 
 pub fn set_on_demand(names: &[String]) {

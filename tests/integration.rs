@@ -11,13 +11,8 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-fn free_port() -> u16 {
-    std::net::TcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port()
-}
+mod common;
+use common::free_port;
 
 async fn start(src: &str) -> Arc<Server> {
     nginr::init_crypto();
@@ -932,4 +927,63 @@ async fn raw_get(port: u16, path: &str) -> String {
     let mut out = Vec::new();
     let _ = tokio::time::timeout(Duration::from_secs(5), c.read_to_end(&mut out)).await;
     String::from_utf8_lossy(&out).into_owned()
+}
+
+/// A server that stops (or hands over to a new binary) answers every request that was on
+/// its way and says `Connection: close` before it closes a connection.
+#[tokio::test(flavor = "multi_thread")]
+async fn draining_loses_no_request() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let d = tempfile::tempdir().unwrap();
+    std::fs::write(d.path().join("a.txt"), "hello").unwrap();
+    let (up, files, proxy, full) = (free_port(), free_port(), free_port(), free_port());
+    nginr::init_crypto();
+    let start = async |src: String| {
+        let rt = nginr::config::build::load_str(&src, "test").unwrap();
+        let s = nginr::server::Server::new(rt, None);
+        s.start().await.unwrap();
+        s
+    };
+    let head = format!("{{\n\tadmin off\n\tstorage {}\n}}\n", d.path().display());
+    let _up = start(format!("{head}:{up} {{\n\trespond hello\n}}\n")).await;
+    let s = start(format!(
+        "{head}:{files} {{\n\troot * {}\n\tfile_server\n}}\n:{proxy} {{\n\treverse_proxy 127.0.0.1:{up}\n}}\n:{full} {{\n\trespond hello\n}}\n",
+        d.path().display()
+    ))
+    .await;
+    let mut clients = Vec::new();
+    for i in 0..30 {
+        let port = [files, proxy, full][i % 3];
+        clients.push(tokio::spawn(async move {
+            let mut c = tokio::net::TcpStream::connect(("127.0.0.1", port))
+                .await
+                .unwrap();
+            let mut n = 0;
+            loop {
+                let sent = c.write_all(b"GET /a.txt HTTP/1.1\r\nHost: t\r\n\r\n").await;
+                assert!(sent.is_ok(), "client {i}: closed without notice after {n}");
+                let mut got = Vec::new();
+                while !got.ends_with(b"\r\n\r\nhello") {
+                    let mut b = [0u8; 2048];
+                    let k = c.read(&mut b).await.unwrap_or(0);
+                    assert!(k > 0, "client {i}: request {n} was lost");
+                    got.extend_from_slice(&b[..k]);
+                }
+                n += 1;
+                let text = String::from_utf8_lossy(&got).to_ascii_lowercase();
+                if text.contains("\r\nconnection: close\r\n") {
+                    return n;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(i as u64 % 4)).await;
+            }
+        }));
+    }
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    s.trigger_shutdown();
+    let end = std::time::Duration::from_secs(5);
+    for c in clients {
+        let n = tokio::time::timeout(end, c).await.unwrap().unwrap();
+        assert!(n > 1);
+    }
+    tokio::time::timeout(end, s.wait_shutdown()).await.unwrap();
 }

@@ -182,7 +182,7 @@ impl Fields {
         self.buf.extend_from_slice(value);
         self.idx.push((start, mid, self.buf.len() as u32));
     }
-    pub fn iter(&self) -> impl Iterator<Item = (&[u8], &[u8])> {
+    pub fn iter(&self) -> impl DoubleEndedIterator<Item = (&[u8], &[u8])> {
         self.idx.iter().map(|&(s, m, e)| {
             (
                 &self.buf[s as usize..m as usize],

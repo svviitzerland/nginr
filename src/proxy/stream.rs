@@ -144,14 +144,13 @@ impl StreamProxy {
             match tokio::time::timeout(self.dial_timeout, TcpStream::connect(&*up.hostport)).await {
                 Ok(Ok(mut out)) => {
                     let _ = out.set_nodelay(true);
-                    up.state.inflight.inc();
+                    let _busy = up.state.begin();
                     up.state.requests.inc();
                     let copy = tokio::io::copy_bidirectional(&mut inbound, &mut out);
                     let _ = match self.idle_timeout {
                         Some(t) => tokio::time::timeout(t, copy).await.unwrap_or(Ok((0, 0))),
                         None => copy.await,
                     };
-                    up.state.inflight.dec();
                     return;
                 }
                 _ => {
