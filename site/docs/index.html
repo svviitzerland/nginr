@@ -47,8 +47,8 @@ NGINR_INSTALL_DIR=$HOME/.local/bin sh install.sh   # another folder</code></pre>
 <p>The image is 6 MB. It holds one static binary, runs without root and works on a read only disk.</p>
 <pre><code>docker run -d --name nginr -p 80:80 -p 443:443 \
   -v ./Nginrfile:/etc/nginr/Nginrfile:ro -v ./public:/srv:ro -v nginr:/data \
-  svviitzerland/nginr</code></pre>
-<p>Keep the <code>/data</code> volume. It holds your certificates, and without it every restart asks Let's Encrypt for new ones until you hit a limit. The admin API stays inside the container, so reload with <code>docker exec nginr nginr reload</code>. nginr starts one worker per CPU the container may use. The same image is on GitHub as <code>ghcr.io/svviitzerland/nginr</code>.</p>
+  nginrhq/nginr</code></pre>
+<p>Keep the <code>/data</code> volume. It holds your certificates, and without it every restart asks Let's Encrypt for new ones until you hit a limit. The admin API stays inside the container, so reload with <code>docker exec nginr nginr reload</code>. nginr starts one worker per CPU the container may use. <code>nginrhq/nginr</code> is the official image. The same image is on GitHub as <code>ghcr.io/svviitzerland/nginr</code>.</p>
 <div class="note"><p>Mount the folder instead of the file if your editor replaces files when it saves. Docker keeps showing the old one otherwise.</p></div>
 <h3>Manual download</h3>
 <p>Grab a tarball from <a href="https://github.com/svviitzerland/nginr/releases">Releases</a>, check it and copy the binary.</p>
