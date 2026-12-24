@@ -1,0 +1,254 @@
+//! `nginr doctor`: what a config that is valid may still get wrong on this machine.
+
+use crate::config::build::{AutoHttps, ListenerKind, Runtime};
+use crate::config::parser::Node;
+use crate::proxy::upstream::Upstream;
+use std::net::ToSocketAddrs;
+use std::path::Path;
+use std::time::Duration;
+
+const REACH: Duration = Duration::from_secs(2);
+const DAY: i64 = 86400;
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Level {
+    Ok,
+    /// Works, but there is something to know.
+    Hint,
+    /// Will not work.
+    Bad,
+}
+
+pub type Finding = (Level, String);
+
+fn walk<'a>(nodes: &'a [Node], out: &mut Vec<&'a Node>) {
+    for n in nodes {
+        out.push(n);
+        walk(n.children(), out);
+    }
+}
+
+pub async fn check(rt: &Runtime) -> Vec<Finding> {
+    let mut out = Vec::new();
+    system(rt, &mut out);
+    certificates(rt, &mut out).await;
+    for s in &rt.doc.sites {
+        let name = s.addresses.join(", ");
+        let mut all = Vec::new();
+        walk(&s.directives, &mut all);
+        files(&name, &all, &mut out);
+    }
+    upstreams(rt, &mut out).await;
+    out
+}
+
+fn system(rt: &Runtime, out: &mut Vec<Finding>) {
+    let g = &rt.global;
+    if let Some(a) = &g.admin {
+        let host = crate::http::strip_port(a);
+        let ip = host.trim_matches(['[', ']']).parse::<std::net::IpAddr>();
+        if host != "localhost" && !ip.is_ok_and(|i| i.is_loopback()) && !a.starts_with("unix/") {
+            out.push((
+                Level::Hint,
+                format!("the admin API on {a} has no password. Keep it on localhost, or make sure that only you can reach it"),
+            ));
+        }
+    }
+    #[cfg(unix)]
+    {
+        let mut l = libc::rlimit {
+            rlim_cur: 0,
+            rlim_max: 0,
+        };
+        // SAFETY: the kernel fills the struct, which lives on this stack frame.
+        let known = unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut l) } == 0;
+        if known && l.rlim_max < 10_000 {
+            out.push((
+                Level::Hint,
+                format!(
+                    "only {} files and connections may be open at once. Raise it with `ulimit -n` or `LimitNOFILE=` in the systemd unit",
+                    l.rlim_max
+                ),
+            ));
+        }
+    }
+    if !rt.certs.acme.is_empty() || !rt.certs.internal.is_empty() {
+        match writable(&g.storage) {
+            Ok(()) => out.push((
+                Level::Ok,
+                format!("certificates can be stored in {}", g.storage.display()),
+            )),
+            Err(e) => out.push((
+                Level::Bad,
+                format!(
+                    "certificates can not be stored in {}: {e}",
+                    g.storage.display()
+                ),
+            )),
+        }
+    }
+    if g.h3 && rt.listeners.values().any(|l| l.tls) {
+        out.push((
+            Level::Hint,
+            format!(
+                "HTTP/3 uses UDP. Open UDP port {} in the firewall and publish it from a container",
+                g.https_port
+            ),
+        ));
+    }
+}
+
+/// Only looks: a missing directory is made by nginr when it starts.
+fn writable(dir: &Path) -> std::io::Result<()> {
+    let mut d = dir;
+    while !d.exists() {
+        match d.parent() {
+            Some(p) if !p.as_os_str().is_empty() => d = p,
+            _ => {
+                d = Path::new(".");
+                break;
+            }
+        }
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        let c = std::ffi::CString::new(d.as_os_str().as_bytes())?;
+        // SAFETY: a valid C string that outlives the call.
+        if unsafe { libc::access(c.as_ptr(), libc::W_OK | libc::X_OK) } != 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+    }
+    Ok(())
+}
+
+async fn certificates(rt: &Runtime, out: &mut Vec<Finding>) {
+    let g = &rt.global;
+    if g.auto_https == AutoHttps::Off {
+        out.push((Level::Hint, "automatic HTTPS is off".into()));
+    }
+    for d in rt.certs.acme.iter().filter(|d| !d.starts_with("*.")) {
+        let host = d.clone();
+        let look = tokio::task::spawn_blocking(move || {
+            let found = (host.as_str(), 443).to_socket_addrs();
+            found.map(|a| a.map(|a| a.ip().to_string()).collect::<Vec<_>>())
+        });
+        match look.await {
+            Ok(Ok(ips)) if !ips.is_empty() => out.push((
+                Level::Ok,
+                format!(
+                    "{d} points to {}. That has to be this server",
+                    ips.join(", ")
+                ),
+            )),
+            _ => out.push((
+                Level::Bad,
+                format!("{d} has no address in DNS, so it can not get a certificate"),
+            )),
+        }
+    }
+    for (names, cert, _) in &rt.certs.manual {
+        let left = std::fs::read(cert)
+            .ok()
+            .and_then(|p| crate::tls::seconds_until_expiry(&p));
+        let name = names.join(", ");
+        match left {
+            Some(s) if s <= 0 => {
+                out.push((Level::Bad, format!("the certificate of {name} has expired")))
+            }
+            Some(s) if s < 14 * DAY => out.push((
+                Level::Hint,
+                format!(
+                    "the certificate of {name} expires in {} days, and nginr does not renew it",
+                    s / DAY
+                ),
+            )),
+            Some(_) => {}
+            None => out.push((
+                Level::Bad,
+                format!("the certificate {} can not be read", cert.display()),
+            )),
+        }
+    }
+}
+
+fn files(site: &str, all: &[&Node], out: &mut Vec<Finding>) {
+    for n in all {
+        match n.name.as_str() {
+            "root" => {
+                let Some(p) = n.args.last().filter(|p| !p.contains('{')) else {
+                    continue;
+                };
+                if !Path::new(p).is_dir() {
+                    out.push((Level::Bad, format!("{site}: root {p} is not a directory")));
+                }
+            }
+            "output" if n.children().is_empty() && n.args.first().is_some_and(|a| a == "file") => {
+                out.push((
+                    Level::Hint,
+                    format!("{site}: the access log grows without end. Add `roll_size 100MiB`, or use logrotate"),
+                ));
+            }
+            _ => {}
+        }
+    }
+}
+
+async fn upstreams(rt: &Runtime, out: &mut Vec<Finding>) {
+    let mut names = Vec::new();
+    for s in &rt.doc.sites {
+        let mut all = Vec::new();
+        walk(&s.directives, &mut all);
+        for n in all {
+            let args: Vec<&String> = match n.name.as_str() {
+                "reverse_proxy" | "proxy" => n
+                    .args
+                    .iter()
+                    .filter(|a| !a.starts_with(['/', '@', '*']))
+                    .collect(),
+                "to" => n.args.iter().collect(),
+                _ => continue,
+            };
+            for a in args {
+                if !names.contains(a) {
+                    names.push(a.clone());
+                }
+            }
+        }
+    }
+    let checks = names.into_iter().map(|a| async move {
+        let up = Upstream::parse(&a, false).ok()?;
+        let dial = async {
+            if up.is_unix() {
+                let path = up.hostport.trim_start_matches("unix/");
+                tokio::net::UnixStream::connect(path).await.map(drop)
+            } else {
+                tokio::net::TcpStream::connect(&*up.hostport)
+                    .await
+                    .map(drop)
+            }
+        };
+        let r = match tokio::time::timeout(REACH, dial).await {
+            Ok(r) => r.map_err(|e| e.to_string()),
+            Err(_) => Err("no answer in 2s".into()),
+        };
+        Some(match r {
+            Ok(()) => (Level::Ok, format!("upstream {a} answers")),
+            Err(e) => (Level::Bad, format!("upstream {a} can not be reached: {e}")),
+        })
+    });
+    out.extend(
+        futures_util::future::join_all(checks)
+            .await
+            .into_iter()
+            .flatten(),
+    );
+    let plain =
+        |l: &crate::config::build::ListenerCfg| !l.tls && matches!(l.kind, ListenerKind::Http(_));
+    if rt.listeners.values().all(plain) && !rt.listeners.is_empty() {
+        out.push((
+            Level::Hint,
+            "no site uses HTTPS. Give a site a public name to get it, unless something in front of nginr does it".into(),
+        ));
+    }
+}

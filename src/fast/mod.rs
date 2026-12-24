@@ -790,6 +790,7 @@ pub(crate) fn log(log: &crate::logging::AccessLog, l: Line) {
         cache: None,
         user: None,
         request_id: crate::logging::RequestId(fastrand::u64(..)),
+        trace_id: None,
     });
 }
 

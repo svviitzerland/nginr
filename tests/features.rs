@@ -1076,3 +1076,83 @@ async fn split_cookies_are_joined() {
     let r = request(&mut s).await.unwrap();
     assert!(r.contains("cookie: a=1; b=2\r\n"), "{r}");
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn markdown_for_those_who_ask() {
+    let dir = tempfile::tempdir().unwrap();
+    for (n, t) in [
+        ("index.html", "<h1>hi"),
+        ("index.md", "# hi"),
+        ("b.html", "<b>"),
+    ] {
+        std::fs::write(dir.path().join(n), t).unwrap();
+    }
+    let port = free_port();
+    let conf = format!(
+        ":{port} {{\n\troot {}\n\tfile_server {{\n\t\tmarkdown\n\t}}\n}}\n",
+        dir.path().display()
+    );
+    let _s = start_in(dir.path(), "", &conf).await;
+    let md = "Accept: text/markdown, text/html;q=0.8\r\n";
+    let r = ask(port, "GET", "/", md).await;
+    assert!(
+        r.ends_with("# hi")
+            && r.contains("content-type: text/markdown")
+            && r.contains("vary: accept\r"),
+        "{r}"
+    );
+    for (path, accept, body) in [
+        ("/", "Accept: text/html,*/*;q=0.8\r\n", "<h1>hi"),
+        ("/", "Accept: text/markdown;q=0.5, text/html\r\n", "<h1>hi"),
+        ("/", "", "<h1>hi"),
+        ("/b.html", md, "<b>"),
+    ] {
+        let r = ask(port, "GET", path, accept).await;
+        assert!(
+            r.ends_with(body) && r.contains("vary: accept\r"),
+            "{path} {accept}: {r}"
+        );
+    }
+}
+
+/// The app and the collector see the same trace.
+#[tokio::test(flavor = "multi_thread")]
+async fn traces_reach_the_app_and_the_collector() {
+    let app = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let col = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let (a, c) = (
+        app.local_addr().unwrap().port(),
+        col.local_addr().unwrap().port(),
+    );
+    let port = free_port();
+    start(
+        &format!("\ttracing {{\n\t\totlp http://127.0.0.1:{c}\n\t\tservice shop\n\t}}\n"),
+        &format!(":{port} {{\n\treverse_proxy 127.0.0.1:{a}\n}}\n"),
+    )
+    .await;
+    let id = "4bf92f3577b34da6a3ce929d0e0e4736";
+    let head = format!("traceparent: 00-{id}-00f067aa0ba902b7-01\r\n");
+    let client = tokio::spawn(async move { ask(port, "GET", "/buy?card=1", &head).await });
+    let (mut s, _) = app.accept().await.unwrap();
+    let r = request(&mut s).await.unwrap();
+    let span = r.split(&format!("traceparent: 00-{id}-")).nth(1).unwrap()[..16].to_string();
+    assert_ne!(span, "00f067aa0ba902b7");
+    s.write_all(b"HTTP/1.1 503 Nope\r\nContent-Length: 0\r\n\r\n")
+        .await
+        .unwrap();
+    client.await.unwrap();
+    let (mut s, _) = tokio::time::timeout(Duration::from_secs(8), col.accept())
+        .await
+        .unwrap()
+        .unwrap();
+    let mut b = Vec::new();
+    while !b.ends_with(b"}]}]}]}") && !b.ends_with(b"}]}") {
+        assert!(s.read_buf(&mut b).await.unwrap() > 0);
+    }
+    let r = String::from_utf8(b).unwrap();
+    assert!(r.starts_with("POST /v1/traces HTTP/1.1\r\n"), "{r}");
+    for part in [id, &span, "00f067aa0ba902b7", "\"503\"", "shop", "\"/buy\""] {
+        assert!(r.contains(part), "{part} in {r}");
+    }
+    assert!(!r.contains("card"), "a query can hold secrets");
+}

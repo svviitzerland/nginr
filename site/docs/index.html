@@ -156,7 +156,7 @@ location ~ \.php$ { reverse_proxy php:9000 }</code></pre>
 		hide *.bak                  # answer 404 for these
 	}
 }</code></pre>
-<p>Hidden files such as <code>.git</code> and <code>.env</code> answer 404, except <code>.well-known</code>. Add <code>dotfiles</code> to serve them. Symbolic links are followed.</p>
+<p>Hidden files such as <code>.git</code> and <code>.env</code> answer 404, except <code>.well-known</code>. Add <code>dotfiles</code> to serve them. With <code>markdown</code>, a client that asks for <code>text/markdown</code>, as AI agents do, gets <code>page.md</code> instead of <code>page.html</code> if there is one. Symbolic links are followed.</p>
 <p>ETag and Last-Modified, 304 responses, byte ranges and an in memory cache for small hot files are automatic.</p>
 <h3>Single page apps</h3>
 <pre><code>try_files {path} /index.html</code></pre>
@@ -308,6 +308,13 @@ reverse_proxy app:8080</code></pre>
 <p>The token needs the permission to edit DNS of that zone and nothing else. <code>acme_dns cloudflare {$CF_TOKEN}</code> in the global options does the same for all sites. For another provider, <code>dns httpreq https://my-service</code> posts the record to a service of your own at <code>/present</code> and <code>/cleanup</code>, as lego does. A record gets 20 seconds to spread, change that with <code>wait 1m</code>.</p>
 <p><code>acme_ca</code> and <code>acme_ca_root</code> point to a CA of your own.</p>
 <p>Run <code>nginr trust</code> once to make your machine trust the local CA.</p>
+<h3>HTTP/3</h3>
+<pre><code>{
+	servers {
+		protocols h1 h2 h3
+	}
+}</code></pre>
+<p>Every HTTPS site then also answers over QUIC, and tells browsers so with an <code>Alt-Svc</code> header. HTTP/3 uses UDP: open UDP port 443 in the firewall, and in Docker add <code>-p 443:443/udp</code>. Clients without it stay on HTTP/2. There is no early data (0-RTT), because it can be replayed. During <code>nginr upgrade</code> open HTTP/3 connections end and clients connect again.</p>
 </section><section id="security"><h2>Security model</h2>
 <p>nginr is built so that the default config is the safe config.</p>
 <ul>
@@ -428,6 +435,15 @@ challenge @pages {
 }</code></pre>
 <p><code>logrotate</code> works too, without <code>copytruncate</code> and without a signal. nginr sees within a second that the file was moved and starts a new one.</p>
 <p>Each worker collects its own lines and a background thread writes them every 100 ms, so logging costs a request almost nothing and a slow disk never slows one. Lines from different workers can land slightly out of order. Sort on <code>ts</code> if order matters. Sites with <code>log</code> still run on the fast engines.</p>
+<h3>Tracing</h3>
+<pre><code>{
+	tracing {
+		otlp http://collector:4318   # any OpenTelemetry collector, over HTTP
+		sample 10%                   # all requests if not set
+		service shop
+	}
+}</code></pre>
+<p>Each request continues the trace in its <code>traceparent</code> header or starts one, and the app gets the header too. The access log has the <code>trace_id</code>. Without <code>otlp</code> only the header and the log are written. Only <code>trusted_proxies</code> can decide that a request is recorded. Query strings are left out of the spans. Sites do not use the fast engines while tracing is on.</p>
 </section><section id="global-options"><h2>Global options</h2>
 <pre><code>{
 	email you@example.com
@@ -443,7 +459,7 @@ challenge @pages {
 	docker                       # sites from container labels
 	acme_dns cloudflare {$CF_TOKEN}
 	servers {
-		protocols h1 h2
+		protocols h1 h2          # add h3 for HTTP/3, h2c for HTTP/2 without TLS
 		timeouts {
 			read_header 10s
 			read_body 60s        # longest pause inside a request body
@@ -551,6 +567,7 @@ tcp/:5432 {
 <div class="tscroll"><table><tr><th>Command</th><th>Does</th></tr>
 <tr><td><code>nginr run</code></td><td>Run in the foreground. <code>--config</code>, <code>--watch</code>, <code>--log-format json</code></td></tr>
 <tr><td><code>nginr validate</code></td><td>Check a config</td></tr>
+<tr><td><code>nginr doctor</code></td><td>Check a config and what it needs on this machine: upstreams, DNS, certificates and directories</td></tr>
 <tr><td><code>nginr fmt</code></td><td>Format a config</td></tr>
 <tr><td><code>nginr reload</code></td><td>Apply the config file to a running server</td></tr>
 <tr><td><code>nginr upgrade</code></td><td>Replace the running binary with zero downtime</td></tr>

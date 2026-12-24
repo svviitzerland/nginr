@@ -202,6 +202,8 @@ pub struct FileServer {
     status: Option<StatusCode>,
     /// Serve names that start with a dot.
     dotfiles: bool,
+    /// `page.md` instead of `page.html` for clients that prefer Markdown, as AI agents do.
+    markdown: bool,
 }
 
 impl FileServer {
@@ -215,6 +217,7 @@ impl FileServer {
             pass_thru: false,
             status: None,
             dotfiles: false,
+            markdown: false,
         };
         for a in &n.args {
             match a.as_str() {
@@ -241,6 +244,7 @@ impl FileServer {
                 "browse" => fs.browse = true,
                 "hide" => fs.hide = c.args.clone(),
                 "pass_thru" => fs.pass_thru = true,
+                "markdown" => fs.markdown = true,
                 "dotfiles" => fs.dotfiles = true,
                 "status" => {
                     fs.status = Some(super::parse_status(
@@ -284,6 +288,7 @@ impl FileServer {
             pass_thru: false,
             status: None,
             dotfiles: false,
+            markdown: false,
         }
     }
 
@@ -294,7 +299,11 @@ impl FileServer {
         outer_root: Option<PathBuf>,
         enc: Option<crate::fast::files::EncPlan>,
     ) -> Option<crate::fast::files::FilesPlan> {
-        if !self.hide.is_empty() || !self.precompressed.is_empty() || self.status.is_some() {
+        if self.markdown
+            || !self.hide.is_empty()
+            || !self.precompressed.is_empty()
+            || self.status.is_some()
+        {
             return None;
         }
         let root = self
@@ -407,7 +416,19 @@ impl FileServer {
         if !meta.is_file || self.hidden(&root, &path) {
             return None;
         }
-        Some(self.serve_file(req, &path, meta).await)
+        let page = path.extension().is_some_and(|e| e == "html" || e == "htm");
+        if !self.markdown || !page {
+            return Some(self.serve_file(req, &path, meta).await);
+        }
+        let md = path.with_extension("md");
+        let twin = stat(&md).filter(|m| m.is_file && !self.hidden(&root, &md));
+        let mut r = match twin {
+            Some(m) if prefers_markdown(&req.headers) => self.serve_file(req, &md, m).await,
+            _ => self.serve_file(req, &path, meta).await,
+        };
+        r.headers_mut()
+            .append(header::VARY, HeaderValue::from_static("Accept"));
+        Some(r)
     }
 
     async fn serve_file(&self, req: &http::request::Parts, path: &Path, meta: Meta) -> Resp {
@@ -609,6 +630,26 @@ impl Handler for FileServer {
 fn unix_secs(t: SystemTime) -> u64 {
     t.duration_since(SystemTime::UNIX_EPOCH)
         .map_or(0, |d| d.as_secs())
+}
+
+/// Whether `Accept` names Markdown, and likes it at least as much as HTML.
+fn prefers_markdown(h: &http::HeaderMap) -> bool {
+    let (mut md, mut html) = (0.0, 0.0);
+    for v in h.get_all(header::ACCEPT) {
+        for part in v.to_str().unwrap_or("").split(',') {
+            let mut it = part.split(';').map(str::trim);
+            let kind = it.next().unwrap_or("").to_ascii_lowercase();
+            let q = it
+                .find_map(|p| p.strip_prefix("q="))
+                .map_or(1.0, |q| q.parse::<f32>().unwrap_or(0.0));
+            match kind.as_str() {
+                "text/markdown" => md = q,
+                "text/html" => html = q,
+                _ => {}
+            }
+        }
+    }
+    md > 0.0 && md >= html
 }
 
 pub fn accepts(accept_encoding: &str, enc: &str) -> bool {

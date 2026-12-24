@@ -186,9 +186,8 @@ Response caching, the firewall and automatic bans are part of nginr as well: `ca
 
 * Several ports or paths for one container. Write a site in the Nginrfile for the second one
 * Kubernetes, Swarm services, Nomad, Consul, ECS and key value stores as a source of routes
-* HTTP/3, UDP
+* UDP
 * TCP routing by host name (SNI)
 * Sticky sessions with a cookie that nginr sets. `lb_policy cookie <name>` follows a cookie your app sets
 * Circuit breaker, mirroring, plugins
-* OpenTelemetry tracing
 * Client certificates (mTLS)

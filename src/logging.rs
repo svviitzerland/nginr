@@ -120,6 +120,9 @@ pub struct Record<'a> {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub user: Option<&'a str>,
     pub request_id: RequestId,
+    /// With `tracing`, the trace this request belongs to.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub trace_id: Option<String>,
 }
 
 /// A request id, written as 16 hex digits without allocating.

@@ -123,6 +123,16 @@ pub fn server_config(h2: bool) -> Arc<rustls::ServerConfig> {
     if h2 { TLS_H2.clone() } else { TLS_H1.clone() }
 }
 
+/// TLS for QUIC: TLS 1.3 only, and without early data, which could be replayed.
+pub fn quic_config() -> Arc<rustls::ServerConfig> {
+    static QUIC: LazyLock<Arc<rustls::ServerConfig>> = LazyLock::new(|| {
+        let mut c = rustls::ServerConfig::clone(&TLS_H2);
+        c.alpn_protocols = vec![b"h3".to_vec()];
+        Arc::new(c)
+    });
+    QUIC.clone()
+}
+
 fn build_server_config(h2: bool) -> Arc<rustls::ServerConfig> {
     let mut provider = rustls::crypto::aws_lc_rs::default_provider();
     // Post-quantum hybrid first, then X25519 and P-256. rustls ranks secp384r1 above

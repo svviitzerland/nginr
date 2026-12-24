@@ -49,6 +49,9 @@ tracing = "0.1.45"
 tracing-subscriber = { version = "0.3.24", features = ["env-filter", "json"] }
 webpki-roots = "1.0.12"
 x509-parser = "0.18.1"
+h3 = "0.0.9"
+h3-quinn = "0.0.12"
+quinn = { version = "0.11.12", default-features = false, features = ["runtime-tokio", "rustls-aws-lc-rs"] }
 
 [dev-dependencies]
 bcrypt = "0.19.3"

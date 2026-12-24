@@ -71,6 +71,7 @@ The redirect, the certificate and its renewal, HTTP/2, the forwarded headers and
 | `proxy_cache` | `cache { ttl 10m }` |
 | `fastcgi_pass unix:/run/php/php-fpm.sock;` | `php_fastcgi unix//run/php/php-fpm.sock` |
 | `set_real_ip_from 10.0.0.0/8;` | `trusted_proxies 10.0.0.0/8` in the global options |
+| `listen 443 quic;` and the `Alt-Svc` header | `servers { protocols h1 h2 h3 }` in the global options |
 | `listen 443 proxy_protocol;` | `proxy_protocol 10.0.0.0/8` in the global options |
 | `stream { server { listen 5432; proxy_pass db:5432; } }` | `tcp/:5432 { proxy db:5432 }` |
 | `stub_status;` | `metrics` or `status` |
@@ -105,7 +106,6 @@ This covers WordPress, Laravel and most others. A `.php` file runs only if it ex
 * `if`, `map`, `set` and the other parts of the rewrite module, except what matchers cover
 * Lua, njs, Perl and dynamic modules
 * `sub_filter`, server side includes, image filter, secure links, WebDAV
-* HTTP/3
 * Mail proxy, UDP proxy
 * uWSGI and SCGI. Run the app with an HTTP port instead
 * Client certificates (mTLS)

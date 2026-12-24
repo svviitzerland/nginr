@@ -36,6 +36,7 @@ There is no `xcaddy`. The parts above are in the binary.
 
 | Caddyfile | Nginrfile |
 |---|---|
+| HTTP/3 is on by itself | turn it on with `servers { protocols h1 h2 h3 }` |
 | `php_fastcgi` with `split`, `try_files` or `capture_stderr` | drop them, the rest works |
 | `reverse_proxy … { transport fastcgi }` | `php_fastcgi` |
 | `@m expression …` | the matching named matchers: `path`, `method`, `header`, `query`, `not` |
@@ -76,7 +77,6 @@ For another DNS provider, `dns httpreq https://my-service` calls a service of yo
 ## What nginr can not do (yet)
 
 * On demand TLS, client certificates (mTLS), ACME external account binding
-* HTTP/3
 * The JSON config and its API. `POST /load` takes an Nginrfile
 * `templates`, `map`, `intercept`, `handle_response`, `tracing`, `invoke`
 * Dynamic upstreams from DNS records

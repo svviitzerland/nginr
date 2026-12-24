@@ -35,6 +35,11 @@ enum Cmd {
         #[arg(short, long, env = "NGINR_CONFIG")]
         config: Option<PathBuf>,
     },
+    /// Check a config and what it needs here: upstreams, DNS, certificates, directories
+    Doctor {
+        #[arg(short, long, env = "NGINR_CONFIG")]
+        config: Option<PathBuf>,
+    },
     /// Format a config file (prints to stdout unless --overwrite)
     Fmt {
         file: Option<PathBuf>,
@@ -191,6 +196,13 @@ fn main() {
                 }
             }
         }
+        Cmd::Doctor { config } => {
+            let Some(path) = config.or_else(default_config) else {
+                eprintln!("no config file found");
+                std::process::exit(2);
+            };
+            doctor(&path)
+        }
         Cmd::Fmt { file, overwrite } => {
             let Some(path) = file.or_else(default_config) else {
                 eprintln!("no config file found");
@@ -316,6 +328,34 @@ fn main() {
         }
     };
     std::process::exit(code);
+}
+
+fn doctor(path: &Path) -> i32 {
+    use nginr::doctor::Level;
+    let rt = match nginr::config::build::load_file(path) {
+        Ok(rt) => rt,
+        Err(e) => {
+            eprintln!("✗ {e}");
+            return 1;
+        }
+    };
+    println!("✓ {} is valid", path.display());
+    let found = match tokio::runtime::Runtime::new() {
+        Ok(r) => r.block_on(nginr::doctor::check(&rt)),
+        Err(e) => {
+            eprintln!("{e}");
+            return 1;
+        }
+    };
+    for (level, text) in &found {
+        let sign = match level {
+            Level::Ok => "✓",
+            Level::Hint => "!",
+            Level::Bad => "✗",
+        };
+        println!("{sign} {text}");
+    }
+    found.iter().any(|f| f.0 == Level::Bad) as i32
 }
 
 fn adapt(nginx: &Path, out: Option<&Path>) -> i32 {

@@ -40,7 +40,7 @@ where
             crate::http::IdleBody::new(b.map_err(Into::into).boxed_unsync(), limit).boxed_unsync()
         }
     });
-    if req.version() == http::Version::HTTP_2 {
+    if req.version() >= http::Version::HTTP_2 {
         join_cookies(req.headers_mut());
     }
     if !crate::http::host_ok(&req) {
@@ -80,6 +80,12 @@ where
         return Ok(r);
     }
     drop_listed(req.headers_mut());
+    let span = rt.global.tracing.as_ref().map(|c| {
+        let trusted = &rt.global.trusted_proxies;
+        let trusted = trusted.iter().any(|t| t.contains(remote.ip()));
+        let s = crate::otlp::begin(req.headers_mut(), c, trusted);
+        (s, c, req.method().clone(), proto_str(req.version()))
+    });
     // Request facts kept for logging and for handle_errors (which needs a request to route).
     let need_snapshot = site.log.is_some() || site.errors.is_some();
     let snapshot = need_snapshot.then(|| crate::http::handlers::headers::snapshot(&req));
@@ -161,6 +167,9 @@ where
 
     site.stats
         .observe(resp.status().as_u16(), ctx.start.elapsed().as_secs_f64());
+    if let Some((s, cfg, method, proto)) = &span {
+        crate::otlp::end(s, cfg, method, &host, proto, &resp, &ctx);
+    }
     if let (Some(log), Some(s)) = (&site.log, &snapshot) {
         let hdr = |h: header::HeaderName| {
             s.headers()
@@ -201,6 +210,7 @@ where
             cache: ctx.cache_status,
             user: ctx.user.as_deref(),
             request_id: crate::logging::RequestId(ctx.request_id),
+            trace_id: span.as_ref().map(|s| format!("{:032x}", s.0.trace)),
         });
     }
     Ok(resp)

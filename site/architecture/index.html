@@ -470,7 +470,7 @@
 
     <h3 class="a-sub">What it does not do</h3>
     <dl class="list a-facts">
-      <div><dt>No HTTP/3</dt><dd>nginr speaks HTTP/1.1 and HTTP/2.</dd></div>
+      <div><dt>HTTP/3 is not on the fast engines</dt><dd>It is off by default and uses the full pipeline. HTTP/1.1 and HTTP/2 are faster per core.</dd></div>
       <div><dt>No <code>sendfile</code> and no <code>io_uring</code></dt><dd>Files over 1 MB are read and written in user space by the full pipeline.</dd></div>
       <div><dt>A cache miss reads the disk on the worker</dt><dd>Cached files are at most 1 MB so the pause is short. On a slow disk it is real.</dd></div>
       <div><dt>The response cache is in memory only</dt><dd>It is empty after a restart.</dd></div>
