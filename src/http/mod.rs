@@ -258,19 +258,12 @@ pub fn not_found() -> Resp {
 
 /// Host of the request, lowercased, without port.
 pub fn request_host(req: &Req) -> String {
-    let raw = req
-        .headers()
-        .get(http::header::HOST)
-        .and_then(|h| h.to_str().ok())
-        .map(|s| s.to_string())
-        .or_else(|| req.uri().authority().map(|a| a.as_str().to_string()))
-        .unwrap_or_default();
-    let host = strip_port(&raw).to_ascii_lowercase();
+    let raw = req.headers().get(http::header::HOST);
+    let raw = raw.and_then(|h| h.to_str().ok());
+    let raw = raw.or_else(|| req.uri().authority().map(|a| a.as_str()));
+    let host = strip_port(raw.unwrap_or_default());
     // `example.com.` is the same name written in full
-    match host.strip_suffix('.') {
-        Some(h) => h.to_string(),
-        None => host,
-    }
+    host.strip_suffix('.').unwrap_or(host).to_ascii_lowercase()
 }
 
 /// Whether a host name (without port) is one a client may send. It ends up in file paths,

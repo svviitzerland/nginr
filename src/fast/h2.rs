@@ -156,7 +156,7 @@ impl Stream {
 /// Messages from response tasks to their connection.
 enum Ev {
     Head { id: u32, block: Vec<u8>, end: bool },
-    Data { id: u32, data: Bytes },
+    Data { id: u32, data: Bytes, end: bool },
     Trailers { id: u32, block: Vec<u8> },
     End { id: u32 },
     Reset { id: u32 },
@@ -903,9 +903,10 @@ impl<'a> Conn<'a> {
                     }
                 }
             }
-            Ev::Data { id, data } => {
+            Ev::Data { id, data, end } => {
                 if let Some(s) = self.streams.get_mut(&id) {
                     s.out.push_back(data);
+                    s.out_end = end;
                     self.mark_ready(id);
                 }
             }
@@ -1163,7 +1164,9 @@ async fn respond(
                         continue;
                     }
                     shared.add(data.len());
-                    if ev.send(Ev::Data { id, data }).is_err() {
+                    // known already for a body with a length: one message less
+                    let end = http_body::Body::is_end_stream(&body);
+                    if ev.send(Ev::Data { id, data, end }).is_err() || end {
                         return;
                     }
                     // wait while the client is slower than the handler

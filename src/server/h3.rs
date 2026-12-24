@@ -102,6 +102,7 @@ fn quic_config(g: &GlobalOptions) -> Result<quic::ServerConfig, String> {
         .send_window(4 << 20)
         .datagram_receive_buffer_size(None)
         .max_idle_timeout(quic::IdleTimeout::try_from(g.idle_timeout).ok());
+    let tls = super::padding::Config(Arc::new(tls));
     let mut c = quic::ServerConfig::with_crypto(Arc::new(tls));
     c.transport_config(Arc::new(t));
     Ok(c)
