@@ -814,8 +814,48 @@ fn http_server(ctx: &mut Ctx, own: &[Dir], inherited: &[Dir]) -> Option<String> 
         ));
     }
     let mut body = Vec::new();
+    let dirs = php_site(&dirs).unwrap_or_else(|| dirs.to_vec());
     emit_block(ctx, &dirs, &Inh::default(), None, 1, &mut body);
     Some(site(&addresses(&listens, &names).join(", "), &body))
+}
+
+/// The usual PHP setup, `location /` with a `try_files` that ends in index.php and
+/// `location ~ \\.php$` with a `fastcgi_pass`, is one directive of the site here. None: the
+/// server is not set up like that, or the PHP location holds more than that.
+fn php_site(dirs: &[Dir]) -> Option<Vec<Dir>> {
+    let plain = |d: &Dir, also: &[&str]| {
+        d.block.iter().flatten().all(|c| {
+            c.name.starts_with("fastcgi_")
+                || matches!(c.name.as_str(), "include" | "try_files" | "index")
+                || also.contains(&c.name.as_str())
+        })
+    };
+    let front =
+        |d: &Dir| d.name == "try_files" && d.args.last().is_some_and(|a| a.contains("/index.php"));
+    let php = dirs.iter().position(|d| {
+        d.name == "location" && d.args.last().is_some_and(|a| a.contains("\\.php")) && plain(d, &[])
+    })?;
+    let pass = dirs[php]
+        .block
+        .iter()
+        .flatten()
+        .find(|c| c.name == "fastcgi_pass" && c.args.len() == 1 && !c.args[0].contains('$'))?;
+    let mut out = Vec::new();
+    for (i, d) in dirs.iter().enumerate() {
+        let b = d.block.as_deref().unwrap_or(&[]);
+        if i == php {
+            out.push(pass.clone());
+        } else if d.name == "index" {
+            let mut d = d.clone();
+            d.args.retain(|a| !a.ends_with(".php"));
+            out.extend((!d.args.is_empty()).then_some(d));
+        } else if !(front(d)
+            || d.name == "location" && d.args == ["/"] && b.iter().any(front) && plain(d, &[]))
+        {
+            out.push(d.clone());
+        }
+    }
+    Some(out)
 }
 
 fn site(addr: &str, body: &[String]) -> String {
@@ -1047,7 +1087,8 @@ fn emit_block(
             }
             "fastcgi_pass" if a.len() == 1 && !a[0].contains('$') => {
                 out.push(ind(n, &format!("php_fastcgi {}", a[0])));
-                strong = true;
+                // the files next to the scripts are still to be served
+                strong |= loc.is_some();
             }
             "fastcgi_pass" | "uwsgi_pass" | "scgi_pass" | "grpc_pass" => {
                 ctx.warn(format!(
@@ -1691,6 +1732,29 @@ mod tests {
     }
 
     #[test]
+    fn php_becomes_one_directive() {
+        let c = conv(
+            "server { listen 80; server_name a.test; root /app; index index.php index.html;
+               location / { try_files $uri $uri/ /index.php?$args; }
+               location ~ /\\.ht { deny all; }
+               location ~ \\.php$ { include fastcgi_params; fastcgi_pass unix:/run/php.sock; } }",
+        );
+        let o = &c.nginrfile;
+        assert!(
+            o.contains("\n\tphp_fastcgi unix:/run/php.sock\n\tfile_server\n"),
+            "{o}"
+        );
+        assert!(
+            !o.contains("try_files") && o.contains("location ~ /\\.ht"),
+            "{o}"
+        );
+        // a rule inside the PHP location must not get lost
+        let c =
+            conv("server { root /app; location ~ \\.php$ { deny 1.2.3.4; fastcgi_pass p:9000; } }");
+        assert!(c.nginrfile.contains("\t\tdeny 1.2.3.4"), "{}", c.nginrfile);
+    }
+
+    #[test]
     fn unknown_and_unsupported_directives() {
         let c = conv(
             "server { listen 80; proxy_cache_valid 200 1h; set $foo \"bar baz\";
@@ -1704,7 +1768,7 @@ mod tests {
             "{o}"
         );
         assert!(o.contains("\t# TODO nginx: set $foo \"bar baz\";"), "{o}");
-        assert!(o.contains("\t\tphp_fastcgi unix:/run/php.sock"), "{o}");
+        assert!(o.contains("\tphp_fastcgi unix:/run/php.sock"), "{o}");
         assert!(
             o.contains("# TODO nginx: location @fallback { proxy_pass http://x; }"),
             "{o}"
