@@ -433,7 +433,7 @@ challenge @pages {
 		roll_keep_for 30d  # and none older than this
 	}
 }</code></pre>
-<p><code>logrotate</code> works too, without <code>copytruncate</code> and without a signal. nginr sees within a second that the file was moved and starts a new one.</p>
+<p><code>logrotate</code> works too, without <code>copytruncate</code> and without a signal. nginr sees within a second that the file was moved and starts a new one. With <code>compress</code> add <code>delaycompress</code>, or the lines of that second can be lost.</p>
 <p>Each worker collects its own lines and a background thread writes them every 100 ms, so logging costs a request almost nothing and a slow disk never slows one. Lines from different workers can land slightly out of order. Sort on <code>ts</code> if order matters. Sites with <code>log</code> still run on the fast engines.</p>
 <h3>Tracing</h3>
 <pre><code>{

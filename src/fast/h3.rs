@@ -362,6 +362,8 @@ pub struct Env {
     /// The listener.
     pub key: SocketAddr,
     pub remote: SocketAddr,
+    /// How long this connection may be silent. A reload changes it for new ones only.
+    pub idle: Duration,
     pub local: SocketAddr,
     pub tx: mpsc::UnboundedSender<Msg>,
     pub conn: usize,
@@ -699,6 +701,10 @@ impl Conn {
         if r.authority.is_empty() {
             return Err(Bad(MESSAGE_ERROR));
         }
+        // a client may have moved since the last request, and rules about addresses are for
+        // the one it has now
+        let peer = q.remote_address();
+        self.env.remote = SocketAddr::new(peer.ip().to_canonical(), peer.port());
         let rt = self.env.server.local_runtime();
         let (key, remote) = (self.env.key, self.env.remote.ip());
         let block = &mut self.block;
@@ -733,12 +739,9 @@ impl Conn {
             rt,
             head_only: r.head_only(),
         }));
-        let wait = match r.length {
-            Some(l) => l <= HOLD_BODY,
-            // The end of the stream can come on its own, right after the headers. Until
-            // then it is not known whether there is a body.
-            None => !end,
-        };
+        // The end of the stream can come on its own, right after the headers. Until then a
+        // request without a length may still have a body.
+        let wait = !end && r.length.is_none_or(|l| l <= HOLD_BODY);
         if !wait {
             self.dispatch(id, s);
         }
@@ -1019,7 +1022,7 @@ impl Conn {
             return self.close(q, now, NO_ERROR);
         }
         // a handler may take longer than the client is allowed to be silent
-        if works && now.duration_since(self.pinged) > g.idle_timeout / 3 {
+        if works && now.duration_since(self.pinged) > self.env.idle / 3 {
             self.pinged = now;
             q.ping();
         }
@@ -1237,7 +1240,7 @@ async fn respond(resp: Resp, wire: Wire, shared: Arc<Shared>, head_only: bool) {
     if !write(b) {
         return;
     }
-    if head_only || body.is_end_stream() {
+    if head_only || bodiless || body.is_end_stream() {
         wire.send(Act::End);
         return;
     }

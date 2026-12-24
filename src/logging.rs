@@ -12,6 +12,9 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
+/// Rounds after which a sink is flushed even if it got nothing, to clean up its old files.
+const FLUSH_IDLE: u32 = 600;
+const SWEEP_EVERY: Duration = Duration::from_secs(60);
 /// Lines wait here at most this long before they reach the sink.
 const FLUSH_EVERY: Duration = Duration::from_millis(100);
 /// A worker's pending lines beyond this are dropped: the disk is not keeping up.
@@ -185,6 +188,8 @@ struct LogFile {
     file: std::fs::File,
     size: u64,
     looked: Instant,
+    /// When old files were last looked for.
+    swept: Option<Instant>,
     /// The path leads elsewhere and could not be opened again: what is there is not ours.
     lost: bool,
 }
@@ -225,6 +230,7 @@ impl LogFile {
             path: path.clone(),
             file,
             looked: Instant::now(),
+            swept: None,
             lost: false,
         }));
         files.push((path, Arc::downgrade(&f)));
@@ -237,38 +243,71 @@ impl LogFile {
         p.into()
     }
 
+    /// How many old files there are. Only an unbroken row is ours: `access.log.20260131` is
+    /// somebody else's.
+    fn have(&self) -> usize {
+        (1..).take_while(|n| self.numbered(*n).exists()).count()
+    }
+
+    /// Remove the old files that are past `roll_keep_for`, the oldest first.
+    fn sweep(&mut self, roll: Roll) -> std::io::Result<()> {
+        let Some(max) = roll.keep_for else {
+            return Ok(());
+        };
+        self.swept = Some(Instant::now());
+        for n in (1..=self.have()).rev() {
+            let p = self.numbered(n);
+            let age = p.metadata()?.modified().map(|t| t.elapsed());
+            if !matches!(age, Ok(Ok(a)) if a > max) {
+                break;
+            }
+            std::fs::remove_file(p)?;
+        }
+        Ok(())
+    }
+
+    /// Open the path again. A file that is not there gets the owner and the mode of the one
+    /// before it: who could not read that one can not read this one.
+    fn again(&self) -> std::io::Result<std::fs::File> {
+        use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt, fchown};
+        let old = self.file.metadata()?;
+        let mode = old.mode() & 0o777;
+        let made = std::fs::OpenOptions::new()
+            .create_new(true)
+            .append(true)
+            .mode(mode)
+            .open(&self.path);
+        match made {
+            Ok(f) => {
+                // only root can give a file away
+                let _ = fchown(&f, Some(old.uid()), Some(old.gid()));
+                let _ = f.set_permissions(std::fs::Permissions::from_mode(mode));
+                Ok(f)
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => LogFile::open(&self.path),
+            Err(e) => Err(e),
+        }
+    }
+
     /// `access.log` becomes `access.log.1`, `.1` becomes `.2`, and what is too old goes.
     fn turn_over(&mut self, roll: Roll) -> std::io::Result<()> {
-        // only an unbroken row is ours: `access.log.20260131` is somebody else's
-        let mut have = 0;
-        while self.numbered(have + 1).exists() {
-            have += 1;
-        }
+        let have = self.have();
         // more than one, when `roll_keep` was larger before
         for n in roll.keep.max(1)..=have {
             std::fs::remove_file(self.numbered(n))?;
         }
         if roll.keep == 0 {
-            std::fs::remove_file(&self.path)?;
+            self.file.set_len(0)?;
         } else {
-            let last = roll.keep.min(have + 1);
-            for n in (1..last).rev() {
+            for n in (1..roll.keep.min(have + 1)).rev() {
                 std::fs::rename(self.numbered(n), self.numbered(n + 1))?;
             }
             std::fs::rename(&self.path, self.numbered(1))?;
-            if let Some(max) = roll.keep_for {
-                for n in 1..=last {
-                    let p = self.numbered(n);
-                    let age = p.metadata().and_then(|m| m.modified()).map(|t| t.elapsed());
-                    if matches!(age, Ok(Ok(a)) if a > max) {
-                        std::fs::remove_file(p)?;
-                    }
-                }
-            }
+            // if this fails, the lines go on into `.1`
+            self.file = self.again()?;
         }
-        self.file = LogFile::open(&self.path)?;
         self.size = 0;
-        Ok(())
+        self.sweep(roll)
     }
 
     fn write(&mut self, lines: &[u8], roll: Option<Roll>) -> std::io::Result<()> {
@@ -283,7 +322,7 @@ impl LogFile {
                     self.size = m.len();
                     self.lost = false;
                 }
-                _ => match LogFile::open(&self.path) {
+                _ => match self.again() {
                     Ok(f) => {
                         self.size = f.metadata().map_or(0, |m| m.len());
                         self.file = f;
@@ -326,7 +365,14 @@ impl Write for FileSink {
             .write(lines, self.roll)
             .map(|()| lines.len())
     }
+    /// Also called while nothing is written, see `FLUSH_IDLE`.
     fn flush(&mut self) -> std::io::Result<()> {
+        if let Some(roll) = self.roll.filter(|r| r.keep_for.is_some()) {
+            let mut f = self.file.lock();
+            if f.swept.is_none_or(|t| t.elapsed() >= SWEEP_EVERY) {
+                f.sweep(roll)?;
+            }
+        }
         Ok(())
     }
 }
@@ -391,6 +437,7 @@ impl AccessLog {
                 // how many rounds each buffer has gone unused
                 let mut quiet = [0u8; SHARDS];
                 let mut batch_quiet = 0u8;
+                let mut since_flush = 0u32;
                 loop {
                     let stop = shared.stop.load(Ordering::Acquire);
                     let mut wrote = false;
@@ -420,7 +467,13 @@ impl AccessLog {
                     if wrote {
                         let _ = sink.flush();
                         batch_quiet = 0;
-                    } else if batch.capacity() > 0 {
+                    }
+                    since_flush += 1;
+                    if since_flush >= FLUSH_IDLE {
+                        since_flush = 0;
+                        let _ = sink.flush();
+                    }
+                    if !wrote && batch.capacity() > 0 {
                         batch_quiet += 1;
                         if batch_quiet >= IDLE_ROUNDS {
                             batch = Vec::new();
@@ -584,10 +637,15 @@ mod tests {
         a.write_all(b"five\n").unwrap();
         assert_eq!(read("a.log"), "five\n");
         assert_eq!(read("moved"), "four 44\n");
+        // whoever could not read the old file can not read the new one
+        use std::os::unix::fs::PermissionsExt;
+        let mode = |n: &str| dir.path().join(n).metadata().unwrap().permissions().mode() & 0o777;
+        std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o600)).unwrap();
         // a config that was turned down has its own idea of rolling, and nobody asks it
         let _no = LogFile::shared(&p, Some(Roll { keep: 0, ..roll })).unwrap();
         b.write_all(b"six 666\n").unwrap();
         assert_eq!(read("a.log.1"), "five\n");
+        assert_eq!((mode("a.log"), mode("a.log.1")), (0o600, 0o600));
         // fewer files are kept than before. The dated one is not ours
         for n in ["a.log.3", "a.log.4", "a.log.20260131"] {
             std::fs::write(dir.path().join(n), "old").unwrap();
@@ -599,6 +657,28 @@ mod tests {
             assert!(!dir.path().join(n).exists(), "{n}");
         }
         assert_eq!(read("a.log.20260131"), "old");
+        // old files go without a write, and only when they are old enough
+        let day = Duration::from_secs(86400);
+        let keep_for = |d| {
+            Some(Roll {
+                keep_for: Some(d),
+                ..roll
+            })
+        };
+        let old = std::fs::File::open(dir.path().join("a.log.1")).unwrap();
+        old.set_modified(std::time::SystemTime::now() - 3 * day)
+            .unwrap();
+        LogFile::shared(&p, keep_for(4 * day))
+            .unwrap()
+            .flush()
+            .unwrap();
+        assert!(dir.path().join("a.log.1").exists());
+        a.file.lock().swept = None;
+        LogFile::shared(&p, keep_for(2 * day))
+            .unwrap()
+            .flush()
+            .unwrap();
+        assert!(!dir.path().join("a.log.1").exists());
         // something else has the name now: the lines go to the file that is open
         std::fs::rename(&p, dir.path().join("away")).unwrap();
         std::fs::create_dir(&p).unwrap();

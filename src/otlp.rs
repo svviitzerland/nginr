@@ -7,6 +7,7 @@ use http::{HeaderMap, HeaderValue, Method};
 use http_body_util::BodyExt;
 use parking_lot::Mutex;
 use serde_json::{Value, json};
+use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 const TRACEPARENT: &str = "traceparent";
@@ -15,8 +16,6 @@ const EVERY: Duration = Duration::from_secs(2);
 const MAX_WAITING: usize = 8192;
 const MAX_BATCH: usize = 512;
 
-static WAITING: Mutex<Vec<Value>> = Mutex::new(Vec::new());
-
 /// `tracing { otlp http://collector:4318  sample 10%  service shop }`
 #[derive(Clone, Debug)]
 pub struct Cfg {
@@ -24,6 +23,9 @@ pub struct Cfg {
     /// Share of the requests that are recorded, 0 to 1.
     pub sample: f64,
     pub service: String,
+    /// Spans that are not sent yet. They belong to the collector of this configuration, also
+    /// when a reload has named another one since.
+    waiting: Arc<Mutex<Vec<Value>>>,
 }
 
 impl Cfg {
@@ -32,6 +34,7 @@ impl Cfg {
             url: None,
             sample: 1.0,
             service: "nginr".into(),
+            waiting: Arc::default(),
         };
         for o in n.children() {
             let v = o.args.first().map_or("", String::as_str);
@@ -160,7 +163,7 @@ pub fn end(s: &Span, cfg: &Cfg, method: &Method, host: &str, proto: &str, resp: 
     if let Some(p) = s.parent {
         span["parentSpanId"] = json!(format!("{p:016x}"));
     }
-    let mut w = WAITING.lock();
+    let mut w = cfg.waiting.lock();
     if w.len() < MAX_WAITING {
         w.push(span);
     }
@@ -194,7 +197,7 @@ async fn send(url: &str, service: &str, spans: &[Value]) -> Result<(), String> {
 /// Send what is waiting. What the collector does not take is lost: requests matter more.
 pub async fn flush(cfg: &Cfg) {
     let Some(url) = &cfg.url else { return };
-    let spans = std::mem::take(&mut *WAITING.lock());
+    let spans = std::mem::take(&mut *cfg.waiting.lock());
     for batch in spans.chunks(MAX_BATCH) {
         let sent = tokio::time::timeout(Duration::from_secs(5), send(url, &cfg.service, batch));
         match sent.await {
@@ -208,10 +211,15 @@ pub async fn flush(cfg: &Cfg) {
     }
 }
 
+/// Send spans until the configuration is gone, which is after its last request.
 pub async fn run(cfg: Cfg) {
     loop {
         tokio::time::sleep(EVERY).await;
+        let last = Arc::strong_count(&cfg.waiting) == 1;
         flush(&cfg).await;
+        if last {
+            return;
+        }
     }
 }
 
@@ -242,6 +250,7 @@ mod tests {
             url: None,
             sample: 0.0,
             service: "x".into(),
+            waiting: Arc::default(),
         };
         let mut h = HeaderMap::new();
         h.insert(TRACEPARENT, HeaderValue::from_static(good));

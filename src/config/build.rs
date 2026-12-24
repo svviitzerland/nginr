@@ -711,23 +711,21 @@ pub fn build(mut doc: Document, source: String) -> Result<Runtime, String> {
         }
 
         // Browsers only try HTTP/3 where they are told about it.
-        let ports: Vec<u16> = per_listener
+        let ports: Vec<String> = per_listener
             .keys()
             .filter(|(_, tls)| *tls)
-            .map(|(p, _)| *p)
+            .map(|(p, _)| format!("h3=\":{p}\"; ma=86400"))
             .collect();
         let mut directives = std::borrow::Cow::Borrowed(&site.directives);
-        if let (true, [port]) = (global.h3, &ports[..]) {
-            directives.to_mut().insert(
-                0,
-                Node {
-                    name: "header".into(),
-                    args: vec!["Alt-Svc".into(), format!("h3=\":{port}\"; ma=86400")],
-                    block: None,
-                    line: site.line,
-                    file: site.file.clone(),
-                },
-            );
+        if global.h3 && !ports.is_empty() {
+            // The last `header` acts first, so that one of the site can change or remove it.
+            directives.to_mut().push(Node {
+                name: "header".into(),
+                args: vec!["Alt-Svc".into(), ports.join(", ")],
+                block: None,
+                line: site.line,
+                file: site.file.clone(),
+            });
         }
         // Compile the route once per site block.
         b.matchers.clear();

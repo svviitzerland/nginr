@@ -212,14 +212,8 @@ impl Server {
             None => crate::crowdsec::clear(),
         }
         if let Some(c) = &rt.global.tracing {
-            let work = crate::otlp::run(c.clone());
-            let tok = token.clone();
-            tokio::spawn(async move {
-                tokio::select! {
-                    _ = tok.cancelled() => {}
-                    _ = work => {}
-                }
-            });
+            // ends by itself, requests of this configuration may outlive it
+            tokio::spawn(crate::otlp::run(c.clone()));
         }
         if !rt.certs.internal.is_empty() {
             let names = rt.certs.internal.clone();

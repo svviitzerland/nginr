@@ -168,7 +168,7 @@ fn load(plan: &FilesPlan, url_path: &str) -> Option<Entry> {
     if body.len() as u64 != size {
         return None;
     }
-    let etag = file_server::etag_for(mtime, size, None);
+    let etag = file_server::etag_for(&path, mtime, size, None);
     let ctype = file_server::content_type(&path);
     // a type that can be compressed varies by Accept-Encoding, even while this file is
     // too small to be worth it

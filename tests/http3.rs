@@ -17,16 +17,20 @@ fn free_port() -> u16 {
 type Client = h3::client::SendRequest<h3_quinn::OpenStreams, Bytes>;
 
 async fn start(port: u16, body: &str) -> Arc<nginr::server::Server> {
+    let s =
+        nginr::server::Server::new(config(&format!("https://localhost:{port}"), "", body), None);
+    s.start().await.unwrap();
+    s
+}
+
+fn config(site: &str, timeouts: &str, body: &str) -> nginr::config::build::Runtime {
     nginr::init_crypto();
     let dir = tempfile::tempdir().unwrap().keep();
     let src = format!(
-        "{{\n\tadmin off\n\tstorage {}\n\tgrace_period 3s\n\tservers {{\n\t\tprotocols h1 h2 h3\n\t\ttimeouts {{\n\t\t\tread_header 1s\n\t\t}}\n\t}}\n}}\nhttps://localhost:{port} {{\n{body}\n}}\n",
+        "{{\n\tadmin off\n\tstorage {}\n\tgrace_period 3s\n\tservers {{\n\t\tprotocols h1 h2 h3\n\t\ttimeouts {{\n\t\t\tread_header 1s\n{timeouts}\t\t}}\n\t}}\n}}\n{site} {{\n{body}\n}}\n",
         dir.display()
     );
-    let rt = nginr::config::build::load_str(&src, "test").unwrap();
-    let s = nginr::server::Server::new(rt, None);
-    s.start().await.unwrap();
-    s
+    nginr::config::build::load_str(&src, "test").unwrap()
 }
 
 async fn connect(port: u16) -> (Client, quinn::Endpoint) {
@@ -288,7 +292,7 @@ async fn shutdown_answers_what_is_open_and_does_not_wait_for_the_idle() {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_client_may_change_its_address() {
     let port = free_port();
-    start(port, "\trespond ok").await;
+    start(port, "\trespond {remote_port}").await;
     let url = format!("https://localhost:{port}/");
     let (mut c, ep) = connect(port).await;
     for i in 0..20 {
@@ -297,13 +301,15 @@ async fn a_client_may_change_its_address() {
             ask(&mut c, "GET", url.clone(), &[], &[]),
         );
         let (_, b) = r.await.unwrap_or_else(|_| panic!("move {i}")).unwrap();
-        assert_eq!(b, b"ok");
+        let from = ep.local_addr().unwrap().port().to_string();
+        assert_eq!(b, from.as_bytes(), "the app sees where the client is now");
         ep.rebind(std::net::UdpSocket::bind("127.0.0.1:0").unwrap())
             .unwrap();
     }
 }
 
-/// `GET https://localhost/` as one HEADERS frame.
+/// `POST` with `content-length: 0` and `GET` for https://localhost/ as one HEADERS frame.
+const POST: &[u8] = b"\x01\x11\x00\x00\xd4\xd7\xc1\x50\x09localhost\xc4";
 const GET: &[u8] = b"\x01\x10\x00\x00\xd1\xd7\xc1\x50\x09localhost";
 
 #[tokio::test(flavor = "multi_thread")]
@@ -317,6 +323,13 @@ async fn abuse_ends() {
     tx.finish().unwrap();
     let r = rx.read_to_end(1000).await.unwrap();
     assert!(r.ends_with(b"\x00\x02ok"), "{r:?}");
+
+    // a length of nothing that ends at once is complete
+    let (mut tx, mut rx) = q.open_bi().await.unwrap();
+    tx.write_all(POST).await.unwrap();
+    tx.finish().unwrap();
+    let r = tokio::time::timeout(Duration::from_millis(800), rx.read_to_end(1000)).await;
+    assert!(r.expect("it hangs").unwrap().ends_with(b"\x00\x02ok"));
 
     // half a request is not waited for longer than `read_header`
     let (mut tx, mut rx) = q.open_bi().await.unwrap();
@@ -397,4 +410,38 @@ async fn large_bodies_in_both_directions() {
     }
     up.await.unwrap();
     assert!(got == body, "{} bytes came back", got.len());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn what_a_site_says_and_a_reload_changes() {
+    let (a, b) = (free_port(), free_port());
+    let site = format!("https://localhost:{a} https://localhost:{b}");
+    let body = "\theader /own Alt-Svc mine\n\theader /none -Alt-Svc\n\trespond /empty text 204\n\trespond ok";
+    let s = nginr::server::Server::new(config(&site, "", body), None);
+    s.start().await.unwrap();
+    let (mut c, _q) = connect(a).await;
+    let mut get = async |p: &str| {
+        let url = format!("https://localhost:{a}{p}");
+        ask(&mut c, "GET", url, &[], &[]).await.unwrap()
+    };
+    let (r, _) = get("/").await;
+    let all = r.headers()["alt-svc"].to_str().unwrap();
+    for p in [a, b] {
+        assert!(all.contains(&format!("h3=\":{p}\"")), "{all}");
+    }
+    assert_eq!(get("/own").await.0.headers()["alt-svc"], "mine");
+    assert!(!get("/none").await.0.headers().contains_key("alt-svc"));
+    let (r, b) = get("/empty").await;
+    assert_eq!((r.status().as_u16(), b.len()), (204, 0));
+
+    // a new idle timeout is for the connections that come after it
+    let (old, _e) = quic(a).await;
+    s.apply(config(&site, "\t\t\tidle 1s\n", body))
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    let (new, _e) = quic(a).await;
+    let end = tokio::time::timeout(Duration::from_secs(4), new.closed()).await;
+    end.expect("the old timeout is still in use");
+    assert!(old.close_reason().is_none());
 }

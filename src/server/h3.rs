@@ -143,6 +143,7 @@ pub fn serve(
             };
             let mtud = !state.may_fragment();
             let (tx, rx) = mpsc::unbounded_channel();
+            let idle = server.current.load().global.idle_timeout;
             let mut w = Worker {
                 stop: Box::pin(cancel.cancelled_owned()),
                 shutdown: Box::pin(server.shutdown.clone().cancelled_owned()),
@@ -154,6 +155,7 @@ pub fn serve(
                 state,
                 io,
                 ep: quic::Endpoint::new(Arc::new(ep), Some(config), mtud, None),
+                idle,
                 conns: Vec::new(),
                 open: 0,
                 serial: 0,
@@ -191,6 +193,8 @@ struct Worker {
     io: UdpSocket,
     state: UdpSocketState,
     ep: quic::Endpoint,
+    /// The idle timeout that `ep` gives to new connections.
+    idle: Duration,
     /// By the number that the endpoint gave them.
     conns: Vec<Option<Box<Live>>>,
     /// How many are not closed yet.
@@ -393,6 +397,7 @@ impl Worker {
         let env = Env {
             key: self.key,
             remote: SocketAddr::new(ip, peer.port()),
+            idle: self.idle,
             local: SocketAddr::new(local.to_canonical(), self.key.port()),
             tx: self.tx.clone(),
             conn: h.0,
@@ -439,6 +444,14 @@ impl Worker {
         }
         if now >= self.tick {
             self.tick = now + TICK;
+            let rt = self.server.current.load();
+            if rt.global.idle_timeout != self.idle
+                && let Ok(c) = quic_config(&rt.global)
+            {
+                self.idle = rt.global.idle_timeout;
+                self.ep.set_server_config(Some(Arc::new(c)));
+            }
+            drop(rt);
             for i in 0..self.conns.len() {
                 if let Some(l) = &mut self.conns[i] {
                     l.h3.tick(&mut l.q, now);

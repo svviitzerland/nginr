@@ -1137,7 +1137,9 @@ async fn respond(
     if !has_date {
         hpack::put_named(&mut block, hpack::DATE, &super::date_bytes());
     }
-    let end = head_only || http_body::Body::is_end_stream(&body);
+    let end = head_only
+        || matches!(parts.status.as_u16(), 204 | 304)
+        || http_body::Body::is_end_stream(&body);
     if ev.send(Ev::Head { id, block, end }).is_err() || end {
         return;
     }

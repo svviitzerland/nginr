@@ -1104,6 +1104,8 @@ async fn markdown_for_those_who_ask() {
     for (path, accept, body) in [
         ("/", "Accept: text/html,*/*;q=0.8\r\n", "<h1>hi"),
         ("/", "Accept: text/markdown;q=0.5, text/html\r\n", "<h1>hi"),
+        ("/", "Accept: text/markdown;q=0.5, */*\r\n", "<h1>hi"),
+        ("/", "Accept: */*, text/markdown\r\n", "# hi"),
         ("/", "", "<h1>hi"),
         ("/b.html", md, "<b>"),
     ] {
@@ -1146,10 +1148,17 @@ async fn traces_reach_the_app_and_the_collector() {
         .unwrap()
         .unwrap();
     let mut b = Vec::new();
-    while !b.ends_with(b"}]}]}]}") && !b.ends_with(b"}]}") {
+    let r = loop {
         assert!(s.read_buf(&mut b).await.unwrap() > 0);
-    }
-    let r = String::from_utf8(b).unwrap();
+        let r = String::from_utf8_lossy(&b).to_ascii_lowercase();
+        let Some((head, body)) = r.split_once("\r\n\r\n") else {
+            continue;
+        };
+        let n = head.split("content-length: ").nth(1).expect("a length");
+        if body.len() == n.lines().next().unwrap().parse::<usize>().unwrap() {
+            break String::from_utf8(b).unwrap();
+        }
+    };
     assert!(r.starts_with("POST /v1/traces HTTP/1.1\r\n"), "{r}");
     for part in [id, &span, "00f067aa0ba902b7", "\"503\"", "shop", "\"/buy\""] {
         assert!(r.contains(part), "{part} in {r}");

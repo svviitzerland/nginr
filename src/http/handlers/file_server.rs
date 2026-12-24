@@ -110,7 +110,7 @@ fn hot(
     if found.is_some() {
         return found;
     }
-    let etag = etag_for(mtime, size, encoding);
+    let etag = etag_for(ctype_path, mtime, size, encoding);
     let data = if size <= SMALL_FILE {
         // a cold read of a small file is cheap; avoid the blocking-pool hop
         let d = std::fs::read(path).ok()?;
@@ -647,7 +647,8 @@ fn unix_secs(t: SystemTime) -> u64 {
 
 /// Whether `Accept` names Markdown, and likes it at least as much as HTML.
 fn prefers_markdown(h: &http::HeaderMap) -> bool {
-    let (mut md, mut html) = (0.0, 0.0);
+    // how closely a range names HTML, and what it says then
+    let (mut md, mut html) = (0.0, (0, 0.0));
     for v in h.get_all(header::ACCEPT) {
         for part in v.to_str().unwrap_or("").split(',') {
             let mut it = part.split(';').map(str::trim);
@@ -655,14 +656,22 @@ fn prefers_markdown(h: &http::HeaderMap) -> bool {
             let q = it
                 .find_map(|p| p.strip_prefix("q="))
                 .map_or(1.0, |q| q.parse::<f32>().unwrap_or(0.0));
-            match kind.as_str() {
-                "text/markdown" => md = q,
-                "text/html" => html = q,
-                _ => {}
+            let near = match kind.as_str() {
+                "text/markdown" => {
+                    md = q;
+                    continue;
+                }
+                "text/html" => 3,
+                "text/*" => 2,
+                "*/*" => 1,
+                _ => continue,
+            };
+            if near >= html.0 {
+                html = (near, q);
             }
         }
     }
-    md > 0.0 && md >= html
+    md > 0.0 && md >= html.1
 }
 
 pub fn accepts(accept_encoding: &str, enc: &str) -> bool {
@@ -683,14 +692,19 @@ pub fn accepts(accept_encoding: &str, enc: &str) -> bool {
     any
 }
 
-pub(crate) fn etag_for(mtime: SystemTime, size: u64, enc: Option<&str>) -> String {
+pub(crate) fn etag_for(path: &Path, mtime: SystemTime, size: u64, enc: Option<&str>) -> String {
+    // `page.md` can be the answer for `page.html`, and they may be equally old and long
+    let md = match path.extension() {
+        Some(e) if e == "md" => "-md",
+        _ => "",
+    };
     let secs = mtime
         .duration_since(SystemTime::UNIX_EPOCH)
         .map(|d| d.as_nanos())
         .unwrap_or(0);
     match enc {
-        Some(e) => format!("\"{secs:x}-{size:x}-{e}\""),
-        None => format!("\"{secs:x}-{size:x}\""),
+        Some(e) => format!("\"{secs:x}-{size:x}{md}-{e}\""),
+        None => format!("\"{secs:x}-{size:x}{md}\""),
     }
 }
 
