@@ -669,6 +669,46 @@ async fn a_solved_puzzle_opens_the_page() {
     );
 }
 
+/// Clients that do not read must not make nginr hold an encoder for each of them.
+#[tokio::test(flavor = "multi_thread")]
+async fn slow_readers_get_a_plain_answer_in_the_end() {
+    // Text that does not shrink to nothing, or the encoder is done before anybody reads.
+    let mut r = fastrand::Rng::with_seed(7);
+    let text: String = (0..4_000_000).map(|_| r.alphanumeric()).collect();
+    let up = backend(move |_, _| reply("200 OK", "Content-Type: text/html\r\n", &text)).await;
+    let port = free_port();
+    let _child = process(
+        port,
+        "",
+        &format!(":{port} {{\n\tencode br\n\treverse_proxy 127.0.0.1:{up}\n}}\n"),
+    )
+    .await;
+    let ask = async || {
+        let mut s = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+        s.write_all(b"GET / HTTP/1.1\r\nHost: a\r\nAccept-Encoding: br\r\n\r\n")
+            .await
+            .unwrap();
+        let mut b = vec![0u8; 400];
+        let n = s.read(&mut b).await.unwrap();
+        let t = String::from_utf8_lossy(&b[..n]).to_lowercase();
+        assert!(
+            t.contains("200 ok") && t.contains("vary: accept-encoding"),
+            "{t}"
+        );
+        (s, t.contains("content-encoding: br"))
+    };
+    let (mut held, mut packed) = (Vec::new(), 0);
+    for _ in 0..110 {
+        let (s, br) = ask().await;
+        packed += br as usize;
+        held.push(s);
+    }
+    assert_eq!(packed, 102);
+    // the places are free again once those clients are gone
+    drop(held);
+    until("compressed again", async || ask().await.1).await;
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn status_page_in_a_site() {
     let port = free_port();

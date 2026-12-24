@@ -194,18 +194,30 @@ pub fn compress_bytes(data: &[u8], enc: Enc, level: Option<i32>) -> Option<Vec<u
     matches!(done, Some(Ok(_))).then_some(out)
 }
 
-/// Responses that may be compressed at the same time. Each one holds up to half a megabyte
-/// for as long as its client takes to read it, so slow clients could use up the memory.
-/// Whoever comes on top of that gets the plain response.
-const MAX_ENCODERS: usize = 512;
-static ENCODERS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(MAX_ENCODERS);
+/// What all running encoders may hold together, in units of half a megabyte: 256 MB. An
+/// encoder keeps its memory for as long as its client takes to read, so slow clients could
+/// use up the machine. Whoever comes on top of that gets the plain response.
+const BUDGET: usize = 512;
+static ENCODERS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(BUDGET);
 
-/// How far back a stream may refer: 256 KB. Larger windows cost memory and gain nothing on
-/// the size of a web page.
-const WINDOW_LOG: u32 = 18;
+/// Units an encoder takes, measured and rounded up.
+fn weight(enc: Enc, level: Option<i32>) -> u32 {
+    match (enc, level) {
+        (Enc::Gzip, _) => 1,
+        (Enc::Zstd, None | Some(..=3)) => 2,
+        (Enc::Zstd, _) => 6,
+        (Enc::Br, None | Some(..=4)) => 5,
+        (Enc::Br, Some(..=9)) => 8,
+        (Enc::Br, _) => 32,
+    }
+}
+
+/// How far back a stream may refer: 128 KB. Larger windows cost memory and gain next to
+/// nothing on the size of a web page.
+const WINDOW_LOG: u32 = 17;
 
 pub fn compress(resp: Resp, enc: Enc, level: Option<i32>) -> Resp {
-    let Ok(turn) = ENCODERS.try_acquire() else {
+    let Ok(turn) = ENCODERS.try_acquire_many(weight(enc, level)) else {
         return vary(resp);
     };
     let (mut parts, body) = resp.into_parts();
@@ -250,7 +262,8 @@ pub fn compress(resp: Resp, enc: Enc, level: Option<i32>) -> Resp {
             use async_compression::brotli::EncoderParams;
             let p = EncoderParams::default()
                 .quality(quality(enc, level))
-                .window_size(WINDOW_LOG as i32);
+                .window_size(WINDOW_LOG as i32)
+                .block_size(16);
             boxed(
                 ReaderStream::new(BrotliEncoder::with_params(reader, p)),
                 turn,
@@ -258,9 +271,13 @@ pub fn compress(resp: Resp, enc: Enc, level: Option<i32>) -> Resp {
         }
         Enc::Zstd => {
             let lvl = quality(enc, level);
-            let window = [async_compression::zstd::CParameter::window_log(WINDOW_LOG)];
+            use async_compression::zstd::CParameter as P;
+            let mut params = vec![P::window_log(WINDOW_LOG)];
+            if level.is_none_or(|l| l <= 3) {
+                params.extend([P::hash_log(15), P::chain_log(15)]);
+            }
             boxed(
-                ReaderStream::new(ZstdEncoder::with_quality_and_params(reader, lvl, &window)),
+                ReaderStream::new(ZstdEncoder::with_quality_and_params(reader, lvl, &params)),
                 turn,
             )
         }

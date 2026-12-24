@@ -161,7 +161,7 @@ encode {
 	level 5
 	minimum_length 1024
 }</code></pre>
-<p>nginr picks the best encoding the client accepts and only compresses text like types.</p>
+<p>nginr picks the best encoding the client accepts and only compresses text like types. Responses being compressed may use 256 MB together, so slow clients can not fill up the memory. What does not fit is sent as it is.</p>
 </section><section id="redirects"><h2>Redirects and rewrites</h2>
 <pre><code>redir /old /new permanent         # 308
 redir https://new.example.com{uri}  # whole site

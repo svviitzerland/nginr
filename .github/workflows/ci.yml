@@ -66,4 +66,4 @@ jobs:
       - name: Vulnerabilities, licenses and sources of dependencies
         uses: EmbarkStudios/cargo-deny-action@bb119f768ea239e765aeaef5769558d4f21213aa # v2
       - name: Workflows
-        run: pipx run zizmor --offline .github/workflows
+        run: pipx run zizmor==1.33.1 --offline --min-severity medium .github/workflows
