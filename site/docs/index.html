@@ -156,7 +156,7 @@ location ~ \.php$ { reverse_proxy php:9000 }</code></pre>
 		hide *.bak                  # answer 404 for these
 	}
 }</code></pre>
-<p>Hidden files such as <code>.git</code> and <code>.env</code> answer 404, except <code>.well-known</code>. Add <code>dotfiles</code> to serve them. Symbolic links are followed.</p>
+<p>Hidden files such as <code>.git</code> and <code>.env</code> answer 404, except <code>.well-known</code>. Add <code>dotfiles</code> to serve them. With <code>markdown</code>, a client that asks for <code>text/markdown</code>, as AI agents do, gets <code>page.md</code> instead of <code>page.html</code> if there is one. Symbolic links are followed. In a <code>route</code>, <code>pass_thru</code> gives what is not a file to the next handler, and <code>pass_thru dirs</code> gives it directories as well.</p>
 <p>ETag and Last-Modified, 304 responses, byte ranges and an in memory cache for small hot files are automatic.</p>
 <h3>Single page apps</h3>
 <pre><code>try_files {path} /index.html</code></pre>
@@ -190,7 +190,8 @@ request_header X-Request-Id {request_id}</code></pre>
 </section><section id="reverse-proxy"><h2>Reverse proxy</h2>
 <pre><code>reverse_proxy localhost:3000
 reverse_proxy https://api.internal:8443
-reverse_proxy h2c://grpc:50051</code></pre>
+reverse_proxy h2c://grpc:50051
+reverse_proxy unix//run/app.sock</code></pre>
 <p>WebSockets just work. nginr keeps the client Host header for HTTP upstreams and sets correct <code>X-Forwarded-For</code>, <code>-Proto</code> and <code>-Host</code> headers. Incoming forwarded headers are only trusted from <code>trusted_proxies</code>.</p>
 <pre><code>reverse_proxy app:8080 {
 	header_up X-Real-IP {remote_host}
@@ -274,7 +275,8 @@ services:
 	max_size 512MB
 }
 reverse_proxy app:8080</code></pre>
-<p>Cache-Control and Expires are respected. A cache lock lets one request refresh a key while others wait, so a burst of misses hits your app once. Responses carry <code>x-cache: HIT</code> or <code>MISS</code>.</p>
+<p>Cache-Control and Expires are respected. A cache lock lets one request refresh a key while others wait, so a burst of misses hits your app once. Responses carry <code>X-Cache: HIT</code> or <code>MISS</code>.</p>
+<p>An expired response with an ETag or a Last-Modified date is checked with the upstream first and kept if it did not change (<code>X-Cache: REVALIDATED</code>). A successful POST, PUT, PATCH or DELETE removes what is cached for that URL. <code>CDN-Cache-Control</code> is for the cache only, <code>must-revalidate</code> and <code>stale-if-error</code> win over <code>stale</code>.</p>
 </section><section id="tcp"><h2>TCP proxy</h2>
 <pre><code>tcp/:5432 {
 	proxy db1:5432 db2:5432 {
@@ -306,6 +308,13 @@ reverse_proxy app:8080</code></pre>
 <p>The token needs the permission to edit DNS of that zone and nothing else. <code>acme_dns cloudflare {$CF_TOKEN}</code> in the global options does the same for all sites. For another provider, <code>dns httpreq https://my-service</code> posts the record to a service of your own at <code>/present</code> and <code>/cleanup</code>, as lego does. A record gets 20 seconds to spread, change that with <code>wait 1m</code>.</p>
 <p><code>acme_ca</code> and <code>acme_ca_root</code> point to a CA of your own.</p>
 <p>Run <code>nginr trust</code> once to make your machine trust the local CA.</p>
+<h3>HTTP/3</h3>
+<pre><code>{
+	servers {
+		protocols h1 h2 h3
+	}
+}</code></pre>
+<p>Every HTTPS site then also answers over QUIC, and tells browsers so with an <code>Alt-Svc</code> header. HTTP/3 uses UDP: open UDP port 443 in the firewall, and in Docker add <code>-p 443:443/udp</code>. Clients without it stay on HTTP/2. There is no early data (0-RTT), because it can be replayed. During <code>nginr upgrade</code> open HTTP/3 connections end once their requests are answered, and clients connect again.</p>
 </section><section id="security"><h2>Security model</h2>
 <p>nginr is built so that the default config is the safe config.</p>
 <ul>
@@ -416,7 +425,25 @@ challenge @pages {
 	output file /var/log/nginr/access.log
 	format json        # or common, console
 }</code></pre>
+<p>To keep the log from filling the disk, let it roll:</p>
+<pre><code>log {
+	output file /var/log/nginr/access.log {
+		roll_size 100MiB
+		roll_keep 10       # access.log.1 to access.log.10
+		roll_keep_for 30d  # and none older than this
+	}
+}</code></pre>
+<p><code>logrotate</code> works too, without <code>copytruncate</code> and without a signal. nginr sees within a second that the file was moved and starts a new one. With <code>compress</code> add <code>delaycompress</code>, or the lines of that second can be lost.</p>
 <p>Each worker collects its own lines and a background thread writes them every 100 ms, so logging costs a request almost nothing and a slow disk never slows one. Lines from different workers can land slightly out of order. Sort on <code>ts</code> if order matters. Sites with <code>log</code> still run on the fast engines.</p>
+<h3>Tracing</h3>
+<pre><code>{
+	tracing {
+		otlp http://collector:4318   # any OpenTelemetry collector, over HTTP
+		sample 10%                   # all requests if not set
+		service shop
+	}
+}</code></pre>
+<p>Each request continues the trace in its <code>traceparent</code> header or starts one, and the app gets the header too. The access log has the <code>trace_id</code>. Without <code>otlp</code> only the header and the log are written. Only <code>trusted_proxies</code> can decide that a request is recorded. Query strings are left out of the spans. Sites do not use the fast engines while tracing is on.</p>
 </section><section id="global-options"><h2>Global options</h2>
 <pre><code>{
 	email you@example.com
@@ -432,7 +459,7 @@ challenge @pages {
 	docker                       # sites from container labels
 	acme_dns cloudflare {$CF_TOKEN}
 	servers {
-		protocols h1 h2
+		protocols h1 h2          # add h3 for HTTP/3, h2c for HTTP/2 without TLS
 		timeouts {
 			read_header 10s
 			read_body 60s        # longest pause inside a request body
@@ -526,6 +553,16 @@ tcp/:5432 {
 <tr><td>Memory under HTTPS load</td><td><b>43 MB</b></td><td>153 MB</td><td>100 MB</td></tr>
 <tr><td>Memory with 10,000 connections</td><td><b>61 MB</b></td><td>141 MB</td><td>513 MB</td></tr>
 </table></div>
+<h3>HTTP/3</h3>
+<p>Measured apart from the table above, on one c7a.2xlarge with 4 cores for the server and 4 for h2load, over loopback with an MTU of 1500. Requests per second for files, the middle of two runs. nginx ran with <code>quic_gso on</code>.</p>
+<div class="tscroll"><table><tr><th>Test</th><th>nginr</th><th>nginx 1.30</th><th>H2O 2.3</th><th>Caddy 2.11</th></tr>
+<tr><td>1 KB, 256 connections, 10 streams</td><td><b>1.05M</b></td><td>630k</td><td>102k</td><td>59k</td></tr>
+<tr><td>1 KB, 32 connections, 100 streams</td><td><b>1.51M</b></td><td>810k</td><td>931k</td><td>65k</td></tr>
+<tr><td>100 KB, 64 connections, 10 streams</td><td><b>48.6k</b></td><td>29.8k</td><td>35.5k</td><td>14.7k</td></tr>
+<tr><td>1 MB, 32 connections, 4 streams</td><td><b>4,914</b></td><td>4,267</td><td>3,805</td><td>1,817</td></tr>
+<tr><td>Reverse proxy on 2 cores, 128 connections</td><td>64k to 85k</td><td><b>98k</b></td><td></td><td></td></tr>
+</table></div>
+<p>nginx is ahead for proxied requests. H2O used 69% of one core in the first test, so something other than its CPU held it back there. Caddy was measured once.</p>
 <h3>Reading the numbers</h3>
 <ul>
 <li>The 1 MB test is limited by the network link for all three.</li>
@@ -540,6 +577,7 @@ tcp/:5432 {
 <div class="tscroll"><table><tr><th>Command</th><th>Does</th></tr>
 <tr><td><code>nginr run</code></td><td>Run in the foreground. <code>--config</code>, <code>--watch</code>, <code>--log-format json</code></td></tr>
 <tr><td><code>nginr validate</code></td><td>Check a config</td></tr>
+<tr><td><code>nginr doctor</code></td><td>Check a config and what it needs on this machine: upstreams, DNS, certificates and directories</td></tr>
 <tr><td><code>nginr fmt</code></td><td>Format a config</td></tr>
 <tr><td><code>nginr reload</code></td><td>Apply the config file to a running server</td></tr>
 <tr><td><code>nginr upgrade</code></td><td>Replace the running binary with zero downtime</td></tr>

@@ -7,9 +7,11 @@
 //! * `SIGUSR2` starts a new binary that inherits the listening sockets (Pingora-style
 //!   graceful upgrade); the old process drains and exits.
 
+pub mod h3;
 pub mod handler;
 pub mod listener;
 pub mod proxy_protocol;
+pub mod quic;
 pub mod workers;
 
 use crate::config::build::{ListenerKind, Runtime};
@@ -99,6 +101,8 @@ thread_local! {
 pub struct Server {
     pub current: ArcSwap<Runtime>,
     listeners: Mutex<HashMap<SocketAddr, ListenerHandle>>,
+    /// The UDP side of HTTPS listeners, when HTTP/3 is on.
+    quic: Mutex<HashMap<SocketAddr, CancellationToken>>,
     pub config_path: Option<PathBuf>,
     shutdown: CancellationToken,
     /// True once shutdown has started. Connections ask this on every poll, so it is a
@@ -118,6 +122,7 @@ impl Server {
         Arc::new(Server {
             current: ArcSwap::from_pointee(rt),
             listeners: Mutex::new(HashMap::new()),
+            quic: Mutex::new(HashMap::new()),
             config_path,
             shutdown: CancellationToken::new(),
             stopping: std::sync::atomic::AtomicBool::new(false),
@@ -170,6 +175,7 @@ impl Server {
         for (addr, l) in &rt.listeners {
             let kind = match (&l.kind, l.tls) {
                 (ListenerKind::Tcp(_), _) => "tcp",
+                (_, true) if rt.global.h3 => "https (and HTTP/3)",
                 (_, true) => "https",
                 _ => "http",
             };
@@ -204,6 +210,10 @@ impl Server {
                 });
             }
             None => crate::crowdsec::clear(),
+        }
+        if let Some(c) = &rt.global.tracing {
+            // ends by itself, requests of this configuration may outlive it
+            tokio::spawn(crate::otlp::run(c.clone()));
         }
         if !rt.certs.internal.is_empty() {
             let names = rt.certs.internal.clone();
@@ -242,13 +252,42 @@ impl Server {
         let n = workers::count();
         for addr in rt.listeners.keys() {
             if !ls.contains_key(addr) {
-                match listener::bind_group(*addr, n) {
+                let same = |a: &&SocketAddr| a.port() == addr.port();
+                let shared = rt.listeners.keys().filter(same).count() > 1;
+                match listener::bind_group(*addr, n, shared) {
                     Ok(l) => fresh.push((*addr, l)),
                     Err(e) => return Err(e.to_string()),
                 }
             }
         }
+        let mut quic = self.quic.lock();
+        let wanted = |a: &SocketAddr| {
+            rt.global.h3
+                && rt
+                    .listeners
+                    .get(a)
+                    .is_some_and(|l| l.tls && matches!(l.kind, ListenerKind::Http(_)))
+        };
+        let mut udp = Vec::new();
+        for addr in rt.listeners.keys() {
+            if wanted(addr) && !quic.contains_key(addr) {
+                udp.push((*addr, h3::bind(*addr, n).map_err(|e| e.to_string())?));
+            }
+        }
         commit();
+        quic.retain(|a, c| {
+            let keep = wanted(a);
+            if !keep {
+                c.cancel();
+            }
+            keep
+        });
+        for (addr, socks) in udp {
+            let cancel = CancellationToken::new();
+            quic.insert(addr, cancel.clone());
+            h3::serve(self, addr, socks, &cancel);
+        }
+        drop(quic);
         let removed: Vec<SocketAddr> = ls
             .keys()
             .filter(|a| !rt.listeners.contains_key(a))
@@ -699,6 +738,9 @@ impl Server {
             tracing::warn!("grace period elapsed; closing remaining connections");
         }
         crate::http::handlers::ban::save();
+        if let Some(c) = &self.current.load_full().global.tracing {
+            crate::otlp::flush(c).await;
+        }
     }
 
     /// Zero-downtime binary upgrade: spawn the (possibly new) executable with our listening
@@ -799,6 +841,8 @@ fn h1_builder(rt: &Runtime) -> hyper::server::conn::http1::Builder {
     b.timer(TokioTimer::new())
         .header_read_timeout(rt.global.read_header_timeout)
         .keep_alive(true)
+        // as the fast lane, nginx and Caddy write them
+        .title_case_headers(true)
         .half_close(false)
         .max_buf_size(256 * 1024);
     b
@@ -810,6 +854,8 @@ fn http_builder(rt: &Runtime) -> auto::Builder<TokioExecutor> {
         .timer(TokioTimer::new())
         .header_read_timeout(rt.global.read_header_timeout)
         .keep_alive(true)
+        // as the fast lane, nginx and Caddy write them
+        .title_case_headers(true)
         .half_close(false)
         .max_buf_size(256 * 1024);
     b.http2()

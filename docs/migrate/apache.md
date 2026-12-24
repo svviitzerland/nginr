@@ -104,4 +104,3 @@ example.com {
 * LDAP, Kerberos and digest login. `forward_auth` with a login service can stand in
 * WebDAV, Subversion, server side includes
 * Client certificates (mTLS)
-* HTTP/3

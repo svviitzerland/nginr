@@ -373,6 +373,7 @@ fn cond_matches(c: &Cond, req: &Req, ctx: &mut Ctx) -> bool {
         Cond::Protocol(p) => match p.as_str() {
             "https" => ctx.tls,
             "http" => !ctx.tls,
+            "http/3" | "h3" => req.version() == http::Version::HTTP_3,
             "http/2" | "h2" => req.version() == http::Version::HTTP_2,
             "http/1.1" => req.version() == http::Version::HTTP_11,
             "grpc" => req

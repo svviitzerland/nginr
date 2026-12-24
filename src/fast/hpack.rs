@@ -114,7 +114,7 @@ fn build_huffman() -> Box<[Step]> {
     table.into_boxed_slice()
 }
 
-fn huffman_decode(src: &[u8], out: &mut Vec<u8>) -> Result<(), Damaged> {
+pub(super) fn huffman_decode(src: &[u8], out: &mut Vec<u8>) -> Result<(), Damaged> {
     let table = &**HUFF;
     let mut state = 0usize;
     let mut ok = true;
@@ -175,7 +175,7 @@ impl Fields {
         self.buf.clear();
         self.idx.clear();
     }
-    fn push(&mut self, name: &[u8], value: &[u8]) {
+    pub(super) fn push(&mut self, name: &[u8], value: &[u8]) {
         let start = self.buf.len() as u32;
         self.buf.extend_from_slice(name);
         let mid = self.buf.len() as u32;
@@ -190,7 +190,20 @@ impl Fields {
             )
         })
     }
-    fn size(&self) -> usize {
+    /// A field whose parts are written in place.
+    pub(super) fn add(
+        &mut self,
+        name: impl FnOnce(&mut Vec<u8>) -> Result<(), Damaged>,
+        value: impl FnOnce(&mut Vec<u8>) -> Result<(), Damaged>,
+    ) -> Result<(), Damaged> {
+        let start = self.buf.len() as u32;
+        name(&mut self.buf)?;
+        let mid = self.buf.len() as u32;
+        value(&mut self.buf)?;
+        self.idx.push((start, mid, self.buf.len() as u32));
+        Ok(())
+    }
+    pub(super) fn size(&self) -> usize {
         self.buf.len() + self.idx.len() * 32
     }
 }
@@ -212,7 +225,7 @@ pub struct Decoder {
     scratch: Vec<u8>,
 }
 
-fn int(src: &[u8], pos: &mut usize, prefix: u8) -> Result<usize, Damaged> {
+pub(super) fn int(src: &[u8], pos: &mut usize, prefix: u8) -> Result<usize, Damaged> {
     let mask = (1u16 << prefix) as usize - 1;
     let mut v = *src.get(*pos).ok_or(Damaged)? as usize & mask;
     *pos += 1;
@@ -362,7 +375,7 @@ impl Decoder {
     }
 }
 
-fn put_int(out: &mut Vec<u8>, first: u8, prefix: u8, mut v: usize) {
+pub(super) fn put_int(out: &mut Vec<u8>, first: u8, prefix: u8, mut v: usize) {
     let mask = (1u16 << prefix) as usize - 1;
     if v < mask {
         out.push(first | v as u8);
@@ -425,6 +438,36 @@ pub fn put_status(out: &mut Vec<u8>, status: u16) {
 
 pub const DATE: usize = 33;
 pub const SERVER: usize = 54;
+
+/// Decode header blocks one after the other on one connection, then check that what this
+/// server writes reads back the same.
+#[cfg(fuzzing)]
+pub fn fuzz(data: &[u8]) {
+    const LIST: usize = 16 * 1024;
+    let mut d = Decoder::new(4096, LIST);
+    for block in data.split(|b| *b == 0xff) {
+        let mut f = Fields::default();
+        if d.decode(block, &mut f).is_err() {
+            return;
+        }
+        assert!(f.size() <= LIST);
+        let held: usize = d.table.iter().map(|(n, v)| n.len() + v.len() + 32).sum();
+        assert_eq!(held, d.size);
+        assert!(held <= 4096);
+        let mut out = Vec::new();
+        let mut want = Vec::new();
+        for (n, v) in f.iter() {
+            if let Ok(n) = std::str::from_utf8(n) {
+                put_field(&mut out, n, v);
+                want.push((n.as_bytes().to_vec(), v.to_vec()));
+            }
+        }
+        let mut back = Fields::default();
+        assert!(Decoder::new(4096, LIST).decode(&out, &mut back).is_ok());
+        let got: Vec<_> = back.iter().map(|(n, v)| (n.to_vec(), v.to_vec())).collect();
+        assert_eq!(got, want);
+    }
+}
 
 #[cfg(test)]
 mod tests {

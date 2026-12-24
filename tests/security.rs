@@ -443,7 +443,7 @@ async fn an_aborted_request_leaves_nothing_behind() {
     assert_eq!(get(full, "/x").await, 200);
     assert_eq!(get(fast, "/x").await, 200);
     ask(cache).await;
-    assert!(ask(cache).await.contains("x-cache: HIT"));
+    assert!(ask(cache).await.contains("X-Cache: HIT"));
     let open = || -> usize {
         nginr::proxy::upstream::status_all()
             .iter()
@@ -477,9 +477,9 @@ async fn cache_is_not_poisoned_by_the_host_port() {
         )
         .await
     };
-    assert!(ask("a.test:666").await.contains("x-cache: MISS"));
-    assert!(ask("a.test").await.contains("x-cache: MISS"));
-    assert!(ask("a.test").await.contains("x-cache: HIT"));
+    assert!(ask("a.test:666").await.contains("X-Cache: MISS"));
+    assert!(ask("a.test").await.contains("X-Cache: MISS"));
+    assert!(ask("a.test").await.contains("X-Cache: HIT"));
 }
 
 /// Behind a trusted proxy each client has its own limits, and a client can not pick one.

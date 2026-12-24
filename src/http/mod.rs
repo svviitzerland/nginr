@@ -279,7 +279,8 @@ pub fn valid_host(host: &[u8]) -> bool {
     if let Some(v6) = host.strip_prefix(b"[") {
         return v6
             .strip_suffix(b"]")
-            .is_some_and(|a| a.iter().all(|b| b.is_ascii_hexdigit() || b":.".contains(b)));
+            .and_then(|a| std::str::from_utf8(a).ok())
+            .is_some_and(|a| a.parse::<std::net::Ipv6Addr>().is_ok());
     }
     let mut prev = b'.';
     for &b in host {
@@ -307,6 +308,27 @@ pub fn host_ok<B>(req: &http::Request<B>) -> bool {
         None => req.uri().authority().map_or("", |a| a.as_str()),
     };
     fields.next().is_none() && valid_host(strip_port(raw).as_bytes())
+}
+
+/// Whether one line of `If-Match` or, with `weak`, of `If-None-Match` names this entity
+/// tag. A comma or a `*` inside quotes is part of a tag.
+pub fn names_etag(line: &[u8], etag: &[u8], weak: bool) -> bool {
+    fn bare(t: &[u8]) -> &[u8] {
+        t.strip_prefix(b"W/").unwrap_or(t)
+    }
+    let mut quoted = false;
+    line.split(|b| {
+        quoted ^= *b == b'"';
+        *b == b',' && !quoted
+    })
+    .map(<[u8]>::trim_ascii)
+    .any(|t| {
+        t == b"*"
+            || match weak {
+                true => bare(t) == bare(etag),
+                false => t == etag && !t.starts_with(b"W/"),
+            }
+    })
 }
 
 pub fn strip_port(hostport: &str) -> &str {

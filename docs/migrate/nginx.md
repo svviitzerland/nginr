@@ -54,6 +54,7 @@ The redirect, the certificate and its renewal, HTTP/2, the forwarded headers and
 | `server_name a.com www.a.com;` | `a.com, www.a.com { }` |
 | `root /srv/www;` | `root * /srv/www` and `file_server` |
 | `try_files $uri /index.html;` | `try_files {path} /index.html` |
+| `proxy_pass http://unix:/run/app.sock;` | `reverse_proxy unix//run/app.sock` |
 | `location /api/ { proxy_pass http://app; }` | `reverse_proxy /api/* app:80` |
 | `location /api/ { proxy_pass http://app/; }` | `handle_path /api/* { reverse_proxy app:80 }` |
 | `upstream app { least_conn; server a; server b; }` | `reverse_proxy a:80 b:80 { lb_policy least_conn }` |
@@ -69,12 +70,29 @@ The redirect, the certificate and its renewal, HTTP/2, the forwarded headers and
 | `proxy_cache` | `cache { ttl 10m }` |
 | `fastcgi_pass unix:/run/php/php-fpm.sock;` | `php_fastcgi unix//run/php/php-fpm.sock` |
 | `set_real_ip_from 10.0.0.0/8;` | `trusted_proxies 10.0.0.0/8` in the global options |
+| `listen 443 quic;` and the `Alt-Svc` header | `servers { protocols h1 h2 h3 }` in the global options |
 | `listen 443 proxy_protocol;` | `proxy_protocol 10.0.0.0/8` in the global options |
 | `stream { server { listen 5432; proxy_pass db:5432; } }` | `tcp/:5432 { proxy db:5432 }` |
 | `stub_status;` | `metrics` or `status` |
 | certbot and its timer | nothing, it is built in |
 | `nginx -t` | `nginr validate` |
 | `nginx -s reload` | `nginr reload` |
+
+Files first and the app for the rest, `location / { try_files $uri @app; }` in nginx:
+
+```nginr
+example.com {
+	root * /srv/www
+	route {
+		file_server {
+			pass_thru dirs
+		}
+		reverse_proxy app:80
+	}
+}
+```
+
+`dirs` sends directories to the app as well. Leave it out for `try_files $uri $uri/ @app`.
 
 ## A PHP site
 
@@ -91,6 +109,7 @@ This covers WordPress, Laravel and most others. A `.php` file runs only if it ex
 
 ## What behaves differently
 
+* nginx answers a name it does not know with the first server of that port. nginr only answers the names in the file. Add a `:80 { }` site if you need a default.
 * `allow` and `deny` in a location add to the outer ones. In nginx they replace them. The converter warns when your config depends on that.
 * `header` adds to the outer ones too. In nginx one `add_header` in a location drops all the outer ones.
 * Files that start with a dot, like `.git` and `.env`, are not served.
@@ -102,7 +121,6 @@ This covers WordPress, Laravel and most others. A `.php` file runs only if it ex
 * `if`, `map`, `set` and the other parts of the rewrite module, except what matchers cover
 * Lua, njs, Perl and dynamic modules
 * `sub_filter`, server side includes, image filter, secure links, WebDAV
-* HTTP/3
 * Mail proxy, UDP proxy
 * uWSGI and SCGI. Run the app with an HTTP port instead
 * Client certificates (mTLS)

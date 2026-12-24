@@ -64,6 +64,22 @@ pub fn init(storage: &Path) -> Result<PathBuf, String> {
     Ok(crt)
 }
 
+/// The random secret in `file`, made at the first use. Also tells whether it could be kept.
+pub(crate) fn secret(file: &Path) -> (String, Result<(), String>) {
+    let old = std::fs::read_to_string(file).unwrap_or_default();
+    if old.trim().len() == 64 {
+        return (old.trim().to_string(), Ok(()));
+    }
+    let mut b = [0u8; 32];
+    aws_lc_rs::rand::fill(&mut b).expect("system random numbers");
+    let s: String = b.iter().map(|b| format!("{b:02x}")).collect();
+    if let Some(d) = file.parent() {
+        let _ = std::fs::create_dir_all(d);
+    }
+    let saved = write_private(file, &s);
+    (s, saved)
+}
+
 /// Write a secret that only this user may read, from the moment the file exists. Replacing
 /// it is atomic: a crash leaves the old file or the new one.
 pub(crate) fn write_private(p: &Path, s: &str) -> Result<(), String> {

@@ -581,7 +581,10 @@ impl ReverseProxy {
             && !self.needs_request
             && !self.h2c
             && !self.ups.is_empty()
-            && self.ups.iter().all(|u| u.scheme == super::Scheme::Http)
+            && self
+                .ups
+                .iter()
+                .all(|u| u.scheme == super::Scheme::Http && !u.is_unix())
     }
 
     /// Serialize the upstream request head for `h` into `out`. False: decline.
@@ -735,8 +738,9 @@ impl ReverseProxy {
                     tracing::warn!(upstream = %up.hostport, "proxy error ({status})");
                     tried.push(idx);
                     attempt += 1;
-                    let can_retry = connect
-                        && replayable
+                    // not reached, or gone without a word: another one may answer
+                    // (nothing of the body is read from the client before there is a connection)
+                    let can_retry = (connect || replayable && job.idempotent && status == 502)
                         && (attempt <= self.retries
                             || (!self.try_duration.is_zero()
                                 && started.elapsed() < self.try_duration))
@@ -1147,6 +1151,72 @@ impl ReverseProxy {
                 }
             }
         }
+    }
+}
+
+/// The head written for the client must be whole, and framed as the relay thinks it is.
+#[cfg(fuzzing)]
+pub fn fuzz_response(data: &[u8]) {
+    let Some((&flags, data)) = data.split_first() else {
+        return;
+    };
+    only_interim(data);
+    let extra = crate::fast::Extra::default();
+    let mut out = Vec::new();
+    let RespParse::Head(h) = response_head(
+        data,
+        &mut out,
+        flags & 1 != 0,
+        flags & 2 != 0,
+        flags & 4 != 0,
+        &extra,
+    ) else {
+        assert!(out.is_empty(), "a refused head left bytes behind");
+        return;
+    };
+    assert!(h.len <= data.len());
+    let mut slots = [httparse::EMPTY_HEADER; MAX_RESP_HEADERS + 8];
+    let mut r = httparse::Response::new(&mut slots);
+    assert_eq!(r.parse(&out), Ok(httparse::Status::Complete(out.len())));
+    assert_eq!(r.code, Some(h.status));
+    let all = |n: &str| -> Vec<&[u8]> {
+        let same = r.headers.iter().filter(|x| eq(x.name, n));
+        same.map(|x| x.value).collect()
+    };
+    let (te, cl) = (all("transfer-encoding"), all("content-length"));
+    assert!(te.len() + cl.len() <= 1, "two framings");
+    match h.framing {
+        Framing::Chunked => assert_eq!(te, [b"chunked"]),
+        Framing::Len(n) => assert_eq!(cl, [n.to_string().as_bytes()]),
+        Framing::UntilClose => {
+            assert!(te.is_empty() && cl.is_empty() && !h.keep);
+            assert_eq!(all("connection"), [b"close"]);
+        }
+        Framing::None => {}
+    }
+}
+
+/// Where a chunked body ends must not depend on how it was cut up on the way.
+#[cfg(fuzzing)]
+pub fn fuzz_chunked(data: &[u8]) {
+    let mut whole = Chunked::new();
+    let a = whole.feed(data);
+    let mut parts = Chunked::new();
+    let mut b = Ok(0);
+    for x in data.chunks(1) {
+        match (b, parts.feed(x)) {
+            (Ok(n), Ok(m)) => b = Ok(n + m),
+            _ => {
+                b = Err(());
+                break;
+            }
+        }
+    }
+    assert_eq!(a, b);
+    if let Ok(n) = a {
+        assert_eq!(whole.done(), parts.done());
+        assert!(whole.done() || n == data.len());
+        assert!(!whole.done() || data[..n].ends_with(b"\r\n\r\n"));
     }
 }
 

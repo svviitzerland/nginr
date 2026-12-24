@@ -579,6 +579,32 @@ impl Handler for PhpFastCgi {
     }
 }
 
+/// Read what a FastCGI server sent. The output is never more than what came in.
+#[cfg(fuzzing)]
+pub async fn fuzz(data: &[u8]) {
+    let mut rd = Records {
+        io: data,
+        buf: BytesMut::new(),
+        limit: Duration::from_secs(5),
+        _writer: AbortOnDrop(tokio::spawn(async {})),
+    };
+    let mut out = Vec::new();
+    while let Ok(Some(b)) = rd.next().await {
+        assert!(!b.is_empty());
+        out.extend_from_slice(&b);
+    }
+    // lets the task above end
+    drop(rd);
+    tokio::task::yield_now().await;
+    assert!(out.len() <= data.len());
+    for b in [&out[..], data] {
+        if let Some((len, skip)) = head_end(b) {
+            assert!(len + skip <= b.len());
+            let _ = parse_head(&b[..len]);
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

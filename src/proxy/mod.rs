@@ -358,7 +358,7 @@ impl ReverseProxy {
                 .path_and_query()
                 .map(|x| x.as_str())
                 .unwrap_or("/");
-            format!("{}://{}{}", up.scheme.as_str(), up.hostport, pq)
+            format!("{}://{}{}", up.scheme.as_str(), up.authority, pq)
                 .parse()
                 .map_err(|_| StatusCode::BAD_REQUEST)?
         };
@@ -402,7 +402,12 @@ impl ReverseProxy {
                 p.headers.insert(header::HOST, h.clone());
             }
             (None, _) => {
-                if origin_form && let Ok(v) = HeaderValue::from_str(&up.hostport) {
+                let name = if up.is_unix() {
+                    &*up.host
+                } else {
+                    &*up.hostport
+                };
+                if origin_form && let Ok(v) = HeaderValue::from_str(name) {
                     p.headers.insert(header::HOST, v);
                 }
             }
@@ -458,20 +463,9 @@ impl CloneParts for http::request::Parts {
     }
 }
 
+/// Asks the body itself: `request_header` may have removed the fields that describe it.
 fn body_is_empty(req: &Req) -> bool {
-    let h = req.headers();
-    if h.contains_key(header::TRANSFER_ENCODING) {
-        return false;
-    }
-    match h.get(header::CONTENT_LENGTH).and_then(|v| v.to_str().ok()) {
-        Some(v) => v.trim() == "0",
-        None => {
-            req.body().is_end_stream()
-                || req.body().size_hint().exact() == Some(0)
-                || req.version() == Version::HTTP_11
-                || req.version() == Version::HTTP_10
-        }
-    }
+    req.body().is_end_stream() || req.body().size_hint().exact() == Some(0)
 }
 
 impl Handler for ReverseProxy {
@@ -500,8 +494,17 @@ impl Handler for ReverseProxy {
             } else {
                 Request::new(crate::http::empty_body())
             };
-            let may_retry = replayable
-                && !upgrade
+            // a request that may be sent twice without harm (RFC 9110 section 9.2.2)
+            let idempotent = matches!(
+                *req.method(),
+                http::Method::GET
+                    | http::Method::HEAD
+                    | http::Method::OPTIONS
+                    | http::Method::PUT
+                    | http::Method::DELETE
+                    | http::Method::TRACE
+            );
+            let may_retry = !upgrade
                 && self.ups.len() > 1
                 && (self.retries > 0 || !self.try_duration.is_zero());
             let (parts, body) = req.into_parts();
@@ -550,7 +553,8 @@ impl Handler for ReverseProxy {
                 let progress = Arc::new(std::sync::atomic::AtomicU64::new(watch::now_ms()));
                 let sent = Arc::new(Sent::default());
                 let b = Tracked {
-                    inner: b,
+                    inner: Some(b),
+                    untouched: true,
                     at: progress.clone(),
                     sent: sent.clone(),
                 }
@@ -694,8 +698,13 @@ impl Handler for ReverseProxy {
                     }
                     Err(_) if sent.client_failed.load(Ordering::Acquire) => {
                         // the client broke off or sent nonsense: no fault of the upstream
-                        ctx.error_status = Some(StatusCode::BAD_REQUEST);
-                        return Ok(error_response(StatusCode::BAD_REQUEST));
+                        let status = if sent.too_large.load(Ordering::Acquire) {
+                            StatusCode::PAYLOAD_TOO_LARGE
+                        } else {
+                            StatusCode::BAD_REQUEST
+                        };
+                        ctx.error_status = Some(status);
+                        return Ok(error_response(status));
                     }
                     Err(err) => {
                         st.record_failure(self.max_fails, self.fail_duration);
@@ -724,8 +733,11 @@ impl Handler for ReverseProxy {
                         // only failures are remembered, so a successful request never allocates
                         tried.push(idx);
                         attempt += 1;
-                        let can_retry = connect
-                            && replayable
+                        // not reached, or gone without a word: another one may answer
+                        let lost = replayable && idempotent && status == StatusCode::BAD_GATEWAY;
+                        // a body nobody has read from yet can still go to another one
+                        body = sent.unread.lock().take();
+                        let can_retry = (connect && (replayable || body.is_some()) || lost)
                             && !upgrade
                             && (attempt <= self.retries
                                 || (!self.try_duration.is_zero()
@@ -762,7 +774,10 @@ enum UpErr {
 /// hands a pooled connection back to its worker's idle list once the body is complete.
 /// A request body that notes when it last moved.
 struct Tracked {
-    inner: crate::http::Body,
+    /// Some until it is dropped.
+    inner: Option<crate::http::Body>,
+    /// Nothing has been read from it.
+    untouched: bool,
     /// When the body last moved, on the clock of [`watch::now_ms`].
     at: Arc<std::sync::atomic::AtomicU64>,
     sent: Arc<Sent>,
@@ -776,10 +791,17 @@ struct Sent {
     done: std::sync::atomic::AtomicBool,
     /// Reading it from the client failed.
     client_failed: std::sync::atomic::AtomicBool,
+    /// It failed because it is larger than `request_body` allows.
+    too_large: std::sync::atomic::AtomicBool,
+    /// The body itself, when the connection gave it up without reading any of it.
+    unread: parking_lot::Mutex<Option<crate::http::Body>>,
 }
 
 impl Drop for Tracked {
     fn drop(&mut self) {
+        if self.untouched {
+            *self.sent.unread.lock() = self.inner.take();
+        }
         self.sent.done.store(true, Ordering::Release);
     }
 }
@@ -791,20 +813,29 @@ impl HttpBody for Tracked {
         mut self: Pin<&mut Self>,
         cx: &mut Context<'_>,
     ) -> Poll<Option<Result<Frame<Bytes>, Self::Error>>> {
-        let r = Pin::new(&mut self.inner).poll_frame(cx);
+        self.untouched = false;
+        let Some(inner) = self.inner.as_mut() else {
+            return Poll::Ready(None);
+        };
+        let r = Pin::new(inner).poll_frame(cx);
         if r.is_ready() {
             self.at.store(watch::now_ms(), Ordering::Relaxed);
         }
-        if let Poll::Ready(Some(Err(_))) = &r {
+        if let Poll::Ready(Some(Err(e))) = &r {
+            if e.is::<http_body_util::LengthLimitError>() {
+                self.sent.too_large.store(true, Ordering::Release);
+            }
             self.sent.client_failed.store(true, Ordering::Release);
         }
         r
     }
     fn is_end_stream(&self) -> bool {
-        self.inner.is_end_stream()
+        self.inner.as_ref().is_none_or(|b| b.is_end_stream())
     }
     fn size_hint(&self) -> SizeHint {
-        self.inner.size_hint()
+        self.inner
+            .as_ref()
+            .map_or_else(|| SizeHint::with_exact(0), |b| b.size_hint())
     }
 }
 
@@ -974,7 +1005,7 @@ async fn active_health(ups: Arc<Vec<Upstream>>, client: Client, cfg: HealthCfg) 
                         up.host.clone()
                     }
                 ),
-                None => up.hostport.to_string(),
+                None => up.authority.to_string(),
             };
             let target = format!("{}://{}{}", up.scheme.as_str(), hostport, uri);
             let req = match Request::get(&target)

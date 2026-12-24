@@ -35,6 +35,11 @@ enum Cmd {
         #[arg(short, long, env = "NGINR_CONFIG")]
         config: Option<PathBuf>,
     },
+    /// Check a config and what it needs here: upstreams, DNS, certificates, directories
+    Doctor {
+        #[arg(short, long, env = "NGINR_CONFIG")]
+        config: Option<PathBuf>,
+    },
     /// Format a config file (prints to stdout unless --overwrite)
     Fmt {
         file: Option<PathBuf>,
@@ -191,14 +196,30 @@ fn main() {
                 }
             }
         }
+        Cmd::Doctor { config } => {
+            let Some(path) = config.or_else(default_config) else {
+                eprintln!("no config file found");
+                std::process::exit(2);
+            };
+            doctor(&path)
+        }
         Cmd::Fmt { file, overwrite } => {
             let Some(path) = file.or_else(default_config) else {
                 eprintln!("no config file found");
                 std::process::exit(2);
             };
-            match nginr::config::parser::parse_file(&path) {
-                Ok(doc) => {
-                    let out = nginr::config::parser::format_document(&doc);
+            // read once, so that what is written is what was checked
+            let name = path.display().to_string();
+            let formatted = std::fs::read_to_string(&path)
+                .map_err(|e| format!("reading {name}: {e}"))
+                .and_then(|src| {
+                    let dir = path.parent().unwrap_or(std::path::Path::new("."));
+                    nginr::config::parser::parse_str(&src, &name, dir)
+                        .map_err(|e| e.to_string())?;
+                    nginr::config::lexer::format_source(&src, &name).map_err(|e| e.to_string())
+                });
+            match formatted {
+                Ok(out) => {
                     if overwrite {
                         if let Err(e) = std::fs::write(&path, out) {
                             eprintln!("{e}");
@@ -310,6 +331,34 @@ fn main() {
         }
     };
     std::process::exit(code);
+}
+
+fn doctor(path: &Path) -> i32 {
+    use nginr::doctor::Level;
+    let rt = match nginr::config::build::load_file(path) {
+        Ok(rt) => rt,
+        Err(e) => {
+            eprintln!("✗ {e}");
+            return 1;
+        }
+    };
+    println!("✓ {} is valid", path.display());
+    let found = match tokio::runtime::Runtime::new() {
+        Ok(r) => r.block_on(nginr::doctor::check(&rt)),
+        Err(e) => {
+            eprintln!("{e}");
+            return 1;
+        }
+    };
+    for (level, text) in &found {
+        let sign = match level {
+            Level::Ok => "✓",
+            Level::Hint => "!",
+            Level::Bad => "✗",
+        };
+        println!("{sign} {text}");
+    }
+    found.iter().any(|f| f.0 == Level::Bad) as i32
 }
 
 fn adapt(nginx: &Path, out: Option<&Path>) -> i32 {

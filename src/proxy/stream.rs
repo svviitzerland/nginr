@@ -154,6 +154,12 @@ impl StreamProxy {
                 continue;
             }
             let mut u = Upstream::parse(s, false).map_err(|e| format!("{}: {e}", n.loc()))?;
+            if u.is_unix() {
+                return Err(format!(
+                    "{}: a tcp proxy can not use a unix socket",
+                    n.loc()
+                ));
+            }
             u.state = super::upstream::UpstreamState::get(&format!("tcp://{}", u.hostport));
             ups.push(u);
         }

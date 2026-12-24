@@ -110,7 +110,7 @@ fn hot(
     if found.is_some() {
         return found;
     }
-    let etag = etag_for(mtime, size, encoding);
+    let etag = etag_for(ctype_path, mtime, size, encoding);
     let data = if size <= SMALL_FILE {
         // a cold read of a small file is cheap; avoid the blocking-pool hop
         let d = std::fs::read(path).ok()?;
@@ -199,9 +199,13 @@ pub struct FileServer {
     hide: Vec<String>,
     precompressed: Vec<(&'static str, &'static str)>, // (encoding, extension)
     pass_thru: bool,
+    /// Directories are for the next handler as well.
+    pass_dirs: bool,
     status: Option<StatusCode>,
     /// Serve names that start with a dot.
     dotfiles: bool,
+    /// `page.md` instead of `page.html` for clients that prefer Markdown, as AI agents do.
+    markdown: bool,
 }
 
 impl FileServer {
@@ -213,8 +217,10 @@ impl FileServer {
             hide: vec![],
             precompressed: vec![],
             pass_thru: false,
+            pass_dirs: false,
             status: None,
             dotfiles: false,
+            markdown: false,
         };
         for a in &n.args {
             match a.as_str() {
@@ -240,7 +246,17 @@ impl FileServer {
                 "index" => fs.index = c.args.clone(),
                 "browse" => fs.browse = true,
                 "hide" => fs.hide = c.args.clone(),
-                "pass_thru" => fs.pass_thru = true,
+                "pass_thru" => {
+                    fs.pass_thru = true;
+                    fs.pass_dirs = match c.args.first().map(String::as_str) {
+                        None => false,
+                        Some("dirs") => true,
+                        Some(o) => {
+                            return Err(format!("{}: pass_thru takes `dirs`, not `{o}`", c.loc()));
+                        }
+                    };
+                }
+                "markdown" => fs.markdown = true,
                 "dotfiles" => fs.dotfiles = true,
                 "status" => {
                     fs.status = Some(super::parse_status(
@@ -282,8 +298,10 @@ impl FileServer {
             hide: vec![],
             precompressed: vec![("br", "br"), ("zstd", "zst"), ("gzip", "gz")],
             pass_thru: false,
+            pass_dirs: false,
             status: None,
             dotfiles: false,
+            markdown: false,
         }
     }
 
@@ -294,7 +312,11 @@ impl FileServer {
         outer_root: Option<PathBuf>,
         enc: Option<crate::fast::files::EncPlan>,
     ) -> Option<crate::fast::files::FilesPlan> {
-        if !self.hide.is_empty() || !self.precompressed.is_empty() || self.status.is_some() {
+        if self.markdown
+            || !self.hide.is_empty()
+            || !self.precompressed.is_empty()
+            || self.status.is_some()
+        {
             return None;
         }
         let root = self
@@ -335,6 +357,10 @@ impl FileServer {
 
     async fn serve(&self, req: &http::request::Parts, ctx: &mut Ctx) -> Option<Resp> {
         if req.method != Method::GET && req.method != Method::HEAD {
+            if self.pass_thru {
+                // for the app that comes after the files
+                return None;
+            }
             let mut r = error_response(StatusCode::METHOD_NOT_ALLOWED);
             r.headers_mut()
                 .insert(header::ALLOW, HeaderValue::from_static("GET, HEAD"));
@@ -353,6 +379,9 @@ impl FileServer {
             return None;
         }
         let mut meta = stat(&path)?;
+        if meta.is_dir && self.pass_dirs {
+            return None;
+        }
         if meta.is_dir {
             if !url_path.ends_with('/') {
                 // canonical directory URL
@@ -403,7 +432,19 @@ impl FileServer {
         if !meta.is_file || self.hidden(&root, &path) {
             return None;
         }
-        Some(self.serve_file(req, &path, meta).await)
+        let page = path.extension().is_some_and(|e| e == "html" || e == "htm");
+        if !self.markdown || !page {
+            return Some(self.serve_file(req, &path, meta).await);
+        }
+        let md = path.with_extension("md");
+        let twin = stat(&md).filter(|m| m.is_file && !self.hidden(&root, &md));
+        let mut r = match twin {
+            Some(m) if prefers_markdown(&req.headers) => self.serve_file(req, &md, m).await,
+            _ => self.serve_file(req, &path, meta).await,
+        };
+        r.headers_mut()
+            .append(header::VARY, HeaderValue::from_static("Accept"));
+        Some(r)
     }
 
     async fn serve_file(&self, req: &http::request::Parts, path: &Path, meta: Meta) -> Resp {
@@ -461,35 +502,36 @@ impl FileServer {
             r
         };
 
-        // Conditional requests (RFC 9110 precedence: If-None-Match over If-Modified-Since)
-        if let Some(inm) = req
-            .headers
-            .get(header::IF_NONE_MATCH)
-            .and_then(|v| v.to_str().ok())
-        {
-            if inm.split(',').any(|t| {
-                let t = t.trim();
-                t == "*" || t.trim_start_matches("W/") == etag
-            }) {
+        // Conditional requests in the order of RFC 9110 section 13.2.2. First the ones that
+        // ask for the file only if it is still the one the client knows.
+        let field = |n| req.headers.get(n).and_then(|v| v.to_str().ok());
+        let named = |n, weak| {
+            let lines = req.headers.get_all(n);
+            lines.iter().next()?;
+            let hit =
+                |v: &HeaderValue| crate::http::names_etag(v.as_bytes(), etag.as_bytes(), weak);
+            Some(lines.iter().any(hit))
+        };
+        let changed = match (
+            named(header::IF_MATCH, false),
+            field(header::IF_UNMODIFIED_SINCE).map(httpdate::parse_http_date),
+        ) {
+            (Some(hit), _) => !hit,
+            (None, Some(Ok(t))) => unix_secs(mtime) > unix_secs(t),
+            _ => false,
+        };
+        if changed {
+            return error_response(StatusCode::PRECONDITION_FAILED);
+        }
+        // then If-None-Match, and If-Modified-Since only without it
+        if let Some(hit) = named(header::IF_NONE_MATCH, true) {
+            if hit {
                 return not_modified(resp);
             }
-        } else if let Some(ims) = req
-            .headers
-            .get(header::IF_MODIFIED_SINCE)
-            .and_then(|v| v.to_str().ok())
-            && let Ok(t) = httpdate::parse_http_date(ims)
+        } else if let Some(Ok(t)) = field(header::IF_MODIFIED_SINCE).map(httpdate::parse_http_date)
+            && unix_secs(mtime) <= unix_secs(t)
         {
-            let mt = mtime
-                .duration_since(SystemTime::UNIX_EPOCH)
-                .map(|d| d.as_secs())
-                .unwrap_or(0);
-            let it = t
-                .duration_since(SystemTime::UNIX_EPOCH)
-                .map(|d| d.as_secs())
-                .unwrap_or(0);
-            if mt <= it {
-                return not_modified(resp);
-            }
+            return not_modified(resp);
         }
 
         // Range (single range only; multi-range falls back to full content)
@@ -597,6 +639,41 @@ impl Handler for FileServer {
     }
 }
 
+/// File times are finer than the seconds HTTP dates have.
+fn unix_secs(t: SystemTime) -> u64 {
+    t.duration_since(SystemTime::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs())
+}
+
+/// Whether `Accept` names Markdown, and likes it at least as much as HTML.
+fn prefers_markdown(h: &http::HeaderMap) -> bool {
+    // how closely a range names HTML, and what it says then
+    let (mut md, mut html) = (0.0, (0, 0.0));
+    for v in h.get_all(header::ACCEPT) {
+        for part in v.to_str().unwrap_or("").split(',') {
+            let mut it = part.split(';').map(str::trim);
+            let kind = it.next().unwrap_or("").to_ascii_lowercase();
+            let q = it
+                .find_map(|p| p.strip_prefix("q="))
+                .map_or(1.0, |q| q.parse::<f32>().unwrap_or(0.0));
+            let near = match kind.as_str() {
+                "text/markdown" => {
+                    md = q;
+                    continue;
+                }
+                "text/html" => 3,
+                "text/*" => 2,
+                "*/*" => 1,
+                _ => continue,
+            };
+            if near >= html.0 {
+                html = (near, q);
+            }
+        }
+    }
+    md > 0.0 && md >= html.1
+}
+
 pub fn accepts(accept_encoding: &str, enc: &str) -> bool {
     // a name that is listed counts, `*` stands for the ones that are not
     let mut any = false;
@@ -615,14 +692,19 @@ pub fn accepts(accept_encoding: &str, enc: &str) -> bool {
     any
 }
 
-pub(crate) fn etag_for(mtime: SystemTime, size: u64, enc: Option<&str>) -> String {
+pub(crate) fn etag_for(path: &Path, mtime: SystemTime, size: u64, enc: Option<&str>) -> String {
+    // `page.md` can be the answer for `page.html`, and they may be equally old and long
+    let md = match path.extension() {
+        Some(e) if e == "md" => "-md",
+        _ => "",
+    };
     let secs = mtime
         .duration_since(SystemTime::UNIX_EPOCH)
         .map(|d| d.as_nanos())
         .unwrap_or(0);
     match enc {
-        Some(e) => format!("\"{secs:x}-{size:x}-{e}\""),
-        None => format!("\"{secs:x}-{size:x}\""),
+        Some(e) => format!("\"{secs:x}-{size:x}{md}-{e}\""),
+        None => format!("\"{secs:x}-{size:x}{md}\""),
     }
 }
 
@@ -796,6 +878,24 @@ fn human_size(n: u64) -> String {
     } else {
         format!("{v:.1} {}", U[i])
     }
+}
+
+/// Whatever a URL says, the file is below the root, and a range is inside the file.
+#[cfg(fuzzing)]
+pub fn fuzz(text: &str) {
+    let root = Path::new("/srv/root");
+    for path in [text, &crate::http::canonical_path(text)] {
+        if let Some(p) = safe_join(root, path) {
+            assert!(p.starts_with(root));
+            assert!(!p.components().any(|c| c == Component::ParentDir));
+        }
+    }
+    for size in [0, 1, 1000, u64::MAX] {
+        if let RangeResult::Ok(a, b) = parse_range(text, size) {
+            assert!(a <= b && b < size);
+        }
+    }
+    accepts(text, "gzip");
 }
 
 #[cfg(test)]

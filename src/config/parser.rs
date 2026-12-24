@@ -460,61 +460,6 @@ fn substitute_args(n: &Node, params: &[String]) -> Node {
     }
 }
 
-/// Re-emit a document in canonical formatting (`nginr fmt`).
-pub fn format_document(doc: &Document) -> String {
-    let mut out = String::new();
-    if !doc.global.is_empty() {
-        out.push_str("{\n");
-        for n in &doc.global {
-            fmt_node(n, 1, &mut out);
-        }
-        out.push_str("}\n\n");
-    }
-    for (i, s) in doc.sites.iter().enumerate() {
-        if i > 0 {
-            out.push('\n');
-        }
-        out.push_str(&s.addresses.join(", "));
-        out.push_str(" {\n");
-        for n in &s.directives {
-            fmt_node(n, 1, &mut out);
-        }
-        out.push_str("}\n");
-    }
-    out
-}
-
-fn quote(s: &str) -> String {
-    if s.is_empty()
-        || s.chars().any(|c| c.is_whitespace() || c == '"' || c == '#')
-        || s == "{"
-        || s == "}"
-    {
-        format!("\"{}\"", s.replace('\\', "\\\\").replace('"', "\\\""))
-    } else {
-        s.to_string()
-    }
-}
-
-fn fmt_node(n: &Node, depth: usize, out: &mut String) {
-    let ind = "\t".repeat(depth);
-    out.push_str(&ind);
-    out.push_str(&quote(&n.name));
-    for a in &n.args {
-        out.push(' ');
-        out.push_str(&quote(a));
-    }
-    if let Some(b) = &n.block {
-        out.push_str(" {\n");
-        for c in b {
-            fmt_node(c, depth + 1, out);
-        }
-        out.push_str(&ind);
-        out.push('}');
-    }
-    out.push('\n');
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -554,14 +499,5 @@ mod tests {
     fn errors_have_location() {
         let e = parse_str("a.com {\n respond x\n", "f.conf", Path::new(".")).unwrap_err();
         assert!(e.0.starts_with("f.conf:"), "{}", e.0);
-    }
-
-    #[test]
-    fn fmt_roundtrip() {
-        let d = parse_str("a.com {\nrespond \"hi there\" 200\n}", "t", Path::new(".")).unwrap();
-        let s = format_document(&d);
-        assert_eq!(s, "a.com {\n\trespond \"hi there\" 200\n}\n");
-        let d2 = parse_str(&s, "t", Path::new(".")).unwrap();
-        assert_eq!(format_document(&d2), s);
     }
 }

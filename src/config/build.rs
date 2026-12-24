@@ -42,6 +42,7 @@ pub struct GlobalOptions {
     pub proxy_protocol: Vec<Cidr>,
     pub docker: Option<crate::docker::Cfg>,
     pub crowdsec: Option<crate::crowdsec::Cfg>,
+    pub tracing: Option<crate::otlp::Cfg>,
     pub debug: bool,
     pub max_connections: usize,
     /// Connections one client address may hold at once (0: no limit). IPv6 clients are
@@ -59,6 +60,8 @@ pub struct GlobalOptions {
     /// HTTP/2 over cleartext on plain listeners (`protocols h1 h2c`). Off by default, so
     /// plain HTTP skips protocol sniffing.
     pub h2c: bool,
+    /// HTTP/3 next to every HTTPS listener (`protocols h1 h2 h3`).
+    pub h3: bool,
     pub server_header: bool,
     /// Serve simple sites with nginr's own HTTP engines (`fast_lane off` disables it).
     pub fast_lane: bool,
@@ -102,6 +105,7 @@ impl Default for GlobalOptions {
             proxy_protocol: vec![],
             docker: None,
             crowdsec: None,
+            tracing: None,
             debug: false,
             max_connections: 0,
             max_connections_per_ip: 0,
@@ -113,6 +117,7 @@ impl Default for GlobalOptions {
             default_bind: None,
             h2: true,
             h2c: false,
+            h3: false,
             server_header: true,
             fast_lane: true,
             cpu_affinity: true,
@@ -183,6 +188,7 @@ fn parse_global(nodes: &[Node]) -> Result<GlobalOptions, String> {
             "max_connections" => g.max_connections = n.number()?,
             "max_connections_per_ip" => g.max_connections_per_ip = n.number()?,
             "server_header" => g.server_header = a0 != Some("off"),
+            "tracing" => g.tracing = Some(crate::otlp::Cfg::parse(n)?),
             "fast_lane" => g.fast_lane = a0 != Some("off"),
             "cpu_affinity" => g.cpu_affinity = a0 != Some("off"),
             "servers" => {
@@ -192,6 +198,7 @@ fn parse_global(nodes: &[Node]) -> Result<GlobalOptions, String> {
                         "protocols" => {
                             g.h2 = c.args.iter().any(|p| p == "h2");
                             g.h2c = c.args.iter().any(|p| p == "h2c");
+                            g.h3 = c.args.iter().any(|p| p == "h3");
                         }
                         "timeouts" => {
                             for t in c.children() {
@@ -608,24 +615,6 @@ pub fn build(mut doc: Document, source: String) -> Result<Runtime, String> {
             v
         };
 
-        // Compile the route once per site block.
-        b.matchers.clear();
-        b.site = site.addresses.join(",");
-        let entries = compile_block(&site.directives, &mut b, true)?;
-        let mut errors = Vec::new();
-        for d in &site.directives {
-            if d.name == "handle_errors" {
-                errors.push(ErrorRoute::build(d, &mut b)?);
-            } else if let Some(n) = d.children().iter().find_map(nested_errors) {
-                return Err(format!(
-                    "{}: handle_errors belongs to the site, not into another block",
-                    n.loc()
-                ));
-            }
-        }
-        // the ones for chosen codes come before the one for the rest
-        errors.sort_by_key(|e| e.codes.is_empty());
-        let errors = (!errors.is_empty()).then_some(errors);
         let log = match site.directives.iter().find(|d| d.name == "log") {
             Some(d) => Some(Arc::new(AccessLog::build(d)?)),
             None => None,
@@ -721,13 +710,48 @@ pub fn build(mut doc: Document, source: String) -> Result<Runtime, String> {
             }
         }
 
+        // Browsers only try HTTP/3 where they are told about it.
+        let ports: Vec<String> = per_listener
+            .keys()
+            .filter(|(_, tls)| *tls)
+            .map(|(p, _)| format!("h3=\":{p}\"; ma=86400"))
+            .collect();
+        let mut directives = std::borrow::Cow::Borrowed(&site.directives);
+        if global.h3 && !ports.is_empty() {
+            // The last `header` acts first, so that one of the site can change or remove it.
+            directives.to_mut().push(Node {
+                name: "header".into(),
+                args: vec!["Alt-Svc".into(), ports.join(", ")],
+                block: None,
+                line: site.line,
+                file: site.file.clone(),
+            });
+        }
+        // Compile the route once per site block.
+        b.matchers.clear();
+        b.site = site.addresses.join(",");
+        let entries = compile_block(&directives, &mut b, true)?;
+        let mut errors = Vec::new();
+        for d in &site.directives {
+            if d.name == "handle_errors" {
+                errors.push(ErrorRoute::build(d, &mut b)?);
+            } else if let Some(n) = d.children().iter().find_map(nested_errors) {
+                return Err(format!(
+                    "{}: handle_errors belongs to the site, not into another block",
+                    n.loc()
+                ));
+            }
+        }
+        // the ones for chosen codes come before the one for the rest
+        errors.sort_by_key(|e| e.codes.is_empty());
+        let errors = (!errors.is_empty()).then_some(errors);
+
         // One Site object per listener so host lists match what each listener serves.
         let entries = Arc::new(entries);
         let errors = errors.map(Arc::new);
         for ((port, tls), hosts) in per_listener {
             let site_obj = Arc::new(Site {
-                fast: global
-                    .fast_lane
+                fast: (global.fast_lane && global.tracing.is_none())
                     .then(|| crate::fast::plan(&entries, errors.is_some()))
                     .flatten(),
                 hosts: hosts.clone(),

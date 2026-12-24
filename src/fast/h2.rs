@@ -10,9 +10,9 @@
 //! Limits are fixed and small, and every flood the protocol allows (resets, pings,
 //! settings, empty frames, header continuations) is counted and ends the connection.
 
+use super::fields::Req;
 use super::hpack::{self, Decoder, Fields};
 use super::{ConnCx, FastIo, files};
-use crate::config::build::ListenerKind;
 use bytes::{Buf, Bytes, BytesMut};
 use http_body_util::BodyExt;
 use std::collections::{HashMap, VecDeque};
@@ -757,162 +757,20 @@ impl<'a> Conn<'a> {
             return Ok(());
         }
 
-        let mut method: Option<&[u8]> = None;
-        let mut scheme: Option<&[u8]> = None;
-        let mut authority: Option<&[u8]> = None;
-        let mut path: Option<&[u8]> = None;
-        let mut host: Option<&[u8]> = None;
-        let mut q = files::Query {
-            path: "",
-            head_only: false,
-            if_none_match: None,
-            if_modified_since: None,
-            accept_encoding: None,
-        };
-        let mut plain = true;
-        let mut user_agent: &[u8] = b"";
-        let mut referer: &[u8] = b"";
-        let mut length: Option<u64> = None;
-        let mut regular = false;
-        let mut malformed = false;
-        for (n, v) in fields.iter() {
-            if v.iter().any(|b| matches!(b, b'\r' | b'\n' | 0)) {
-                malformed = true;
-            }
-            if n.first() == Some(&b':') {
-                let slot = match n {
-                    b":method" => &mut method,
-                    b":scheme" => &mut scheme,
-                    b":authority" => &mut authority,
-                    b":path" => &mut path,
-                    _ => {
-                        malformed = true;
-                        continue;
-                    }
-                };
-                if regular || slot.is_some() {
-                    malformed = true;
-                }
-                *slot = Some(v);
-                continue;
-            }
-            regular = true;
-            if n.is_empty() || n.iter().any(|b| b.is_ascii_uppercase()) {
-                malformed = true;
-            }
-            match n {
-                b"host" => {
-                    if host.is_some() {
-                        malformed = true;
-                    }
-                    host = Some(v);
-                }
-                b"connection" | b"keep-alive" | b"proxy-connection" | b"transfer-encoding"
-                | b"upgrade" => malformed = true,
-                b"te" if v != b"trailers" => malformed = true,
-                b"if-none-match" => q.if_none_match = Some(v),
-                b"if-modified-since" => q.if_modified_since = Some(v),
-                b"accept-encoding" => q.accept_encoding = Some(v),
-                b"range" | b"if-range" => plain = false,
-                b"user-agent" => user_agent = v,
-                b"referer" => referer = v,
-                b"content-length" => {
-                    // digits only: `parse` alone would take `+5`, which others read differently
-                    let n = std::str::from_utf8(v)
-                        .ok()
-                        .filter(|s| s.bytes().all(|b| b.is_ascii_digit()))
-                        .and_then(|s| s.parse::<u64>().ok());
-                    match (n, length) {
-                        (Some(n), None) => length = Some(n),
-                        (Some(n), Some(l)) if n == l => {}
-                        _ => malformed = true,
-                    }
-                }
-                _ => {}
-            }
-        }
-        let (Some(method), Some(scheme), Some(path)) = (method, scheme, path) else {
+        let Some(req) = Req::read(fields, end_stream) else {
             self.rst(id, PROTOCOL_ERROR);
             return Ok(());
         };
-        if malformed
-            || path.first() != Some(&b'/')
-            || method == b"CONNECT"
-            || (end_stream && length.is_some_and(|l| l != 0))
-        {
-            self.rst(id, PROTOCOL_ERROR);
-            return Ok(());
-        }
-        // One name per request. A Host that disagrees with :authority would let routing and
-        // the upstream see different sites, and userinfo has no business here.
-        if let (Some(a), Some(h)) = (authority, host)
-            && !a.eq_ignore_ascii_case(h)
-        {
-            self.rst(id, PROTOCOL_ERROR);
-            return Ok(());
-        }
-        let authority = authority.or(host).unwrap_or(b"");
-        if authority.iter().any(|b| b"@/?#\\".contains(b)) {
-            self.rst(id, PROTOCOL_ERROR);
-            return Ok(());
-        }
-
         let rt = self.cx.server.local_runtime();
         // cached files are answered right here
-        q.head_only = method == b"HEAD";
-        let mut lower = [0u8; 255];
-        if plain
-            && end_stream
-            && (q.head_only || method == b"GET")
-            && let Ok(p) = std::str::from_utf8(path)
-            && let Some(h) = super::route_host(authority, &mut lower)
-            && let Some(ListenerKind::Http(router)) =
-                rt.listeners.get(&self.cx.key).map(|l| &l.kind)
-            && let Some(site) = router.route(h)
-            && let Some(plan) = &site.fast
-            && let super::Serve::Files(files) = &plan.serve
-            && let client = super::client_of(&rt, self.cx.remote.ip(), fields.iter())
-            && plan
-                .gate
-                .passes(p, user_agent, client, false, fields.iter())
-        {
-            q.path = p.split('?').next().unwrap_or("/");
-            let start = self.now;
-            let server_header = rt.global.server_header;
-            if let Some((status, size)) = files::lookup(files, &q, start, |hit| {
-                let seen = (hit.status, hit.length);
-                self.file_response(id, hit, server_header, start);
-                seen
-            }) {
-                self.now = Instant::now();
-                site.stats
-                    .observe(status, self.now.duration_since(start).as_secs_f64());
-                plan.gate.count(client, status);
-                if let Some(l) = &site.log {
-                    super::log(
-                        l,
-                        super::Line {
-                            remote: self.cx.remote.ip(),
-                            client,
-                            method: if q.head_only { "HEAD" } else { "GET" },
-                            host: h,
-                            uri: p,
-                            proto: "HTTP/2.0",
-                            status,
-                            size,
-                            started: start,
-                            user_agent,
-                            referer,
-                            upstream: None,
-                        },
-                    );
-                }
-                return Ok(());
-            }
+        let (key, remote, start) = (self.cx.key, self.cx.remote.ip(), self.now);
+        let answered = req.from_cache(&rt, &key, remote, "HTTP/2.0", start, |hit, server| {
+            self.file_response(id, hit, server, start)
+        });
+        match answered {
+            Some(now) => self.now = now,
+            None => self.bridge(id, rt, &req, end_stream),
         }
-        self.bridge(
-            id, rt, fields, method, scheme, authority, path, end_stream, length,
-        );
         Ok(())
     }
 
@@ -975,50 +833,7 @@ impl<'a> Conn<'a> {
     }
 
     /// Run the request on the full pipeline in its own task.
-    #[allow(clippy::too_many_arguments)]
-    fn bridge(
-        &mut self,
-        id: u32,
-        rt: crate::server::LocalRt,
-        fields: &Fields,
-        method: &[u8],
-        scheme: &[u8],
-        authority: &[u8],
-        path: &[u8],
-        end_stream: bool,
-        length: Option<u64>,
-    ) {
-        let mut uri = Vec::with_capacity(scheme.len() + authority.len() + path.len() + 3);
-        if !authority.is_empty() {
-            uri.extend_from_slice(scheme);
-            uri.extend_from_slice(b"://");
-            uri.extend_from_slice(authority);
-        }
-        uri.extend_from_slice(path);
-        let mut b = http::Request::builder()
-            .method(method)
-            .uri(uri.as_slice())
-            .version(http::Version::HTTP_2);
-        // HTTP/2 may split Cookie into one field per pair. HTTP/1 backends expect one line.
-        let mut cookie: Vec<u8> = Vec::new();
-        let mut sized = false;
-        for (n, v) in fields.iter().filter(|(n, _)| n.first() != Some(&b':')) {
-            if n == b"cookie" {
-                if !cookie.is_empty() {
-                    cookie.extend_from_slice(b"; ");
-                }
-                cookie.extend_from_slice(v);
-                continue;
-            }
-            // repeated with the same value: one is enough
-            if n == b"content-length" && std::mem::replace(&mut sized, true) {
-                continue;
-            }
-            b = b.header(n, v);
-        }
-        if !cookie.is_empty() {
-            b = b.header(http::header::COOKIE, cookie.as_slice());
-        }
+    fn bridge(&mut self, id: u32, rt: crate::server::LocalRt, r: &Req, end_stream: bool) {
         let (body_tx, body_rx) = if end_stream {
             (None, None)
         } else {
@@ -1031,20 +846,20 @@ impl<'a> Conn<'a> {
             id,
             parts: self.parts.clone(),
         };
-        let Ok(req) = b.body(body) else {
+        let Some(req) = r.build(http::Version::HTTP_2, body) else {
             self.rst(id, PROTOCOL_ERROR);
             return;
         };
         let mut s = Stream::new(self.peer_initial);
         s.body_tx = body_tx;
-        s.body_left = length;
+        s.body_left = r.length;
         s.remote_closed = end_stream;
         let held = Held {
             req,
             rt,
-            head_only: method == b"HEAD",
+            head_only: r.head_only(),
         };
-        if !end_stream && length.is_some_and(|l| l <= HOLD_BODY) {
+        if !end_stream && r.length.is_some_and(|l| l <= HOLD_BODY) {
             s.held = Some(Box::new(held));
             s.body_at = Some(self.now);
             self.held_n += 1;
@@ -1322,7 +1137,9 @@ async fn respond(
     if !has_date {
         hpack::put_named(&mut block, hpack::DATE, &super::date_bytes());
     }
-    let end = head_only || http_body::Body::is_end_stream(&body);
+    let end = head_only
+        || matches!(parts.status.as_u16(), 204 | 304)
+        || http_body::Body::is_end_stream(&body);
     if ev.send(Ev::Head { id, block, end }).is_err() || end {
         return;
     }

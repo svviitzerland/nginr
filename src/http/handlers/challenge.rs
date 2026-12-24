@@ -30,20 +30,10 @@ static KEY: OnceLock<hmac::Key> = OnceLock::new();
 /// The signing key. Kept on disk, so that a restart does not ask everybody again.
 fn key(storage: &Path) -> &'static hmac::Key {
     KEY.get_or_init(|| {
-        let file = storage.join("challenge.key");
-        let old = std::fs::read_to_string(&file).unwrap_or_default();
-        let secret = if old.trim().len() == 64 {
-            old.trim().to_string()
-        } else {
-            let mut b = [0u8; 32];
-            aws_lc_rs::rand::fill(&mut b).expect("system random numbers");
-            let s = hex(&b);
-            let _ = std::fs::create_dir_all(storage);
-            if let Err(e) = crate::tls::internal::write_private(&file, &s) {
-                tracing::warn!("challenge: solved puzzles will not survive a restart: {e}");
-            }
-            s
-        };
+        let (secret, saved) = crate::tls::internal::secret(&storage.join("challenge.key"));
+        if let Err(e) = saved {
+            tracing::warn!("challenge: solved puzzles will not survive a restart: {e}");
+        }
         hmac::Key::new(hmac::HMAC_SHA256, secret.as_bytes())
     })
 }

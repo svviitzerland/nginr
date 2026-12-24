@@ -3,6 +3,9 @@
 //! * **cache lock**: concurrent misses for one key wait for a single upstream fetch
 //!   instead of stampeding the origin
 //! * **serve stale on error**: if the origin fails, a recently expired entry is served
+//! * **revalidation**: an expired entry with an ETag or a date is asked for again with it,
+//!   so an origin that still has the same page only says so
+//! * a successful POST, PUT, PATCH or DELETE removes what is stored for its URL
 //! * named zones survive config reloads (nginx `keys_zone` idea)
 //!
 //! ```text
@@ -31,6 +34,113 @@ pub struct Entry {
     stored: Instant,
     stored_wall: SystemTime,
     fresh_for: Duration,
+    /// How old the response already was when it came (its `Age`), in seconds.
+    age: u64,
+    /// How long after that it may still be served while someone else refreshes it, and
+    /// when the origin fails.
+    stale_busy: Duration,
+    stale_error: Duration,
+}
+
+/// What a response says about being kept.
+struct Policy {
+    fresh_for: Duration,
+    age: u64,
+    stale_busy: Duration,
+    stale_error: Duration,
+}
+
+/// The conditions of a client that has a copy of its own.
+struct Have {
+    etags: Vec<HeaderValue>,
+    since: Option<SystemTime>,
+}
+
+impl Have {
+    fn of(h: &HeaderMap) -> Have {
+        let field = |n| h.get(n).and_then(|v| v.to_str().ok());
+        Have {
+            etags: h.get_all(header::IF_NONE_MATCH).iter().cloned().collect(),
+            since: field(header::IF_MODIFIED_SINCE).and_then(|v| httpdate::parse_http_date(v).ok()),
+        }
+    }
+
+    fn any(&self) -> bool {
+        !self.etags.is_empty() || self.since.is_some()
+    }
+
+    /// Whether the client's copy is this one.
+    fn same(&self, h: &HeaderMap) -> bool {
+        let field = |n| h.get(n).and_then(|v| v.to_str().ok());
+        if !self.etags.is_empty() {
+            let ours = h.get(header::ETAG).map_or(&b""[..], |v| v.as_bytes());
+            let hit = |v: &HeaderValue| crate::http::names_etag(v.as_bytes(), ours, true);
+            return self.etags.iter().any(hit);
+        }
+        let changed = field(header::LAST_MODIFIED).and_then(|v| httpdate::parse_http_date(v).ok());
+        matches!((self.since, changed), (Some(s), Some(c)) if c <= s)
+    }
+}
+
+/// The members of a Cache-Control field, names in lower case. A comma inside quotes does
+/// not separate.
+fn directives(text: &str) -> Vec<(String, Option<String>)> {
+    let mut quoted = false;
+    text.split(|c| {
+        quoted ^= c == '"';
+        c == ',' && !quoted
+    })
+    .map(str::trim)
+    .filter(|d| !d.is_empty())
+    .map(|d| match d.split_once('=') {
+        Some((n, v)) => (n.trim().to_ascii_lowercase(), Some(v.trim().to_string())),
+        None => (d.to_ascii_lowercase(), None),
+    })
+    .collect()
+}
+
+/// A number of seconds. One too large to hold is just very long.
+fn seconds(v: &str) -> Option<u64> {
+    let digits = !v.is_empty() && v.bytes().all(|b| b.is_ascii_digit());
+    digits.then(|| v.parse().unwrap_or(u64::MAX))
+}
+
+/// `CDN-Cache-Control` (RFC 9213) is meant for caches like this one and replaces what is
+/// said to browsers. It is a structured field: one mistake and it counts as not sent.
+fn for_cdn(text: &str) -> Option<Vec<(String, Option<String>)>> {
+    let key = |n: &str| {
+        n.starts_with(|c: char| c.is_ascii_lowercase() || c == '*')
+            && n.bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b"_-.*".contains(&b))
+    };
+    let string = |v: &str| {
+        let inner = v.strip_prefix('"').and_then(|v| v.strip_suffix('"'));
+        inner.is_some_and(|v| {
+            v.bytes().all(|b| (b' '..=b'~').contains(&b)) && !v.contains(['"', '\\'])
+        })
+    };
+    let token = |v: &str| {
+        v.starts_with(|c: char| c.is_ascii_alphabetic() || c == '*')
+            && v.bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~:/".contains(&b))
+    };
+    let mut quoted = false;
+    text.split(|c| {
+        quoted ^= c == '"';
+        c == ',' && !quoted
+    })
+    .map(|d| {
+        let d = d.trim();
+        let (n, v) = d.split_once('=').map_or((d, None), |(n, v)| (n, Some(v)));
+        let timed = n.ends_with("max-age") || n == "s-maxage";
+        let fine = match v {
+            None => !timed,
+            Some(v) if timed => seconds(v).is_some(),
+            Some(v) => seconds(v).is_some() || v == "?1" || token(v) || string(v),
+        };
+        (key(n) && fine).then(|| (n.to_string(), v.map(str::to_string)))
+    })
+    .collect()
 }
 
 pub struct Store {
@@ -76,13 +186,33 @@ pub fn purge_all() -> usize {
 struct Fill {
     store: Arc<Store>,
     key: String,
-    _lock: tokio::sync::OwnedRwLockWriteGuard<()>,
+    lock: tokio::sync::OwnedRwLockWriteGuard<()>,
 }
 
 impl Drop for Fill {
     fn drop(&mut self) {
         // before the lock opens, so that whoever waited on it finds the key free
-        self.store.locks.lock().remove(&self.key);
+        let mut locks = self.store.locks.lock();
+        if self.current(&locks) {
+            locks.remove(&self.key);
+        }
+    }
+}
+
+impl Fill {
+    /// False when the key was invalidated while the answer was on its way: that answer may
+    /// be from before the change.
+    fn current(&self, locks: &HashMap<String, Arc<RwLock<()>>>) -> bool {
+        locks
+            .get(&self.key)
+            .is_some_and(|l| Arc::ptr_eq(l, tokio::sync::OwnedRwLockWriteGuard::rwlock(&self.lock)))
+    }
+
+    fn store(&self, e: Arc<Entry>) {
+        let locks = self.store.locks.lock();
+        if self.current(&locks) {
+            self.store.data.insert(self.key.clone(), e);
+        }
     }
 }
 
@@ -96,6 +226,17 @@ pub struct Cache {
     key: Template,
     lock_timeout: Duration,
 }
+
+const ENCODINGS: [(&str, char); 3] = [("zstd", 'z'), ("br", 'b'), ("gzip", 'g')];
+
+/// Fields that describe the stored body, which a 304 does not bring.
+const KEPT: [http::HeaderName; 5] = [
+    header::CONTENT_LENGTH,
+    header::CONTENT_ENCODING,
+    header::CONTENT_RANGE,
+    header::TRANSFER_ENCODING,
+    header::CONNECTION,
+];
 
 impl Cache {
     pub fn build(n: &Node, b: &mut BuildCtx) -> Result<Cache, String> {
@@ -143,15 +284,19 @@ impl Cache {
         })
     }
 
+    /// The key without what the client accepts.
+    fn base_key(&self, req: &Req, ctx: &Ctx) -> String {
+        if req.method() == Method::GET {
+            return self.key.render(req, ctx);
+        }
+        // HEAD is answered from the GET entry, and a POST removes it
+        let mut r2 = crate::http::handlers::headers::snapshot(req);
+        *r2.method_mut() = Method::GET;
+        self.key.render(&r2, ctx)
+    }
+
     fn cache_key(&self, req: &Req, ctx: &Ctx) -> String {
-        let mut k = if req.method() == Method::HEAD {
-            // HEAD is answered from the GET entry
-            let mut r2 = crate::http::handlers::headers::snapshot(req);
-            *r2.method_mut() = Method::GET;
-            self.key.render(&r2, ctx)
-        } else {
-            self.key.render(req, ctx)
-        };
+        let mut k = self.base_key(req, ctx);
         // Vary: Accept-Encoding is common enough to fold into the key.
         // All that a client accepts, so that it never gets an encoding it did not name.
         let ae = req
@@ -160,7 +305,7 @@ impl Cache {
             .and_then(|v| v.to_str().ok())
             .unwrap_or("");
         k.push('|');
-        for (enc, c) in [("zstd", 'z'), ("br", 'b'), ("gzip", 'g')] {
+        for (enc, c) in ENCODINGS {
             if super::file_server::accepts(ae, enc) {
                 k.push(c);
             }
@@ -171,66 +316,131 @@ impl Cache {
         k
     }
 
-    /// Freshness lifetime from response headers, or None if not storable.
-    fn freshness(&self, resp: &Resp) -> Option<Duration> {
-        let st = resp.status().as_u16();
-        if !matches!(st, 200 | 203 | 204 | 300 | 301 | 308 | 404 | 410) {
+    /// Forget every variant of a page.
+    fn invalidate(&self, base: &str) {
+        let mut locks = self.store.locks.lock();
+        for set in 0..16u8 {
+            let mut k = format!("{base}|");
+            for (i, (_, c)) in ENCODINGS.iter().enumerate() {
+                if set & (1 << i) != 0 {
+                    k.push(*c);
+                }
+            }
+            if set & 8 != 0 {
+                k.push('*');
+            }
+            // also what is being fetched right now
+            locks.remove(&k);
+            self.store.data.invalidate(&k);
+        }
+    }
+
+    /// How long the response may be kept (RFC 9111), or None if not at all.
+    fn policy(&self, status: StatusCode, h: &HeaderMap) -> Option<Policy> {
+        if !matches!(
+            status.as_u16(),
+            200 | 203 | 204 | 300 | 301 | 308 | 404 | 410
+        ) {
             return None;
         }
-        let h = resp.headers();
         if h.contains_key(header::SET_COOKIE) {
             return None;
         }
-        // both may come as several fields, and one that is not text says nothing we can trust
-        let list = |name| {
+        // a field may come more than once, and one that is not text says nothing we can trust
+        let list = |name: &str| {
             h.get_all(name)
                 .iter()
                 .map(|v| v.to_str().ok())
                 .collect::<Option<Vec<_>>>()
                 .map(|v| v.join(","))
         };
-        if list(header::VARY)?.split(',').any(|p| {
+        if list("vary")?.split(',').any(|p| {
             let p = p.trim();
             !p.is_empty() && !p.eq_ignore_ascii_case("accept-encoding")
         }) {
             return None;
         }
-        let cc = list(header::CACHE_CONTROL)?.to_ascii_lowercase();
-        let mut max_age = None;
-        let mut s_maxage = None;
-        for d in cc.split(',').map(str::trim) {
-            // `private="x"` is about one field, which is more than is worth telling apart
-            match d.split('=').next().unwrap_or("").trim_end() {
-                "no-store" | "private" | "no-cache" => return None,
-                _ => {
-                    if let Some(v) = d.strip_prefix("s-maxage=") {
-                        s_maxage = v.parse::<u64>().ok();
-                    } else if let Some(v) = d.strip_prefix("max-age=") {
-                        max_age = v.parse::<u64>().ok();
-                    }
-                }
-            }
-        }
-        let secs = s_maxage.or(max_age);
-        let d = match secs {
-            Some(0) => return None,
-            Some(s) => Duration::from_secs(s),
-            None => {
-                let expires = h
-                    .get(header::EXPIRES)
-                    .and_then(|v| v.to_str().ok())
-                    .and_then(|v| httpdate::parse_http_date(v).ok())
-                    .and_then(|t| t.duration_since(SystemTime::now()).ok());
-                match expires.or(self.ttl) {
-                    Some(d) if !d.is_zero() => d,
-                    _ => return None,
-                }
-            }
+        let cdn = list("cdn-cache-control").and_then(|t| for_cdn(&t));
+        let targeted = cdn.is_some();
+        let cc = match cdn {
+            Some(d) => d,
+            None => directives(&list("cache-control")?),
         };
-        Some(d.min(self.max_ttl))
+        let has = |n: &str| cc.iter().any(|(k, _)| k == n);
+        // `private="x"` is about one field, which is more than is worth telling apart
+        if has("no-store") || has("private") || has("no-cache") {
+            return None;
+        }
+        // a value that is not a number does not make anything fresh
+        let value = |n: &str| {
+            let (_, v) = cc.iter().find(|(k, _)| k == n)?;
+            let v = v.as_deref().map(|v| {
+                let inner = v.strip_prefix('"').and_then(|v| v.strip_suffix('"'));
+                inner.unwrap_or(v)
+            });
+            Some(v.and_then(seconds).unwrap_or(0))
+        };
+        let date = |name: &str| h.get(name)?.to_str().ok().map(httpdate::parse_http_date);
+        let expires = || {
+            if targeted || !h.contains_key(header::EXPIRES) {
+                return None;
+            }
+            let Some(Ok(end)) =
+                date("expires").filter(|_| h.get_all("expires").iter().count() == 1)
+            else {
+                return Some((0, 0));
+            };
+            let since = |a: SystemTime, b| a.duration_since(b).map_or(0, |d| d.as_secs());
+            // by the origin's own clock, where it says what time it is, less the time the
+            // response was under way
+            let now = SystemTime::now();
+            let sent = date("date").and_then(Result::ok).unwrap_or(now);
+            Some((since(end, sent), since(now, sent)))
+        };
+        // another cache may have kept it for a while already
+        let age = h
+            .get(header::AGE)
+            .and_then(|v| v.to_str().ok())
+            .and_then(|v| seconds(v.split(',').next().unwrap_or("").trim()))
+            .unwrap_or(0);
+        let (lifetime, age) = match value("s-maxage").or_else(|| value("max-age")) {
+            Some(l) => (Some(l), age),
+            None => expires().map_or((None, age), |(l, way)| (Some(l), age.max(way))),
+        };
+        let fresh_for = lifetime
+            .map(Duration::from_secs)
+            .or(self.ttl)?
+            .checked_sub(Duration::from_secs(age))
+            .filter(|d| !d.is_zero())?;
+        let strict = has("must-revalidate") || has("proxy-revalidate") || has("s-maxage");
+        let window = |n: &str| match value(n) {
+            _ if strict => Duration::ZERO,
+            Some(v) => Duration::from_secs(v).min(self.max_ttl),
+            None => self.stale,
+        };
+        Some(Policy {
+            fresh_for: fresh_for.min(self.max_ttl),
+            age,
+            stale_busy: window("stale-while-revalidate"),
+            stale_error: window("stale-if-error"),
+        })
     }
 
-    fn respond(entry: &Entry, status_label: &'static str, head: bool) -> Resp {
+    fn respond(entry: &Entry, status_label: &'static str, head: bool, have: &Have) -> Resp {
+        if entry.status == StatusCode::OK && have.same(&entry.headers) {
+            let mut r = Response::new(crate::http::empty_body());
+            *r.status_mut() = StatusCode::NOT_MODIFIED;
+            *r.headers_mut() = entry.headers.clone();
+            for n in [
+                header::CONTENT_LENGTH,
+                header::CONTENT_TYPE,
+                header::CONTENT_ENCODING,
+            ] {
+                r.headers_mut().remove(n);
+            }
+            entry.label(&mut r, status_label);
+            return r;
+        }
         let mut r = Response::new(if head {
             crate::http::empty_body()
         } else {
@@ -238,12 +448,7 @@ impl Cache {
         });
         *r.status_mut() = entry.status;
         *r.headers_mut() = entry.headers.clone();
-        let age = entry.stored.elapsed().as_secs();
-        if let Ok(v) = HeaderValue::from_str(&age.to_string()) {
-            r.headers_mut().insert(header::AGE, v);
-        }
-        r.headers_mut()
-            .insert("x-cache", HeaderValue::from_static(status_label));
+        entry.label(&mut r, status_label);
         r
     }
 
@@ -315,11 +520,25 @@ impl Handler for Cache {
                 || (ctx.user.is_some() && !self.key.uses_user())
             {
                 ctx.cache_status = Some("BYPASS");
-                return next.run(req, ctx).await;
+                // methods that change something
+                let changes = !matches!(
+                    m,
+                    Method::GET | Method::HEAD | Method::OPTIONS | Method::TRACE | Method::CONNECT
+                );
+                let base = changes.then(|| self.base_key(&req, ctx));
+                let resp = next.run(req, ctx).await?;
+                if let Some(base) = base
+                    && (resp.status().is_success() || resp.status().is_redirection())
+                {
+                    self.invalidate(&base);
+                }
+                return Ok(resp);
             }
+            let have = Have::of(req.headers());
             let head = m == Method::HEAD;
             let key = self.cache_key(&req, ctx);
-            let mut stale: Option<Arc<Entry>> = None;
+            // expired, but maybe still of use
+            let mut old: Option<Arc<Entry>> = None;
 
             // Lookup, waiting on an in-flight fill for the same key (cache lock).
             let mut waited = false;
@@ -329,11 +548,9 @@ impl Handler for Cache {
                     if age < e.fresh_for {
                         ctx.cache_status = Some("HIT");
                         crate::metrics::CACHE_HITS.inc();
-                        return Ok(Self::respond(&e, "HIT", head));
+                        return Ok(Self::respond(&e, "HIT", head, &have));
                     }
-                    if age < e.fresh_for + self.stale {
-                        stale = Some(e);
-                    }
+                    old = Some(e);
                 }
                 if head {
                     break None; // don't fill from HEAD
@@ -355,22 +572,41 @@ impl Handler for Cache {
                     break Some(Fill {
                         store: self.store.clone(),
                         key: key.clone(),
-                        _lock: g,
+                        lock: g,
                     });
                 }
                 if waited {
                     break None; // writer gave up or response uncacheable: go to origin ourselves
                 }
                 // A stale copy can be served right away while someone else refreshes.
-                if let Some(s) = &stale {
+                if let Some(s) = &old
+                    && s.stored.elapsed() < s.fresh_for + s.stale_busy
+                {
                     ctx.cache_status = Some("STALE");
-                    return Ok(Self::respond(s, "STALE", head));
+                    return Ok(Self::respond(s, "STALE", head, &have));
                 }
                 let _ = tokio::time::timeout(self.lock_timeout, lock.read()).await;
                 waited = true;
             };
 
             crate::metrics::CACHE_MISSES.inc();
+            // Ask with what we have, unless the client asks with its own.
+            let mut req = req;
+            let mut asked = false;
+            if let Some(e) = old
+                .as_ref()
+                .filter(|e| guard.is_some() && !have.any() && e.status == StatusCode::OK)
+            {
+                for (from, to) in [
+                    (header::ETAG, header::IF_NONE_MATCH),
+                    (header::LAST_MODIFIED, header::IF_MODIFIED_SINCE),
+                ] {
+                    if let Some(v) = e.headers.get(from) {
+                        req.headers_mut().insert(to, v.clone());
+                        asked = true;
+                    }
+                }
+            }
             // An access rule further in is not asked on a hit, so what it let through stays
             // out of the cache.
             let outer = std::mem::replace(&mut ctx.private, false);
@@ -384,17 +620,56 @@ impl Handler for Cache {
                     .get::<crate::http::ErrorMarker>()
                     .is_none();
             if resp.status().is_server_error() {
-                if let Some(s) = stale {
+                if let Some(s) = old
+                    && s.stored.elapsed() < s.fresh_for + s.stale_error
+                {
                     ctx.cache_status = Some("STALE");
-                    return Ok(Self::respond(&s, "STALE", head));
+                    return Ok(Self::respond(&s, "STALE", head, &have));
                 }
                 return Ok(resp);
             }
-            let Some(fresh_for) = (if guard.is_some() && keep {
-                self.freshness(&resp)
+            if asked
+                && resp.status() == StatusCode::NOT_MODIFIED
+                && let Some(e) = &old
+            {
+                // still the same page, with news about its fields
+                let mut headers = e.headers.clone();
+                for n in resp.headers().keys() {
+                    if KEPT.contains(n) {
+                        continue;
+                    }
+                    headers.remove(n);
+                    for v in resp.headers().get_all(n) {
+                        headers.append(n.clone(), v.clone());
+                    }
+                }
+                if !resp.headers().contains_key(header::AGE) {
+                    headers.remove(header::AGE);
+                }
+                let policy = self.policy(e.status, &headers).filter(|_| keep);
+                let entry = Arc::new(Entry::new(
+                    e.status,
+                    headers,
+                    e.body.clone(),
+                    policy.as_ref(),
+                ));
+                if let Some(g) = &guard {
+                    match policy {
+                        Some(_) => g.store(entry.clone()),
+                        None => self.store.data.invalidate(&key),
+                    }
+                }
+                ctx.cache_status = Some("REVALIDATED");
+                return Ok(Self::respond(&entry, "REVALIDATED", head, &have));
+            }
+            let Some(policy) = (if guard.is_some() && keep {
+                self.policy(resp.status(), resp.headers())
             } else {
                 None
             }) else {
+                if guard.is_some() && old.is_some() && resp.status().is_success() {
+                    self.store.data.invalidate(&key);
+                }
                 ctx.cache_status = Some("MISS");
                 let mut resp = resp;
                 resp.headers_mut()
@@ -407,17 +682,15 @@ impl Handler for Cache {
                     headers.remove(header::CONNECTION);
                     headers.remove(header::TRANSFER_ENCODING);
                     headers.insert(header::CONTENT_LENGTH, HeaderValue::from(body.len()));
-                    let entry = Arc::new(Entry {
-                        status: parts.status,
-                        headers,
-                        body,
-                        stored: Instant::now(),
-                        stored_wall: SystemTime::now(),
-                        fresh_for,
-                    });
-                    self.store.data.insert(key.clone(), entry.clone());
-                    let mut r = Self::respond(&entry, "MISS", head);
-                    r.headers_mut().remove(header::AGE);
+                    let entry = Entry::new(parts.status, headers, body, Some(&policy));
+                    let entry = Arc::new(entry);
+                    if let Some(g) = &guard {
+                        g.store(entry.clone());
+                    }
+                    let mut r = Self::respond(&entry, "MISS", head, &have);
+                    if policy.age == 0 {
+                        r.headers_mut().remove(header::AGE);
+                    }
                     r
                 }
                 Err(r) => r,
@@ -430,7 +703,60 @@ impl Handler for Cache {
 }
 
 impl Entry {
+    fn new(status: StatusCode, headers: HeaderMap, body: Bytes, p: Option<&Policy>) -> Entry {
+        Entry {
+            status,
+            headers,
+            body,
+            stored: Instant::now(),
+            stored_wall: SystemTime::now(),
+            fresh_for: p.map_or(Duration::ZERO, |p| p.fresh_for),
+            age: p.map_or(0, |p| p.age),
+            stale_busy: p.map_or(Duration::ZERO, |p| p.stale_busy),
+            stale_error: p.map_or(Duration::ZERO, |p| p.stale_error),
+        }
+    }
+
+    fn label(&self, r: &mut Resp, status_label: &'static str) {
+        let age = self.age.saturating_add(self.stored.elapsed().as_secs());
+        r.headers_mut().insert(header::AGE, HeaderValue::from(age));
+        r.headers_mut()
+            .insert("x-cache", HeaderValue::from_static(status_label));
+    }
+
     pub fn stored_at(&self) -> SystemTime {
         self.stored_wall
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_cdn_field_with_a_mistake_does_not_count() {
+        for good in [
+            "max-age=60",
+            "max-age=60, public",
+            "no-store",
+            "private=\"a, b\", max-age=1",
+            "x=y/z",
+        ] {
+            assert!(for_cdn(good).is_some(), "{good}");
+        }
+        for bad in [
+            "",
+            "max-age=60, =oops",
+            "max-age=60,",
+            "max-age=60,,public",
+            "max-age=\"60\"",
+            "max-age",
+            "max-age =60",
+            "1a=2, max-age=60",
+            "max-age=60, x=\"open",
+            "max-age=60, &&&",
+        ] {
+            assert!(for_cdn(bad).is_none(), "{bad}");
+        }
     }
 }
