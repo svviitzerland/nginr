@@ -58,6 +58,9 @@ hyper-util = "0.1.22"
 reqwest = "0.13.5"
 tempfile = "3.27.0"
 
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(fuzzing)"] }
+
 [lints.clippy]
 undocumented_unsafe_blocks = "deny"
 dbg_macro = "deny"
