@@ -120,6 +120,8 @@ pub fn serve(
         Ok(c) => Arc::new(c),
         Err(e) => return tracing::error!(addr = %key, "HTTP/3: {e}"),
     };
+    // the one in `config`: a worker may only start after the next reload
+    let idle = g.global.idle_timeout;
     // With the key of the process before it, this one can tell clients that their connection
     // is gone. They would wait for an answer until they time out otherwise.
     let (secret, _) = crate::tls::internal::secret(&g.global.storage.join("quic.key"));
@@ -145,7 +147,6 @@ pub fn serve(
             };
             let mtud = !state.may_fragment();
             let (tx, rx) = mpsc::unbounded_channel();
-            let idle = server.current.load().global.idle_timeout;
             let mut w = Worker {
                 stop: Box::pin(cancel.cancelled_owned()),
                 shutdown: Box::pin(server.shutdown.clone().cancelled_owned()),
