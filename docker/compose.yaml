@@ -2,7 +2,7 @@
 # Reload after a change: docker compose exec nginr nginr reload
 services:
   nginr:
-    image: svviitzerland/nginr:latest
+    image: nginrhq/nginr:latest
     restart: unless-stopped
     ports:
       - "80:80"

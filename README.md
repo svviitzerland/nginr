@@ -166,10 +166,10 @@ The image is 6 MB. It holds one static binary and nothing else, runs without roo
 ```sh
 docker run -d --name nginr -p 80:80 -p 443:443 \
   -v ./Nginrfile:/etc/nginr/Nginrfile:ro -v ./public:/srv:ro -v nginr:/data \
-  svviitzerland/nginr
+  nginrhq/nginr
 ```
 
-Certificates are kept in `/data`. After you change the config run `docker exec nginr nginr reload`. There is a [compose file](docker/compose.yaml) to copy from. The same image is on GitHub as `ghcr.io/svviitzerland/nginr`.
+Certificates are kept in `/data`. After you change the config run `docker exec nginr nginr reload`. There is a [compose file](docker/compose.yaml) to copy from. `nginrhq/nginr` is the official image. The same image is on GitHub as `ghcr.io/svviitzerland/nginr`.
 
 ## Quick start
 
