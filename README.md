@@ -56,7 +56,7 @@ Building from source works too: `cargo build --release`.
 
 ### Docker
 
-The image is a download of less than 7 MB. It holds one static binary, runs without root and works on a read only disk.
+The image is a download of about 7 MB. It holds one static binary, runs without root and works on a read only disk.
 
 ```sh
 docker run -d --name nginr -p 80:80 -p 443:443 \
