@@ -15,7 +15,7 @@
   <a href="#quick-start">Quick start</a> ·
   <a href="#security">Security</a> ·
   <a href="#benchmarks">Benchmarks</a> ·
-  <a href="#coming-from-nginx">Coming from nginx</a>
+  <a href="#moving-from-another-server">Moving to nginr</a>
 </p>
 
 <p align="center">
@@ -153,8 +153,8 @@ The script picks the right binary, checks its SHA-256 checksum and installs it t
 Prefer to do it by hand? Download a binary from [Releases](https://github.com/svviitzerland/nginr/releases), check it and put it on your `PATH`.
 
 ```sh
-tar xzf nginr-v0.1.2-x86_64-unknown-linux-gnu.tar.gz
-sudo install -m 755 nginr-v0.1.2-x86_64-unknown-linux-gnu/nginr /usr/local/bin/
+tar xzf nginr-v0.2.0-x86_64-unknown-linux-gnu.tar.gz
+sudo install -m 755 nginr-v0.2.0-x86_64-unknown-linux-gnu/nginr /usr/local/bin/
 ```
 
 Building from source works too: `cargo build --release`.
@@ -170,6 +170,21 @@ docker run -d --name nginr -p 80:80 -p 443:443 \
 ```
 
 Certificates are kept in `/data`. After you change the config run `docker exec nginr nginr reload`. There is a [compose file](docker/compose.yaml) to copy from. `nginrhq/nginr` is the official image. The same image is on GitHub as `ghcr.io/svviitzerland/nginr`.
+
+### Sites from container labels
+
+Add `docker` to the global options and label your containers. nginr adds the route and the certificate, and removes them when the container stops.
+
+```yaml
+services:
+  app:
+    image: my/app
+    labels:
+      nginr: app.example.com
+      nginr.port: 3000
+```
+
+Containers without the label stay private. The [compose file for labels](docker/compose.labels.yaml) has the whole setup, with read only access to Docker. The [Traefik guide](docs/migrate/traefik.md) explains every label.
 
 ## Quick start
 
@@ -217,6 +232,7 @@ That is a full production setup. Both sites get certificates from Let's Encrypt,
 * Static files with ETag, ranges, precompressed `.br` `.zst` `.gz` files and directory listings
 * zstd, Brotli and gzip compression on the fly
 * `try_files` for single page apps
+* PHP through PHP-FPM with `php_fastcgi`, for WordPress, Laravel and others
 
 **Proxying**
 * HTTP/1.1, HTTP/2, h2c and WebSocket
@@ -224,11 +240,16 @@ That is a full production setup. Both sites get certificates from Let's Encrypt,
 * Active and passive health checks, retries and failover
 * Response cache with a cache lock, so a burst of misses hits your app once
 * TCP proxy with `tcp/` site addresses
+* PROXY protocol, in both directions
+* Sites from container labels
 
 **Security**
 * Automatic HTTPS with ACME, plus a local CA for `localhost` and `*.test`
+* Wildcard certificates through DNS, with Cloudflare or a service of your own
 * TLS 1.3 with post-quantum key exchange (X25519MLKEM768)
-* Web application firewall and automatic bans
+* Web application firewall, automatic bans and block lists from CrowdSec
+* `challenge`, a small puzzle for browsers that keeps scrapers out
+* `forward_auth` for Authelia, Authentik, oauth2-proxy and others
 * Basic auth, IP allow and deny lists, rate limiting and request size limits
 
 **Operations**
@@ -237,19 +258,18 @@ That is a full production setup. Both sites get certificates from Let's Encrypt,
 * Admin API, Prometheus metrics and a status page
 * JSON access logs written off the request path
 
-## Coming from nginx
+## Moving from another server
 
-```sh
-nginr adapt --nginx /etc/nginx/nginx.conf --out Nginrfile
-```
+| From | Guide |
+|---|---|
+| nginx | `nginr adapt` converts your config. [Guide](docs/migrate/nginx.md) |
+| Caddy | Your `Caddyfile` mostly runs as it is. [Guide](docs/migrate/caddy.md) |
+| Traefik | Container labels, with fewer of them. [Guide](docs/migrate/traefik.md) |
+| Nginx Proxy Manager | Three lines per proxy host. [Guide](docs/migrate/nginx-proxy-manager.md) |
+| Apache | [Guide](docs/migrate/apache.md) |
+| HAProxy | [Guide](docs/migrate/haproxy.md) |
 
-nginr reads your `server`, `location`, `upstream`, `proxy_pass`, `try_files`, `return`, `rewrite`, `gzip` and more. Anything it can not convert is kept as a `TODO` comment so nothing is lost silently.
-
-Location matching follows the nginx rules. `=` first, then the longest prefix, then `^~`, then regex in order. One thing differs on purpose: `allow` and `deny` inside a location add to the outer ones, where nginx would drop the outer ones. The converter warns when your config depends on that.
-
-## Coming from Caddy
-
-Your `Caddyfile` mostly works as it is. nginr looks for a `Nginrfile` first and then a `Caddyfile`. Directives, matchers, snippets, `import` and placeholders work the way you know them.
+Every guide shows the old and the new way side by side and lists what nginr can not do. [Start here](docs/migrate/README.md) for a switch without downtime.
 
 ## Commands
 

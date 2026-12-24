@@ -609,6 +609,32 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn random_records_never_panic() {
+        let mut r = fastrand::Rng::with_seed(7);
+        for _ in 0..5_000 {
+            let mut b = BytesMut::new();
+            for _ in 0..r.usize(1..5) {
+                let d: Vec<u8> = (0..r.usize(..40)).map(|_| r.u8(..)).collect();
+                record(&mut b, r.u8(..9), &d);
+            }
+            for _ in 0..r.usize(..4) {
+                let at = r.usize(..b.len());
+                b[at] = r.u8(..);
+            }
+            let mut rd = Records {
+                io: b.as_ref(),
+                buf: BytesMut::new(),
+                limit: Duration::from_secs(1),
+                _writer: AbortOnDrop(tokio::spawn(async {})),
+            };
+            while let Ok(Some(d)) = rd.next().await {
+                let _ = head_end(&d);
+                let _ = parse_head(&d);
+            }
+        }
+    }
+
+    #[tokio::test]
     async fn only_files_that_exist_run() {
         let d = tempfile::tempdir().unwrap();
         for (f, dir) in [

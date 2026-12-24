@@ -124,6 +124,21 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn random_input_never_panics() {
+        let mut r = fastrand::Rng::with_seed(7);
+        let src = "203.0.113.9:4711".parse().unwrap();
+        for i in 0..20_000 {
+            let mut b = header(i % 2 == 0, src, src);
+            for _ in 0..r.usize(1..4) {
+                let at = r.usize(..b.len());
+                b[at] = r.u8(..);
+            }
+            b.truncate(r.usize(..=b.len()));
+            let _ = read(&mut b.as_slice()).await;
+        }
+    }
+
+    #[tokio::test]
     async fn nonsense() {
         for b in [
             &b"GET / HTTP/1.1\r\n\r\n"[..],

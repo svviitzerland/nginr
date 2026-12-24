@@ -299,11 +299,11 @@ async fn follow(server: Arc<Server>, cfg: Cfg) {
                     true => ". nginr needs read access to the Docker socket, see the docs",
                     false => "",
                 };
-                tracing::error!("docker: {e}{hint}. The sites found so far keep running");
+                tracing::error!("docker: {e}{hint}. Trying again");
             }
             Err(_) => {}
         }
-        tokio::time::sleep(Duration::from_secs(5)).await;
+        tokio::time::sleep(Duration::from_secs(2)).await;
     }
 }
 
@@ -405,7 +405,10 @@ async fn refresh(server: &Arc<Server>, cfg: &Cfg) -> Result<(), String> {
         VERSION.fetch_add(1, Ordering::Release);
         return Ok(());
     }
-    tracing::info!("docker: {} container(s): {}", names.len(), names.join("; "));
+    match names.is_empty() {
+        true => tracing::info!("docker: no labelled containers"),
+        false => tracing::info!("docker: {}", names.join("; ")),
+    }
     Ok(())
 }
 

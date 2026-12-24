@@ -1,6 +1,6 @@
 [package]
 name = "nginr"
-version = "0.1.2"
+version = "0.2.0"
 license = "Apache-2.0"
 description = "Fast as nginx. Easy as Caddy. Secure by default."
 repository = "https://github.com/svviitzerland/nginr"
@@ -8,7 +8,6 @@ edition = "2024"
 
 [dependencies]
 ahash = "0.8.17"
-anyhow = "1.0.105"
 arc-swap = "1.9.5"
 async-compression = { version = "0.4.54", features = ["tokio", "gzip", "brotli", "zstd"] }
 aws-lc-rs = "1.20.0"
@@ -45,7 +44,6 @@ thiserror = "2.0.21"
 time = "0.3.55"
 tokio = { version = "1.54.2", features = ["full"] }
 tokio-rustls = { version = "0.26.6", default-features = false, features = ["logging", "tls12", "aws_lc_rs"] }
-tokio-stream = "0.1.19"
 tokio-util = { version = "0.7.20", features = ["io", "rt"] }
 tracing = "0.1.45"
 tracing-subscriber = { version = "0.3.24", features = ["env-filter", "json"] }
@@ -59,6 +57,11 @@ http-body-util = "0.1.5"
 hyper-util = "0.1.22"
 reqwest = "0.13.5"
 tempfile = "3.27.0"
+
+[lints.clippy]
+undocumented_unsafe_blocks = "warn"
+dbg_macro = "warn"
+todo = "warn"
 
 [lib]
 name = "nginr"

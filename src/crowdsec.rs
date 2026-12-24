@@ -172,7 +172,10 @@ impl Cfg {
                 }
                 Err(e) if !down => {
                     down = true;
-                    tracing::error!("crowdsec: {}: {e}. The last list stays in force", self.url);
+                    tracing::error!(
+                        "crowdsec: {}: {e}. Trying again, the last list stays in force",
+                        self.url
+                    );
                 }
                 Err(_) => {}
             }
