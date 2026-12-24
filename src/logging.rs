@@ -7,9 +7,10 @@ use serde::Serialize;
 use std::cell::{Cell, RefCell};
 use std::io::Write;
 use std::net::IpAddr;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// Lines wait here at most this long before they reach the sink.
 const FLUSH_EVERY: Duration = Duration::from_millis(100);
@@ -135,11 +136,175 @@ impl Serialize for RequestId {
     }
 }
 
+/// `output file <path> { roll_size 100MiB  roll_keep 10  roll_keep_for 90d }`
+#[derive(Clone, Copy)]
+struct Roll {
+    size: u64,
+    keep: usize,
+    keep_for: Option<Duration>,
+}
+
+impl Roll {
+    fn parse(n: &Node) -> Result<Option<Roll>, String> {
+        let mut r = Roll {
+            size: 100 << 20,
+            keep: 10,
+            keep_for: None,
+        };
+        let mut on = false;
+        for c in n.children() {
+            match c.name.as_str() {
+                "roll_size" => {
+                    r.size = c
+                        .args
+                        .first()
+                        .and_then(|v| crate::util::parse_size(v))
+                        .filter(|s| *s > 0)
+                        .ok_or_else(|| format!("{}: roll_size needs a size", c.loc()))?
+                }
+                "roll_keep" => r.keep = c.number()?,
+                "roll_keep_for" => r.keep_for = Some(c.duration()?),
+                "roll_disabled" => return Ok(None),
+                // old files are never compressed, and are numbered instead of dated
+                "roll_uncompressed" | "roll_local_time" => {}
+                o => return Err(format!("{}: unknown log file option '{o}'", c.loc())),
+            }
+            on = true;
+        }
+        Ok(on.then_some(r))
+    }
+}
+
+/// A log file. Sites that name the same path share it, and so do the old and the new
+/// configuration during a reload: only one of them may move it out of the way.
+struct LogFile {
+    path: PathBuf,
+    file: std::fs::File,
+    size: u64,
+    roll: Option<Roll>,
+    looked: Instant,
+}
+
+static FILES: Mutex<Vec<(PathBuf, std::sync::Weak<Mutex<LogFile>>)>> = Mutex::new(Vec::new());
+
+impl LogFile {
+    fn open(path: &Path) -> std::io::Result<std::fs::File> {
+        std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(path)
+    }
+
+    fn shared(path: &Path, roll: Option<Roll>) -> std::io::Result<Arc<Mutex<LogFile>>> {
+        if let Some(parent) = path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let file = LogFile::open(path)?;
+        // two ways to write one path are still one file
+        let path = path.canonicalize().unwrap_or_else(|_| path.into());
+        // a pipe or a terminal, such as /dev/stdout, can not be moved away
+        let roll = roll.filter(|_| file.metadata().is_ok_and(|m| m.is_file()));
+        let mut files = FILES.lock();
+        files.retain(|(_, f)| f.strong_count() > 0);
+        if let Some(f) = files
+            .iter()
+            .find(|(p, _)| *p == path)
+            .and_then(|(_, f)| f.upgrade())
+        {
+            f.lock().roll = roll;
+            return Ok(f);
+        }
+        let f = Arc::new(Mutex::new(LogFile {
+            size: file.metadata()?.len(),
+            path: path.clone(),
+            file,
+            roll,
+            looked: Instant::now(),
+        }));
+        files.push((path, Arc::downgrade(&f)));
+        Ok(f)
+    }
+
+    fn numbered(&self, n: usize) -> PathBuf {
+        let mut p = self.path.clone().into_os_string();
+        p.push(format!(".{n}"));
+        p.into()
+    }
+
+    /// `access.log` becomes `access.log.1`, `.1` becomes `.2`, and what is too old goes.
+    fn turn_over(&mut self, roll: Roll) -> std::io::Result<()> {
+        if roll.keep == 0 {
+            std::fs::remove_file(&self.path)?;
+        } else {
+            let mut last = 1;
+            while last < roll.keep && self.numbered(last).exists() {
+                last += 1;
+            }
+            for n in (1..last).rev() {
+                std::fs::rename(self.numbered(n), self.numbered(n + 1))?;
+            }
+            std::fs::rename(&self.path, self.numbered(1))?;
+            if let Some(max) = roll.keep_for {
+                for n in 1..=last {
+                    let p = self.numbered(n);
+                    let age = p.metadata().and_then(|m| m.modified()).map(|t| t.elapsed());
+                    if matches!(age, Ok(Ok(a)) if a > max) {
+                        std::fs::remove_file(p)?;
+                    }
+                }
+            }
+        }
+        self.file = LogFile::open(&self.path)?;
+        self.size = 0;
+        Ok(())
+    }
+
+    fn write(&mut self, lines: &[u8]) -> std::io::Result<()> {
+        // `logrotate` and people move the file away or empty it: go on with a new one,
+        // no signal needed
+        if self.looked.elapsed() >= Duration::from_secs(1) {
+            use std::os::unix::fs::MetadataExt;
+            self.looked = Instant::now();
+            let ours = self.file.metadata()?;
+            match std::fs::metadata(&self.path) {
+                Ok(m) if (m.dev(), m.ino()) == (ours.dev(), ours.ino()) => self.size = m.len(),
+                _ => {
+                    self.file = LogFile::open(&self.path)?;
+                    self.size = self.file.metadata()?.len();
+                }
+            }
+        }
+        if let Some(roll) = self.roll
+            && self.size > 0
+            && self.size + lines.len() as u64 > roll.size
+            && let Err(e) = self.turn_over(roll)
+        {
+            tracing::warn!("rolling {}: {e}", self.path.display());
+            // not again for every batch
+            self.size = 0;
+        }
+        self.size += lines.len() as u64;
+        self.file.write_all(lines)
+    }
+}
+
+struct FileSink(Arc<Mutex<LogFile>>);
+
+impl Write for FileSink {
+    fn write(&mut self, lines: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().write(lines).map(|()| lines.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
 impl AccessLog {
     pub fn build(n: &Node) -> Result<AccessLog, String> {
         let mut output = "stdout".to_string();
         let mut path = None;
         let mut format = Format::Json;
+        let mut roll = None;
         for c in n.children() {
             match c.name.as_str() {
                 "output" => {
@@ -151,6 +316,7 @@ impl AccessLog {
                                 .cloned()
                                 .ok_or_else(|| format!("{}: output file needs a path", c.loc()))?,
                         );
+                        roll = Roll::parse(c)?;
                     }
                 }
                 "format" => {
@@ -170,15 +336,9 @@ impl AccessLog {
             ("stderr", _) => Box::new(std::io::stderr()),
             ("discard", _) => Box::new(std::io::sink()),
             ("file", Some(p)) => {
-                if let Some(parent) = std::path::Path::new(p).parent() {
-                    let _ = std::fs::create_dir_all(parent);
-                }
-                let f = std::fs::OpenOptions::new()
-                    .create(true)
-                    .append(true)
-                    .open(p)
+                let f = LogFile::shared(Path::new(p), roll)
                     .map_err(|e| format!("{}: opening log {p}: {e}", n.loc()))?;
-                Box::new(std::io::BufWriter::with_capacity(64 * 1024, f))
+                Box::new(FileSink(f))
             }
             (o, _) => return Err(format!("{}: unknown log output '{o}'", n.loc())),
         };
@@ -351,5 +511,57 @@ impl Drop for AccessLog {
         // it here: this can run on a worker thread (a reload drops the old
         // configuration there), and a sink that stopped draining must not stop requests.
         self.inner.stop();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn node(s: &str) -> Node {
+        crate::config::parser::parse_str(&format!("{{\n{s}}}\n"), "t", Path::new("."))
+            .unwrap()
+            .global
+            .remove(0)
+    }
+
+    #[test]
+    fn files_roll_and_come_back() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("a.log");
+        let roll = Roll {
+            size: 10,
+            keep: 2,
+            keep_for: None,
+        };
+        let read = |n: &str| std::fs::read_to_string(dir.path().join(n)).unwrap_or_default();
+        let a = LogFile::shared(&p, None).unwrap();
+        // the same file by another name, as after a reload
+        let b = LogFile::shared(&dir.path().join("./a.log"), Some(roll)).unwrap();
+        assert!(Arc::ptr_eq(&a, &b));
+        for l in ["one 111\n", "two 222\n", "three 3\n", "four 44\n"] {
+            FileSink(a.clone()).write_all(l.as_bytes()).unwrap();
+        }
+        assert_eq!(read("a.log"), "four 44\n");
+        assert_eq!(read("a.log.1"), "three 3\n");
+        assert_eq!(read("a.log.2"), "two 222\n");
+        assert!(!dir.path().join("a.log.3").exists());
+        // moved away by someone else
+        std::fs::rename(&p, dir.path().join("moved")).unwrap();
+        a.lock().looked = Instant::now() - Duration::from_secs(5);
+        FileSink(a).write_all(b"five\n").unwrap();
+        assert_eq!(read("a.log"), "five\n");
+        assert_eq!(read("moved"), "four 44\n");
+    }
+
+    #[test]
+    fn roll_options() {
+        let r = Roll::parse(&node("output file x {\n roll_size 5MiB\n roll_keep 3\n}\n"))
+            .unwrap()
+            .unwrap();
+        assert_eq!((r.size, r.keep), (5 << 20, 3));
+        assert!(Roll::parse(&node("output file x\n")).unwrap().is_none());
+        assert!(Roll::parse(&node("output file x {\n rol_size 5MiB\n}\n")).is_err());
+        assert!(Roll::parse(&node("output file x {\n roll_size nope\n}\n")).is_err());
     }
 }
