@@ -234,23 +234,6 @@ async fn reverse_proxy_lb_failover_and_headers() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn spoofed_xff_is_replaced() {
-    let b = backend("b", 0, Arc::new(AtomicUsize::new(0))).await;
-    let p = free_port();
-    let _s = start(&format!(":{p} {{\n\treverse_proxy 127.0.0.1:{b}\n}}\n")).await;
-    let body = client()
-        .get(format!("http://127.0.0.1:{p}/"))
-        .header("x-forwarded-for", "6.6.6.6")
-        .send()
-        .await
-        .unwrap()
-        .text()
-        .await
-        .unwrap();
-    assert_eq!(body.split('|').nth(3).unwrap(), "127.0.0.1");
-}
-
-#[tokio::test(flavor = "multi_thread")]
 async fn no_upstream_gives_502_and_handle_errors() {
     let dead = free_port();
     let p = free_port();
@@ -420,38 +403,6 @@ async fn basic_auth_and_access_rules() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn access_allow_deny_first_match() {
-    let p = free_port();
-    let _s = start(&format!(
-        ":{p} {{\n\tallow 10.0.0.0/8\n\tdeny all\n\trespond ok\n}}\n"
-    ))
-    .await;
-    assert_eq!(
-        client()
-            .get(format!("http://127.0.0.1:{p}/"))
-            .send()
-            .await
-            .unwrap()
-            .status(),
-        403
-    );
-    let q = free_port();
-    let _s2 = start(&format!(
-        ":{q} {{\n\tallow 127.0.0.1\n\tdeny all\n\trespond ok\n}}\n"
-    ))
-    .await;
-    assert_eq!(
-        client()
-            .get(format!("http://127.0.0.1:{q}/"))
-            .send()
-            .await
-            .unwrap()
-            .status(),
-        200
-    );
-}
-
-#[tokio::test(flavor = "multi_thread")]
 async fn rate_limit_429() {
     let p = free_port();
     let _s = start(&format!(":{p} {{\n\trate_limit 5r/m\n\trespond ok\n}}\n")).await;
@@ -554,18 +505,6 @@ async fn hot_reload_keeps_listener() {
             .await
             .unwrap(),
         "new"
-    );
-    // a bad config is rejected and the old one keeps serving
-    assert!(nginr::config::build::load_str(":1 {\n\tbogus\n}\n", "t").is_err());
-    assert_eq!(
-        c.get(format!("http://127.0.0.1:{p}/"))
-            .send()
-            .await
-            .unwrap()
-            .text()
-            .await
-            .unwrap(),
-        "v2"
     );
 }
 

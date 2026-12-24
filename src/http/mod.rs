@@ -258,19 +258,12 @@ pub fn not_found() -> Resp {
 
 /// Host of the request, lowercased, without port.
 pub fn request_host(req: &Req) -> String {
-    let raw = req
-        .headers()
-        .get(http::header::HOST)
-        .and_then(|h| h.to_str().ok())
-        .map(|s| s.to_string())
-        .or_else(|| req.uri().authority().map(|a| a.as_str().to_string()))
-        .unwrap_or_default();
-    let host = strip_port(&raw).to_ascii_lowercase();
+    let raw = req.headers().get(http::header::HOST);
+    let raw = raw.and_then(|h| h.to_str().ok());
+    let raw = raw.or_else(|| req.uri().authority().map(|a| a.as_str()));
+    let host = strip_port(raw.unwrap_or_default());
     // `example.com.` is the same name written in full
-    match host.strip_suffix('.') {
-        Some(h) => h.to_string(),
-        None => host,
-    }
+    host.strip_suffix('.').unwrap_or(host).to_ascii_lowercase()
 }
 
 /// Whether a host name (without port) is one a client may send. It ends up in file paths,
@@ -379,6 +372,20 @@ pub fn canonical_path(raw: &str) -> Cow<'_, str> {
         out.push('/');
     }
     Cow::Owned(out)
+}
+
+/// Whether a path has a dot segment with parameters, as in `/public/..;/admin`. Tomcat and
+/// other Java servers read that as `..`, everyone else as a name. So there is no path that
+/// access rules could judge which is right for every backend, and nothing honest sends it.
+pub fn hidden_dots(raw: &str) -> bool {
+    if !raw.contains(';') && !raw.contains("%3") {
+        return false;
+    }
+    let decoded = percent_encoding::percent_decode_str(raw).decode_utf8_lossy();
+    decoded.split('/').any(|seg| {
+        seg.split_once(';')
+            .is_some_and(|(name, _)| matches!(name, "." | ".."))
+    })
 }
 
 /// Encode a decoded path so it can go back into a URI.

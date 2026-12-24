@@ -27,7 +27,7 @@ use std::mem::MaybeUninit;
 use std::net::{IpAddr, SocketAddr};
 use std::pin::Pin;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant, SystemTime};
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
@@ -67,6 +67,11 @@ impl Gate {
         headers: impl Iterator<Item = (&'h [u8], &'h [u8])>,
     ) -> bool {
         if crate::crowdsec::blocks(client) {
+            return false;
+        }
+        if target.bytes().any(|b| b == b';' || b == b'%')
+            && crate::http::hidden_dots(target.split('?').next().unwrap_or(""))
+        {
             return false;
         }
         if let Some(h) = &self.ban
@@ -620,6 +625,94 @@ pub fn date_at(now: Instant) -> [u8; 29] {
         }
         d.1
     })
+}
+
+/// What a response task has produced and the client has not taken yet, for back-pressure and
+/// cancellation. Shared between the task and its connection (HTTP/2 and HTTP/3).
+pub(crate) struct Queue {
+    queued: AtomicUsize,
+    /// The same for all streams of the connection together.
+    all: Arc<AtomicUsize>,
+    closed: AtomicBool,
+    notify: tokio::sync::Notify,
+}
+
+/// A response task pauses while this much of its stream is waiting for the client.
+const STREAM_BUFFER: usize = 256 * 1024;
+/// Once this much waits on one connection, every stream gets by with `STREAM_LEAST`. A
+/// client may ask for a hundred answers at once and then read none of them.
+const CONN_BUFFER: usize = 2 << 20;
+const STREAM_LEAST: usize = 16 * 1024;
+
+impl Queue {
+    pub fn new(all: &Arc<AtomicUsize>) -> Arc<Queue> {
+        Arc::new(Queue {
+            queued: AtomicUsize::new(0),
+            all: all.clone(),
+            closed: AtomicBool::new(false),
+            notify: tokio::sync::Notify::new(),
+        })
+    }
+    pub fn add(&self, n: usize) {
+        self.queued.fetch_add(n, Ordering::Relaxed);
+        self.all.fetch_add(n, Ordering::Relaxed);
+    }
+    /// The client took `n` bytes.
+    pub fn sub(&self, n: usize) {
+        self.queued.fetch_sub(n, Ordering::Relaxed);
+        self.all.fetch_sub(n, Ordering::Relaxed);
+        if !self.full() {
+            self.notify.notify_one();
+        }
+    }
+    fn full(&self) -> bool {
+        let most = match self.all.load(Ordering::Relaxed) < CONN_BUFFER {
+            true => STREAM_BUFFER,
+            false => STREAM_LEAST,
+        };
+        self.queued.load(Ordering::Relaxed) >= most
+    }
+    pub fn close(&self) {
+        self.closed.store(true, Ordering::Relaxed);
+        self.notify.notify_one();
+    }
+    pub fn is_closed(&self) -> bool {
+        self.closed.load(Ordering::Relaxed)
+    }
+    /// Wait while the client is slower than the handler. Whoever waits has bytes of its own
+    /// in the queue, and is woken when those leave.
+    pub async fn room(&self) {
+        while self.full() && !self.is_closed() {
+            self.notify.notified().await;
+        }
+    }
+}
+
+impl Drop for Queue {
+    fn drop(&mut self) {
+        // what was never sent
+        self.all
+            .fetch_sub(*self.queued.get_mut(), Ordering::Relaxed);
+    }
+}
+
+/// The first piece of a response body if it is there, or one turn of the scheduler away: the
+/// task that reads from an upstream passes it on when it is asked. None: not yet.
+pub(crate) async fn at_hand(
+    body: &mut crate::http::Body,
+) -> Option<Option<Result<http_body::Frame<Bytes>, crate::http::BoxError>>> {
+    let mut asked = false;
+    std::future::poll_fn(|cx| {
+        if let Poll::Ready(f) = http_body::Body::poll_frame(Pin::new(&mut *body), cx) {
+            return Poll::Ready(Some(f));
+        }
+        if std::mem::replace(&mut asked, true) {
+            return Poll::Ready(None);
+        }
+        cx.waker().wake_by_ref();
+        Poll::Pending
+    })
+    .await
 }
 
 /// The current HTTP date.

@@ -5,8 +5,10 @@
 //! the technique Cloudflare describes for its rate limiting.
 
 use parking_lot::Mutex;
+use std::collections::HashMap;
 use std::hash::Hash;
 use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
+use std::sync::{Arc, LazyLock, Weak};
 use std::time::{Duration, Instant};
 
 /// Counts open connections per client address. An IPv6 client owns a whole /64, so those
@@ -116,7 +118,24 @@ pub struct Rate {
     roll: Mutex<()>,
 }
 
+/// By name and interval. A config that is turned down in the end must not replace anything.
+type Shared = HashMap<(String, Duration), Weak<Rate>>;
+static SHARED: LazyLock<Mutex<Shared>> = LazyLock::new(Default::default);
+
 impl Rate {
+    /// The counts under `name`, which go on for as long as a configuration uses them.
+    pub fn shared(name: String, interval: Duration) -> Arc<Rate> {
+        let mut m = SHARED.lock();
+        m.retain(|_, r| r.strong_count() > 0);
+        let key = (name, interval);
+        if let Some(r) = m.get(&key).and_then(Weak::upgrade) {
+            return r;
+        }
+        let r = Arc::new(Rate::new(interval));
+        m.insert(key, Arc::downgrade(&r));
+        r
+    }
+
     pub fn new(interval: Duration) -> Self {
         Rate {
             slots: [Estimator::new(4, 16 * 1024), Estimator::new(4, 16 * 1024)],

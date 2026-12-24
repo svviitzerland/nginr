@@ -68,14 +68,6 @@ impl Encode {
         })
     }
 
-    pub fn default_set() -> Encode {
-        Encode {
-            encs: vec![Enc::Zstd, Enc::Br, Enc::Gzip],
-            min_len: 512,
-            level: None,
-        }
-    }
-
     pub fn fast_plan(&self) -> crate::fast::files::EncPlan {
         crate::fast::files::EncPlan {
             encs: self.encs.clone(),

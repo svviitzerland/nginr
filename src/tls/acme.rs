@@ -144,6 +144,21 @@ async fn account(cfg: &AcmeCfg) -> Result<Account, String> {
     Ok(acct)
 }
 
+/// The ACME client waits forever for an answer. One CA that takes a request and says
+/// nothing would keep every other certificate from being renewed.
+async fn within<T>(
+    limit: Duration,
+    what: &str,
+    f: impl Future<Output = Result<T, String>>,
+) -> Result<T, String> {
+    let late = |_| Err(format!("{what}: the CA did not answer in time"));
+    tokio::time::timeout(limit, f).await.unwrap_or_else(late)
+}
+
+const ANSWER: Duration = Duration::from_secs(60);
+/// For the CA to check a challenge or to issue the certificate, asked again and again.
+const ORDER: Duration = Duration::from_secs(300);
+
 /// `replaces` tells the CA which certificate this one renews.
 pub async fn obtain(
     cfg: &AcmeCfg,
@@ -151,16 +166,17 @@ pub async fn obtain(
     replaces: Option<CertificateIdentifier<'_>>,
 ) -> Result<(), String> {
     tracing::info!(%domain, ca = %cfg.ca, "obtaining certificate");
-    let acct = account(cfg).await?;
+    let acct = within(ANSWER, "account", account(cfg)).await?;
     let ids = [Identifier::Dns(domain.to_string())];
     let mut order = NewOrder::new(&ids);
     if let Some(r) = replaces {
         order = order.replaces(r);
     }
-    let mut order = acct
-        .new_order(&order)
-        .await
-        .map_err(|e| format!("new order: {e}"))?;
+    let new = async {
+        let o = acct.new_order(&order).await;
+        o.map_err(|e| format!("new order: {e}"))
+    };
+    let mut order = within(ANSWER, "new order", new).await?;
     let dns = cfg.dns.get(domain).cloned();
     let mut tokens = Vec::new();
     let mut records = Vec::new();
@@ -215,8 +231,13 @@ async fn issue(
     records: &mut Vec<super::dns::Record>,
 ) -> Result<(String, String), String> {
     let mut auths = order.authorizations();
-    while let Some(a) = auths.next().await {
-        let mut a = a.map_err(|e| e.to_string())?;
+    // Every step has its limit and not all of them together: `present` must not be cut off
+    // between making a record and saying which. It has a limit of its own.
+    loop {
+        let next = async { auths.next().await.transpose().map_err(|e| e.to_string()) };
+        let Some(mut a) = within(ANSWER, "authorization", next).await? else {
+            break;
+        };
         match a.status {
             AuthorizationStatus::Valid => continue,
             AuthorizationStatus::Pending => {}
@@ -247,14 +268,12 @@ async fn issue(
                 tokens.push(token);
             }
         }
-        ch.set_ready()
-            .await
-            .map_err(|e| format!("set_ready: {e}"))?;
+        let ready = async { ch.set_ready().await.map_err(|e| format!("set_ready: {e}")) };
+        within(ANSWER, "challenge", ready).await?;
     }
-    let status = order
-        .poll_ready(&RetryPolicy::default())
-        .await
-        .map_err(|e| e.to_string())?;
+    let policy = RetryPolicy::default();
+    let ready = async { order.poll_ready(&policy).await.map_err(|e| e.to_string()) };
+    let status = within(ORDER, "order", ready).await?;
     if status != OrderStatus::Ready {
         let hint = match dns {
             Some(_) => "did the TXT record reach the name servers? A longer `wait` may help",
@@ -268,14 +287,16 @@ async fn issue(
         rcgen::CertificateParams::new(vec![domain.to_string()]).map_err(|e| e.to_string())?;
     params.distinguished_name = rcgen::DistinguishedName::new();
     let csr = params.serialize_request(&kp).map_err(|e| e.to_string())?;
-    order
-        .finalize_csr(csr.der())
-        .await
-        .map_err(|e| format!("finalize: {e}"))?;
-    let chain = order
-        .poll_certificate(&RetryPolicy::default())
-        .await
-        .map_err(|e| format!("certificate: {e}"))?;
+    let finalize = async {
+        let r = order.finalize_csr(csr.der()).await;
+        r.map_err(|e| format!("finalize: {e}"))
+    };
+    within(ANSWER, "finalize", finalize).await?;
+    let chain = async {
+        let r = order.poll_certificate(&policy).await;
+        r.map_err(|e| format!("certificate: {e}"))
+    };
+    let chain = within(ORDER, "certificate", chain).await?;
     Ok((chain, kp.serialize_pem()))
 }
 
@@ -314,11 +335,11 @@ async fn renewal(cfg: &AcmeCfg, cert: &Stored) -> Result<((i64, i64), i64), Stri
         return Err("no account yet".into());
     }
     let id = cert.id()?;
-    let (info, again) = account(cfg)
-        .await?
-        .renewal_info(&id)
-        .await
-        .map_err(|e| e.to_string())?;
+    let ask = async {
+        let info = account(cfg).await?.renewal_info(&id).await;
+        info.map_err(|e| e.to_string())
+    };
+    let (info, again) = within(ANSWER, "renewal", ask).await?;
     let w = info.suggested_window;
     let again = again.as_secs().clamp(3600, 86400) as i64;
     Ok(((w.start.unix_timestamp(), w.end.unix_timestamp()), again))
@@ -470,5 +491,24 @@ mod tests {
                 assert!((DAY..=2 * DAY).contains(&pick(v, (DAY, 2 * DAY))));
             }
         }
+    }
+
+    /// Takes connections and never says a word. The clock is not a real one: it jumps to
+    /// the next timer as soon as there is nothing else to do.
+    #[tokio::test(start_paused = true)]
+    async fn a_silent_ca_is_given_up_on() {
+        crate::init_crypto();
+        let ca = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = AcmeCfg {
+            ca: format!("https://{}/directory", ca.local_addr().unwrap()),
+            email: None,
+            storage: dir.path().to_path_buf(),
+            root: None,
+            dns: Default::default(),
+        };
+        let r = tokio::time::timeout(Duration::from_secs(3600), obtain(&cfg, "a.test", None));
+        let e = r.await.expect("still waiting after an hour").unwrap_err();
+        assert!(e.contains("did not answer in time"), "{e}");
     }
 }

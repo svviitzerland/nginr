@@ -87,7 +87,7 @@ pub fn build(n: &Node, b: &mut BuildCtx) -> Result<SharedHandler, String> {
         "ban" => Arc::new(ban::Ban::build(n, b)?),
         "waf" => Arc::new(waf::Waf::build(n)?),
         "request_body" => Arc::new(limits::RequestBody::build(n)?),
-        "rate_limit" => Arc::new(limits::RateLimit::build(n)?),
+        "rate_limit" => Arc::new(limits::RateLimit::build(n, b)?),
         "basic_auth" | "basicauth" => Arc::new(auth::BasicAuth::build(n)?),
         "encode" => Arc::new(encode::Encode::build(n)?),
         "cache" => Arc::new(cache::Cache::build(n, b)?),

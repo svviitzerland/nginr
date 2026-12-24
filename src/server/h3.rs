@@ -95,12 +95,14 @@ fn quic_config(g: &GlobalOptions) -> Result<quic::ServerConfig, String> {
     let mut t = quic::TransportConfig::default();
     t.max_concurrent_bidi_streams(128u32.into())
         .max_concurrent_uni_streams(8u32.into())
-        // what one client may have us hold in memory
-        .stream_receive_window((256u32 << 10).into())
-        .receive_window((2u32 << 20).into())
-        .send_window(2 << 20)
+        // What one client may have us hold in memory. A stream moves at most this much per
+        // round trip, so less would make an upload from far away crawl.
+        .stream_receive_window((1u32 << 20).into())
+        .receive_window((4u32 << 20).into())
+        .send_window(4 << 20)
         .datagram_receive_buffer_size(None)
         .max_idle_timeout(quic::IdleTimeout::try_from(g.idle_timeout).ok());
+    let tls = super::padding::Config(Arc::new(tls));
     let mut c = quic::ServerConfig::with_crypto(Arc::new(tls));
     c.transport_config(Arc::new(t));
     Ok(c)

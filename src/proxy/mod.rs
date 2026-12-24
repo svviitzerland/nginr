@@ -61,52 +61,65 @@ pub struct ReverseProxy {
 }
 
 /// hop-by-hop headers (RFC 9110 §7.6.1)
-const HOP: &[HeaderName] = &[
-    header::CONNECTION,
-    header::PROXY_AUTHENTICATE,
-    header::PROXY_AUTHORIZATION,
-    header::TE,
-    header::TRAILER,
-    header::TRANSFER_ENCODING,
-    header::UPGRADE,
+const HOP: [&str; 10] = [
+    "connection",
+    "proxy-authenticate",
+    "proxy-authorization",
+    "te",
+    "trailer",
+    "transfer-encoding",
+    "upgrade",
+    "keep-alive",
+    "proxy-connection",
+    "http2-settings",
 ];
 
 pub(crate) fn strip_hop(h: &mut HeaderMap, keep_upgrade: bool) {
+    // Mostly there are none, or only `Connection: keep-alive`. One look at the names is
+    // cheaper than asking the map for each of them.
+    let mut there = [false; HOP.len()];
+    let mut any = false;
+    for n in h.keys() {
+        if let Some(i) = HOP.iter().position(|x| n.as_str() == *x) {
+            there[i] = true;
+            any = true;
+        }
+    }
+    if !any {
+        return;
+    }
+    let stays = |n: &str| keep_upgrade && n == "upgrade";
     let listed: Vec<HeaderName> = h
         .get_all(header::CONNECTION)
         .iter()
         .filter_map(|v| v.to_str().ok())
-        .flat_map(|v| {
-            v.split(',')
-                .map(|s| s.trim().to_string())
-                .collect::<Vec<_>>()
+        .flat_map(|v| v.split(','))
+        .map(str::trim)
+        .filter(|n| {
+            !["keep-alive", "close"]
+                .iter()
+                .any(|k| n.eq_ignore_ascii_case(k))
         })
-        .filter_map(|s| HeaderName::from_bytes(s.as_bytes()).ok())
+        .filter_map(|n| HeaderName::from_bytes(n.as_bytes()).ok())
         .collect();
     for n in listed {
-        if keep_upgrade && n == header::UPGRADE {
+        if !stays(n.as_str()) {
+            h.remove(n);
+        }
+    }
+    for (n, _) in HOP.iter().zip(there).filter(|(_, there)| *there) {
+        if stays(n) || (keep_upgrade && *n == "connection") {
             continue;
         }
-        h.remove(n);
-    }
-    for n in HOP {
-        if keep_upgrade && (n == header::UPGRADE || n == header::CONNECTION) {
+        // "TE: trailers" must survive for gRPC over h2
+        if *n == "te"
+            && h.get(header::TE)
+                .is_some_and(|v| v.as_bytes().eq_ignore_ascii_case(b"trailers"))
+        {
             continue;
         }
-        if n == header::TE {
-            // "TE: trailers" must survive for gRPC over h2
-            if h.get(header::TE)
-                .and_then(|v| v.to_str().ok())
-                .is_some_and(|v| v.eq_ignore_ascii_case("trailers"))
-            {
-                continue;
-            }
-        }
-        h.remove(n);
+        h.remove(*n);
     }
-    h.remove("keep-alive");
-    h.remove("proxy-connection");
-    h.remove("http2-settings");
 }
 
 fn is_upgrade(req: &Req) -> bool {
@@ -329,6 +342,16 @@ impl ReverseProxy {
         })
     }
 
+    /// How long to wait before the next round of tries. What `lb_try_duration` allows does
+    /// not go on after it.
+    fn pause(&self, attempt: usize, started: Instant) -> Duration {
+        let p = Duration::from_millis(250);
+        if attempt <= self.retries {
+            return p;
+        }
+        p.min(self.try_duration.saturating_sub(started.elapsed()))
+    }
+
     /// Turn client request parts into upstream request parts. Takes ownership so the common
     /// (no-retry) path moves the header map instead of cloning it.
     fn prepare(
@@ -368,16 +391,18 @@ impl ReverseProxy {
                 .authority()
                 .and_then(|a| HeaderValue::from_str(a.as_str()).ok())
         });
+        // X-Forwarded-*: only trust incoming values from trusted proxies.
+        let trusted = self.trusted.iter().any(|c| c.contains(ctx.remote.ip()));
         // a proxy may add a field of its own instead of extending the one it got
-        let incoming_xff = parts
-            .headers
-            .get_all(&XFF)
-            .iter()
-            .filter_map(|v| v.to_str().ok())
-            .collect::<Vec<_>>()
-            .join(", ");
-        let incoming_xfp = parts.headers.get(&XFP).cloned();
-        let incoming_xfh = parts.headers.get(&XFH).cloned();
+        let incoming_xff = trusted
+            .then(|| {
+                let all = parts.headers.get_all(&XFF).iter();
+                let all: Vec<_> = all.filter_map(|v| v.to_str().ok()).collect();
+                all.join(", ")
+            })
+            .filter(|v| !v.is_empty());
+        let incoming_xfp = parts.headers.get(&XFP).filter(|_| trusted).cloned();
+        let incoming_xfh = parts.headers.get(&XFH).filter(|_| trusted).cloned();
         let p = parts;
         p.uri = new_uri;
         p.version = if self.h2c {
@@ -412,26 +437,18 @@ impl ReverseProxy {
                 }
             }
         }
-        // X-Forwarded-*: only trust incoming values from trusted proxies.
-        let mut client_ip = String::with_capacity(48);
+        let mut xff = String::with_capacity(48);
         {
             use std::fmt::Write;
-            let _ = write!(client_ip, "{}", ctx.remote.ip());
+            if let Some(before) = incoming_xff {
+                xff = before + ", ";
+            }
+            let _ = write!(xff, "{}", ctx.remote.ip());
         }
-        let trusted = self.trusted.iter().any(|c| c.contains(ctx.remote.ip()));
-        let xff = if trusted && !incoming_xff.is_empty() {
-            format!("{incoming_xff}, {client_ip}")
-        } else {
-            client_ip
-        };
         if let Ok(v) = HeaderValue::from_str(&xff) {
             p.headers.insert(XFF.clone(), v);
         }
-        let proto = if trusted {
-            incoming_xfp.unwrap_or(HeaderValue::from_static(ctx.scheme()))
-        } else {
-            HeaderValue::from_static(ctx.scheme())
-        };
+        let proto = incoming_xfp.unwrap_or(HeaderValue::from_static(ctx.scheme()));
         p.headers.insert(XFP.clone(), proto);
         if let Some(h) = orig_host {
             let fh = if trusted {
@@ -504,9 +521,7 @@ impl Handler for ReverseProxy {
                     | http::Method::DELETE
                     | http::Method::TRACE
             );
-            let may_retry = !upgrade
-                && self.ups.len() > 1
-                && (self.retries > 0 || !self.try_duration.is_zero());
+            let may_retry = !upgrade && (self.retries > 0 || !self.try_duration.is_zero());
             let (parts, body) = req.into_parts();
             let mut parts = Some(parts);
             let mut body = Some(body);
@@ -583,6 +598,7 @@ impl Handler for ReverseProxy {
                         out_req,
                         self.tcfg.dial_timeout,
                         self.tcfg.idle_timeout,
+                        idempotent,
                         &in_use,
                     );
                     let wait = HeadWait {
@@ -590,6 +606,8 @@ impl Handler for ReverseProxy {
                         idle: self.read_idle,
                         dial: self.tcfg.dial_timeout,
                         progress,
+                        sent: sent.clone(),
+                        bodyless: replayable,
                         t0: t0_body,
                         probe: || match in_use.lock().as_ref() {
                             None => Probe::Dialing,
@@ -624,6 +642,8 @@ impl Handler for ReverseProxy {
                         idle: self.read_idle,
                         dial: self.tcfg.dial_timeout,
                         progress,
+                        sent: sent.clone(),
+                        bodyless: replayable,
                         t0: t0_body,
                         probe: || match &*picked.connection_metadata() {
                             None => Probe::Dialing,
@@ -678,13 +698,17 @@ impl Handler for ReverseProxy {
                             ));
                         }
                         let (mut rparts, rbody) = resp.into_parts();
+                        let keep = h1pool::usable_for(
+                            self.tcfg.idle_timeout,
+                            announced_idle(&rparts.headers),
+                        );
                         strip_hop(&mut rparts.headers, false);
                         if !self.header_down.is_empty() {
                             apply(&self.header_down, &mut rparts.headers, &snapshot, ctx);
                         }
                         let pool = pooled_sender.map(|(s, mark)| {
                             let key = up.hostport.clone();
-                            (s, mark, key, max_idle, sent)
+                            (s, mark, key, max_idle, keep, sent)
                         });
                         let guarded = GuardedBody {
                             inner: rbody,
@@ -741,12 +765,11 @@ impl Handler for ReverseProxy {
                             && !upgrade
                             && (attempt <= self.retries
                                 || (!self.try_duration.is_zero()
-                                    && started.elapsed() < self.try_duration))
-                            && tried.len() < self.ups.len().max(1) + self.retries;
+                                    && started.elapsed() < self.try_duration));
                         if can_retry {
                             if tried.len() >= self.ups.len() {
                                 tried.clear(); // allow cycling during try_duration
-                                tokio::time::sleep(Duration::from_millis(250)).await;
+                                tokio::time::sleep(self.pause(attempt, started)).await;
                             }
                             continue;
                         }
@@ -770,8 +793,6 @@ enum UpErr {
     Pool(h1pool::PoolError),
 }
 
-/// Response body that releases the upstream's in-flight slot when the transfer ends, and
-/// hands a pooled connection back to its worker's idle list once the body is complete.
 /// A request body that notes when it last moved.
 struct Tracked {
     /// Some until it is dropped.
@@ -857,6 +878,9 @@ struct HeadWait<P> {
     dial: Duration,
     /// When the request body last moved, on the clock of [`watch::now_ms`].
     progress: Arc<std::sync::atomic::AtomicU64>,
+    sent: Arc<Sent>,
+    /// The request has no body.
+    bodyless: bool,
     t0: Instant,
     probe: P,
 }
@@ -874,6 +898,19 @@ impl<P: Fn() -> Probe> HeadWait<P> {
         (last.saturating_add(ms(self.idle)), dialing)
     }
 
+    /// When `hard` is over. It starts when the last of a request body has left, because how
+    /// long a client takes to send that is not up to the upstream. Until then only `idle`
+    /// counts.
+    fn end(&self) -> Option<Instant> {
+        let hard = self.hard?;
+        if self.bodyless {
+            return Some(self.t0 + hard);
+        }
+        let moved = watch::at(self.progress.load(Ordering::Relaxed));
+        let done = self.sent.done.load(Ordering::Acquire);
+        done.then(|| self.t0.max(moved) + hard)
+    }
+
     async fn run<F: Future>(&self, fut: F) -> Option<F::Output> {
         /// How often to look whether a connection being set up is ready, so the idle
         /// limit starts from that moment.
@@ -884,20 +921,22 @@ impl<P: Fn() -> Probe> HeadWait<P> {
         {
             return Some(r);
         }
-        let end = self.hard.map(|h| self.t0 + h);
         loop {
             let (due, dialing) = self.due();
             let mut until = watch::at(due);
             if dialing {
                 until = until.min(Instant::now() + LOOK);
             }
-            if let Some(end) = end {
-                until = until.min(end);
+            if let Some(h) = self.hard {
+                // while the body is on its way, look again before the limit could be over
+                until = until.min(self.end().unwrap_or_else(|| Instant::now() + h));
             }
             match tokio::time::timeout_at(until.into(), fut.as_mut()).await {
                 Ok(r) => return Some(r),
                 Err(_) => {
-                    if end.is_some_and(|e| Instant::now() >= e) || watch::now_ms() >= self.due().0 {
+                    if self.end().is_some_and(|e| Instant::now() >= e)
+                        || watch::now_ms() >= self.due().0
+                    {
                         return None;
                     }
                 }
@@ -906,16 +945,30 @@ impl<P: Fn() -> Probe> HeadWait<P> {
     }
 }
 
+/// What an upstream says in `Keep-Alive: timeout=`.
+fn announced_idle(h: &http::HeaderMap) -> Option<Duration> {
+    // looked for by hand, because most answers do not have it
+    let (_, v) = h.iter().find(|(n, _)| n.as_str() == "keep-alive")?;
+    let v = v.to_str().ok()?;
+    let t = v
+        .split(',')
+        .find_map(|p| p.trim().strip_prefix("timeout="))?;
+    t.trim().parse().ok().map(Duration::from_secs)
+}
+
 /// A pooled connection in use, and what it takes to give it back: the pool's name and size,
-/// and whether the request was sent completely.
+/// how long the connection may be idle, and whether the request was sent completely.
 type Lent = (
     hyper::client::conn::http1::SendRequest<crate::http::Body>,
     watch::Mark,
     Arc<str>,
     usize,
+    Duration,
     Arc<Sent>,
 );
 
+/// Response body that releases the upstream's in-flight slot when the transfer ends, and
+/// hands a pooled connection back to its worker's idle list once the body is complete.
 struct GuardedBody {
     inner: hyper::body::Incoming,
     state: Option<upstream::Busy>,
@@ -932,10 +985,10 @@ impl Drop for GuardedBody {
         self.state = None;
         // an empty body (204, 304, HEAD) is never polled, but its connection is reusable
         if self.inner.is_end_stream()
-            && let Some((sender, mark, key, max, sent)) = self.pool.take()
+            && let Some((sender, mark, key, max, keep, sent)) = self.pool.take()
             && sent.done.load(Ordering::Acquire)
         {
-            h1pool::put_idle(&key, sender, mark, max);
+            h1pool::put_idle(&key, sender, mark, max, keep);
         }
     }
 }
@@ -969,10 +1022,10 @@ impl HttpBody for GuardedBody {
         match r {
             Poll::Ready(None) => {
                 self.state = None;
-                if let Some((sender, mark, key, max, sent)) = self.pool.take()
+                if let Some((sender, mark, key, max, keep, sent)) = self.pool.take()
                     && sent.done.load(Ordering::Acquire)
                 {
-                    h1pool::put_idle(&key, sender, mark, max);
+                    h1pool::put_idle(&key, sender, mark, max, keep);
                 }
                 Poll::Ready(None)
             }
@@ -1057,25 +1110,4 @@ async fn active_health(ups: Arc<Vec<Upstream>>, client: Client, cfg: HealthCfg) 
             }
         }
     }
-}
-
-/// Build a simple proxy from the command line (`nginr reverse-proxy`).
-pub fn simple(to: &[String], insecure: bool) -> Result<ReverseProxy, String> {
-    let src = format!(
-        "reverse_proxy {} {{\n lb_policy round_robin\n{}}}\n",
-        to.join(" "),
-        if insecure {
-            " transport http {\n  tls_insecure_skip_verify\n }\n"
-        } else {
-            ""
-        }
-    );
-    let doc = crate::config::parser::parse_str(
-        &format!("x {{\n{src}}}"),
-        "cli",
-        std::path::Path::new("."),
-    )
-    .map_err(|e| e.to_string())?;
-    let mut b = BuildCtx::detached();
-    ReverseProxy::build(&doc.sites[0].directives[0], &mut b)
 }

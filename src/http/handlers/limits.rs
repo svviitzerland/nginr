@@ -1,5 +1,6 @@
 //! `allow`/`deny` (nginx access module), `request_body`, `rate_limit`.
 
+use crate::config::build::BuildCtx;
 use crate::config::parser::Node;
 use crate::http::matcher::MatcherSet;
 use crate::http::placeholder::Template;
@@ -162,7 +163,7 @@ impl Handler for RequestBody {
 /// `rate_limit [<matcher>] <N>r/<s|m|h> [burst <B>] { key <template> }`
 /// Sliding-window per key (default key: client IP). Responds 429 with Retry-After.
 pub struct RateLimit {
-    rate: Rate,
+    rate: Arc<Rate>,
     limit: f64,
     /// None: the client address, IPv6 by /64.
     key: Option<Template>,
@@ -192,7 +193,7 @@ pub fn parse_rate(s: &str) -> Option<(f64, Duration)> {
 }
 
 impl RateLimit {
-    pub fn build(n: &Node) -> Result<RateLimit, String> {
+    pub fn build(n: &Node, b: &mut BuildCtx) -> Result<RateLimit, String> {
         let mut spec = n.args.first().cloned();
         let mut burst = 0.0;
         let mut key = None;
@@ -230,7 +231,7 @@ impl RateLimit {
             )
         })?;
         Ok(RateLimit {
-            rate: Rate::new(window),
+            rate: Rate::shared(b.name(n), window),
             limit: limit + burst,
             key,
             window,

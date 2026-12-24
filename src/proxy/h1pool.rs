@@ -11,16 +11,55 @@ use super::watch::{Mark, WatchIo};
 use crate::http::Body;
 use hyper::client::conn::http1::{self, SendRequest};
 use hyper_util::rt::TokioIo;
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
 type Sender = SendRequest<Body>;
-/// An unused connection, and since when.
-type Idle = (Sender, Mark, Instant);
+/// An unused connection, since when, and for how long at most.
+type Idle = (Sender, Mark, Instant, Duration);
 
 thread_local! {
     static IDLE: RefCell<HashMap<Box<str>, Vec<Idle>, ahash::RandomState>> = RefCell::new(HashMap::default());
+    static SWEEPING: Cell<bool> = const { Cell::new(false) };
+}
+
+/// How often a worker closes connections that nobody will use again.
+const SWEEP: Duration = Duration::from_secs(5);
+
+/// How long an idle connection may be used. An upstream that announces its own idle timeout
+/// closes at that moment, and a request sent then is lost: stop a second early.
+pub fn usable_for(idle_timeout: Duration, announced: Option<Duration>) -> Duration {
+    announced.map_or(idle_timeout, |k| {
+        idle_timeout.min(k.saturating_sub(Duration::from_secs(1)))
+    })
+}
+
+/// Look after the idle connections of this worker, both here and in the fast lane, for as
+/// long as there are any. The next request takes the one used last, so without this the
+/// others stay open after a burst, and all of them once an upstream is gone.
+pub fn keep_swept() {
+    if SWEEPING.replace(true) {
+        return;
+    }
+    tokio::spawn(async {
+        loop {
+            tokio::time::sleep(SWEEP).await;
+            let now = Instant::now();
+            let here = IDLE.with(|m| {
+                let mut m = m.borrow_mut();
+                m.retain(|_, list| {
+                    list.retain(|(s, _, t, keep)| !s.is_closed() && now.duration_since(*t) < *keep);
+                    !list.is_empty()
+                });
+                m.is_empty()
+            });
+            if super::fast::sweep(now) && here {
+                SWEEPING.set(false);
+                return;
+            }
+        }
+    });
 }
 
 pub enum PoolError {
@@ -45,8 +84,9 @@ fn take_idle(hostport: &str, idle_timeout: Duration) -> Option<(Sender, Mark)> {
         let mut m = m.borrow_mut();
         let list = m.get_mut(hostport)?;
         let now = Instant::now();
-        while let Some((s, m, t)) = list.pop() {
-            if !s.is_closed() && now.duration_since(t) < idle_timeout {
+        while let Some((s, m, t, keep)) = list.pop() {
+            // the pool is shared, and whoever put it there may have had a longer limit
+            if !s.is_closed() && now.duration_since(t) < keep.min(idle_timeout) {
                 return Some((s, m));
             }
         }
@@ -54,19 +94,21 @@ fn take_idle(hostport: &str, idle_timeout: Duration) -> Option<(Sender, Mark)> {
     })
 }
 
-pub fn put_idle(hostport: &str, s: Sender, mark: Mark, max_idle: usize) {
-    if s.is_closed() || max_idle == 0 {
+pub fn put_idle(hostport: &str, s: Sender, mark: Mark, max_idle: usize, keep: Duration) {
+    if s.is_closed() || max_idle == 0 || keep.is_zero() {
         return;
     }
+    keep_swept();
+    let idle = (s, mark, Instant::now(), keep);
     IDLE.with(|m| {
         let mut m = m.borrow_mut();
         if let Some(list) = m.get_mut(hostport) {
             if list.len() < max_idle {
-                list.push((s, mark, Instant::now()));
+                list.push(idle);
             }
             return;
         }
-        m.insert(hostport.into(), vec![(s, mark, Instant::now())]);
+        m.insert(hostport.into(), vec![idle]);
     });
 }
 
@@ -105,12 +147,14 @@ async fn connect(hostport: &str, dial_timeout: Duration) -> Result<(Sender, Mark
 pub type InUse = parking_lot::Mutex<Option<Mark>>;
 
 /// Send a request, reusing an idle connection when there is one. A request that never left
-/// because the idle connection had just closed is resent once on a fresh connection.
+/// because the idle connection had just closed is resent once on a fresh connection. So is
+/// one that left and got no answer, when it is `idempotent` and has no body.
 pub async fn send(
     hostport: &str,
     req: http::Request<Body>,
     dial_timeout: Duration,
     idle_timeout: Duration,
+    idempotent: bool,
     in_use: &InUse,
 ) -> Result<(http::Response<hyper::body::Incoming>, Sender, Mark), PoolError> {
     let mut req = req;
@@ -123,11 +167,28 @@ pub async fn send(
             ))
     {
         *in_use.lock() = Some(mark.clone());
+        let again = (idempotent && hyper::body::Body::is_end_stream(req.body())).then(|| {
+            let (method, uri) = (req.method().clone(), req.uri().clone());
+            (method, uri, req.version(), req.headers().clone())
+        });
         match s.try_send_request(req).await {
             Ok(resp) => return Ok((resp, s, mark)),
             Err(mut e) => match e.take_message() {
                 Some(back) => req = back,
-                None => return Err(PoolError::Upstream(e.into_error())),
+                None => {
+                    let e = e.into_error();
+                    match again {
+                        // the upstream closed it at the very moment we used it
+                        Some((method, uri, version, headers)) if !e.is_parse() => {
+                            req = http::Request::new(crate::http::empty_body());
+                            *req.method_mut() = method;
+                            *req.uri_mut() = uri;
+                            *req.version_mut() = version;
+                            *req.headers_mut() = headers;
+                        }
+                        _ => return Err(PoolError::Upstream(e)),
+                    }
+                }
             },
         }
         *in_use.lock() = None;

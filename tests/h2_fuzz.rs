@@ -1,6 +1,7 @@
 //! Throws damaged and hostile HTTP/2 frame sequences at the server's own HTTP/2 engine over
 //! real TLS connections. Nothing may panic, hang a worker or stop the server from answering.
 
+mod common;
 use nginr::server::Server;
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
 use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
@@ -225,11 +226,7 @@ async fn one_request_names_one_host() {
     let dir = tempfile::tempdir().unwrap();
     std::fs::write(dir.path().join("a.txt"), "alpha").unwrap();
     let store = tempfile::tempdir().unwrap();
-    let port = std::net::TcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port();
+    let port = common::free_port();
     let src = format!(
         "{{\n\tadmin off\n\tstorage {}\n}}\nhttps://localhost:{port} {{\n\treverse_proxy 127.0.0.1:{up}\n}}\n",
         store.path().display(),
@@ -295,11 +292,7 @@ async fn one_request_names_one_host() {
 async fn a_body_that_never_arrives_is_given_up_on() {
     nginr::init_crypto();
     let store = tempfile::tempdir().unwrap();
-    let port = std::net::TcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port();
+    let port = common::free_port();
     let src = format!(
         "{{\n\tadmin off\n\tstorage {}\n\tservers {{\n\t\ttimeouts {{\n\t\t\tread_body 1s\n\t\t}}\n\t}}\n}}\nhttps://localhost:{port} {{\n\treverse_proxy 127.0.0.1:9\n}}\n",
         store.path().display(),
@@ -396,11 +389,7 @@ async fn hostile_frames_do_not_break_the_server() {
     std::fs::write(dir.path().join("a.txt"), "alpha").unwrap();
     std::fs::write(dir.path().join("big.bin"), vec![1u8; 300_000]).unwrap();
     let store = tempfile::tempdir().unwrap();
-    let port = std::net::TcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port();
+    let port = common::free_port();
     let src = format!(
         "{{\n\tadmin off\n\tstorage {}\n}}\nhttps://localhost:{port} {{\n\troot * {}\n\tfile_server\n}}\n",
         store.path().display(),
@@ -472,4 +461,150 @@ async fn hostile_frames_do_not_break_the_server() {
         assert_eq!(r.text().await.unwrap(), "alpha");
     }
     assert!(!PANICKED.load(Ordering::SeqCst), "a task panicked");
+}
+
+/// How much a client may send ahead decides how fast an upload from far away is. The window
+/// has to open up while the upstream takes what comes, and stay bounded when it does not.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_window_grows_with_an_upload_that_is_read() {
+    nginr::init_crypto();
+    let store = tempfile::tempdir().unwrap();
+    let up = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let to = up.local_addr().unwrap();
+    // reads everything on the first connection and nothing on the second
+    tokio::spawn(async move {
+        let (mut a, _) = up.accept().await.unwrap();
+        tokio::spawn(async move {
+            let mut b = vec![0; 1 << 16];
+            while a.read(&mut b).await.is_ok_and(|n| n > 0) {}
+        });
+        let _b = up.accept().await.unwrap();
+        std::future::pending::<()>().await
+    });
+    let port = common::free_port();
+    let src = format!(
+        "{{\n\tadmin off\n\tstorage {}\n}}\nhttps://localhost:{port} {{\n\treverse_proxy {to}\n}}\n",
+        store.path().display(),
+    );
+    let server = Server::new(nginr::config::build::load_str(&src, "test").unwrap(), None);
+    server.start().await.unwrap();
+    let mut granted = Vec::new();
+    for _ in 0..2 {
+        let tcp = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+        let name = ServerName::try_from("localhost").unwrap();
+        let s = connector().connect(name, tcp).await.unwrap();
+        let (mut r, mut w) = tokio::io::split(s);
+        let mut block = vec![0x83, 0x87, 0x41, 9];
+        block.extend_from_slice(b"localhost");
+        block.extend_from_slice(&[0x04, 2]);
+        block.extend_from_slice(b"/x");
+        let mut out = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n".to_vec();
+        frame(&mut out, 4, 0, 0, &[]);
+        frame(&mut out, 1, 0x04, 1, &block);
+        w.write_all(&out).await.unwrap();
+        // use up every window that is granted, and note the largest one
+        let (mut window, mut largest, mut sent) = (65_535usize, 65_535usize, 0usize);
+        while sent < 40 << 20 {
+            let mut out = Vec::new();
+            while window > 0 {
+                let n = window.min(16384);
+                frame(&mut out, 0, 0, 1, &vec![0; n]);
+                window -= n;
+                sent += n;
+            }
+            w.write_all(&out).await.unwrap();
+            w.flush().await.unwrap();
+            while window == 0 {
+                let mut h = [0u8; 9];
+                let next = tokio::time::timeout(Duration::from_secs(2), r.read_exact(&mut h));
+                match next.await {
+                    Ok(r) => r.expect("the connection ended"),
+                    Err(_) => break,
+                };
+                let mut p = vec![0; u32::from_be_bytes([0, h[0], h[1], h[2]]) as usize];
+                r.read_exact(&mut p).await.unwrap();
+                assert!(h[3] != 3 && h[3] != 7, "refused: {h:?} {p:?}");
+                if h[3] == 8 && h[8] == 1 {
+                    window += u32::from_be_bytes([p[0], p[1], p[2], p[3]]) as usize;
+                }
+            }
+            if window == 0 {
+                break;
+            }
+            largest = largest.max(window);
+        }
+        granted.push((largest, sent));
+    }
+    assert!(
+        granted[0].0 >= 1 << 20 && granted[0].1 >= 40 << 20,
+        "{granted:?}"
+    );
+    // what the system buffers on the way comes on top of the window
+    assert!(granted[1].1 < 24 << 20, "{granted:?}");
+}
+
+/// A client may ask for a hundred large answers and take none of them. What is read ahead
+/// for it has to have a limit for the whole connection.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_client_that_takes_nothing_is_not_read_ahead_for() {
+    static SENT: AtomicUsize = AtomicUsize::new(0);
+    nginr::init_crypto();
+    let store = tempfile::tempdir().unwrap();
+    let up = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let to = up.local_addr().unwrap();
+    tokio::spawn(async move {
+        while let Ok((mut s, _)) = up.accept().await {
+            // the system buffers little, so that what is sent is what nginr has taken
+            let _ = socket2::SockRef::from(&s).set_send_buffer_size(4096);
+            tokio::spawn(async move {
+                let mut b = [0; 4096];
+                let _ = s.read(&mut b).await;
+                let _ = s
+                    .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 100000000\r\n\r\n")
+                    .await;
+                while let Ok(n) = s.write(&b).await {
+                    SENT.fetch_add(n, Ordering::SeqCst);
+                }
+            });
+        }
+    });
+    let port = common::free_port();
+    let src = format!(
+        "{{\n\tadmin off\n\tstorage {}\n}}\nhttps://localhost:{port} {{\n\treverse_proxy {to}\n}}\n",
+        store.path().display(),
+    );
+    let server = Server::new(nginr::config::build::load_str(&src, "test").unwrap(), None);
+    server.start().await.unwrap();
+    let tcp = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+    let name = ServerName::try_from("localhost").unwrap();
+    let mut s = connector().connect(name, tcp).await.unwrap();
+    let mut out = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n".to_vec();
+    frame(&mut out, 4, 0, 0, &[0, 4, 0, 0, 0, 0]);
+    let mut block = vec![0x82, 0x87, 0x41, 9];
+    block.extend_from_slice(b"localhost");
+    block.extend_from_slice(&[0x04, 2]);
+    block.extend_from_slice(b"/x");
+    for i in 0..100 {
+        frame(&mut out, 1, 0x05, 1 + 2 * i, &block);
+    }
+    s.write_all(&out).await.unwrap();
+    s.flush().await.unwrap();
+    let (mut before, started) = (0, std::time::Instant::now());
+    loop {
+        assert!(started.elapsed().as_secs() < 20, "no end: {before} bytes");
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        let now = SENT.load(Ordering::SeqCst);
+        if now == before && now > 0 {
+            break;
+        }
+        before = now;
+    }
+    let system = 100 * common::swallowed().await;
+    println!(
+        "taken: {} KB, the system: {} KB",
+        before >> 10,
+        system >> 10
+    );
+    let ours = before.saturating_sub(system);
+    assert!(ours < 25 << 20, "{ours} bytes for a client that reads none");
 }

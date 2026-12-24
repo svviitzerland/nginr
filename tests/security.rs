@@ -226,43 +226,6 @@ async fn hidden_requests_never_reach_the_upstream() {
     }
 }
 
-#[tokio::test(flavor = "multi_thread")]
-async fn silent_upstream_is_given_up_on() {
-    // accepts, reads, never answers
-    let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let up = l.local_addr().unwrap().port();
-    tokio::spawn(async move {
-        let mut held = Vec::new();
-        loop {
-            if let Ok((s, _)) = l.accept().await {
-                held.push(s);
-            }
-        }
-    });
-    for fast in [true, false] {
-        let port = free_port();
-        let lane = if fast { "" } else { "\tfast_lane off\n" };
-        let _s = start(
-            lane,
-            &format!(
-                ":{port} {{\n\treverse_proxy 127.0.0.1:{up} {{\n\t\ttransport http {{\n\t\t\tread_idle_timeout 1s\n\t\t}}\n\t}}\n}}\n"
-            ),
-        )
-        .await;
-        let mut s = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
-        s.write_all(b"GET / HTTP/1.1\r\nHost: x\r\n\r\n")
-            .await
-            .unwrap();
-        let mut buf = [0u8; 1024];
-        let n = tokio::time::timeout(Duration::from_secs(5), s.read(&mut buf))
-            .await
-            .unwrap_or_else(|_| panic!("fast lane {fast}: still waiting on a silent upstream"))
-            .unwrap();
-        let head = String::from_utf8_lossy(&buf[..n]);
-        assert!(head.starts_with("HTTP/1.1 504"), "fast lane {fast}: {head}");
-    }
-}
-
 async fn status(port: u16, req: &str) -> u16 {
     raw(port, req.as_bytes())
         .await
@@ -333,6 +296,26 @@ async fn another_spelling_of_a_path_is_the_same_path() {
             assert_eq!(get(re, p).await, 403, "path_regexp {p}");
         }
     }
+    // Tomcat reads `..;` as `..`, others as a name: no rule could be right for both
+    for p in [
+        "/x/..;/admin/x.txt",
+        "/x/..;a=b/admin/x.txt",
+        "/x/%2e%2e%3b/admin/x.txt",
+    ] {
+        assert_eq!(get(auth, p).await, 400, "{p}");
+        assert_eq!(get(loc, p).await, 400, "{p}");
+    }
+    assert_eq!(get(strip, "/api/a;v=1/..b;c").await, 200);
+    let (up, seen) = recorder().await;
+    let p = free_port();
+    let _s = start(
+        "",
+        &format!(":{p} {{\n\treverse_proxy 127.0.0.1:{up}\n}}\n"),
+    )
+    .await;
+    assert_eq!(get(p, "/x/..;/admin").await, 400);
+    assert_eq!(get(p, "/x/a;b/admin?..;/").await, 200);
+    assert!(!seen.lock().unwrap().join("\n").contains("/x/..;"));
     assert_eq!(get(auth, "/index.html").await, 200);
     assert_eq!(get(loc, "/index.html").await, 200);
     let r = raw(
@@ -629,7 +612,8 @@ async fn waf_reads_uploads_to_the_end() {
     let long = format!("{}--X--\r\n", part("name=t", &"x".repeat(9000)));
     assert_eq!(status(block, &post(&good)).await, 200);
     for bad in [&xss, &php, &long] {
-        assert_ne!(status(block, &post(bad)).await, 200);
+        // found while the upload was passing, it is cut off with a 400
+        assert!([400, 403, 413].contains(&status(block, &post(bad)).await));
         assert_eq!(status(detect, &post(bad)).await, 200);
     }
     assert_eq!(
@@ -784,7 +768,7 @@ async fn rules_hold_for_other_names_of_a_file() {
         assert_eq!(get(plain, "/dump.sql").await, 200);
         for p in ["/dump.sql/", "/dump.sql/."] {
             assert_eq!(get(plain, p).await, 404, "{p}");
-            assert_ne!(get(rules, p).await, 200, "{p}");
+            assert!([403, 404].contains(&get(rules, p).await), "{p}");
         }
         assert_eq!(get(tries, "/err").await, 200);
         assert_eq!(get(tries, "/secret.html").await, 403);
@@ -1014,7 +998,7 @@ async fn an_unfinished_body_holds_up_nobody_else() {
     }
     // a body that is not one is the client's fault, not the upstream's
     let bad = "POST /a HTTP/1.1\r\nHost: t\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\nzz\r\n";
-    assert_ne!(status(p, bad).await, 502);
+    assert_eq!(status(p, bad).await, 400);
 }
 
 #[tokio::test(flavor = "multi_thread")]

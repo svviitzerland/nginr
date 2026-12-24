@@ -6,13 +6,8 @@ use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 
-fn free_port() -> u16 {
-    std::net::TcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port()
-}
+mod common;
+use common::free_port;
 
 type Client = h3::client::SendRequest<h3_quinn::OpenStreams, Bytes>;
 
@@ -34,7 +29,11 @@ fn config(site: &str, timeouts: &str, body: &str) -> nginr::config::build::Runti
 }
 
 async fn connect(port: u16) -> (Client, quinn::Endpoint) {
-    let (conn, ep) = quic(port).await;
+    connect_with(port, Default::default()).await
+}
+
+async fn connect_with(port: u16, t: quinn::TransportConfig) -> (Client, quinn::Endpoint) {
+    let (conn, ep) = quic_with(port, t).await;
     let (mut driver, send) = h3::client::new(h3_quinn::Connection::new(conn))
         .await
         .unwrap();
@@ -44,6 +43,13 @@ async fn connect(port: u16) -> (Client, quinn::Endpoint) {
 
 /// A bare QUIC connection, to send what a proper client never would.
 async fn quic(port: u16) -> (quinn::Connection, quinn::Endpoint) {
+    quic_with(port, Default::default()).await
+}
+
+async fn quic_with(
+    port: u16,
+    transport: quinn::TransportConfig,
+) -> (quinn::Connection, quinn::Endpoint) {
     #[derive(Debug)]
     struct Any(Arc<rustls::crypto::CryptoProvider>);
     use rustls::client::danger::*;
@@ -88,9 +94,11 @@ async fn quic(port: u16) -> (quinn::Connection, quinn::Endpoint) {
         .with_no_client_auth();
     tls.alpn_protocols = vec![b"h3".to_vec()];
     let mut ep = quinn::Endpoint::client("127.0.0.1:0".parse().unwrap()).unwrap();
-    ep.set_default_client_config(quinn::ClientConfig::new(Arc::new(
+    let mut cfg = quinn::ClientConfig::new(Arc::new(
         quinn::crypto::rustls::QuicClientConfig::try_from(tls).unwrap(),
-    )));
+    ));
+    cfg.transport_config(Arc::new(transport));
+    ep.set_default_client_config(cfg);
     let conn = ep
         .connect(([127, 0, 0, 1], port).into(), "localhost")
         .unwrap()
@@ -444,4 +452,60 @@ async fn what_a_site_says_and_a_reload_changes() {
     let end = tokio::time::timeout(Duration::from_secs(4), new.closed()).await;
     end.expect("the old timeout is still in use");
     assert!(old.close_reason().is_none());
+}
+
+/// A client may ask for a hundred large answers and take none of them. What is read ahead
+/// for it has to have a limit for the whole connection.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_client_that_takes_nothing_is_not_read_ahead_for() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    static SENT: AtomicUsize = AtomicUsize::new(0);
+    let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let up = l.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        while let Ok((mut s, _)) = l.accept().await {
+            // the system buffers little, so that what is sent is what nginr has taken
+            let _ = socket2::SockRef::from(&s).set_send_buffer_size(4096);
+            tokio::spawn(async move {
+                let mut b = [0; 4096];
+                let _ = s.read(&mut b).await;
+                let _ = s
+                    .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 100000000\r\n\r\n")
+                    .await;
+                while let Ok(n) = s.write(&b).await {
+                    SENT.fetch_add(n, Ordering::SeqCst);
+                }
+            });
+        }
+    });
+    let port = free_port();
+    let _s = start(port, &format!("\treverse_proxy 127.0.0.1:{up}")).await;
+    let mut t = quinn::TransportConfig::default();
+    t.stream_receive_window(1024u32.into());
+    let (mut c, _ep) = connect_with(port, t).await;
+    let mut open = Vec::new();
+    for _ in 0..100 {
+        let r = http::Request::get(format!("https://localhost:{port}/x"));
+        let mut s = c.send_request(r.body(()).unwrap()).await.unwrap();
+        s.finish().await.unwrap();
+        open.push(s);
+    }
+    let (mut before, started) = (0, std::time::Instant::now());
+    loop {
+        assert!(started.elapsed().as_secs() < 20, "no end: {before} bytes");
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        let now = SENT.load(Ordering::SeqCst);
+        if now == before && now > 0 {
+            break;
+        }
+        before = now;
+    }
+    let system = 100 * common::swallowed().await;
+    println!(
+        "taken: {} KB, the system: {} KB",
+        before >> 10,
+        system >> 10
+    );
+    let ours = before.saturating_sub(system);
+    assert!(ours < 25 << 20, "{ours} bytes for a client that reads none");
 }
