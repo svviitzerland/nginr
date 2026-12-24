@@ -1041,3 +1041,38 @@ async fn turns_are_even_and_files_come_before_the_app() {
     }
     assert!((30..=70).contains(&one), "{one} of 100");
 }
+
+/// Browsers split cookies over HTTP/2. An HTTP/1 app gets them in one line.
+#[tokio::test(flavor = "multi_thread")]
+async fn split_cookies_are_joined() {
+    let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let (port, back) = (free_port(), l.local_addr().unwrap().port());
+    start(
+        "\tservers {\n\t\tprotocols h1 h2 h2c\n\t}\n",
+        &format!(":{port} {{\n\treverse_proxy 127.0.0.1:{back}\n}}\n"),
+    )
+    .await;
+    let mut head = Vec::new();
+    for (n, v) in [
+        (":method", "GET"),
+        (":scheme", "http"),
+        (":path", "/"),
+        (":authority", "a.test"),
+        ("cookie", "a=1"),
+        ("cookie", "b=2"),
+    ] {
+        head.extend([0, n.len() as u8]);
+        head.extend(n.bytes());
+        head.push(v.len() as u8);
+        head.extend(v.bytes());
+    }
+    let mut out = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n".to_vec();
+    out.extend([0, 0, 0, 4, 0, 0, 0, 0, 0]);
+    out.extend([0, 0, head.len() as u8, 1, 5, 0, 0, 0, 1]);
+    out.extend(head);
+    let mut c = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+    c.write_all(&out).await.unwrap();
+    let (mut s, _) = l.accept().await.unwrap();
+    let r = request(&mut s).await.unwrap();
+    assert!(r.contains("cookie: a=1; b=2\r\n"), "{r}");
+}

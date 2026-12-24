@@ -40,6 +40,9 @@ where
             crate::http::IdleBody::new(b.map_err(Into::into).boxed_unsync(), limit).boxed_unsync()
         }
     });
+    if req.version() == http::Version::HTTP_2 {
+        join_cookies(req.headers_mut());
+    }
     if !crate::http::host_ok(&req) {
         let r = crate::http::error_response(StatusCode::BAD_REQUEST);
         metrics_observe(&r, &Ctx::new(remote, local, tls, "/".parse().unwrap()));
@@ -201,6 +204,22 @@ where
         });
     }
     Ok(resp)
+}
+
+/// HTTP/2 clients may send one Cookie field per pair. Everything behind this point, HTTP/1
+/// upstreams first of all, expects a single one (RFC 9113 section 8.2.3).
+fn join_cookies(h: &mut http::HeaderMap) {
+    if h.get_all(header::COOKIE).iter().nth(1).is_none() {
+        return;
+    }
+    let all: Vec<&[u8]> = h
+        .get_all(header::COOKIE)
+        .iter()
+        .map(|v| v.as_bytes())
+        .collect();
+    if let Ok(v) = HeaderValue::from_bytes(&all.join(&b"; "[..])) {
+        h.insert(header::COOKIE, v);
+    }
 }
 
 /// Remove the fields a client's `Connection` names, before anything else runs. Later on the
