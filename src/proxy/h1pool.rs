@@ -5,6 +5,8 @@
 //! Each worker thread keeps idle connections in its own list (nginx `keepalive` is per
 //! worker too), so checkout and checkin never touch memory another core writes.
 
+use super::transport::Sock;
+use super::upstream::UNIX;
 use super::watch::{Mark, WatchIo};
 use crate::http::Body;
 use hyper::client::conn::http1::{self, SendRequest};
@@ -69,14 +71,21 @@ pub fn put_idle(hostport: &str, s: Sender, mark: Mark, max_idle: usize) {
 }
 
 async fn connect(hostport: &str, dial_timeout: Duration) -> Result<(Sender, Mark), PoolError> {
-    let stream =
-        match tokio::time::timeout(dial_timeout, tokio::net::TcpStream::connect(hostport)).await {
-            Ok(Ok(s)) => s,
-            Ok(Err(e)) => return Err(PoolError::Connect(e.to_string())),
-            Err(_) => return Err(PoolError::Timeout),
-        };
-    let _ = stream.set_nodelay(true);
-    let io = WatchIo::new(TokioIo::new(stream));
+    let dial = async {
+        if let Some(path) = hostport.strip_prefix(UNIX) {
+            let s = tokio::net::UnixStream::connect(path).await?;
+            return Ok(Sock::Unix(TokioIo::new(s)));
+        }
+        let s = tokio::net::TcpStream::connect(hostport).await?;
+        let _ = s.set_nodelay(true);
+        Ok::<_, std::io::Error>(Sock::Tcp(TokioIo::new(s)))
+    };
+    let stream = match tokio::time::timeout(dial_timeout, dial).await {
+        Ok(Ok(s)) => s,
+        Ok(Err(e)) => return Err(PoolError::Connect(e.to_string())),
+        Err(_) => return Err(PoolError::Timeout),
+    };
+    let io = WatchIo::new(stream);
     let mark = io.mark();
     let (sender, conn) = http1::Builder::new()
         .preserve_header_case(false)

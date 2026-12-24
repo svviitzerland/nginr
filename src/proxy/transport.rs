@@ -2,16 +2,134 @@
 //! connection pool — across every proxy, site and worker thread.
 
 use crate::http::Body;
-use hyper_util::client::legacy::connect::HttpConnector;
+use hyper_util::client::legacy::connect::{Connected, Connection, HttpConnector};
+use hyper_util::rt::TokioIo;
 use hyper_util::rt::{TokioExecutor, TokioTimer};
 use std::collections::HashMap;
-use std::sync::Arc;
+use std::future::Future;
+use std::io;
+use std::path::PathBuf;
+use std::pin::Pin;
+use std::sync::{Arc, LazyLock};
+use std::task::{Context, Poll};
 use std::time::Duration;
 
 pub type Client = hyper_util::client::legacy::Client<
-    super::watch::Watch<hyper_rustls::HttpsConnector<HttpConnector>>,
+    super::watch::Watch<hyper_rustls::HttpsConnector<Dial>>,
     Body,
 >;
+
+/// The unix sockets named in a configuration. A URL can not hold a path as its host, so
+/// each gets a host name of its own, and only sockets with such a name can be reached.
+static SOCKETS: LazyLock<parking_lot::RwLock<Vec<PathBuf>>> = LazyLock::new(Default::default);
+const SOCKET_NAME: &str = ".socket.nginr.invalid";
+
+/// The host name that stands for a unix socket in a URL.
+pub fn socket_name(path: &str) -> String {
+    let mut all = SOCKETS.write();
+    let path = PathBuf::from(path);
+    let i = all.iter().position(|p| *p == path).unwrap_or_else(|| {
+        all.push(path);
+        all.len() - 1
+    });
+    format!("{i}{SOCKET_NAME}")
+}
+
+/// A connection to an upstream.
+pub enum Sock {
+    Tcp(TokioIo<tokio::net::TcpStream>),
+    Unix(TokioIo<tokio::net::UnixStream>),
+}
+
+macro_rules! either {
+    ($me:expr, $s:ident => $e:expr) => {
+        match $me.get_mut() {
+            Sock::Tcp($s) => $e,
+            Sock::Unix($s) => $e,
+        }
+    };
+}
+
+impl hyper::rt::Read for Sock {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: hyper::rt::ReadBufCursor<'_>,
+    ) -> Poll<io::Result<()>> {
+        either!(self, s => Pin::new(s).poll_read(cx, buf))
+    }
+}
+
+impl hyper::rt::Write for Sock {
+    fn poll_write(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        either!(self, s => Pin::new(s).poll_write(cx, buf))
+    }
+    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        either!(self, s => Pin::new(s).poll_flush(cx))
+    }
+    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        either!(self, s => Pin::new(s).poll_shutdown(cx))
+    }
+    fn is_write_vectored(&self) -> bool {
+        match self {
+            Sock::Tcp(s) => s.is_write_vectored(),
+            Sock::Unix(s) => s.is_write_vectored(),
+        }
+    }
+    fn poll_write_vectored(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        bufs: &[io::IoSlice<'_>],
+    ) -> Poll<io::Result<usize>> {
+        either!(self, s => Pin::new(s).poll_write_vectored(cx, bufs))
+    }
+}
+
+impl Connection for Sock {
+    fn connected(&self) -> Connected {
+        match self {
+            Sock::Tcp(s) => s.connected(),
+            Sock::Unix(_) => Connected::new(),
+        }
+    }
+}
+
+/// Connects over TCP, or to a unix socket when the host is a [`socket_name`].
+#[derive(Clone)]
+pub struct Dial {
+    tcp: HttpConnector,
+    timeout: Duration,
+}
+
+impl tower_service::Service<http::Uri> for Dial {
+    type Response = Sock;
+    type Error = crate::http::BoxError;
+    type Future = Pin<Box<dyn Future<Output = Result<Sock, Self::Error>> + Send>>;
+
+    fn poll_ready(&mut self, cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
+        self.tcp.poll_ready(cx).map_err(Into::into)
+    }
+
+    fn call(&mut self, dst: http::Uri) -> Self::Future {
+        let socket = dst.host().and_then(|h| h.strip_suffix(SOCKET_NAME));
+        if let Some(i) = socket.and_then(|i| i.parse::<usize>().ok()) {
+            let path = SOCKETS.read().get(i).cloned();
+            let limit = self.timeout;
+            return Box::pin(async move {
+                let path = path.ok_or("no such socket")?;
+                let s =
+                    tokio::time::timeout(limit, tokio::net::UnixStream::connect(path)).await??;
+                Ok(Sock::Unix(TokioIo::new(s)))
+            });
+        }
+        let f = self.tcp.call(dst);
+        Box::pin(async move { Ok(Sock::Tcp(f.await?)) })
+    }
+}
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct TransportCfg {
@@ -64,7 +182,10 @@ fn build(cfg: &TransportCfg) -> Client {
     let builder = hyper_rustls::HttpsConnectorBuilder::new()
         .with_tls_config(tls)
         .https_or_http();
-    let conn = builder.enable_http1().enable_http2().wrap_connector(http);
+    let conn = builder.enable_http1().enable_http2().wrap_connector(Dial {
+        tcp: http,
+        timeout: cfg.dial_timeout,
+    });
 
     let mut b = hyper_util::client::legacy::Client::builder(TokioExecutor::new());
     b.timer(TokioTimer::new())
