@@ -196,9 +196,15 @@ fn main() {
                 eprintln!("no config file found");
                 std::process::exit(2);
             };
-            match nginr::config::parser::parse_file(&path) {
-                Ok(doc) => {
-                    let out = nginr::config::parser::format_document(&doc);
+            let formatted = nginr::config::parser::parse_file(&path)
+                .map_err(|e| e.to_string())
+                .and_then(|_| std::fs::read_to_string(&path).map_err(|e| e.to_string()))
+                .and_then(|src| {
+                    nginr::config::lexer::format_source(&src, &path.display().to_string())
+                        .map_err(|e| e.to_string())
+                });
+            match formatted {
+                Ok(out) => {
                     if overwrite {
                         if let Err(e) = std::fs::write(&path, out) {
                             eprintln!("{e}");
