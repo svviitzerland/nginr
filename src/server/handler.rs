@@ -70,6 +70,12 @@ where
                 .map(|v| v.as_bytes()),
         );
     }
+    if crate::crowdsec::blocks(ctx.client) {
+        let r = crate::http::error_response(StatusCode::FORBIDDEN);
+        crate::metrics::CROWDSEC_BLOCKED.inc();
+        site.stats.observe(403, ctx.start.elapsed().as_secs_f64());
+        return Ok(r);
+    }
     drop_listed(req.headers_mut());
     // Request facts kept for logging and for handle_errors (which needs a request to route).
     let need_snapshot = site.log.is_some() || site.errors.is_some();

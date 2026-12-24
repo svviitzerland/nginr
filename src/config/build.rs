@@ -5,6 +5,7 @@ use crate::http::matcher::{HostPattern, MatcherSet};
 use crate::http::route::{Entry, compile_block};
 use crate::logging::AccessLog;
 use crate::proxy::stream::StreamProxy;
+use crate::tls::dns::Dns;
 use crate::util::{Cidr, parse_duration};
 use parking_lot::Mutex;
 use std::collections::{BTreeMap, HashMap};
@@ -27,12 +28,20 @@ pub struct GlobalOptions {
     pub admin: Option<String>,
     pub email: Option<String>,
     pub acme_ca: String,
+    /// Root certificate of a private ACME CA (step-ca, Pebble).
+    pub acme_ca_root: Option<PathBuf>,
+    /// DNS provider for every site that has none of its own.
+    pub acme_dns: Option<Arc<Dns>>,
     pub storage: PathBuf,
     pub http_port: u16,
     pub https_port: u16,
     pub auto_https: AutoHttps,
     pub grace_period: Duration,
     pub trusted_proxies: Vec<Cidr>,
+    /// Balancers that start each connection with a PROXY header.
+    pub proxy_protocol: Vec<Cidr>,
+    pub docker: Option<crate::docker::Cfg>,
+    pub crowdsec: Option<crate::crowdsec::Cfg>,
     pub debug: bool,
     pub max_connections: usize,
     /// Connections one client address may hold at once (0: no limit). IPv6 clients are
@@ -82,12 +91,17 @@ impl Default for GlobalOptions {
             admin: Some("localhost:2019".into()),
             email: None,
             acme_ca: LETS_ENCRYPT.into(),
+            acme_ca_root: None,
+            acme_dns: None,
             storage: default_storage(),
             http_port: 80,
             https_port: 443,
             auto_https: AutoHttps::On,
             grace_period: Duration::from_secs(10),
             trusted_proxies: vec![],
+            proxy_protocol: vec![],
+            docker: None,
+            crowdsec: None,
             debug: false,
             max_connections: 0,
             max_connections_per_ip: 0,
@@ -121,6 +135,8 @@ fn parse_global(nodes: &[Node]) -> Result<GlobalOptions, String> {
             }
             "email" => g.email = Some(need()?.to_string()),
             "acme_ca" => g.acme_ca = need()?.to_string(),
+            "acme_ca_root" => g.acme_ca_root = Some(need()?.into()),
+            "acme_dns" => g.acme_dns = Some(Arc::new(Dns::build(n)?)),
             "acme_staging" => g.acme_ca = LETS_ENCRYPT_STAGING.into(),
             "storage" => g.storage = need()?.into(),
             "http_port" => {
@@ -145,20 +161,10 @@ fn parse_global(nodes: &[Node]) -> Result<GlobalOptions, String> {
                 g.grace_period =
                     parse_duration(need()?).ok_or_else(|| format!("{}: bad duration", n.loc()))?
             }
-            "trusted_proxies" => {
-                for a in &n.args {
-                    if a == "static" {
-                        continue;
-                    }
-                    if a == "private_ranges" {
-                        g.trusted_proxies.extend(Cidr::private_ranges());
-                    } else {
-                        g.trusted_proxies.push(
-                            Cidr::parse(a).ok_or_else(|| format!("{}: bad CIDR {a}", n.loc()))?,
-                        );
-                    }
-                }
-            }
+            "trusted_proxies" => g.trusted_proxies.extend(n.networks()?),
+            "proxy_protocol" => g.proxy_protocol.extend(n.networks()?),
+            "docker" => g.docker = Some(crate::docker::Cfg::build(n)?),
+            "crowdsec" => g.crowdsec = Some(crate::crowdsec::Cfg::build(n)?),
             "debug" => g.debug = true,
             "workers" => {
                 g.workers = Some(
@@ -174,37 +180,22 @@ fn parse_global(nodes: &[Node]) -> Result<GlobalOptions, String> {
                         .map_err(|_| format!("{}: bad bind address", n.loc()))?,
                 )
             }
-            "max_connections" => {
-                g.max_connections = need()?
-                    .parse()
-                    .map_err(|_| format!("{}: bad number", n.loc()))?
-            }
-            "max_connections_per_ip" => {
-                g.max_connections_per_ip = need()?
-                    .parse()
-                    .map_err(|_| format!("{}: bad number", n.loc()))?
-            }
+            "max_connections" => g.max_connections = n.number()?,
+            "max_connections_per_ip" => g.max_connections_per_ip = n.number()?,
             "server_header" => g.server_header = a0 != Some("off"),
             "fast_lane" => g.fast_lane = a0 != Some("off"),
             "cpu_affinity" => g.cpu_affinity = a0 != Some("off"),
             "servers" => {
                 for c in n.children() {
                     match c.name.as_str() {
-                        "max_connections" => {
-                            g.max_connections =
-                                c.args.first().and_then(|v| v.parse().ok()).unwrap_or(0)
-                        }
+                        "max_connections" => g.max_connections = c.number()?,
                         "protocols" => {
                             g.h2 = c.args.iter().any(|p| p == "h2");
                             g.h2c = c.args.iter().any(|p| p == "h2c");
                         }
                         "timeouts" => {
                             for t in c.children() {
-                                let d = t
-                                    .args
-                                    .first()
-                                    .and_then(|v| parse_duration(v))
-                                    .ok_or_else(|| format!("{}: bad duration", t.loc()))?;
+                                let d = t.duration()?;
                                 match t.name.as_str() {
                                     "read_header" => g.read_header_timeout = d,
                                     "idle" => g.idle_timeout = d,
@@ -214,15 +205,7 @@ fn parse_global(nodes: &[Node]) -> Result<GlobalOptions, String> {
                                 }
                             }
                         }
-                        "trusted_proxies" => {
-                            for a in &c.args {
-                                if let Some(ci) = Cidr::parse(a) {
-                                    g.trusted_proxies.push(ci);
-                                } else if a == "private_ranges" {
-                                    g.trusted_proxies.extend(Cidr::private_ranges());
-                                }
-                            }
-                        }
+                        "trusted_proxies" => g.trusted_proxies.extend(c.networks()?),
                         o => return Err(format!("{}: unknown servers option '{o}'", c.loc())),
                     }
                 }
@@ -393,6 +376,8 @@ impl HostRouter {
 pub struct CertPlan {
     pub acme: Vec<String>,
     pub internal: Vec<String>,
+    /// Names in `acme` that are validated through DNS.
+    pub dns: HashMap<String, Arc<Dns>>,
     pub manual: Vec<(Vec<String>, PathBuf, PathBuf)>,
 }
 
@@ -402,6 +387,8 @@ pub struct Runtime {
     pub certs: CertPlan,
     pub tasks: Mutex<Vec<Task>>,
     pub source: String,
+    /// The state of the containers this was built with.
+    pub containers: u64,
     pub doc: Document,
 }
 
@@ -479,6 +466,7 @@ fn is_local_name(h: &str) -> bool {
 
 struct SiteTls {
     mode: TlsMode,
+    dns: Option<Arc<Dns>>,
 }
 
 fn site_tls(site: &SiteBlock) -> Result<Option<SiteTls>, String> {
@@ -486,6 +474,22 @@ fn site_tls(site: &SiteBlock) -> Result<Option<SiteTls>, String> {
         if d.name != "tls" {
             continue;
         }
+        // An option that is skipped in silence can be the one that keeps people out.
+        if let Some(c) = d
+            .children()
+            .iter()
+            .find(|c| !matches!(c.name.as_str(), "dns" | "issuer"))
+        {
+            return Err(format!(
+                "{}: nginr has no tls option '{}'. It knows dns and issuer",
+                c.loc(),
+                c.name
+            ));
+        }
+        let dns = match d.children().iter().find(|c| c.name == "dns") {
+            Some(c) => Some(Arc::new(Dns::build(c)?)),
+            None => None,
+        };
         let mode = match d.args.as_slice() {
             [m] if m == "internal" => TlsMode::Internal,
             [m] if m == "off" => TlsMode::None,
@@ -511,13 +515,19 @@ fn site_tls(site: &SiteBlock) -> Result<Option<SiteTls>, String> {
                 ));
             }
         };
-        return Ok(Some(SiteTls { mode }));
+        return Ok(Some(SiteTls { mode, dns }));
     }
     Ok(None)
 }
 
-pub fn build(doc: Document, source: String) -> Result<Runtime, String> {
+pub fn build(mut doc: Document, source: String) -> Result<Runtime, String> {
     let global = parse_global(&doc.global)?;
+    let containers = crate::docker::version();
+    if global.docker.is_some() {
+        // last: a host the file serves stays with the file
+        let found = crate::docker::sites(&doc.snippets);
+        doc.sites.extend(found);
+    }
     let mut b = BuildCtx::new(global.clone());
     let mut listeners: BTreeMap<SocketAddr, ListenerCfg> = BTreeMap::new();
     let mut certs = CertPlan::default();
@@ -645,7 +655,8 @@ pub fn build(doc: Document, source: String) -> Result<Runtime, String> {
                 } else {
                     TlsMode::None
                 }
-            } else if is_local_name(&host) || host.starts_with("*.") {
+            } else if is_local_name(&host) || (host.starts_with("*.") && global.acme_dns.is_none())
+            {
                 TlsMode::Internal
             } else {
                 TlsMode::Acme
@@ -664,6 +675,19 @@ pub fn build(doc: Document, source: String) -> Result<Runtime, String> {
             if has_host {
                 match &mode {
                     TlsMode::Acme => {
+                        let dns = tls_dir.as_ref().and_then(|t| t.dns.clone());
+                        match dns.or_else(|| global.acme_dns.clone()) {
+                            Some(d) => {
+                                certs.dns.insert(host.clone(), d);
+                            }
+                            None if host.starts_with("*.") => {
+                                return Err(format!(
+                                    "{}:{}: a public certificate for {host} needs a DNS provider: tls {{ dns cloudflare <token> }}",
+                                    site.file, site.line
+                                ));
+                            }
+                            None => {}
+                        }
                         if !certs.acme.contains(&host) {
                             certs.acme.push(host.clone());
                         }
@@ -787,6 +811,7 @@ pub fn build(doc: Document, source: String) -> Result<Runtime, String> {
         certs,
         tasks: Mutex::new(std::mem::take(&mut b.tasks)),
         source,
+        containers,
         doc,
     })
 }
@@ -856,6 +881,56 @@ mod tests {
         assert_eq!(rt.certs.internal, vec!["localhost"]);
         let ports: Vec<u16> = rt.listeners.keys().map(|a| a.port()).collect();
         assert!(ports.contains(&443) && ports.contains(&80) && ports.contains(&8080));
+    }
+
+    #[test]
+    fn tls_options_are_not_skipped() {
+        let site = |o: &str| {
+            load_str(
+                &format!("a.com {{\n tls {{\n  {o}\n }}\n respond x\n}}\n"),
+                "t",
+            )
+        };
+        let e = site("client_auth {\n   mode require\n  }").err().unwrap();
+        assert!(e.contains("client_auth"), "{e}");
+        assert!(site("dns cloudflare tok").is_ok());
+        assert!(site("issuer internal").is_ok());
+        assert!(site("dns cloudflare \"\"").is_err());
+        let wild = load_str("*.a.com {\n tls a@b.c\n respond x\n}\n", "t")
+            .err()
+            .unwrap();
+        assert!(wild.contains("DNS provider"), "{wild}");
+    }
+
+    #[test]
+    fn bad_values_are_not_skipped() {
+        for bad in [
+            "{\n servers {\n  trusted_proxies 10.0.0.0/99\n }\n}\n:80 {\n respond x\n}",
+            "{\n servers {\n  max_connections many\n }\n}\n:80 {\n respond x\n}",
+            ":80 {\n encode {\n  level fast\n }\n}",
+            ":80 {\n rate_limit 1r/s {\n  burst x\n }\n}",
+            ":80 {\n reverse_proxy localhost:99999\n}",
+            ":80 {\n reverse_proxy localhost:80 {\n  lb_retries x\n }\n}",
+            ":80 {\n reverse_proxy localhost:80 {\n  health_port x\n }\n}",
+            "tcp/:80 {\n proxy a:1 {\n  max_fails x\n }\n}",
+            "tcp/:80 {\n proxy a:1 weight=x\n}",
+        ] {
+            assert!(load_str(bad, "t").is_err(), "{bad}");
+        }
+        let caddy =
+            "{\n servers {\n  trusted_proxies static private_ranges\n }\n}\n:80 {\n respond x\n}";
+        assert_eq!(
+            load_str(caddy, "t").unwrap().global.trusted_proxies.len(),
+            6
+        );
+    }
+
+    #[test]
+    fn a_typo_gets_a_hint() {
+        let e = |d: &str| load_str(&format!(":80 {{\n {d}\n}}"), "t").err().unwrap();
+        assert!(e("reverse_prxy a:1").contains("Did you mean 'reverse_proxy'?"));
+        assert!(e("file_sever").contains("Did you mean 'file_server'?"));
+        assert!(!e("lua_block").contains("Did you mean"));
     }
 
     #[test]

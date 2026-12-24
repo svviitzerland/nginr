@@ -31,7 +31,7 @@
 <main id="main" class="wrap">
   <button class="btn plain doc-menu" type="button" aria-expanded="false" style="margin-top:20px">Sections</button>
   <div class="docs">
-    <aside class="side" aria-label="Docs"><h2>Start</h2><a href="#introduction">Introduction</a><a href="#install">Install</a><a href="#quick-start">Quick start</a><a href="../architecture/">Architecture</a><h2>Config</h2><a href="#nginrfile">The Nginrfile</a><a href="#addresses">Site addresses</a><a href="#matchers">Matchers and routing</a><h2>Serving</h2><a href="#static-files">Static files</a><a href="#compression">Compression</a><a href="#redirects">Redirects and rewrites</a><a href="#headers">Headers</a><h2>Proxy</h2><a href="#reverse-proxy">Reverse proxy</a><a href="#load-balancing">Load balancing</a><a href="#health-checks">Health checks</a><a href="#cache">Response cache</a><a href="#tcp">TCP proxy</a><h2>Security</h2><a href="#https">Automatic HTTPS</a><a href="#security">Security model</a><a href="#access">Access control and limits</a><a href="#waf">Firewall and bans</a><h2>Operate</h2><a href="#placeholders">Placeholders</a><a href="#logging">Logging</a><a href="#global-options">Global options</a><a href="#admin">Admin API and metrics</a><a href="#zero-downtime">Zero downtime</a><h2>More</h2><a href="#migrate">Migrate from nginx</a><a href="#benchmarks">Benchmarks</a><a href="#cli">CLI reference</a></aside>
+    <aside class="side" aria-label="Docs"><h2>Start</h2><a href="#introduction">Introduction</a><a href="#install">Install</a><a href="#quick-start">Quick start</a><a href="../architecture/">Architecture</a><h2>Config</h2><a href="#nginrfile">The Nginrfile</a><a href="#addresses">Site addresses</a><a href="#matchers">Matchers and routing</a><h2>Serving</h2><a href="#static-files">Static files</a><a href="#compression">Compression</a><a href="#redirects">Redirects and rewrites</a><a href="#headers">Headers</a><h2>Proxy</h2><a href="#reverse-proxy">Reverse proxy</a><a href="#load-balancing">Load balancing</a><a href="#health-checks">Health checks</a><a href="#php">PHP</a><a href="#containers">Container labels</a><a href="#cache">Response cache</a><a href="#tcp">TCP proxy</a><h2>Security</h2><a href="#https">Automatic HTTPS</a><a href="#security">Security model</a><a href="#access">Access control and limits</a><a href="#waf">Firewall and bans</a><h2>Operate</h2><a href="#placeholders">Placeholders</a><a href="#logging">Logging</a><a href="#global-options">Global options</a><a href="#admin">Admin API and metrics</a><a href="#zero-downtime">Zero downtime</a><h2>More</h2><a href="#migrate">Move to nginr</a><a href="#benchmarks">Benchmarks</a><a href="#cli">CLI reference</a></aside>
     <article class="prose"><section id="introduction">
 <h1>nginr docs</h1>
 <p class="lead">nginr is a web server, reverse proxy and load balancer in Rust. These docs are short on purpose. Each section shows the config you need and nothing more.</p>
@@ -41,10 +41,10 @@
 <pre><code>curl -fsSL https://raw.githubusercontent.com/svviitzerland/nginr/main/install.sh | sh</code></pre>
 <p>The script downloads the right binary from GitHub Releases, verifies its SHA-256 checksum and installs it to <code>/usr/local/bin</code>. On Linux it also allows nginr to bind ports 80 and 443 without root.</p>
 <h3>Options</h3>
-<pre><code>NGINR_VERSION=v0.1.2 sh install.sh          # a specific version
+<pre><code>NGINR_VERSION=v0.2.0 sh install.sh          # a specific version
 NGINR_INSTALL_DIR=$HOME/.local/bin sh install.sh   # another folder</code></pre>
 <h3>Docker</h3>
-<p>The image is 6 MB. It holds one static binary, runs without root and works on a read only disk.</p>
+<p>The image is a download of less than 7 MB. It holds one static binary, runs without root and works on a read only disk.</p>
 <pre><code>docker run -d --name nginr -p 80:80 -p 443:443 \
   -v ./Nginrfile:/etc/nginr/Nginrfile:ro -v ./public:/srv:ro -v nginr:/data \
   nginrhq/nginr</code></pre>
@@ -52,11 +52,11 @@ NGINR_INSTALL_DIR=$HOME/.local/bin sh install.sh   # another folder</code></pre>
 <div class="note"><p>Mount the folder instead of the file if your editor replaces files when it saves. Docker keeps showing the old one otherwise.</p></div>
 <h3>Manual download</h3>
 <p>Grab a tarball from <a href="https://github.com/svviitzerland/nginr/releases">Releases</a>, check it and copy the binary.</p>
-<pre><code>tar xzf nginr-v0.1.2-x86_64-unknown-linux-gnu.tar.gz
-sudo install -m 755 nginr-v0.1.2-x86_64-unknown-linux-gnu/nginr /usr/local/bin/
+<pre><code>tar xzf nginr-v0.2.0-x86_64-unknown-linux-gnu.tar.gz
+sudo install -m 755 nginr-v0.2.0-x86_64-unknown-linux-gnu/nginr /usr/local/bin/
 sudo setcap cap_net_bind_service=+ep /usr/local/bin/nginr</code></pre>
 <h3>Verify a release</h3>
-<pre><code>gh attestation verify nginr-v0.1.2-x86_64-unknown-linux-gnu.tar.gz --repo svviitzerland/nginr</code></pre>
+<pre><code>gh attestation verify nginr-v0.2.0-x86_64-unknown-linux-gnu.tar.gz --repo svviitzerland/nginr</code></pre>
 </section><section id="quick-start"><h2>Quick start</h2>
 <p>No config needed for the common jobs.</p>
 <pre><code># serve the current folder on :8080
@@ -75,6 +75,17 @@ api.example.com {
 	reverse_proxy app1:8080 app2:8080
 }</code></pre>
 <div class="note"><p>Both sites get certificates from Let's Encrypt, renewals, HTTP to HTTPS redirects and HTTP/2. You did not write any of that.</p></div>
+<h3 id="service">Run it as a service</h3>
+<p>On Linux with systemd, copy the <a href="https://github.com/svviitzerland/nginr/blob/main/dist/nginr.service">service file</a> and put your config in <code>/etc/nginr/Nginrfile</code>. nginr then starts with the machine, under a user of its own.</p>
+<pre><code>sudo mkdir -p /etc/nginr &amp;&amp; sudo cp Nginrfile /etc/nginr/
+sudo curl -fsSLo /etc/systemd/system/nginr.service \
+  https://raw.githubusercontent.com/svviitzerland/nginr/main/dist/nginr.service
+sudo systemctl daemon-reload
+sudo systemctl enable --now nginr
+
+sudo systemctl reload nginr    # after a change
+journalctl -u nginr            # the log</code></pre>
+<p>Certificates are kept in <code>/var/lib/nginr</code>. The files you serve have to be readable for everybody.</p>
 </section><section id="nginrfile"><h2>The Nginrfile</h2>
 <p>A config is a list of sites. Each site starts with one or more addresses and holds directives in braces.</p>
 <pre><code>{
@@ -161,7 +172,7 @@ encode {
 	level 5
 	minimum_length 1024
 }</code></pre>
-<p>nginr picks the best encoding the client accepts and only compresses text like types.</p>
+<p>nginr picks the best encoding the client accepts and only compresses text like types. Responses being compressed may use 256 MB together, so slow clients can not fill up the memory. What does not fit is sent as it is.</p>
 </section><section id="redirects"><h2>Redirects and rewrites</h2>
 <pre><code>redir /old /new permanent         # 308
 redir https://new.example.com{uri}  # whole site
@@ -217,6 +228,45 @@ reverse_proxy h2c://grpc:50051</code></pre>
 	fail_duration 30s
 }</code></pre>
 <p>Active checks probe each upstream in the background. Passive checks mark a server down after failed requests. If every upstream is down, nginr still tries them rather than failing fast.</p>
+</section><section id="php"><h2>PHP</h2>
+<pre><code>example.com {
+	root * /var/www/html
+	encode
+	php_fastcgi unix//run/php/php-fpm.sock
+	file_server
+}</code></pre>
+<p>A path to a <code>.php</code> file that exists runs it. Other files are served as they are. Everything else goes to <code>index.php</code>, which is what WordPress and Laravel expect. An uploaded picture can not be made to run by adding <code>/x.php</code> to its address.</p>
+<div class="tscroll"><table><tr><th>Option</th><th>Effect</th></tr>
+<tr><td><code>root /var/www/html</code></td><td>Where PHP sees the files, if it runs in a container of its own and the path differs</td></tr>
+<tr><td><code>env APP_ENV prod</code></td><td>Pass a variable to PHP</td></tr>
+<tr><td><code>index app.php</code></td><td>Another file instead of <code>index.php</code></td></tr>
+<tr><td><code>read_timeout 5m</code></td><td>How long PHP may be silent. The default is a minute</td></tr>
+</table></div>
+<p>Use several addresses to spread the load, for example <code>php_fastcgi php1:9000 php2:9000</code>. nginr needs to see the files too, so share the folder with it.</p>
+</section><section id="containers"><h2>Container labels</h2>
+<pre><code># Nginrfile
+{
+	docker
+}
+
+# compose.yaml
+services:
+  app:
+    image: my/app
+    labels:
+      nginr: app.example.com
+      nginr.port: 3000</code></pre>
+<p>nginr follows Docker and adds the site with its certificate when the container is up. Containers without an <code>nginr</code> label are ignored.</p>
+<div class="tscroll"><table><tr><th>Label</th><th>Meaning</th></tr>
+<tr><td><code>nginr</code></td><td>Host names, separated by commas</td></tr>
+<tr><td><code>nginr.port</code></td><td>Port in the container. The lowest one it exposes if not set</td></tr>
+<tr><td><code>nginr.path</code></td><td>Only this path and what is below it</td></tr>
+<tr><td><code>nginr.strip_path</code></td><td><code>true</code> removes that path from the request</td></tr>
+<tr><td><code>nginr.import</code></td><td>Snippets of the Nginrfile to use</td></tr>
+<tr><td><code>nginr.network</code></td><td>Network to reach it on. Also an option of <code>docker</code> for all</td></tr>
+</table></div>
+<p>Containers with the same host share the load. A host that is in the Nginrfile stays with the Nginrfile. A container has one port and one path. One that asks for a snippet that does not exist, or that clashes with another site, is not served. The log says why, and the others keep running.</p>
+<div class="note"><p>Access to the Docker socket is control over the machine. If nginr runs in a container, put a socket proxy in between and use <code>docker tcp://docker:2375</code>. The <a href="https://github.com/svviitzerland/nginr/blob/main/docker/compose.labels.yaml">compose file</a> does that. If nginr runs as a <a href="#service">service</a>, add <code>SupplementaryGroups=docker</code> with <code>sudo systemctl edit nginr</code>, under <code>[Service]</code>.</p></div>
 </section><section id="cache"><h2>Response cache</h2>
 <pre><code>cache {
 	ttl 1m            # for responses without cache headers
@@ -233,8 +283,9 @@ reverse_proxy app:8080</code></pre>
 	allow 10.0.0.0/8
 	deny all
 }</code></pre>
+<p>With <code>proxy_protocol v2</code> inside <code>proxy</code> the upstream learns who the client is. The other way round, <code>proxy_protocol 10.0.0.0/8</code> in the global options reads that header from a load balancer in front of nginr. It has to come with every connection from those addresses and is never read from others.</p>
 </section><section id="https"><h2>Automatic HTTPS</h2>
-<p>Every site with a public name gets a Let's Encrypt certificate. nginr renews 30 days before expiry and retries with backoff if the CA is down.</p>
+<p>Every site with a public name gets a Let's Encrypt certificate. nginr renews it when the CA asks for that, or once a third of its lifetime is left, and retries with backoff if the CA is down.</p>
 <pre><code>{
 	email you@example.com
 	# acme_staging           # test against the staging CA
@@ -244,6 +295,16 @@ reverse_proxy app:8080</code></pre>
 <tr><td><code>tls cert.pem key.pem</code></td><td>Use your own certificate</td></tr>
 <tr><td><code>auto_https off</code></td><td>Global option to turn it all off</td></tr>
 </table></div>
+<h3>Wildcards and private servers</h3>
+<p>A certificate for <code>*.example.com</code> needs a DNS record as proof. That also works for a server that can not be reached from the internet.</p>
+<pre><code>*.example.com {
+	tls {
+		dns cloudflare {$CF_TOKEN}
+	}
+	reverse_proxy localhost:3000
+}</code></pre>
+<p>The token needs the permission to edit DNS of that zone and nothing else. <code>acme_dns cloudflare {$CF_TOKEN}</code> in the global options does the same for all sites. For another provider, <code>dns httpreq https://my-service</code> posts the record to a service of your own at <code>/present</code> and <code>/cleanup</code>, as lego does. A record gets 20 seconds to spread, change that with <code>wait 1m</code>.</p>
+<p><code>acme_ca</code> and <code>acme_ca_root</code> point to a CA of your own.</p>
 <p>Run <code>nginr trust</code> once to make your machine trust the local CA.</p>
 </section><section id="security"><h2>Security model</h2>
 <p>nginr is built so that the default config is the safe config.</p>
@@ -256,7 +317,7 @@ reverse_proxy app:8080</code></pre>
 <li><b>Request smuggling.</b> A request has exactly one length or it is refused. Conflicting <code>Content-Length</code> and <code>Transfer-Encoding</code>, folded headers and bare line feeds never reach an upstream. An HTTP/2 request whose <code>Host</code> disagrees with <code>:authority</code> is reset.</li>
 <li><b>Tested against attacks.</b> Every parser is fuzzed on each CI run. The HTTP/2 engine has no failures in the 146 h2spec cases (145 pass and 1 is skipped) and is hit with hostile frame sequences. The fast engines and the full pipeline are compared response by response.</li>
 <li><b>Admin API.</b> Bound to localhost:2019. Requests with a non loopback Host or a foreign Origin are rejected, which stops DNS rebinding.</li>
-<li><b>Supply chain.</b> Releases are built by GitHub Actions with signed provenance. CI runs <code>cargo audit</code> on every push.</li>
+<li><b>Supply chain.</b> Releases are built by GitHub Actions with signed provenance. CI checks the dependencies for known holes on every push.</li>
 </ul>
 <p>Found a vulnerability? Please report it privately. See <a href="https://github.com/svviitzerland/nginr/blob/main/SECURITY.md">SECURITY.md</a>.</p>
 </section><section id="access"><h2>Access control and limits</h2>
@@ -279,6 +340,15 @@ request_body {
 <p>Rate limits answer <code>429</code> with a <code>Retry-After</code> header. Bcrypt checks run off the request threads and successful logins are remembered for five minutes.</p>
 <p><code>allow</code> and <code>deny</code> are read in order and the first match decides, as in nginx. A nested block can add rules but not lift the ones around it. <code>deny file /etc/nginr/blocked.txt</code> reads a list with one address or network per line.</p>
 <p>Behind a CDN or load balancer, list its addresses in <code>trusted_proxies</code>. Without it every visitor looks like the proxy and shares one limit. <code>max_connections_per_ip</code> always counts the connecting address, so leave it off behind a proxy.</p>
+<h3>Login through another service</h3>
+<pre><code>app.example.com {
+	forward_auth authelia:9091 {
+		uri /api/authz/forward-auth
+		copy_headers Remote-User Remote-Groups
+	}
+	reverse_proxy localhost:3000
+}</code></pre>
+<p>The service is asked before every request. If it answers with 2xx the request goes on, with the headers in <code>copy_headers</code> added. Any other answer goes to the browser, usually a redirect to the login page. Headers with those names that a client sends itself are removed. If the service is down nobody gets in.</p>
 </section><section id="waf"><h2>Firewall and bans</h2>
 <pre><code>example.com {
 	waf
@@ -296,7 +366,7 @@ request_body {
 	block_bots ai               # crawlers that say they collect for AI
 }</code></pre>
 <p>Uploaded files are not inspected, only their names. The same goes for bodies sent as images, video or another binary type, so make sure your app checks the <code>Content-Type</code> before it parses one. A long upload is checked part by part while it passes, so only a single form field has to fit in <code>max_body</code>. An attack found that late ends the upload. Bodies that are compressed are unpacked first. A body nginr can not read, like a broken multipart form, counts as an attack because parsers disagree about it.</p>
-<h3>What it can and can not do</h3>
+<h3>What it can and can not do (yet)</h3>
 <div class="tscroll"><table><tr><th>Test set</th><th>Requests</th><th>Blocked</th></tr>
 <tr><td>open-appsec attacks</td><td>73,924</td><td>95.9%</td></tr>
 <tr><td>GoTestWAF attacks, OWASP set</td><td>234</td><td>94.9%</td></tr>
@@ -304,7 +374,7 @@ request_body {
 <tr><td>open-appsec normal browsing</td><td>104,113</td><td>0.34%</td></tr>
 </table></div>
 <p>The rules were tuned with the first two sets, so expect less on unseen attacks. The CRS tests include many single words that nginr leaves alone on purpose. The browsing sample was not used for tuning. Most of what it blocked there is analytics scripts sending random looking data.</p>
-<p>This is a second line of defence and not a reason to skip updates. It is not the OWASP Core Rule Set. It can not absorb a flood larger than your network link and it has no list of bad addresses from other sites. A CDN does both, and <code>waf</code> works well behind one.</p>
+<p>This is a second line of defence and not a reason to skip updates. It is not the OWASP Core Rule Set. It can not absorb a flood larger than your network link. A CDN can, and <code>waf</code> works well behind one. For a list of addresses that attacked other sites, add <a href="#waf">CrowdSec</a>.</p>
 <h3>What it costs</h3>
 <div class="tscroll"><table><tr><th>4 vCPU Graviton3, 128 connections</th><th>Without</th><th>With <code>waf</code></th></tr>
 <tr><td>Static file 1 KB</td><td>629k</td><td>590k</td></tr>
@@ -314,9 +384,23 @@ request_body {
 </table></div>
 <p>Requests per second, median of five runs. Requests with a body take the full pipeline and cost more. Without <code>waf</code> in the config the rules are never loaded.</p>
 <h3>ban</h3>
-<p><code>ban 10 in 1m for 1h</code> shuts out a client after ten answers of 401, 403 or 429 within a minute. It counts failed logins, <code>waf</code>, <code>rate_limit</code> and your app alike. Choose other codes with <code>status</code>. Bans are kept in memory, are shared by all sites that use <code>ban</code> and survive a reload. IPv6 clients are banned per /64. Addresses in <code>trusted_proxies</code> are never banned.</p>
+<p><code>ban 10 in 1m for 1h</code> shuts out a client after ten answers of 401, 403 or 429 within a minute. It counts failed logins, <code>waf</code>, <code>rate_limit</code> and your app alike. Choose other codes with <code>status</code>. Bans are shared by all sites that use <code>ban</code> and survive a reload and a restart. IPv6 clients are banned per /64. Addresses in <code>trusted_proxies</code> are never banned.</p>
 <pre><code>curl localhost:2019/bans                          # who is banned
 curl -X DELETE 'localhost:2019/bans?ip=1.2.3.4'   # lift one, or all without ip</code></pre>
+<h3>challenge</h3>
+<pre><code>@pages path / /blog/* /forum/*
+challenge @pages {
+	difficulty 16
+	valid 24h
+	allow 10.0.0.0/8
+}</code></pre>
+<p>A browser solves a small puzzle before it gets the page, which takes about a second and happens once a day. A scraper has to do the same or run a real browser. nginr stores nothing about it. <code>robots.txt</code>, <code>sitemap.xml</code>, <code>favicon.ico</code> and <code>/.well-known/</code> stay open.</p>
+<div class="note"><p>Search engines, link previews, feed readers, API clients and webhooks can not solve it either. Use a matcher so that it covers only the pages that scrapers hit, and leave out what should be found on Google. Visitors need JavaScript and cookies.</p></div>
+<h3>CrowdSec</h3>
+<pre><code>{
+	crowdsec http://localhost:8080 {$CROWDSEC_KEY}
+}</code></pre>
+<p>Clients that your CrowdSec has decided to block are refused on every site and TCP server. Get the key with <code>cscli bouncers add nginr</code>. nginr asks for changes every 10 seconds and keeps the last list while CrowdSec is down. Decisions other than a ban count as one.</p>
 </section><section id="placeholders"><h2>Placeholders</h2>
 <p>Use request values anywhere a directive takes text.</p>
 <div class="tscroll"><table><tr><th>Placeholder</th><th>Value</th></tr>
@@ -344,6 +428,9 @@ curl -X DELETE 'localhost:2019/bans?ip=1.2.3.4'   # lift one, or all without ip<
 	max_connections 100000
 	max_connections_per_ip 200   # IPv6 clients count per /64, WebSocket tunnels included
 	trusted_proxies 10.0.0.0/8
+	proxy_protocol 10.0.0.0/8    # balancers that send a PROXY header
+	docker                       # sites from container labels
+	acme_dns cloudflare {$CF_TOKEN}
 	servers {
 		protocols h1 h2
 		timeouts {
@@ -364,18 +451,64 @@ curl -X DELETE 'localhost:2019/bans?ip=1.2.3.4'   # lift one, or all without ip<
 <tr><td><code>DELETE /cache</code></td><td>Purge the response cache</td></tr>
 <tr><td><code>GET /bans</code> <code>DELETE /bans</code></td><td>List or lift bans</td></tr>
 </table></div>
-<p>Expose metrics on a site instead with the <code>metrics</code> directive.</p>
+<p>Expose metrics on a site instead with the <code>metrics</code> directive, and the status page with <code>status</code>. Both tell a lot about your setup, so put them behind <code>allow</code> or <code>basic_auth</code>.</p>
 </section><section id="zero-downtime"><h2>Zero downtime</h2>
 <pre><code>nginr reload     # new config, open connections keep going
 nginr upgrade    # new binary takes over the sockets
 nginr stop       # finish in flight requests, then exit</code></pre>
 <p>Signals work too: <code>HUP</code> reloads, <code>USR2</code> upgrades, <code>TERM</code> stops. A server that stops or hands over answers the requests that were on their way and tells each client to reconnect before it closes. In a container, replace the image instead of using <code>upgrade</code>. Use <code>nginr run --watch</code> during development to reload on save.</p>
-</section><section id="migrate"><h2>Migrate from nginx</h2>
-<pre><code>nginr adapt --nginx /etc/nginx/nginx.conf --out Nginrfile</code></pre>
-<p>The converter understands <code>server</code>, <code>listen</code>, <code>server_name</code>, <code>location</code>, <code>upstream</code>, <code>proxy_pass</code>, <code>proxy_set_header</code>, <code>root</code>, <code>try_files</code>, <code>return</code>, <code>rewrite</code>, <code>gzip</code>, <code>add_header</code>, <code>allow</code>, <code>deny</code> and more. Existing certificates carry over as <code>tls cert key</code> lines. Delete them to let nginr manage HTTPS for you.</p>
-<div class="note"><p>In nginx a location with its own <code>allow</code> and <code>deny</code> drops the outer list. nginr applies both, and the converter warns about it. Anything without a direct match, like <code>if</code> or <code>map</code>, stays in the output as a <code># TODO nginx:</code> comment with the original line. Nothing is dropped silently.</p></div>
-<h3>Coming from Caddy</h3>
-<p>Your Caddyfile mostly runs as is. Directives, matchers, snippets, placeholders and <code>import</code> work the same way.</p>
+</section><section id="migrate"><h2>Move to nginr</h2>
+<div class="tscroll"><table><tr><th>From</th><th>How</th><th></th></tr>
+<tr><td>nginx</td><td><code>nginr adapt</code> converts the config</td><td><a href="https://github.com/svviitzerland/nginr/blob/main/docs/migrate/nginx.md">Full guide</a></td></tr>
+<tr><td>Caddy</td><td>Your Caddyfile mostly runs as it is</td><td><a href="https://github.com/svviitzerland/nginr/blob/main/docs/migrate/caddy.md">Full guide</a></td></tr>
+<tr><td>Traefik</td><td>Container labels, with fewer of them</td><td><a href="https://github.com/svviitzerland/nginr/blob/main/docs/migrate/traefik.md">Full guide</a></td></tr>
+<tr><td>Nginx Proxy Manager</td><td>Three lines per proxy host</td><td><a href="https://github.com/svviitzerland/nginr/blob/main/docs/migrate/nginx-proxy-manager.md">Full guide</a></td></tr>
+<tr><td>Apache</td><td>One block per virtual host</td><td><a href="https://github.com/svviitzerland/nginr/blob/main/docs/migrate/apache.md">Full guide</a></td></tr>
+<tr><td>HAProxy</td><td>One block per frontend</td><td><a href="https://github.com/svviitzerland/nginr/blob/main/docs/migrate/haproxy.md">Full guide</a></td></tr>
+</table></div>
+<p>The guides show the old and the new way side by side and list what nginr can not do yet. To switch without downtime, <a href="https://github.com/svviitzerland/nginr/blob/main/docs/migrate/README.md">run both next to each other first</a>.</p>
+<h3 id="from-nginx">nginx</h3>
+<pre><code>nginr adapt --nginx /etc/nginx/nginx.conf --out Nginrfile
+nginr validate --config Nginrfile</code></pre>
+<p>Certificates carry over as <code>tls cert key</code> lines. Delete them to let nginr manage HTTPS for you. What has no direct match, like <code>if</code> or <code>map</code>, stays in the output as a <code># TODO nginx:</code> comment.</p>
+<div class="note"><p>In nginx a location with its own <code>allow</code> and <code>deny</code> drops the outer list. nginr applies both, and the converter warns about it.</p></div>
+<h3 id="from-caddy">Caddy</h3>
+<pre><code>nginr validate --config /etc/caddy/Caddyfile</code></pre>
+<p>Directives, matchers, snippets, placeholders and <code>import</code> work the same way. Rate limits, response cache, firewall, TCP proxy, container labels and Cloudflare DNS are built in, so there is no custom build. What nginr does not know it refuses, with file and line.</p>
+<h3 id="from-traefik">Traefik</h3>
+<pre><code># Traefik                                                   # nginr
+traefik.enable=true                                         nginr: app.example.com
+traefik.http.routers.app.rule=Host(`app.example.com`)       nginr.port: 3000
+traefik.http.routers.app.entrypoints=websecure
+traefik.http.routers.app.tls.certresolver=le
+traefik.http.services.app.loadbalancer.server.port=3000</code></pre>
+<p>Middlewares become snippets in the Nginrfile that a container picks with <code>nginr.import: guard, zip</code>.</p>
+<h3 id="from-npm">Nginx Proxy Manager</h3>
+<pre><code>app.example.com {
+	waf                              # Block Common Exploits
+	reverse_proxy 192.168.1.10:3000  # Forward Hostname and Port
+}</code></pre>
+<p>Let's Encrypt, Force SSL, HTTP/2 and WebSocket are on without asking. There is no web interface.</p>
+<h3 id="from-apache">Apache</h3>
+<pre><code>example.com, www.example.com {
+	root * /var/www/html
+	php_fastcgi unix//run/php/php-fpm.sock
+	file_server
+}</code></pre>
+<p>nginr does not read <code>.htaccess</code>. Pretty links work without it.</p>
+<h3 id="from-haproxy">HAProxy</h3>
+<pre><code>example.com {
+	reverse_proxy 10.0.0.1:3000 10.0.0.2:3000 {
+		lb_policy least_conn
+		health_uri /health
+	}
+}
+
+tcp/:5432 {
+	proxy 10.0.0.4:5432 {
+		proxy_protocol v2
+	}
+}</code></pre>
 </section><section id="benchmarks"><h2>Benchmarks</h2>
 <p>Two AWS Graviton3 machines in one placement group: a c7g.xlarge server with 4 vCPU and a c7g.2xlarge that runs the load generator and the backend on separate cores. The tools are wrk, h2load and oha. Each run is 15 seconds after a warmup. Numbers are the median of three runs. Requests per second unless noted.</p>
 <div class="tscroll"><table><tr><th>Test</th><th>nginr</th><th>nginx 1.31</th><th>Caddy 2</th></tr>

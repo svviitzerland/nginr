@@ -3,6 +3,7 @@
 //! per-worker connection pool (see h1pool), the rest go through hyper's client.
 
 pub mod fast;
+pub mod fastcgi;
 pub mod h1pool;
 pub mod ketama;
 pub mod stream;
@@ -70,7 +71,7 @@ const HOP: &[HeaderName] = &[
     header::UPGRADE,
 ];
 
-fn strip_hop(h: &mut HeaderMap, keep_upgrade: bool) {
+pub(crate) fn strip_hop(h: &mut HeaderMap, keep_upgrade: bool) {
     let listed: Vec<HeaderName> = h
         .get_all(header::CONNECTION)
         .iter()
@@ -131,6 +132,20 @@ fn is_upgrade(req: &Req) -> bool {
             })
 }
 
+/// Whether a request logs in with NTLM or Kerberos. An upstream ties such a login to the
+/// connection it came on: everything sent later on that connection counts as the same user.
+/// So the connection may not be used for anybody else.
+pub(crate) fn binds_connection(authorization: &[u8]) -> bool {
+    let scheme = authorization
+        .trim_ascii_start()
+        .split(|b| b.is_ascii_whitespace())
+        .next()
+        .unwrap_or_default();
+    [&b"ntlm"[..], b"negotiate", b"nego2", b"kerberos"]
+        .iter()
+        .any(|s| scheme.eq_ignore_ascii_case(s))
+}
+
 fn status_matches(pat: &str, s: StatusCode) -> bool {
     let code = s.as_u16().to_string();
     if pat.len() == 3 && pat.ends_with("xx") {
@@ -165,38 +180,26 @@ impl ReverseProxy {
         let mut resp_header_timeout = None;
         let mut read_idle = Duration::from_secs(300);
         let mut tls_upstream = false;
-        let dur = |c: &Node| {
-            c.args
-                .first()
-                .and_then(|v| crate::util::parse_duration(v))
-                .ok_or_else(|| format!("{}: {} needs a duration", c.loc(), c.name))
-        };
         for c in n.children() {
             match c.name.as_str() {
                 "to" => specs.extend(c.args.iter().cloned()),
                 "lb_policy" => policy_args = c.args.clone(),
-                "lb_retries" => retries = c.args.first().and_then(|v| v.parse().ok()),
-                "lb_try_duration" => try_duration = dur(c)?,
+                "lb_retries" => retries = Some(c.number()?),
+                "lb_try_duration" => try_duration = c.duration()?,
                 "lb_try_interval" => {}
                 "health_uri" | "health_path" => health.uri = c.args.first().cloned(),
                 "health_interval" => {
-                    health.interval = dur(c)?;
+                    health.interval = c.duration()?;
                     if health.interval.is_zero() {
                         return Err(format!("{}: health_interval must be above 0", c.loc()));
                     }
                 }
-                "health_timeout" => health.timeout = dur(c)?,
+                "health_timeout" => health.timeout = c.duration()?,
                 "health_status" => health.status = c.args.first().cloned(),
-                "health_port" => health.port = c.args.first().and_then(|v| v.parse().ok()),
+                "health_port" => health.port = Some(c.number()?),
                 "health_body" => health.body_contains = c.args.first().cloned(),
-                "max_fails" => {
-                    max_fails = c
-                        .args
-                        .first()
-                        .and_then(|v| v.parse().ok())
-                        .ok_or_else(|| format!("{}: bad max_fails", c.loc()))?
-                }
-                "fail_duration" | "fail_timeout" => fail_duration = dur(c)?,
+                "max_fails" => max_fails = c.number()?,
+                "fail_duration" | "fail_timeout" => fail_duration = c.duration()?,
                 "unhealthy_status" => unhealthy_status = c.args.clone(),
                 "header_up" => header_up.push(parse_op(
                     c.args
@@ -212,18 +215,7 @@ impl ReverseProxy {
                     &c.args[1..],
                     c,
                 )?),
-                "trusted_proxies" => {
-                    for a in &c.args {
-                        if a == "private_ranges" {
-                            trusted.extend(Cidr::private_ranges());
-                        } else {
-                            trusted.push(
-                                Cidr::parse(a)
-                                    .ok_or_else(|| format!("{}: bad CIDR {a}", c.loc()))?,
-                            );
-                        }
-                    }
-                }
+                "trusted_proxies" => trusted.extend(c.networks()?),
                 "flush_interval" | "buffer_requests" | "buffer_responses" => {} // always streaming
                 "transport" => {
                     if c.args.first().map(String::as_str) != Some("http") {
@@ -231,12 +223,12 @@ impl ReverseProxy {
                     }
                     for t in c.children() {
                         match t.name.as_str() {
-                            "dial_timeout" => tcfg.dial_timeout = dur(t)?,
+                            "dial_timeout" => tcfg.dial_timeout = t.duration()?,
                             "response_header_timeout" | "read_timeout" => {
-                                resp_header_timeout = Some(dur(t)?)
+                                resp_header_timeout = Some(t.duration()?)
                             }
                             "read_idle_timeout" => {
-                                read_idle = dur(t)?;
+                                read_idle = t.duration()?;
                                 if read_idle.is_zero() {
                                     // off
                                     read_idle = Duration::from_secs(u32::MAX as u64);
@@ -246,12 +238,11 @@ impl ReverseProxy {
                                 if t.args.first().map(String::as_str) == Some("off") {
                                     tcfg.max_idle_per_host = 0;
                                 } else {
-                                    tcfg.idle_timeout = dur(t)?;
+                                    tcfg.idle_timeout = t.duration()?;
                                 }
                             }
                             "keepalive_idle_conns" | "keepalive_idle_conns_per_host" => {
-                                tcfg.max_idle_per_host =
-                                    t.args.first().and_then(|v| v.parse().ok()).unwrap_or(32)
+                                tcfg.max_idle_per_host = t.number()?
                             }
                             "tls" => tls_upstream = true,
                             "tls_insecure_skip_verify" => {
@@ -539,6 +530,16 @@ impl Handler for ReverseProxy {
                     Ok(p) => p,
                     Err(s) => return Ok(error_response(s)),
                 };
+                let bound = p
+                    .headers
+                    .get_all(header::AUTHORIZATION)
+                    .iter()
+                    .any(|v| binds_connection(v.as_bytes()));
+                let max_idle = if bound {
+                    0
+                } else {
+                    self.tcfg.max_idle_per_host
+                };
                 let b = match body.take() {
                     Some(b) => b,
                     None => crate::http::empty_body(),
@@ -604,7 +605,16 @@ impl Handler for ReverseProxy {
                     let picked =
                         hyper_util::client::legacy::connect::capture_connection(&mut out_req);
                     let h2c = self.h2c;
-                    let fut = transport::client(&self.tcfg).request(out_req);
+                    let client = if bound {
+                        // no pool, and so no connection that others use
+                        transport::client(&TransportCfg {
+                            max_idle_per_host: 0,
+                            ..self.tcfg.clone()
+                        })
+                    } else {
+                        transport::client(&self.tcfg)
+                    };
+                    let fut = client.request(out_req);
                     let wait = HeadWait {
                         hard: self.resp_header_timeout,
                         idle: self.read_idle,
@@ -670,7 +680,7 @@ impl Handler for ReverseProxy {
                         }
                         let pool = pooled_sender.map(|(s, mark)| {
                             let key = up.hostport.clone();
-                            (s, mark, key, self.tcfg.max_idle_per_host, sent)
+                            (s, mark, key, max_idle, sent)
                         });
                         let guarded = GuardedBody {
                             inner: rbody,
@@ -865,16 +875,20 @@ impl<P: Fn() -> Probe> HeadWait<P> {
     }
 }
 
+/// A pooled connection in use, and what it takes to give it back: the pool's name and size,
+/// and whether the request was sent completely.
+type Lent = (
+    hyper::client::conn::http1::SendRequest<crate::http::Body>,
+    watch::Mark,
+    Arc<str>,
+    usize,
+    Arc<Sent>,
+);
+
 struct GuardedBody {
     inner: hyper::body::Incoming,
     state: Option<upstream::Busy>,
-    pool: Option<(
-        hyper::client::conn::http1::SendRequest<crate::http::Body>,
-        watch::Mark,
-        Arc<str>,
-        usize,
-        Arc<Sent>,
-    )>,
+    pool: Option<Lent>,
     /// Runs while the upstream is silent in the middle of a response.
     idle: Option<Pin<Box<tokio::time::Sleep>>>,
     limit: Duration,

@@ -29,6 +29,8 @@ pub struct StreamProxy {
     fail_duration: Duration,
     rules: Vec<(bool, Vec<Cidr>, bool)>, // (allow, nets, all)
     idle_timeout: Option<Duration>,
+    /// Tell the upstream who the client is: Some(true) with version 2 of the protocol.
+    send_proxy: Option<bool>,
 }
 
 /// How long one side may stay silent after the other has finished sending.
@@ -121,20 +123,22 @@ impl StreamProxy {
         let mut max_fails = 1;
         let mut fail_duration = Duration::from_secs(10);
         let mut idle_timeout = None;
+        let mut send_proxy = None;
         for c in n.children() {
-            let dur = || {
-                c.args
-                    .first()
-                    .and_then(|v| crate::util::parse_duration(v))
-                    .ok_or_else(|| format!("{}: needs a duration", c.loc()))
-            };
             match c.name.as_str() {
                 "to" => specs.extend(c.args.iter().cloned()),
                 "lb_policy" => policy_args = c.args.clone(),
-                "dial_timeout" => dial_timeout = dur()?,
-                "max_duration" => idle_timeout = Some(dur()?),
-                "max_fails" => max_fails = c.args.first().and_then(|v| v.parse().ok()).unwrap_or(1),
-                "fail_duration" | "fail_timeout" => fail_duration = dur()?,
+                "dial_timeout" => dial_timeout = c.duration()?,
+                "max_duration" => idle_timeout = Some(c.duration()?),
+                "max_fails" => max_fails = c.number()?,
+                "fail_duration" | "fail_timeout" => fail_duration = c.duration()?,
+                "proxy_protocol" => {
+                    send_proxy = match c.args.first().map(String::as_str) {
+                        Some("v1") => Some(false),
+                        None | Some("v2") => Some(true),
+                        _ => return Err(format!("{}: proxy_protocol is v1 or v2", c.loc())),
+                    }
+                }
                 other => return Err(format!("{}: unknown proxy option '{other}'", c.loc())),
             }
         }
@@ -143,7 +147,9 @@ impl StreamProxy {
             if let Some(w) = s.strip_prefix("weight=") {
                 if let Some(last) = ups.last_mut() {
                     let last: &mut Upstream = last;
-                    last.weight = w.parse().unwrap_or(1);
+                    last.weight = w
+                        .parse()
+                        .map_err(|_| format!("{}: bad value in '{s}'", n.loc()))?;
                 }
                 continue;
             }
@@ -163,6 +169,7 @@ impl StreamProxy {
             fail_duration,
             rules,
             idle_timeout,
+            send_proxy,
         })
     }
 
@@ -182,6 +189,10 @@ impl StreamProxy {
         local: SocketAddr,
     ) {
         if !self.permitted(remote.ip()) {
+            return;
+        }
+        if crate::crowdsec::blocks(remote.ip()) {
+            crate::metrics::CROWDSEC_BLOCKED.inc();
             return;
         }
         // Hash policies key on the client address.
@@ -204,6 +215,13 @@ impl StreamProxy {
                     let ka = socket2::TcpKeepalive::new().with_time(Duration::from_secs(60));
                     let _ = socket2::SockRef::from(&inbound).set_tcp_keepalive(&ka);
                     let _ = socket2::SockRef::from(&out).set_tcp_keepalive(&ka);
+                    if let Some(v2) = self.send_proxy {
+                        use tokio::io::AsyncWriteExt;
+                        let h = crate::server::proxy_protocol::header(v2, remote, local);
+                        if out.write_all(&h).await.is_err() {
+                            return;
+                        }
+                    }
                     let copy = relay(&mut inbound, &mut out);
                     let _ = match self.idle_timeout {
                         Some(t) => tokio::time::timeout(t, copy).await.unwrap_or(Ok((0, 0))),

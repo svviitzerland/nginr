@@ -508,7 +508,7 @@ impl<'a> Conn<'a> {
             return Err(FRAME_SIZE_ERROR);
         }
         self.control()?;
-        for s in p.chunks_exact(6) {
+        for s in p.as_chunks::<6>().0 {
             let key = u16::from_be_bytes([s[0], s[1]]);
             let val = be32(&s[2..]);
             match key {
@@ -676,7 +676,7 @@ impl<'a> Conn<'a> {
         // always decode: the compression state must follow even for refused streams
         let r = match self.dec.decode(block, &mut fields) {
             Ok(()) => self.request(id, &fields, end_stream),
-            Err(()) => Err(COMPRESSION_ERROR),
+            Err(_) => Err(COMPRESSION_ERROR),
         };
         self.fields = fields;
         r

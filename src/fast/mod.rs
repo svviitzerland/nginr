@@ -63,6 +63,9 @@ impl Gate {
         body: bool,
         headers: impl Iterator<Item = (&'h [u8], &'h [u8])>,
     ) -> bool {
+        if crate::crowdsec::blocks(client) {
+            return false;
+        }
         if let Some(h) = &self.ban
             && let Some(FastKind::Ban(b)) = h.fast()
             && b.banned(client).is_some()

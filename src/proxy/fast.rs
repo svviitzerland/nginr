@@ -608,6 +608,10 @@ impl ReverseProxy {
                 }
                 continue;
             }
+            // its connection must not be shared afterwards: the full pipeline sees to that
+            if eq(n, "authorization") && super::binds_connection(hd.value) {
+                return false;
+            }
             if n.len() >= 15 && n.as_bytes()[..12].eq_ignore_ascii_case(b"x-forwarded-") {
                 if eq(n, "x-forwarded-for") {
                     if xff.is_some() {
@@ -653,7 +657,7 @@ impl ReverseProxy {
     /// Proxy one request. `rbuf` starts at the request body, `ureq` holds the serialized
     /// upstream head. Ok(keep_alive) once a response went out, Err to drop the client.
     #[allow(clippy::too_many_arguments)]
-    pub async fn fast_run<S: FastIo>(
+    pub(crate) async fn fast_run<S: FastIo>(
         &self,
         io: &mut S,
         w: crate::fast::Wr<'_>,

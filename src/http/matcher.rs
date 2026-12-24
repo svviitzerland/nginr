@@ -235,15 +235,11 @@ fn parse_cond(name: &str, args: &[String], n: &Node) -> Result<Cond, String> {
             )
         }
         "remote_ip" | "client_ip" => {
-            need(1)?;
-            let mut cs = Vec::new();
-            for a in args {
-                if a == "private_ranges" {
-                    cs.extend(Cidr::private_ranges());
-                } else {
-                    cs.push(Cidr::parse(a).ok_or_else(|| format!("{}: bad CIDR {a}", n.loc()))?);
-                }
+            let cs = Node {
+                args: args.to_vec(),
+                ..n.clone()
             }
+            .networks()?;
             if name == "client_ip" {
                 Cond::ClientIp(cs)
             } else {

@@ -114,7 +114,7 @@ fn build_huffman() -> Box<[Step]> {
     table.into_boxed_slice()
 }
 
-fn huffman_decode(src: &[u8], out: &mut Vec<u8>) -> Result<(), ()> {
+fn huffman_decode(src: &[u8], out: &mut Vec<u8>) -> Result<(), Damaged> {
     let table = &**HUFF;
     let mut state = 0usize;
     let mut ok = true;
@@ -122,7 +122,7 @@ fn huffman_decode(src: &[u8], out: &mut Vec<u8>) -> Result<(), ()> {
         for nibble in [b >> 4, b & 15] {
             let s = table[state * 16 + nibble as usize];
             if s.flags & FAIL != 0 {
-                return Err(());
+                return Err(Damaged);
             }
             if s.flags & EMIT != 0 {
                 out.push(s.byte);
@@ -131,7 +131,7 @@ fn huffman_decode(src: &[u8], out: &mut Vec<u8>) -> Result<(), ()> {
             ok = s.flags & ACCEPT != 0;
         }
     }
-    if ok { Ok(()) } else { Err(()) }
+    if ok { Ok(()) } else { Err(Damaged) }
 }
 
 #[rustfmt::skip]
@@ -195,8 +195,15 @@ impl Fields {
     }
 }
 
+/// The header block can not be decoded.
+#[derive(Debug)]
+pub struct Damaged;
+
+/// Name and value.
+type Field = (Box<[u8]>, Box<[u8]>);
+
 pub struct Decoder {
-    table: VecDeque<(Box<[u8]>, Box<[u8]>)>,
+    table: VecDeque<Field>,
     size: usize,
     max: usize,
     /// The limit we advertised in SETTINGS: the peer may not raise the table above it.
@@ -205,16 +212,16 @@ pub struct Decoder {
     scratch: Vec<u8>,
 }
 
-fn int(src: &[u8], pos: &mut usize, prefix: u8) -> Result<usize, ()> {
+fn int(src: &[u8], pos: &mut usize, prefix: u8) -> Result<usize, Damaged> {
     let mask = (1u16 << prefix) as usize - 1;
-    let mut v = *src.get(*pos).ok_or(())? as usize & mask;
+    let mut v = *src.get(*pos).ok_or(Damaged)? as usize & mask;
     *pos += 1;
     if v < mask {
         return Ok(v);
     }
     let mut shift = 0;
     loop {
-        let b = *src.get(*pos).ok_or(())?;
+        let b = *src.get(*pos).ok_or(Damaged)?;
         *pos += 1;
         v += ((b & 0x7f) as usize) << shift;
         if b & 0x80 == 0 {
@@ -222,7 +229,7 @@ fn int(src: &[u8], pos: &mut usize, prefix: u8) -> Result<usize, ()> {
         }
         shift += 7;
         if shift > 21 {
-            return Err(());
+            return Err(Damaged);
         }
     }
 }
@@ -262,14 +269,17 @@ impl Decoder {
     }
 
     /// Read a string into `scratch[from..]`, returning its end.
-    fn string(&mut self, src: &[u8], pos: &mut usize) -> Result<(), ()> {
-        let huff = *src.get(*pos).ok_or(())? & 0x80 != 0;
+    fn string(&mut self, src: &[u8], pos: &mut usize) -> Result<(), Damaged> {
+        let huff = *src.get(*pos).ok_or(Damaged)? & 0x80 != 0;
         let len = int(src, pos, 7)?;
-        let end = pos.checked_add(len).filter(|e| *e <= src.len()).ok_or(())?;
+        let end = pos
+            .checked_add(len)
+            .filter(|e| *e <= src.len())
+            .ok_or(Damaged)?;
         let raw = &src[*pos..end];
         *pos = end;
         if self.scratch.len() + len * 2 > self.max_list * 2 {
-            return Err(());
+            return Err(Damaged);
         }
         if huff {
             huffman_decode(raw, &mut self.scratch)
@@ -279,23 +289,23 @@ impl Decoder {
         }
     }
 
-    fn lookup(&self, i: usize, out: &mut Fields, name_only: bool) -> Result<(), ()> {
+    fn lookup(&self, i: usize, out: &mut Fields, name_only: bool) -> Result<(), Damaged> {
         if i == 0 {
-            return Err(());
+            return Err(Damaged);
         }
         if i <= STATIC.len() {
             let (n, v) = STATIC[i - 1];
             out.push(n.as_bytes(), if name_only { b"" } else { v.as_bytes() });
             return Ok(());
         }
-        let (n, v) = self.table.get(i - STATIC.len() - 1).ok_or(())?;
+        let (n, v) = self.table.get(i - STATIC.len() - 1).ok_or(Damaged)?;
         out.push(n, if name_only { b"" } else { v });
         Ok(())
     }
 
     /// Decode one complete header block, appending to `out`. An error is fatal for the
     /// connection (the tables are out of sync).
-    pub fn decode(&mut self, src: &[u8], out: &mut Fields) -> Result<(), ()> {
+    pub fn decode(&mut self, src: &[u8], out: &mut Fields) -> Result<(), Damaged> {
         let mut pos = 0;
         let mut fields_seen = false;
         while pos < src.len() {
@@ -308,7 +318,7 @@ impl Decoder {
                 // dynamic table size update: only before the first field
                 let n = int(src, &mut pos, 5)?;
                 if fields_seen || n > self.cap {
-                    return Err(());
+                    return Err(Damaged);
                 }
                 self.max = n;
                 self.evict();
@@ -335,7 +345,7 @@ impl Decoder {
                     out.idx[last].2 = out.buf.len() as u32;
                 }
                 if indexing {
-                    let &(s, m, e) = out.idx.last().ok_or(())?;
+                    let &(s, m, e) = out.idx.last().ok_or(Damaged)?;
                     let (name, value) = (
                         out.buf[s as usize..m as usize].to_vec(),
                         out.buf[m as usize..e as usize].to_vec(),
@@ -345,7 +355,7 @@ impl Decoder {
             }
             fields_seen = true;
             if out.size() > self.max_list {
-                return Err(());
+                return Err(Damaged);
             }
         }
         Ok(())

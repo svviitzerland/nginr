@@ -1,6 +1,7 @@
 //! TLS: SNI certificate store, local CA for internal names, and ACME automation.
 
 pub mod acme;
+pub mod dns;
 pub mod internal;
 
 use arc_swap::ArcSwap;

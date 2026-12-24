@@ -230,6 +230,10 @@ impl Upstream {
             .trim_start_matches('[')
             .trim_end_matches(']')
             .to_string();
+        let port = hostport.rsplit(':').next().unwrap_or("");
+        if !port.contains('{') && port.parse::<u16>().is_err() {
+            return Err(format!("'{port}' in upstream '{s}' is not a port"));
+        }
         if host.is_empty() {
             return Err(format!("invalid upstream '{s}'"));
         }

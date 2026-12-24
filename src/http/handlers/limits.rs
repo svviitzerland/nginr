@@ -217,7 +217,7 @@ impl RateLimit {
             match c.name.as_str() {
                 "key" => key = Some(Template::parse(&c.args.join(" "))),
                 "rate" => spec = c.args.first().cloned(),
-                "burst" => burst = c.args.first().and_then(|v| v.parse().ok()).unwrap_or(0.0),
+                "burst" => burst = c.number()?,
                 other => return Err(format!("{}: unknown rate_limit option '{other}'", c.loc())),
             }
         }

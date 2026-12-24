@@ -3,8 +3,10 @@
 pub mod auth;
 pub mod ban;
 pub mod cache;
+pub mod challenge;
 pub mod encode;
 pub mod file_server;
+pub mod forward_auth;
 pub mod headers;
 pub mod limits;
 pub mod rewrite;
@@ -27,12 +29,14 @@ const KNOWN: &[&str] = &[
     "request_body",
     "ban",
     "waf",
+    "challenge",
     "redir",
     "rewrite",
     "uri",
     "try_files",
     "basic_auth",
     "basicauth",
+    "forward_auth",
     "rate_limit",
     "encode",
     "cache",
@@ -44,12 +48,26 @@ const KNOWN: &[&str] = &[
     "error",
     "respond",
     "metrics",
+    "status",
+    "php_fastcgi",
     "reverse_proxy",
     "file_server",
 ];
 
 pub fn is_known(name: &str) -> bool {
     KNOWN.contains(&name)
+}
+
+/// The complaint about a directive that does not exist, with the one that was probably meant.
+pub fn unknown(n: &Node) -> String {
+    let near = crate::http::route::ORDER
+        .iter()
+        .chain(crate::http::route::SITE_LEVEL)
+        .map(|k| (crate::util::distance(&n.name, k), k))
+        .min()
+        .filter(|(d, _)| *d <= 2 && *d < n.name.len() / 2);
+    let hint = near.map_or(String::new(), |(_, k)| format!(". Did you mean '{k}'?"));
+    format!("{}: unknown directive '{}'{hint}", n.loc(), n.name)
 }
 
 pub fn build(n: &Node, b: &mut BuildCtx) -> Result<SharedHandler, String> {
@@ -75,8 +93,15 @@ pub fn build(n: &Node, b: &mut BuildCtx) -> Result<SharedHandler, String> {
         "cache" => Arc::new(cache::Cache::build(n, b)?),
         "file_server" => Arc::new(file_server::FileServer::build(n)?),
         "reverse_proxy" => Arc::new(crate::proxy::ReverseProxy::build(n, b)?),
+        "forward_auth" => Arc::new(forward_auth::ForwardAuth::build(n, b)?),
+        "challenge" => Arc::new(challenge::Challenge::build(n, b)?),
+        "php_fastcgi" => Arc::new(crate::proxy::fastcgi::PhpFastCgi::build(
+            n,
+            &b.global.trusted_proxies,
+        )?),
+        "status" => Arc::new(StatusH),
         "metrics" => Arc::new(MetricsH),
-        other => return Err(format!("{}: unknown directive '{other}'", n.loc())),
+        _ => return Err(unknown(n)),
     })
 }
 
@@ -233,6 +258,36 @@ impl Handler for Redir {
                 r.headers_mut().insert(http::header::LOCATION, v);
             }
             r
+        };
+        Box::pin(async move { Ok(r) })
+    }
+    fn is_terminal(&self) -> bool {
+        true
+    }
+}
+
+/// `status`: the status page of the admin API, for a browser that can not reach that.
+pub struct StatusH;
+impl Handler for StatusH {
+    fn handle<'a>(
+        &'a self,
+        _req: Req,
+        ctx: &'a mut Ctx,
+        _next: Next<'a>,
+    ) -> BoxFut<'a, HandlerResult> {
+        ctx.private = true;
+        let r = match crate::admin::status() {
+            Some(page) => {
+                let mut r = Response::new(super::full_body(page));
+                for (k, v) in [
+                    (http::header::CONTENT_TYPE, "text/html; charset=utf-8"),
+                    (http::header::CACHE_CONTROL, "no-store"),
+                ] {
+                    r.headers_mut().insert(k, HeaderValue::from_static(v));
+                }
+                r
+            }
+            None => super::not_found(),
         };
         Box::pin(async move { Ok(r) })
     }

@@ -108,25 +108,13 @@ impl Cache {
         let mut zone = format!("{} {}", n.loc(), b.site);
         let mut key = "{method}|{scheme}|{hostport}|{uri}".to_string();
         let mut lock_timeout = Duration::from_secs(5);
-        let dur = |c: &Node| {
-            c.args
-                .first()
-                .and_then(|v| crate::util::parse_duration(v))
-                .ok_or_else(|| format!("{}: {} needs a duration", c.loc(), c.name))
-        };
-        let size = |c: &Node| {
-            c.args
-                .first()
-                .and_then(|v| crate::util::parse_size(v))
-                .ok_or_else(|| format!("{}: {} needs a size", c.loc(), c.name))
-        };
         for c in n.children() {
             match c.name.as_str() {
-                "ttl" => ttl = Some(dur(c)?),
-                "max_ttl" => max_ttl = dur(c)?,
-                "stale" => stale = dur(c)?,
-                "max_size" => max_size = size(c)?,
-                "max_item_size" => max_item = size(c)? as usize,
+                "ttl" => ttl = Some(c.duration()?),
+                "max_ttl" => max_ttl = c.duration()?,
+                "stale" => stale = c.duration()?,
+                "max_size" => max_size = c.size()?,
+                "max_item_size" => max_item = c.size()? as usize,
                 "zone" => {
                     zone = c
                         .args
@@ -135,7 +123,7 @@ impl Cache {
                         .ok_or_else(|| format!("{}: zone needs a name", c.loc()))?
                 }
                 "key" => key = c.args.join(" "),
-                "lock_timeout" => lock_timeout = dur(c)?,
+                "lock_timeout" => lock_timeout = c.duration()?,
                 other => return Err(format!("{}: unknown cache option '{other}'", c.loc())),
             }
         }
