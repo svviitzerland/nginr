@@ -523,6 +523,18 @@ fn site_tls(site: &SiteBlock) -> Result<Option<SiteTls>, String> {
         if d.name != "tls" {
             continue;
         }
+        // An option that is skipped in silence can be the one that keeps people out.
+        if let Some(c) = d
+            .children()
+            .iter()
+            .find(|c| !matches!(c.name.as_str(), "dns" | "issuer"))
+        {
+            return Err(format!(
+                "{}: nginr has no tls option '{}'. It knows dns and issuer",
+                c.loc(),
+                c.name
+            ));
+        }
         let dns = match d.children().iter().find(|c| c.name == "dns") {
             Some(c) => Some(Arc::new(Dns::build(c)?)),
             None => None,
@@ -921,6 +933,25 @@ mod tests {
         assert_eq!(rt.certs.internal, vec!["localhost"]);
         let ports: Vec<u16> = rt.listeners.keys().map(|a| a.port()).collect();
         assert!(ports.contains(&443) && ports.contains(&80) && ports.contains(&8080));
+    }
+
+    #[test]
+    fn tls_options_are_not_skipped() {
+        let site = |o: &str| {
+            load_str(
+                &format!("a.com {{\n tls {{\n  {o}\n }}\n respond x\n}}\n"),
+                "t",
+            )
+        };
+        let e = site("client_auth {\n   mode require\n  }").err().unwrap();
+        assert!(e.contains("client_auth"), "{e}");
+        assert!(site("dns cloudflare tok").is_ok());
+        assert!(site("issuer internal").is_ok());
+        assert!(site("dns cloudflare \"\"").is_err());
+        let wild = load_str("*.a.com {\n tls a@b.c\n respond x\n}\n", "t")
+            .err()
+            .unwrap();
+        assert!(wild.contains("DNS provider"), "{wild}");
     }
 
     #[test]
