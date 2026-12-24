@@ -957,6 +957,31 @@ async fn a_file_that_changed_is_not_sent_for_the_old_one() {
     }
 }
 
+/// PHP is silent until it has the whole body, and how long that takes is up to the client.
+#[tokio::test(flavor = "multi_thread")]
+async fn php_waits_for_a_slow_upload() {
+    let php = fpm(|_, b| format!("X-A: b\r\n\r\ngot {}", b.len()).into_bytes()).await;
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("index.php"), "x").unwrap();
+    let p = free_port();
+    let src = format!(
+        ":{p} {{\n\troot * {}\n\tphp_fastcgi 127.0.0.1:{php} {{\n\t\tread_timeout 1s\n\t}}\n}}\n",
+        dir.path().display()
+    );
+    let _s = start_in(dir.path(), "", &src).await;
+    let mut c = TcpStream::connect(("127.0.0.1", p)).await.unwrap();
+    c.write_all(b"POST / HTTP/1.1\r\nHost: t\r\nConnection: close\r\nContent-Length: 6\r\n\r\n")
+        .await
+        .unwrap();
+    for _ in 0..6 {
+        tokio::time::sleep(Duration::from_millis(350)).await;
+        c.write_all(b"x").await.unwrap();
+    }
+    let mut r = String::new();
+    c.read_to_string(&mut r).await.unwrap();
+    assert!(r.starts_with("HTTP/1.1 200") && r.contains("got 6"), "{r}");
+}
+
 /// An app that answers with its name and the request it got, bodies included.
 async fn app(name: &'static str) -> u16 {
     let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();

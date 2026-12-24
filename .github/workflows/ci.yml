@@ -39,6 +39,9 @@ jobs:
       - run: cargo fmt --check
       - run: cargo clippy --all-targets --locked
       - run: cargo test --locked
+      - name: The fuzz targets still build
+        if: matrix.os == 'ubuntu-latest'
+        run: RUSTFLAGS="--cfg fuzzing" cargo check --manifest-path fuzz/Cargo.toml
 
   image:
     name: container image

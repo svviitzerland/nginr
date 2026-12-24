@@ -62,6 +62,7 @@ http-body-util = "0.1.5"
 hyper-util = "0.1.22"
 reqwest = "0.13.5"
 tempfile = "3.27.0"
+tokio = { version = "1.54.2", features = ["test-util"] }
 
 [lints.rust]
 unexpected_cfgs = { level = "warn", check-cfg = ["cfg(fuzzing)"] }
