@@ -426,6 +426,36 @@ pub fn put_status(out: &mut Vec<u8>, status: u16) {
 pub const DATE: usize = 33;
 pub const SERVER: usize = 54;
 
+/// Decode header blocks one after the other on one connection, then check that what this
+/// server writes reads back the same.
+#[cfg(fuzzing)]
+pub fn fuzz(data: &[u8]) {
+    const LIST: usize = 16 * 1024;
+    let mut d = Decoder::new(4096, LIST);
+    for block in data.split(|b| *b == 0xff) {
+        let mut f = Fields::default();
+        if d.decode(block, &mut f).is_err() {
+            return;
+        }
+        assert!(f.size() <= LIST);
+        let held: usize = d.table.iter().map(|(n, v)| n.len() + v.len() + 32).sum();
+        assert_eq!(held, d.size);
+        assert!(held <= 4096);
+        let mut out = Vec::new();
+        let mut want = Vec::new();
+        for (n, v) in f.iter() {
+            if let Ok(n) = std::str::from_utf8(n) {
+                put_field(&mut out, n, v);
+                want.push((n.as_bytes().to_vec(), v.to_vec()));
+            }
+        }
+        let mut back = Fields::default();
+        assert!(Decoder::new(4096, LIST).decode(&out, &mut back).is_ok());
+        let got: Vec<_> = back.iter().map(|(n, v)| (n.to_vec(), v.to_vec())).collect();
+        assert_eq!(got, want);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

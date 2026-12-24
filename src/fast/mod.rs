@@ -239,6 +239,7 @@ pub struct Head<'b> {
     pub if_none_match: Option<&'b [u8]>,
     pub if_modified_since: Option<&'b [u8]>,
     pub accept_encoding: Option<&'b [u8]>,
+    /// Asks for a part of a file or names a condition only the full pipeline checks.
     pub range: bool,
     pub user_agent: &'b [u8],
     pub referer: &'b [u8],
@@ -301,7 +302,10 @@ fn parse<'b>(buf: &'b [u8], slots: &'b mut [MaybeUninit<httparse::Header<'b>>]) 
             }
             7 if n.eq_ignore_ascii_case(b"referer") => h.referer = v,
             10 if n.eq_ignore_ascii_case(b"user-agent") => h.user_agent = v,
-            8 if n.eq_ignore_ascii_case(b"if-range") => h.range = true,
+            8 if n.eq_ignore_ascii_case(b"if-range") || n.eq_ignore_ascii_case(b"if-match") => {
+                h.range = true
+            }
+            19 if n.eq_ignore_ascii_case(b"if-unmodified-since") => h.range = true,
             10 if n.eq_ignore_ascii_case(b"connection") => {
                 for tok in v.split(|b| *b == b',') {
                     let tok = tok.trim_ascii();
@@ -1503,6 +1507,92 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for Rewind<S> {
     fn is_write_vectored(&self) -> bool {
         self.io.is_write_vectored()
     }
+}
+
+#[cfg(fuzzing)]
+impl FastIo for tokio::io::DuplexStream {}
+
+/// What the fast lane takes for a request must be framed the one way every parser agrees on.
+#[cfg(fuzzing)]
+pub fn fuzz_head(data: &[u8]) {
+    let mut slots = [MaybeUninit::<httparse::Header>::uninit(); MAX_HEADERS];
+    let Parsed::Head(h) = parse(data, &mut slots) else {
+        return;
+    };
+    assert!(h.len <= data.len() && h.target.starts_with('/'));
+    let count = |n: &str| {
+        let same = |x: &&httparse::Header| x.name.eq_ignore_ascii_case(n);
+        h.headers.iter().filter(same).count()
+    };
+    assert_eq!(count("host"), 1);
+    assert_eq!(count("transfer-encoding"), 0);
+    assert!(count("content-length") <= 1);
+    assert!(count("content-length") == 1 || h.body == 0);
+    for x in h.headers {
+        assert!(!x.value.iter().any(|b| matches!(b, b'\r' | b'\n' | 0)));
+    }
+    // a request cut short is never taken for a whole one
+    for cut in [h.len - 1, h.len / 2] {
+        let mut slots = [MaybeUninit::<httparse::Header>::uninit(); MAX_HEADERS];
+        assert!(!matches!(parse(&data[..cut], &mut slots), Parsed::Head(_)));
+    }
+}
+
+/// Send `data` over one connection in pieces of `piece` bytes and collect the answer. None
+/// when the engine did not let go of the connection.
+#[cfg(fuzzing)]
+pub async fn fuzz_conn(
+    server: &Arc<Server>,
+    key: SocketAddr,
+    data: &[u8],
+    piece: usize,
+    h2: bool,
+) -> Option<(Vec<u8>, Option<Bytes>)> {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let (client, mut io) = tokio::io::duplex(1 << 16);
+    let rt = server.local_runtime();
+    let st = ConnState::new(Duration::from_secs(60));
+    let pace = Pace::default();
+    let cx = ConnCx {
+        server,
+        key,
+        remote: SocketAddr::from(([127, 0, 0, 1], 9)),
+        tls: h2,
+        w: Wr::new(h2, &rt.global, &pace),
+        st: &st,
+    };
+    let engine = async move {
+        if h2 {
+            h2::serve(&mut io, cx, key).await;
+            None
+        } else {
+            match serve(&mut io, &cx).await {
+                Outcome::Handoff(b) => {
+                    // with what the full pipeline would read next
+                    let mut all = b.to_vec();
+                    let _ = io.read_to_end(&mut all).await;
+                    Some(all.into())
+                }
+                Outcome::Closed => None,
+            }
+        }
+    };
+    let (mut r, mut w) = tokio::io::split(client);
+    let send = async {
+        for p in data.chunks(piece.max(1)) {
+            if w.write_all(p).await.is_err() {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+        let _ = w.shutdown().await;
+    };
+    let mut got = Vec::new();
+    let all = async { tokio::join!(engine, send, r.read_to_end(&mut got)).0 };
+    let left = tokio::time::timeout(Duration::from_secs(8), all)
+        .await
+        .ok()?;
+    Some((got, left))
 }
 
 #[cfg(test)]

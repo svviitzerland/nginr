@@ -769,3 +769,275 @@ async fn bans_survive_a_restart() {
     up(port).await;
     assert!(get(port, "/", "").await.starts_with("HTTP/1.1 403"));
 }
+
+/// Read one request head and its body, by Content-Length.
+async fn request(s: &mut (impl AsyncReadExt + Unpin)) -> Option<String> {
+    let mut b = Vec::new();
+    while !b.windows(4).any(|w| w == b"\r\n\r\n") {
+        if s.read_buf(&mut b).await.ok()? == 0 {
+            return None;
+        }
+    }
+    Some(String::from_utf8_lossy(&b).to_lowercase())
+}
+
+async fn ask(port: u16, method: &str, path: &str, extra: &str) -> String {
+    let mut s = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+    let head =
+        format!("{method} {path} HTTP/1.1\r\nHost: a.test\r\nConnection: close\r\n{extra}\r\n");
+    s.write_all(head.as_bytes()).await.unwrap();
+    let mut out = String::new();
+    let _ = s.read_to_string(&mut out).await;
+    out.to_lowercase()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn upstream_on_a_unix_socket() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("app.sock");
+    let l = tokio::net::UnixListener::bind(&path).unwrap();
+    tokio::spawn(async move {
+        while let Ok((mut s, _)) = l.accept().await {
+            tokio::spawn(async move {
+                while let Some(r) = request(&mut s).await {
+                    if r.contains("upgrade: websocket") {
+                        s.write_all(b"HTTP/1.1 101 Switching Protocols\r\nConnection: upgrade\r\nUpgrade: websocket\r\n\r\nhi").await.unwrap();
+                        return;
+                    }
+                    let host = r
+                        .lines()
+                        .find(|l| l.starts_with("host:"))
+                        .unwrap_or("")
+                        .to_string();
+                    let a = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{host}",
+                        host.len()
+                    );
+                    s.write_all(a.as_bytes()).await.unwrap();
+                }
+            });
+        }
+    });
+    let p = free_port();
+    let src = format!(
+        ":{p} {{\n\treverse_proxy unix/{} {{\n\t\thealth_uri /up\n\t\thealth_interval 100ms\n\t}}\n}}\n",
+        path.display()
+    );
+    let _s = start_in(dir.path(), "", &src).await;
+    // health checks go to the socket too, so it stays in use
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    let r = ask(p, "GET", "/", "").await;
+    assert!(
+        r.starts_with("http/1.1 200") && r.ends_with("host: a.test"),
+        "{r}"
+    );
+    let r = ask(
+        p,
+        "GET",
+        "/ws",
+        "Upgrade: websocket\r\nConnection: upgrade\r\n",
+    )
+    .await;
+    assert!(r.starts_with("http/1.1 101") && r.ends_with("hi"), "{r}");
+}
+
+/// What RFC 9111 asks of a cache in front of an origin.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_cache_follows_the_origin() {
+    let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let up = l.local_addr().unwrap().port();
+    let hits = Arc::new(AtomicUsize::new(0));
+    let count = hits.clone();
+    tokio::spawn(async move {
+        while let Ok((mut s, _)) = l.accept().await {
+            let count = count.clone();
+            tokio::spawn(async move {
+                while let Some(r) = request(&mut s).await {
+                    let n = count.fetch_add(1, Ordering::SeqCst);
+                    let path = r.split(' ').nth(1).unwrap_or("").to_string();
+                    let cc = match path.as_str() {
+                        "/aged" => "Cache-Control: max-age=100\r\nAge: 200\r\n",
+                        "/cdn" => "Cache-Control: max-age=100\r\nCDN-Cache-Control: no-store\r\n",
+                        "/strict" if n % 2 == 1 => "Fail: 1\r\n",
+                        "/strict" => "Cache-Control: max-age=1, must-revalidate\r\n",
+                        "/etag" => "Cache-Control: max-age=1\r\nETag: \"v1\"\r\n",
+                        _ => "Cache-Control: max-age=100\r\nETag: \"v1\"\r\n",
+                    };
+                    let status = if cc.starts_with("Fail") {
+                        "503 No"
+                    } else if r.contains("if-none-match: \"v1\"") {
+                        "304 Not Modified"
+                    } else {
+                        "200 OK"
+                    };
+                    let body = if status.starts_with("304") {
+                        ""
+                    } else {
+                        "body"
+                    };
+                    let a = format!(
+                        "HTTP/1.1 {status}\r\n{cc}Content-Length: {}\r\n\r\n{body}",
+                        body.len()
+                    );
+                    s.write_all(a.as_bytes()).await.unwrap();
+                }
+            });
+        }
+    });
+    let dir = tempfile::tempdir().unwrap();
+    let p = free_port();
+    let src = format!(":{p} {{\n\tcache\n\treverse_proxy 127.0.0.1:{up}\n}}\n");
+    let _s = start_in(dir.path(), "", &src).await;
+    let label = |r: &str| {
+        let l = r.lines().find_map(|l| l.strip_prefix("x-cache: "));
+        l.unwrap_or("none").to_string()
+    };
+    // already too old when it came, or not meant for a shared cache
+    for path in ["/aged", "/cdn"] {
+        for _ in 0..2 {
+            assert_eq!(label(&ask(p, "GET", path, "").await), "miss", "{path}");
+        }
+    }
+    // a client with the same copy is told so, by the cache
+    assert_eq!(label(&ask(p, "GET", "/page", "").await), "miss");
+    let r = ask(p, "GET", "/page", "If-None-Match: \"v1\"\r\n").await;
+    assert!(r.starts_with("http/1.1 304") && label(&r) == "hit", "{r}");
+    // a change removes the page, a refused one does not
+    ask(p, "POST", "/page", "Content-Length: 0\r\n").await;
+    assert_eq!(label(&ask(p, "GET", "/page", "").await), "miss");
+    assert_eq!(label(&ask(p, "GET", "/page", "").await), "hit");
+    // expired: the origin confirms the copy instead of sending it again
+    ask(p, "GET", "/etag", "").await;
+    hits.store(0, Ordering::SeqCst);
+    ask(p, "GET", "/strict", "").await;
+    tokio::time::sleep(Duration::from_millis(1200)).await;
+    // must-revalidate: an error is not covered up with the old page
+    assert!(
+        ask(p, "GET", "/strict", "")
+            .await
+            .starts_with("http/1.1 503")
+    );
+    let r = ask(p, "GET", "/etag", "").await;
+    assert!(r.ends_with("body") && label(&r) == "revalidated", "{r}");
+    assert_eq!(label(&ask(p, "GET", "/etag", "").await), "hit");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_file_that_changed_is_not_sent_for_the_old_one() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("a.txt"), "alpha").unwrap();
+    let p = free_port();
+    let src = format!(
+        ":{p} {{\n\troot {}\n\tfile_server\n}}\n",
+        dir.path().display()
+    );
+    let _s = start_in(dir.path(), "", &src).await;
+    let r = ask(p, "GET", "/a.txt", "").await;
+    let tag = r
+        .lines()
+        .find_map(|l| l.strip_prefix("etag: "))
+        .unwrap()
+        .to_string();
+    for (field, want) in [
+        (format!("If-Match: {tag}"), 200),
+        ("If-Match: \"x\", *".to_string(), 200),
+        ("If-Match: \"x\"".to_string(), 412),
+        (format!("If-Match: W/{tag}"), 412),
+        (
+            "If-Unmodified-Since: Sat, 01 Jan 2000 00:00:00 GMT".to_string(),
+            412,
+        ),
+        (
+            "If-Unmodified-Since: Fri, 01 Jan 2100 00:00:00 GMT".to_string(),
+            200,
+        ),
+    ] {
+        let r = ask(p, "GET", "/a.txt", &format!("{field}\r\n")).await;
+        assert!(r.starts_with(&format!("http/1.1 {want}")), "{field}: {r}");
+    }
+}
+
+/// An app that answers with its name and the request it got, bodies included.
+async fn app(name: &'static str) -> u16 {
+    let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = l.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        while let Ok((mut s, _)) = l.accept().await {
+            tokio::spawn(async move {
+                let mut b = Vec::new();
+                while !b.ends_with(b"0\r\n\r\n") && !b.ends_with(b"hello") {
+                    let done = b.starts_with(b"GET") && b.ends_with(b"\r\n\r\n");
+                    if done || s.read_buf(&mut b).await.unwrap_or(0) == 0 {
+                        break;
+                    }
+                }
+                let _ = s
+                    .write_all(
+                        format!(
+                            "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{name}",
+                            name.len()
+                        )
+                        .as_bytes(),
+                    )
+                    .await;
+            });
+        }
+    });
+    port
+}
+
+/// A backend that is down costs no request, whatever its method: nothing of the body
+/// has been read when the connection fails.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_body_goes_to_the_next_upstream() {
+    let (port, down, up) = (free_port(), free_port(), app("alive").await);
+    let two = format!(
+        "reverse_proxy 127.0.0.1:{down} 127.0.0.1:{up} {{\n\t\t\tlb_policy first\n\t\t\tmax_fails 1000\n\t\t}}"
+    );
+    start(
+        "",
+        &format!(
+            ":{port} {{\n\trequest_body {{\n\t\tmax_size 1000\n\t}}\n\thandle /full/* {{\n\t\theader X-Full 1\n\t\t{two}\n\t}}\n\thandle {{\n\t\t{two}\n\t}}\n}}\n"
+        ),
+    )
+    .await;
+    for path in ["/full/x", "/x"] {
+        for body in [
+            "Content-Length: 5\r\n\r\nhello",
+            "Transfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n0\r\n",
+        ] {
+            let r = ask(port, "POST", path, body).await;
+            assert!(
+                r.starts_with("http/1.1 200") && r.contains("alive"),
+                "{path} {body}: {r}"
+            );
+        }
+    }
+    // too large is said as such, also when only the chunks tell
+    let big = format!(
+        "Transfer-Encoding: chunked\r\n\r\n7d0\r\n{}\r\n0\r\n",
+        "a".repeat(2000)
+    );
+    let r = ask(port, "POST", "/full/x", &big).await;
+    assert!(r.starts_with("http/1.1 413"), "{r}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn turns_are_even_and_files_come_before_the_app() {
+    let (port, a, b) = (free_port(), app("one").await, app("two").await);
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("f.txt"), "file").unwrap();
+    let conf = format!(
+        ":{port} {{\n\troot {}\n\troute {{\n\t\tfile_server {{\n\t\t\tpass_thru\n\t\t}}\n\t\treverse_proxy 127.0.0.1:{a} 127.0.0.1:{b} {{\n\t\t\tlb_policy round_robin\n\t\t}}\n\t}}\n}}\n",
+        dir.path().display()
+    );
+    let _s = start_in(dir.path(), "", &conf).await;
+    assert!(ask(port, "GET", "/f.txt", "").await.ends_with("file"));
+    let r = ask(port, "POST", "/api", "Content-Length: 5\r\n\r\nhello").await;
+    assert!(r.starts_with("http/1.1 200"), "{r}");
+    let mut one = 0;
+    for _ in 0..100 {
+        one += ask(port, "GET", "/", "").await.ends_with("one") as u32;
+    }
+    assert!((30..=70).contains(&one), "{one} of 100");
+}

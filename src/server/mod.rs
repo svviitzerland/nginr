@@ -799,6 +799,8 @@ fn h1_builder(rt: &Runtime) -> hyper::server::conn::http1::Builder {
     b.timer(TokioTimer::new())
         .header_read_timeout(rt.global.read_header_timeout)
         .keep_alive(true)
+        // as the fast lane, nginx and Caddy write them
+        .title_case_headers(true)
         .half_close(false)
         .max_buf_size(256 * 1024);
     b
@@ -810,6 +812,8 @@ fn http_builder(rt: &Runtime) -> auto::Builder<TokioExecutor> {
         .timer(TokioTimer::new())
         .header_read_timeout(rt.global.read_header_timeout)
         .keep_alive(true)
+        // as the fast lane, nginx and Caddy write them
+        .title_case_headers(true)
         .half_close(false)
         .max_buf_size(256 * 1024);
     b.http2()

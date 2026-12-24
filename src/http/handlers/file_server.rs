@@ -335,6 +335,10 @@ impl FileServer {
 
     async fn serve(&self, req: &http::request::Parts, ctx: &mut Ctx) -> Option<Resp> {
         if req.method != Method::GET && req.method != Method::HEAD {
+            if self.pass_thru {
+                // for the app that comes after the files
+                return None;
+            }
             let mut r = error_response(StatusCode::METHOD_NOT_ALLOWED);
             r.headers_mut()
                 .insert(header::ALLOW, HeaderValue::from_static("GET, HEAD"));
@@ -461,7 +465,24 @@ impl FileServer {
             r
         };
 
-        // Conditional requests (RFC 9110 precedence: If-None-Match over If-Modified-Since)
+        // Conditional requests in the order of RFC 9110 section 13.2.2. First the ones that
+        // ask for the file only if it is still the one the client knows.
+        let field = |n| req.headers.get(n).and_then(|v| v.to_str().ok());
+        let changed = match (
+            field(header::IF_MATCH),
+            field(header::IF_UNMODIFIED_SINCE).map(httpdate::parse_http_date),
+        ) {
+            // a weak tag never matches here
+            (Some(im), _) => !im
+                .split(',')
+                .any(|t| matches!(t.trim(), t if t == "*" || t == etag)),
+            (None, Some(Ok(t))) => unix_secs(mtime) > unix_secs(t),
+            _ => false,
+        };
+        if changed {
+            return error_response(StatusCode::PRECONDITION_FAILED);
+        }
+        // then If-None-Match, and If-Modified-Since only without it
         if let Some(inm) = req
             .headers
             .get(header::IF_NONE_MATCH)
@@ -473,23 +494,10 @@ impl FileServer {
             }) {
                 return not_modified(resp);
             }
-        } else if let Some(ims) = req
-            .headers
-            .get(header::IF_MODIFIED_SINCE)
-            .and_then(|v| v.to_str().ok())
-            && let Ok(t) = httpdate::parse_http_date(ims)
+        } else if let Some(Ok(t)) = field(header::IF_MODIFIED_SINCE).map(httpdate::parse_http_date)
+            && unix_secs(mtime) <= unix_secs(t)
         {
-            let mt = mtime
-                .duration_since(SystemTime::UNIX_EPOCH)
-                .map(|d| d.as_secs())
-                .unwrap_or(0);
-            let it = t
-                .duration_since(SystemTime::UNIX_EPOCH)
-                .map(|d| d.as_secs())
-                .unwrap_or(0);
-            if mt <= it {
-                return not_modified(resp);
-            }
+            return not_modified(resp);
         }
 
         // Range (single range only; multi-range falls back to full content)
@@ -595,6 +603,12 @@ impl Handler for FileServer {
     fn fast(&self) -> Option<crate::http::FastKind<'_>> {
         Some(crate::http::FastKind::Files(self))
     }
+}
+
+/// File times are finer than the seconds HTTP dates have.
+fn unix_secs(t: SystemTime) -> u64 {
+    t.duration_since(SystemTime::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs())
 }
 
 pub fn accepts(accept_encoding: &str, enc: &str) -> bool {
@@ -796,6 +810,24 @@ fn human_size(n: u64) -> String {
     } else {
         format!("{v:.1} {}", U[i])
     }
+}
+
+/// Whatever a URL says, the file is below the root, and a range is inside the file.
+#[cfg(fuzzing)]
+pub fn fuzz(text: &str) {
+    let root = Path::new("/srv/root");
+    for path in [text, &crate::http::canonical_path(text)] {
+        if let Some(p) = safe_join(root, path) {
+            assert!(p.starts_with(root));
+            assert!(!p.components().any(|c| c == Component::ParentDir));
+        }
+    }
+    for size in [0, 1, 1000, u64::MAX] {
+        if let RangeResult::Ok(a, b) = parse_range(text, size) {
+            assert!(a <= b && b < size);
+        }
+    }
+    accepts(text, "gzip");
 }
 
 #[cfg(test)]

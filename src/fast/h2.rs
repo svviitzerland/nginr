@@ -813,7 +813,7 @@ impl<'a> Conn<'a> {
                 b"if-none-match" => q.if_none_match = Some(v),
                 b"if-modified-since" => q.if_modified_since = Some(v),
                 b"accept-encoding" => q.accept_encoding = Some(v),
-                b"range" | b"if-range" => plain = false,
+                b"range" | b"if-range" | b"if-match" | b"if-unmodified-since" => plain = false,
                 b"user-agent" => user_agent = v,
                 b"referer" => referer = v,
                 b"content-length" => {

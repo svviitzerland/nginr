@@ -279,7 +279,8 @@ pub fn valid_host(host: &[u8]) -> bool {
     if let Some(v6) = host.strip_prefix(b"[") {
         return v6
             .strip_suffix(b"]")
-            .is_some_and(|a| a.iter().all(|b| b.is_ascii_hexdigit() || b":.".contains(b)));
+            .and_then(|a| std::str::from_utf8(a).ok())
+            .is_some_and(|a| a.parse::<std::net::Ipv6Addr>().is_ok());
     }
     let mut prev = b'.';
     for &b in host {
