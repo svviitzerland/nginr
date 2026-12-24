@@ -184,8 +184,9 @@ struct LogFile {
     path: PathBuf,
     file: std::fs::File,
     size: u64,
-    roll: Option<Roll>,
     looked: Instant,
+    /// The path leads elsewhere and could not be opened again: what is there is not ours.
+    lost: bool,
 }
 
 static FILES: Mutex<Vec<(PathBuf, std::sync::Weak<Mutex<LogFile>>)>> = Mutex::new(Vec::new());
@@ -198,7 +199,10 @@ impl LogFile {
             .open(path)
     }
 
-    fn shared(path: &Path, roll: Option<Roll>) -> std::io::Result<Arc<Mutex<LogFile>>> {
+    /// The sink for a path. How to roll belongs to the sink and not to the file: a new
+    /// configuration that is turned down in the end must not have changed it, and the file
+    /// may be locked by a write that waits for a slow reader.
+    fn shared(path: &Path, roll: Option<Roll>) -> std::io::Result<FileSink> {
         if let Some(parent) = path.parent() {
             let _ = std::fs::create_dir_all(parent);
         }
@@ -214,18 +218,17 @@ impl LogFile {
             .find(|(p, _)| *p == path)
             .and_then(|(_, f)| f.upgrade())
         {
-            f.lock().roll = roll;
-            return Ok(f);
+            return Ok(FileSink { file: f, roll });
         }
         let f = Arc::new(Mutex::new(LogFile {
             size: file.metadata()?.len(),
             path: path.clone(),
             file,
-            roll,
             looked: Instant::now(),
+            lost: false,
         }));
         files.push((path, Arc::downgrade(&f)));
-        Ok(f)
+        Ok(FileSink { file: f, roll })
     }
 
     fn numbered(&self, n: usize) -> PathBuf {
@@ -236,13 +239,19 @@ impl LogFile {
 
     /// `access.log` becomes `access.log.1`, `.1` becomes `.2`, and what is too old goes.
     fn turn_over(&mut self, roll: Roll) -> std::io::Result<()> {
+        // only an unbroken row is ours: `access.log.20260131` is somebody else's
+        let mut have = 0;
+        while self.numbered(have + 1).exists() {
+            have += 1;
+        }
+        // more than one, when `roll_keep` was larger before
+        for n in roll.keep.max(1)..=have {
+            std::fs::remove_file(self.numbered(n))?;
+        }
         if roll.keep == 0 {
             std::fs::remove_file(&self.path)?;
         } else {
-            let mut last = 1;
-            while last < roll.keep && self.numbered(last).exists() {
-                last += 1;
-            }
+            let last = roll.keep.min(have + 1);
             for n in (1..last).rev() {
                 std::fs::rename(self.numbered(n), self.numbered(n + 1))?;
             }
@@ -262,7 +271,7 @@ impl LogFile {
         Ok(())
     }
 
-    fn write(&mut self, lines: &[u8]) -> std::io::Result<()> {
+    fn write(&mut self, lines: &[u8], roll: Option<Roll>) -> std::io::Result<()> {
         // `logrotate` and people move the file away or empty it: go on with a new one,
         // no signal needed
         if self.looked.elapsed() >= Duration::from_secs(1) {
@@ -270,14 +279,28 @@ impl LogFile {
             self.looked = Instant::now();
             let ours = self.file.metadata()?;
             match std::fs::metadata(&self.path) {
-                Ok(m) if (m.dev(), m.ino()) == (ours.dev(), ours.ino()) => self.size = m.len(),
-                _ => {
-                    self.file = LogFile::open(&self.path)?;
-                    self.size = self.file.metadata()?.len();
+                Ok(m) if (m.dev(), m.ino()) == (ours.dev(), ours.ino()) => {
+                    self.size = m.len();
+                    self.lost = false;
                 }
+                _ => match LogFile::open(&self.path) {
+                    Ok(f) => {
+                        self.size = f.metadata().map_or(0, |m| m.len());
+                        self.file = f;
+                        self.lost = false;
+                    }
+                    // the file we have still takes lines, and in a second we try again
+                    Err(e) => {
+                        if !self.lost {
+                            tracing::warn!("opening {} again: {e}", self.path.display());
+                        }
+                        self.lost = true;
+                    }
+                },
             }
         }
-        if let Some(roll) = self.roll
+        if let Some(roll) = roll
+            && !self.lost
             && self.size > 0
             && self.size + lines.len() as u64 > roll.size
             && let Err(e) = self.turn_over(roll)
@@ -291,11 +314,17 @@ impl LogFile {
     }
 }
 
-struct FileSink(Arc<Mutex<LogFile>>);
+struct FileSink {
+    file: Arc<Mutex<LogFile>>,
+    roll: Option<Roll>,
+}
 
 impl Write for FileSink {
     fn write(&mut self, lines: &[u8]) -> std::io::Result<usize> {
-        self.0.lock().write(lines).map(|()| lines.len())
+        self.file
+            .lock()
+            .write(lines, self.roll)
+            .map(|()| lines.len())
     }
     fn flush(&mut self) -> std::io::Result<()> {
         Ok(())
@@ -341,7 +370,7 @@ impl AccessLog {
             ("file", Some(p)) => {
                 let f = LogFile::shared(Path::new(p), roll)
                     .map_err(|e| format!("{}: opening log {p}: {e}", n.loc()))?;
-                Box::new(FileSink(f))
+                Box::new(f)
             }
             (o, _) => return Err(format!("{}: unknown log output '{o}'", n.loc())),
         };
@@ -538,12 +567,12 @@ mod tests {
             keep_for: None,
         };
         let read = |n: &str| std::fs::read_to_string(dir.path().join(n)).unwrap_or_default();
-        let a = LogFile::shared(&p, None).unwrap();
+        let mut a = LogFile::shared(&p, None).unwrap();
         // the same file by another name, as after a reload
-        let b = LogFile::shared(&dir.path().join("./a.log"), Some(roll)).unwrap();
-        assert!(Arc::ptr_eq(&a, &b));
+        let mut b = LogFile::shared(&dir.path().join("./a.log"), Some(roll)).unwrap();
+        assert!(Arc::ptr_eq(&a.file, &b.file));
         for l in ["one 111\n", "two 222\n", "three 3\n", "four 44\n"] {
-            FileSink(a.clone()).write_all(l.as_bytes()).unwrap();
+            b.write_all(l.as_bytes()).unwrap();
         }
         assert_eq!(read("a.log"), "four 44\n");
         assert_eq!(read("a.log.1"), "three 3\n");
@@ -551,10 +580,32 @@ mod tests {
         assert!(!dir.path().join("a.log.3").exists());
         // moved away by someone else
         std::fs::rename(&p, dir.path().join("moved")).unwrap();
-        a.lock().looked = Instant::now() - Duration::from_secs(5);
-        FileSink(a).write_all(b"five\n").unwrap();
+        a.file.lock().looked = Instant::now() - Duration::from_secs(5);
+        a.write_all(b"five\n").unwrap();
         assert_eq!(read("a.log"), "five\n");
         assert_eq!(read("moved"), "four 44\n");
+        // a config that was turned down has its own idea of rolling, and nobody asks it
+        let _no = LogFile::shared(&p, Some(Roll { keep: 0, ..roll })).unwrap();
+        b.write_all(b"six 666\n").unwrap();
+        assert_eq!(read("a.log.1"), "five\n");
+        // fewer files are kept than before. The dated one is not ours
+        for n in ["a.log.3", "a.log.4", "a.log.20260131"] {
+            std::fs::write(dir.path().join(n), "old").unwrap();
+        }
+        let mut c = LogFile::shared(&p, Some(Roll { keep: 1, ..roll })).unwrap();
+        c.write_all(b"seven 7\n").unwrap();
+        assert_eq!(read("a.log.1"), "six 666\n");
+        for n in ["a.log.2", "a.log.3", "a.log.4"] {
+            assert!(!dir.path().join(n).exists(), "{n}");
+        }
+        assert_eq!(read("a.log.20260131"), "old");
+        // something else has the name now: the lines go to the file that is open
+        std::fs::rename(&p, dir.path().join("away")).unwrap();
+        std::fs::create_dir(&p).unwrap();
+        a.file.lock().looked = Instant::now() - Duration::from_secs(5);
+        c.write_all(b"eight 88\n").unwrap();
+        c.write_all(b"nine 999\n").unwrap();
+        assert_eq!(read("away"), "seven 7\neight 88\nnine 999\n");
     }
 
     #[test]

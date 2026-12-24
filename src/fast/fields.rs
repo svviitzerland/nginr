@@ -80,7 +80,12 @@ impl<'f> Req<'f> {
                 b"connection" | b"keep-alive" | b"proxy-connection" | b"transfer-encoding"
                 | b"upgrade" => return None,
                 b"te" if v != b"trailers" => return None,
-                b"if-none-match" => r.if_none_match = Some(v),
+                b"if-none-match" => {
+                    // a list over more than one line is for the full handler
+                    if r.if_none_match.replace(v).is_some() {
+                        r.plain = false;
+                    }
+                }
                 b"if-modified-since" => r.if_modified_since = Some(v),
                 b"accept-encoding" => r.accept_encoding = Some(v),
                 b"range" | b"if-range" | b"if-match" | b"if-unmodified-since" => r.plain = false,

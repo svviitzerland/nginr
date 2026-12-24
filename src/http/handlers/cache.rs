@@ -52,7 +52,7 @@ struct Policy {
 
 /// The conditions of a client that has a copy of its own.
 struct Have {
-    etags: Option<String>,
+    etags: Vec<HeaderValue>,
     since: Option<SystemTime>,
 }
 
@@ -60,24 +60,22 @@ impl Have {
     fn of(h: &HeaderMap) -> Have {
         let field = |n| h.get(n).and_then(|v| v.to_str().ok());
         Have {
-            etags: field(header::IF_NONE_MATCH).map(str::to_string),
+            etags: h.get_all(header::IF_NONE_MATCH).iter().cloned().collect(),
             since: field(header::IF_MODIFIED_SINCE).and_then(|v| httpdate::parse_http_date(v).ok()),
         }
     }
 
     fn any(&self) -> bool {
-        self.etags.is_some() || self.since.is_some()
+        !self.etags.is_empty() || self.since.is_some()
     }
 
     /// Whether the client's copy is this one.
     fn same(&self, h: &HeaderMap) -> bool {
         let field = |n| h.get(n).and_then(|v| v.to_str().ok());
-        if let Some(etags) = &self.etags {
-            let bare = |t: &str| t.trim().trim_start_matches("W/").to_string();
-            let ours = field(header::ETAG).map(bare);
-            return etags
-                .split(',')
-                .any(|t| t.trim() == "*" || ours.as_deref() == Some(&bare(t)));
+        if !self.etags.is_empty() {
+            let ours = h.get(header::ETAG).map_or(&b""[..], |v| v.as_bytes());
+            let hit = |v: &HeaderValue| crate::http::names_etag(v.as_bytes(), ours, true);
+            return self.etags.iter().any(hit);
         }
         let changed = field(header::LAST_MODIFIED).and_then(|v| httpdate::parse_http_date(v).ok());
         matches!((self.since, changed), (Some(s), Some(c)) if c <= s)
@@ -110,18 +108,39 @@ fn seconds(v: &str) -> Option<u64> {
 /// `CDN-Cache-Control` (RFC 9213) is meant for caches like this one and replaces what is
 /// said to browsers. It is a structured field: one mistake and it counts as not sent.
 fn for_cdn(text: &str) -> Option<Vec<(String, Option<String>)>> {
-    let d = directives(text);
-    let fine = |(n, v): &(String, Option<String>)| {
-        let name = n
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b"_-.*".contains(&b));
-        name && match v {
-            None => !n.ends_with("max-age") && n != "s-maxage",
-            Some(v) if n.ends_with("max-age") || n == "s-maxage" => seconds(v).is_some(),
-            Some(v) => !v.is_empty() && !v.contains(['&', ' ', ';']),
-        }
+    let key = |n: &str| {
+        n.starts_with(|c: char| c.is_ascii_lowercase() || c == '*')
+            && n.bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b"_-.*".contains(&b))
     };
-    (!d.is_empty() && d.iter().all(fine)).then_some(d)
+    let string = |v: &str| {
+        let inner = v.strip_prefix('"').and_then(|v| v.strip_suffix('"'));
+        inner.is_some_and(|v| {
+            v.bytes().all(|b| (b' '..=b'~').contains(&b)) && !v.contains(['"', '\\'])
+        })
+    };
+    let token = |v: &str| {
+        v.starts_with(|c: char| c.is_ascii_alphabetic() || c == '*')
+            && v.bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~:/".contains(&b))
+    };
+    let mut quoted = false;
+    text.split(|c| {
+        quoted ^= c == '"';
+        c == ',' && !quoted
+    })
+    .map(|d| {
+        let d = d.trim();
+        let (n, v) = d.split_once('=').map_or((d, None), |(n, v)| (n, Some(v)));
+        let timed = n.ends_with("max-age") || n == "s-maxage";
+        let fine = match v {
+            None => !timed,
+            Some(v) if timed => seconds(v).is_some(),
+            Some(v) => seconds(v).is_some() || v == "?1" || token(v) || string(v),
+        };
+        (key(n) && fine).then(|| (n.to_string(), v.map(str::to_string)))
+    })
+    .collect()
 }
 
 pub struct Store {
@@ -355,7 +374,11 @@ impl Cache {
         // a value that is not a number does not make anything fresh
         let value = |n: &str| {
             let (_, v) = cc.iter().find(|(k, _)| k == n)?;
-            Some(v.as_deref().and_then(seconds).unwrap_or(0))
+            let v = v.as_deref().map(|v| {
+                let inner = v.strip_prefix('"').and_then(|v| v.strip_suffix('"'));
+                inner.unwrap_or(v)
+            });
+            Some(v.and_then(seconds).unwrap_or(0))
         };
         let date = |name: &str| h.get(name)?.to_str().ok().map(httpdate::parse_http_date);
         let expires = || {
@@ -365,14 +388,14 @@ impl Cache {
             let Some(Ok(end)) =
                 date("expires").filter(|_| h.get_all("expires").iter().count() == 1)
             else {
-                return Some(0);
+                return Some((0, 0));
             };
-            // by the origin's own clock, where it says what time it is
-            let now = match date("date") {
-                Some(Ok(d)) => d,
-                _ => SystemTime::now(),
-            };
-            Some(end.duration_since(now).map_or(0, |d| d.as_secs()))
+            let since = |a: SystemTime, b| a.duration_since(b).map_or(0, |d| d.as_secs());
+            // by the origin's own clock, where it says what time it is, less the time the
+            // response was under way
+            let now = SystemTime::now();
+            let sent = date("date").and_then(Result::ok).unwrap_or(now);
+            Some((since(end, sent), since(now, sent)))
         };
         // another cache may have kept it for a while already
         let age = h
@@ -380,9 +403,10 @@ impl Cache {
             .and_then(|v| v.to_str().ok())
             .and_then(|v| seconds(v.split(',').next().unwrap_or("").trim()))
             .unwrap_or(0);
-        let lifetime = value("s-maxage")
-            .or_else(|| value("max-age"))
-            .or_else(expires);
+        let (lifetime, age) = match value("s-maxage").or_else(|| value("max-age")) {
+            Some(l) => (Some(l), age),
+            None => expires().map_or((None, age), |(l, way)| (Some(l), age.max(way))),
+        };
         let fresh_for = lifetime
             .map(Duration::from_secs)
             .or(self.ttl)?
@@ -702,5 +726,37 @@ impl Entry {
 
     pub fn stored_at(&self) -> SystemTime {
         self.stored_wall
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_cdn_field_with_a_mistake_does_not_count() {
+        for good in [
+            "max-age=60",
+            "max-age=60, public",
+            "no-store",
+            "private=\"a, b\", max-age=1",
+            "x=y/z",
+        ] {
+            assert!(for_cdn(good).is_some(), "{good}");
+        }
+        for bad in [
+            "",
+            "max-age=60, =oops",
+            "max-age=60,",
+            "max-age=60,,public",
+            "max-age=\"60\"",
+            "max-age",
+            "max-age =60",
+            "1a=2, max-age=60",
+            "max-age=60, x=\"open",
+            "max-age=60, &&&",
+        ] {
+            assert!(for_cdn(bad).is_none(), "{bad}");
+        }
     }
 }

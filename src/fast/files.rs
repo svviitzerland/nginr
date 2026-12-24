@@ -288,10 +288,7 @@ fn make_variant(e: &Entry, enc: Enc, level: Option<i32>) -> Option<Variant> {
 
 fn not_modified(e: &Entry, h: &Query) -> bool {
     if let Some(inm) = h.if_none_match {
-        return inm.split(|b| *b == b',').any(|t| {
-            let t = t.trim_ascii();
-            t == b"*" || t.strip_prefix(b"W/").unwrap_or(t) == &*e.etag
-        });
+        return crate::http::names_etag(inm, &e.etag, true);
     }
     if let Some(ims) = h.if_modified_since
         && let Ok(s) = std::str::from_utf8(ims)

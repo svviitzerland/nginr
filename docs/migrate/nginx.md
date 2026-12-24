@@ -54,7 +54,6 @@ The redirect, the certificate and its renewal, HTTP/2, the forwarded headers and
 | `server_name a.com www.a.com;` | `a.com, www.a.com { }` |
 | `root /srv/www;` | `root * /srv/www` and `file_server` |
 | `try_files $uri /index.html;` | `try_files {path} /index.html` |
-| `location / { try_files $uri @app; }` | `route { file_server { pass_thru } reverse_proxy app:80 }` |
 | `proxy_pass http://unix:/run/app.sock;` | `reverse_proxy unix//run/app.sock` |
 | `location /api/ { proxy_pass http://app; }` | `reverse_proxy /api/* app:80` |
 | `location /api/ { proxy_pass http://app/; }` | `handle_path /api/* { reverse_proxy app:80 }` |
@@ -78,6 +77,22 @@ The redirect, the certificate and its renewal, HTTP/2, the forwarded headers and
 | certbot and its timer | nothing, it is built in |
 | `nginx -t` | `nginr validate` |
 | `nginx -s reload` | `nginr reload` |
+
+Files first and the app for the rest, `location / { try_files $uri @app; }` in nginx:
+
+```nginr
+example.com {
+	root * /srv/www
+	route {
+		file_server {
+			pass_thru dirs
+		}
+		reverse_proxy app:80
+	}
+}
+```
+
+`dirs` sends directories to the app as well. Leave it out for `try_files $uri $uri/ @app`.
 
 ## A PHP site
 

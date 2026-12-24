@@ -193,6 +193,7 @@ struct Worker {
     ep: quic::Endpoint,
     /// By the number that the endpoint gave them.
     conns: Vec<Option<Box<Live>>>,
+    /// How many are not closed yet.
     open: usize,
     serial: u64,
     ready: VecDeque<usize>,
@@ -220,8 +221,8 @@ impl Worker {
             && (self.stop.as_mut().poll(cx).is_ready()
                 || self.shutdown.as_mut().poll(cx).is_ready())
         {
+            // new connections are refused from here on, see `accept`
             self.stopping = true;
-            self.ep.set_server_config(None);
             for i in 0..self.conns.len() {
                 if let Some(l) = &mut self.conns[i] {
                     l.h3.leave(&mut l.q, now);
@@ -241,7 +242,10 @@ impl Worker {
         }
         self.time(now);
         more |= self.send(cx, now);
-        if self.stopping && self.open == 0 {
+        // A closed connection is not waited for until it is forgotten: the socket has to go.
+        // The process after this one listens on the same port, and until then the kernel
+        // brings some of its clients here.
+        if self.stopping && self.open == 0 && self.stuck.is_none() {
             return Poll::Ready(());
         }
         let next = match self.timers.peek() {
@@ -351,6 +355,7 @@ impl Worker {
         // The source of a UDP packet can be forged. Before one is counted against a client,
         // or when there is much to do, it has to answer from that address.
         if !full
+            && !self.stopping
             && !incoming.remote_address_validated()
             && incoming.may_retry()
             && (per_ip > 0 || self.open > RETRY_FROM)
@@ -509,11 +514,13 @@ impl Worker {
             }
         }
         drained |= self.events(i, &mut l, now);
-        if l.h3.closed && l.slot.take().is_some() && !l.h3.connected {
-            metrics::TLS_HANDSHAKE_ERRORS.inc();
+        if (l.h3.closed || drained) && l.slot.take().is_some() {
+            self.open -= 1;
+            if !l.h3.connected {
+                metrics::TLS_HANDSHAKE_ERRORS.inc();
+            }
         }
         if drained {
-            self.open -= 1;
             return false;
         }
         if let Some(t) = l.q.poll_timeout()

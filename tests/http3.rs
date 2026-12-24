@@ -255,13 +255,20 @@ async fn shutdown_answers_what_is_open_and_does_not_wait_for_the_idle() {
     let app = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let back = app.local_addr().unwrap().port();
     let s = start(port, &format!("\treverse_proxy 127.0.0.1:{back}")).await;
-    let (_idle, _q1) = connect(port).await;
+    let (_idle, q1) = connect(port).await;
     let (mut c, _q2) = connect(port).await;
     let url = format!("https://localhost:{port}/");
     let r = tokio::spawn(async move { ask(&mut c, "GET", url, &[], &[]).await });
     let (mut a, _) = app.accept().await.unwrap();
     s.trigger_shutdown();
     tokio::time::sleep(Duration::from_millis(300)).await;
+    // whoever comes now is told so at once and goes on with HTTP/2 or the next process
+    let late = q1.connect(([127, 0, 0, 1], port).into(), "localhost");
+    let late = tokio::time::timeout(Duration::from_millis(500), late.unwrap()).await;
+    assert!(matches!(
+        late.expect("no answer"),
+        Err(quinn::ConnectionError::ConnectionClosed(_))
+    ));
     a.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\ndone")
         .await
         .unwrap();
@@ -270,7 +277,7 @@ async fn shutdown_answers_what_is_open_and_does_not_wait_for_the_idle() {
     let t = std::time::Instant::now();
     s.wait_shutdown().await;
     assert!(
-        t.elapsed() < Duration::from_millis(2500),
+        t.elapsed() < Duration::from_millis(1500),
         "{:?}",
         t.elapsed()
     );

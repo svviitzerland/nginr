@@ -310,6 +310,27 @@ pub fn host_ok<B>(req: &http::Request<B>) -> bool {
     fields.next().is_none() && valid_host(strip_port(raw).as_bytes())
 }
 
+/// Whether one line of `If-Match` or, with `weak`, of `If-None-Match` names this entity
+/// tag. A comma or a `*` inside quotes is part of a tag.
+pub fn names_etag(line: &[u8], etag: &[u8], weak: bool) -> bool {
+    fn bare(t: &[u8]) -> &[u8] {
+        t.strip_prefix(b"W/").unwrap_or(t)
+    }
+    let mut quoted = false;
+    line.split(|b| {
+        quoted ^= *b == b'"';
+        *b == b',' && !quoted
+    })
+    .map(<[u8]>::trim_ascii)
+    .any(|t| {
+        t == b"*"
+            || match weak {
+                true => bare(t) == bare(etag),
+                false => t == etag && !t.starts_with(b"W/"),
+            }
+    })
+}
+
 pub fn strip_port(hostport: &str) -> &str {
     if hostport.starts_with('[') {
         // [v6]:port

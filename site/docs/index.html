@@ -156,7 +156,7 @@ location ~ \.php$ { reverse_proxy php:9000 }</code></pre>
 		hide *.bak                  # answer 404 for these
 	}
 }</code></pre>
-<p>Hidden files such as <code>.git</code> and <code>.env</code> answer 404, except <code>.well-known</code>. Add <code>dotfiles</code> to serve them. With <code>markdown</code>, a client that asks for <code>text/markdown</code>, as AI agents do, gets <code>page.md</code> instead of <code>page.html</code> if there is one. Symbolic links are followed.</p>
+<p>Hidden files such as <code>.git</code> and <code>.env</code> answer 404, except <code>.well-known</code>. Add <code>dotfiles</code> to serve them. With <code>markdown</code>, a client that asks for <code>text/markdown</code>, as AI agents do, gets <code>page.md</code> instead of <code>page.html</code> if there is one. Symbolic links are followed. In a <code>route</code>, <code>pass_thru</code> gives what is not a file to the next handler, and <code>pass_thru dirs</code> gives it directories as well.</p>
 <p>ETag and Last-Modified, 304 responses, byte ranges and an in memory cache for small hot files are automatic.</p>
 <h3>Single page apps</h3>
 <pre><code>try_files {path} /index.html</code></pre>
@@ -314,7 +314,7 @@ reverse_proxy app:8080</code></pre>
 		protocols h1 h2 h3
 	}
 }</code></pre>
-<p>Every HTTPS site then also answers over QUIC, and tells browsers so with an <code>Alt-Svc</code> header. HTTP/3 uses UDP: open UDP port 443 in the firewall, and in Docker add <code>-p 443:443/udp</code>. Clients without it stay on HTTP/2. There is no early data (0-RTT), because it can be replayed. During <code>nginr upgrade</code> open HTTP/3 connections end and clients connect again.</p>
+<p>Every HTTPS site then also answers over QUIC, and tells browsers so with an <code>Alt-Svc</code> header. HTTP/3 uses UDP: open UDP port 443 in the firewall, and in Docker add <code>-p 443:443/udp</code>. Clients without it stay on HTTP/2. There is no early data (0-RTT), because it can be replayed. During <code>nginr upgrade</code> open HTTP/3 connections end once their requests are answered, and clients connect again.</p>
 </section><section id="security"><h2>Security model</h2>
 <p>nginr is built so that the default config is the safe config.</p>
 <ul>
@@ -553,6 +553,16 @@ tcp/:5432 {
 <tr><td>Memory under HTTPS load</td><td><b>43 MB</b></td><td>153 MB</td><td>100 MB</td></tr>
 <tr><td>Memory with 10,000 connections</td><td><b>61 MB</b></td><td>141 MB</td><td>513 MB</td></tr>
 </table></div>
+<h3>HTTP/3</h3>
+<p>Measured apart from the table above, on one c7a.2xlarge with 4 cores for the server and 4 for h2load, over loopback with an MTU of 1500. Requests per second for files, the middle of two runs. nginx ran with <code>quic_gso on</code>.</p>
+<div class="tscroll"><table><tr><th>Test</th><th>nginr</th><th>nginx 1.30</th><th>H2O 2.3</th><th>Caddy 2.11</th></tr>
+<tr><td>1 KB, 256 connections, 10 streams</td><td><b>1.05M</b></td><td>630k</td><td>102k</td><td>59k</td></tr>
+<tr><td>1 KB, 32 connections, 100 streams</td><td><b>1.51M</b></td><td>810k</td><td>931k</td><td>65k</td></tr>
+<tr><td>100 KB, 64 connections, 10 streams</td><td><b>48.6k</b></td><td>29.8k</td><td>35.5k</td><td>14.7k</td></tr>
+<tr><td>1 MB, 32 connections, 4 streams</td><td><b>4,914</b></td><td>4,267</td><td>3,805</td><td>1,817</td></tr>
+<tr><td>Reverse proxy on 2 cores, 128 connections</td><td>64k to 85k</td><td><b>98k</b></td><td></td><td></td></tr>
+</table></div>
+<p>nginx is ahead for proxied requests. H2O used 69% of one core in the first test, so something other than its CPU held it back there. Caddy was measured once.</p>
 <h3>Reading the numbers</h3>
 <ul>
 <li>The 1 MB test is limited by the network link for all three.</li>

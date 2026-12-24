@@ -258,7 +258,9 @@ impl Server {
         let n = workers::count();
         for addr in rt.listeners.keys() {
             if !ls.contains_key(addr) {
-                match listener::bind_group(*addr, n) {
+                let same = |a: &&SocketAddr| a.port() == addr.port();
+                let shared = rt.listeners.keys().filter(same).count() > 1;
+                match listener::bind_group(*addr, n, shared) {
                     Ok(l) => fresh.push((*addr, l)),
                     Err(e) => return Err(e.to_string()),
                 }

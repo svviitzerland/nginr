@@ -208,12 +208,15 @@ fn main() {
                 eprintln!("no config file found");
                 std::process::exit(2);
             };
-            let formatted = nginr::config::parser::parse_file(&path)
-                .map_err(|e| e.to_string())
-                .and_then(|_| std::fs::read_to_string(&path).map_err(|e| e.to_string()))
+            // read once, so that what is written is what was checked
+            let name = path.display().to_string();
+            let formatted = std::fs::read_to_string(&path)
+                .map_err(|e| format!("reading {name}: {e}"))
                 .and_then(|src| {
-                    nginr::config::lexer::format_source(&src, &path.display().to_string())
-                        .map_err(|e| e.to_string())
+                    let dir = path.parent().unwrap_or(std::path::Path::new("."));
+                    nginr::config::parser::parse_str(&src, &name, dir)
+                        .map_err(|e| e.to_string())?;
+                    nginr::config::lexer::format_source(&src, &name).map_err(|e| e.to_string())
                 });
             match formatted {
                 Ok(out) => {

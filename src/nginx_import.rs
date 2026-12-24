@@ -293,6 +293,8 @@ struct Ctx {
     servers_seen: usize,
     /// `location @name` blocks of the server at hand.
     named: HashMap<String, Vec<Dir>>,
+    /// What the server at hand hands down to its locations.
+    server: Inh,
     /// A plain listener speaks HTTP/2.
     h2c: bool,
 }
@@ -967,6 +969,9 @@ fn emit_block(
     if !hide.is_empty() {
         inh.hide = hide;
     }
+    if loc.is_none() {
+        ctx.server = inh.clone();
+    }
     let (mut strong, mut tried, mut errs) = (false, false, false);
     for d in dirs {
         let a = &d.args;
@@ -1019,16 +1024,27 @@ fn emit_block(
                     fs[0].push_str(" {");
                     fs.push(ind(n + 1, "}"));
                 }
-                fs.insert(1, ind(n + 2, "pass_thru"));
+                // `$uri` alone is about files, a directory is for the app
+                let dirs = if a.iter().any(|x| x == "$uri/") {
+                    "pass_thru"
+                } else {
+                    "pass_thru dirs"
+                };
+                fs.insert(1, ind(n + 2, dirs));
                 out.extend(fs);
+                // a block of its own puts `deny` before `reverse_proxy` again
+                out.push(ind(n + 1, "handle {"));
                 // a named location cannot name another one, so this ends here
                 let names = std::mem::take(&mut ctx.named);
                 let at = Loc {
                     path: "/".into(),
                     regex: true,
                 };
-                emit_block(ctx, &to, &inh, Some(&at), n + 1, out);
+                // it hangs below the server, not below the location that names it
+                let server = ctx.server.clone();
+                emit_block(ctx, &to, &server, Some(&at), n + 2, out);
                 ctx.named = names;
+                out.push(ind(n + 1, "}"));
                 out.push(ind(n, "}"));
                 strong = true;
             }
@@ -1168,7 +1184,12 @@ fn emit_block(
             "fastcgi_pass" if a.len() == 1 && !a[0].contains('$') => {
                 let ups = match ctx.http_ups.get(&a[0]).cloned() {
                     // weights are for reverse_proxy
-                    Some(u) => u.servers.iter().map(|(addr, _)| addr.clone()).collect(),
+                    Some(u) => u
+                        .servers
+                        .iter()
+                        .filter(|(_, opts)| !opts.iter().any(|o| o == "down"))
+                        .map(|(addr, _)| addr.clone())
+                        .collect(),
                     None => vec![a[0].clone()],
                 };
                 let fine = |u: &String| u.starts_with("unix:/") || u.contains(':');
@@ -1871,11 +1892,34 @@ mod tests {
         assert!(o.contains("\t\tprotocols h1 h2 h2c\n"), "{o}");
         assert!(
             o.contains(
-                "\tlocation / {\n\t\troute {\n\t\t\tfile_server {\n\t\t\t\tpass_thru\n\t\t\t}\n\t\t\treverse_proxy 127.0.0.1:3000 {"
+                "\tlocation / {\n\t\troute {\n\t\t\tfile_server {\n\t\t\t\tpass_thru dirs\n\t\t\t}\n\t\t\thandle {\n\t\t\t\treverse_proxy 127.0.0.1:3000 {"
             ),
             "{o}"
         );
         assert!(!o.contains("@app"), "{o}");
+        // the fallback is a block of its own, below the server
+        let o = conv(
+            "server { listen 81; root /app; proxy_set_header X-Scope server;
+               location /a { proxy_set_header X-Scope a; try_files $uri $uri/ @app; }
+               location @app { proxy_pass http://127.0.0.1:3000; deny all; } }",
+        )
+        .nginrfile;
+        assert!(o.contains("\tpass_thru\n"), "{o}");
+        assert!(
+            o.contains("X-Scope server") && !o.contains("X-Scope a"),
+            "{o}"
+        );
+        assert!(
+            crate::config::parser::parse_str(&o, "t", std::path::Path::new(".")).is_ok(),
+            "{o}"
+        );
+        // a server that is marked as down gets no scripts either
+        let o = conv(
+            "http { upstream php { server old:9000 down; server live:9000; }
+               server { listen 81; root /app; location ~ \\.php$ { fastcgi_pass php; } } }",
+        )
+        .nginrfile;
+        assert!(o.contains("php_fastcgi live:9000"), "{o}");
     }
 
     #[test]

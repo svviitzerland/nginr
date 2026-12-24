@@ -323,7 +323,10 @@ fn parse<'b>(buf: &'b [u8], slots: &'b mut [MaybeUninit<httparse::Header<'b>>]) 
                     }
                 }
             }
-            13 if n.eq_ignore_ascii_case(b"if-none-match") => h.if_none_match = Some(v),
+            13 if n.eq_ignore_ascii_case(b"if-none-match") => {
+                // a list over more than one line is for the full handler
+                h.range |= h.if_none_match.replace(v).is_some();
+            }
             14 if n.eq_ignore_ascii_case(b"content-length") => {
                 if seen_len || v.is_empty() || v.len() > 18 {
                     return Parsed::Decline;

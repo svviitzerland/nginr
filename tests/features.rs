@@ -1156,3 +1156,89 @@ async fn traces_reach_the_app_and_the_collector() {
     }
     assert!(!r.contains("card"), "a query can hold secrets");
 }
+
+/// Lists of entity tags may have commas in the tags and take more than one line.
+#[tokio::test(flavor = "multi_thread")]
+async fn entity_tag_lists() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("f.txt"), "file").unwrap();
+    let back = backend(|_, _| {
+        reply(
+            "200 OK",
+            "Cache-Control: max-age=60\r\nETag: \"a,b\"\r\n",
+            "app",
+        )
+    })
+    .await;
+    let port = free_port();
+    let conf = format!(
+        ":{port} {{\n\troot {}\n\thandle /app {{\n\t\tcache\n\t\treverse_proxy 127.0.0.1:{back}\n\t}}\n\tfile_server\n}}\n",
+        dir.path().display()
+    );
+    let _s = start_in(dir.path(), "", &conf).await;
+    let r = ask(port, "GET", "/f.txt", "").await;
+    let tag = r.split("etag: ").nth(1).unwrap().lines().next().unwrap();
+    let old = "If-Unmodified-Since: Mon, 01 Jan 2001 00:00:00 GMT\r\n";
+    for (more, status) in [
+        (format!("If-Match: \"x\"\r\nIf-Match: {tag}\r\n"), 200),
+        ("If-Match: \"x,*,y\"\r\n".to_string(), 412),
+        (
+            format!("If-Match: \"x,{},y\"\r\n", tag.trim_matches('"')),
+            412,
+        ),
+        (format!("If-Match: \"\u{e9}\", {tag}\r\n{old}"), 200),
+        (old.to_string(), 412),
+        (
+            format!("If-None-Match: {tag}\r\nIf-None-Match: \"x\"\r\n"),
+            304,
+        ),
+        ("If-None-Match: \"x,*,y\"\r\n".to_string(), 200),
+        (format!("If-None-Match: \"x,y\", W/{tag}\r\n"), 304),
+    ] {
+        let r = ask(port, "GET", "/f.txt", &more).await;
+        assert!(r.starts_with(&format!("http/1.1 {status}")), "{more}{r}");
+    }
+    ask(port, "GET", "/app", "").await;
+    for (tags, status) in [
+        ("\"a,b\"", 304),
+        ("\"a\", \"b\"", 200),
+        ("\"z\", W/\"a,b\"", 304),
+    ] {
+        let r = ask(port, "GET", "/app", &format!("If-None-Match: {tags}\r\n")).await;
+        assert!(r.starts_with(&format!("http/1.1 {status}")), "{tags}: {r}");
+    }
+}
+
+/// One port on every address and on one of them, also with a single worker.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_port_on_one_address_and_on_all() {
+    let port = free_port();
+    let conf = format!(
+        "http://a.test:{port} {{\n\tbind 127.0.0.1\n\trespond one\n}}\nhttp://b.test:{port} {{\n\trespond all\n}}\n"
+    );
+    let _p = process(port, "\tworkers 1\n", &conf).await;
+    let r = raw(
+        port,
+        b"GET / HTTP/1.1\r\nHost: a.test\r\nConnection: close\r\n\r\n",
+    )
+    .await;
+    assert!(r.ends_with("one"), "{r}");
+}
+
+/// `try_files $uri @app`: a directory is not a file.
+#[tokio::test(flavor = "multi_thread")]
+async fn directories_can_be_left_to_the_app() {
+    let (port, a) = (free_port(), app("app").await);
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::create_dir(dir.path().join("assets")).unwrap();
+    std::fs::write(dir.path().join("f.txt"), "file").unwrap();
+    let conf = format!(
+        ":{port} {{\n\troot {}\n\troute {{\n\t\tfile_server {{\n\t\t\tpass_thru dirs\n\t\t}}\n\t\thandle {{\n\t\t\treverse_proxy 127.0.0.1:{a}\n\t\t\tdeny 10.1.2.3\n\t\t}}\n\t}}\n}}\n",
+        dir.path().display()
+    );
+    let _s = start_in(dir.path(), "", &conf).await;
+    assert!(ask(port, "GET", "/f.txt", "").await.ends_with("file"));
+    for path in ["/assets", "/assets/", "/"] {
+        assert!(ask(port, "GET", path, "").await.ends_with("app"), "{path}");
+    }
+}

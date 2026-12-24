@@ -199,6 +199,8 @@ pub struct FileServer {
     hide: Vec<String>,
     precompressed: Vec<(&'static str, &'static str)>, // (encoding, extension)
     pass_thru: bool,
+    /// Directories are for the next handler as well.
+    pass_dirs: bool,
     status: Option<StatusCode>,
     /// Serve names that start with a dot.
     dotfiles: bool,
@@ -215,6 +217,7 @@ impl FileServer {
             hide: vec![],
             precompressed: vec![],
             pass_thru: false,
+            pass_dirs: false,
             status: None,
             dotfiles: false,
             markdown: false,
@@ -243,7 +246,16 @@ impl FileServer {
                 "index" => fs.index = c.args.clone(),
                 "browse" => fs.browse = true,
                 "hide" => fs.hide = c.args.clone(),
-                "pass_thru" => fs.pass_thru = true,
+                "pass_thru" => {
+                    fs.pass_thru = true;
+                    fs.pass_dirs = match c.args.first().map(String::as_str) {
+                        None => false,
+                        Some("dirs") => true,
+                        Some(o) => {
+                            return Err(format!("{}: pass_thru takes `dirs`, not `{o}`", c.loc()));
+                        }
+                    };
+                }
                 "markdown" => fs.markdown = true,
                 "dotfiles" => fs.dotfiles = true,
                 "status" => {
@@ -286,6 +298,7 @@ impl FileServer {
             hide: vec![],
             precompressed: vec![("br", "br"), ("zstd", "zst"), ("gzip", "gz")],
             pass_thru: false,
+            pass_dirs: false,
             status: None,
             dotfiles: false,
             markdown: false,
@@ -366,6 +379,9 @@ impl FileServer {
             return None;
         }
         let mut meta = stat(&path)?;
+        if meta.is_dir && self.pass_dirs {
+            return None;
+        }
         if meta.is_dir {
             if !url_path.ends_with('/') {
                 // canonical directory URL
@@ -489,14 +505,18 @@ impl FileServer {
         // Conditional requests in the order of RFC 9110 section 13.2.2. First the ones that
         // ask for the file only if it is still the one the client knows.
         let field = |n| req.headers.get(n).and_then(|v| v.to_str().ok());
+        let named = |n, weak| {
+            let lines = req.headers.get_all(n);
+            lines.iter().next()?;
+            let hit =
+                |v: &HeaderValue| crate::http::names_etag(v.as_bytes(), etag.as_bytes(), weak);
+            Some(lines.iter().any(hit))
+        };
         let changed = match (
-            field(header::IF_MATCH),
+            named(header::IF_MATCH, false),
             field(header::IF_UNMODIFIED_SINCE).map(httpdate::parse_http_date),
         ) {
-            // a weak tag never matches here
-            (Some(im), _) => !im
-                .split(',')
-                .any(|t| matches!(t.trim(), t if t == "*" || t == etag)),
+            (Some(hit), _) => !hit,
             (None, Some(Ok(t))) => unix_secs(mtime) > unix_secs(t),
             _ => false,
         };
@@ -504,15 +524,8 @@ impl FileServer {
             return error_response(StatusCode::PRECONDITION_FAILED);
         }
         // then If-None-Match, and If-Modified-Since only without it
-        if let Some(inm) = req
-            .headers
-            .get(header::IF_NONE_MATCH)
-            .and_then(|v| v.to_str().ok())
-        {
-            if inm.split(',').any(|t| {
-                let t = t.trim();
-                t == "*" || t.trim_start_matches("W/") == etag
-            }) {
+        if let Some(hit) = named(header::IF_NONE_MATCH, true) {
+            if hit {
                 return not_modified(resp);
             }
         } else if let Some(Ok(t)) = field(header::IF_MODIFIED_SINCE).map(httpdate::parse_http_date)

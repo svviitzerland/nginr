@@ -463,20 +463,9 @@ impl CloneParts for http::request::Parts {
     }
 }
 
+/// Asks the body itself: `request_header` may have removed the fields that describe it.
 fn body_is_empty(req: &Req) -> bool {
-    let h = req.headers();
-    if h.contains_key(header::TRANSFER_ENCODING) {
-        return false;
-    }
-    match h.get(header::CONTENT_LENGTH).and_then(|v| v.to_str().ok()) {
-        Some(v) => v.trim() == "0",
-        None => {
-            req.body().is_end_stream()
-                || req.body().size_hint().exact() == Some(0)
-                || req.version() == Version::HTTP_11
-                || req.version() == Version::HTTP_10
-        }
-    }
+    req.body().is_end_stream() || req.body().size_hint().exact() == Some(0)
 }
 
 impl Handler for ReverseProxy {

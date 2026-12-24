@@ -49,8 +49,13 @@ pub fn close_unused() {
 
 /// One listening socket per worker. On Linux each is its own SO_REUSEPORT socket so the
 /// kernel balances connections across workers (nginx `listen ... reuseport`). Elsewhere the
-/// workers share one socket.
-pub fn bind_group(addr: SocketAddr, n: usize) -> std::io::Result<Vec<std::net::TcpListener>> {
+/// workers share one socket. `shared`: the config listens on this port on another address
+/// too, which Linux allows only if both sockets say so.
+pub fn bind_group(
+    addr: SocketAddr,
+    n: usize,
+    shared: bool,
+) -> std::io::Result<Vec<std::net::TcpListener>> {
     let mut out = Vec::with_capacity(n);
     #[cfg(unix)]
     if let Some(fds) = INHERITED.lock().remove(&addr) {
@@ -65,7 +70,7 @@ pub fn bind_group(addr: SocketAddr, n: usize) -> std::io::Result<Vec<std::net::T
         }
         tracing::info!(%addr, count = out.len(), "inherited listener(s) from parent process");
     }
-    let reuseport = cfg!(target_os = "linux") && n > 1;
+    let reuseport = cfg!(target_os = "linux") && (n > 1 || shared);
     if out.is_empty() {
         out.push(bind_one(addr, reuseport)?);
     }
