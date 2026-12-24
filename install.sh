@@ -1,7 +1,7 @@
 #!/bin/sh
 # nginr installer: downloads a release binary, verifies its SHA-256 checksum and installs it.
 #   curl -fsSL https://raw.githubusercontent.com/svviitzerland/nginr/main/install.sh | sh
-# Options (environment): NGINR_VERSION=v0.2.0  NGINR_INSTALL_DIR=/usr/local/bin
+# Options (environment): NGINR_VERSION=v0.3.0  NGINR_INSTALL_DIR=/usr/local/bin
 set -eu
 
 REPO="svviitzerland/nginr"
