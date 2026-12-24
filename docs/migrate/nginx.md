@@ -97,7 +97,7 @@ This covers WordPress, Laravel and most others. A `.php` file runs only if it ex
 * `X-Forwarded-*` from a client is replaced unless the client is in `trusted_proxies`.
 * An upstream connection that carried an NTLM or Kerberos login is closed afterwards. NTLM needs one connection for the whole login, so it does not work through nginr.
 
-## What nginr can not do
+## What nginr can not do (yet)
 
 * `if`, `map`, `set` and the other parts of the rewrite module, except what matchers cover
 * Lua, njs, Perl and dynamic modules

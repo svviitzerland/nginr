@@ -97,9 +97,9 @@ example.com {
 }
 ```
 
-## What nginr can not do
+## What nginr can not do (yet)
 
-* Read `.htaccess`. On shared hosting where customers bring their own, stay with Apache
+* Read `.htaccess`. For shared hosting where customers bring their own, Apache fits better today
 * `mod_php`, CGI scripts, `mod_wsgi`, `mod_perl`. Run the app as its own service
 * LDAP, Kerberos and digest login. `forward_auth` with a login service can stand in
 * WebDAV, Subversion, server side includes

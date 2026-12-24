@@ -76,7 +76,7 @@ tcp/:5432 {
 
 `accept-proxy` works per address and not per port in nginr. A listed balancer has to send the header on every connection, and for everybody else it is never read.
 
-## What nginr can not do
+## What nginr can not do (yet)
 
 * Change weights or drain a server at run time. Edit the file and run `nginr reload`, connections stay open
 * ACLs over response data, maps, Lua, SPOE

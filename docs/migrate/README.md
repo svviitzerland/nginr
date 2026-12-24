@@ -11,7 +11,7 @@ Pick what you run today.
 | [Apache](apache.md) | Depends on `.htaccess` | One block per virtual host |
 | [HAProxy](haproxy.md) | Depends on your ACLs | One block per frontend |
 
-Each guide has the same three parts: how to switch, a table with the old and the new way side by side, and a list of what nginr can not do. Read that last part first. If something you need is on it, stay where you are for now.
+Each guide has the same three parts: how to switch, a table with the old and the new way side by side, and a list of what nginr can not do yet. Read that last part first. nginr is young and that list gets shorter with every release. If something you need is on it, [tell us](https://github.com/svviitzerland/nginr/issues), because that decides what comes next.
 
 ## Switching without downtime
 

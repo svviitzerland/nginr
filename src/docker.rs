@@ -388,6 +388,7 @@ fn usable(doc: &Document, found: &[Container]) -> (Vec<Container>, Vec<String>) 
         good.push(c.clone());
         if let Err(e) = check(&good) {
             good.pop();
+            let e = e.trim_start_matches("docker:0: ");
             errors.push(format!("{} is not served: {e}", c.name));
         }
     }
@@ -443,6 +444,7 @@ async fn refresh(server: &Arc<Server>, cfg: &Cfg, told: &mut Vec<String>) -> Res
     }
     let names: Vec<String> = found
         .iter()
+        .filter(|c| c.missing(&now.doc.snippets).is_none())
         .map(|c| format!("{} -> {}", c.hosts.join(", "), c.name))
         .collect();
     let old = std::mem::replace(&mut *FOUND.lock(), found);

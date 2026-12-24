@@ -74,7 +74,7 @@ example.com {
 
 For another DNS provider, `dns httpreq https://my-service` calls a service of your own with the record to set. The protocol is the one that lego calls `httpreq`.
 
-## What nginr can not do
+## What nginr can not do (yet)
 
 * On demand TLS, client certificates (mTLS), ACME external account binding
 * HTTP/3

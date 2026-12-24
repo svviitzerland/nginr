@@ -182,7 +182,7 @@ nas.example.com {
 
 Response caching, the firewall and automatic bans are part of nginr as well: `cache`, `waf` and `ban`.
 
-## What nginr can not do
+## What nginr can not do (yet)
 
 * Several ports or paths for one container. Write a site in the Nginrfile for the second one
 * Kubernetes, Swarm services, Nomad, Consul, ECS and key value stores as a source of routes

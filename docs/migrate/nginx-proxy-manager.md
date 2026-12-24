@@ -1,6 +1,6 @@
 # From Nginx Proxy Manager
 
-nginr has no web interface to edit sites. In return a proxy host is three lines in a file that you can copy, back up and put in Git. If you like clicking, stay with Nginx Proxy Manager.
+nginr has no web interface to edit sites yet. A proxy host is three lines in a file that you can copy, back up and put in Git.
 
 ## A proxy host
 
@@ -90,7 +90,7 @@ Nginx Proxy Manager keeps its sites in `data/nginx/proxy_host/`, one file each. 
 
 Stop the old container, start nginr on ports 80 and 443 and keep the `data` folder until you are happy. The certificates are requested again on the first start.
 
-## What nginr can not do
+## What nginr can not do (yet)
 
 * A web interface with users and an audit log
 * UDP streams

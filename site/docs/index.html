@@ -266,7 +266,7 @@ services:
 <tr><td><code>nginr.network</code></td><td>Network to reach it on. Also an option of <code>docker</code> for all</td></tr>
 </table></div>
 <p>Containers with the same host share the load. A host that is in the Nginrfile stays with the Nginrfile. A container has one port and one path. One that asks for a snippet that does not exist, or that clashes with another site, is not served. The log says why, and the others keep running.</p>
-<div class="note"><p>Access to the Docker socket is control over the machine. If nginr runs in a container, put a socket proxy in between and use <code>docker tcp://docker:2375</code>. The <a href="https://github.com/svviitzerland/nginr/blob/main/docker/compose.labels.yaml">compose file</a> does that.</p></div>
+<div class="note"><p>Access to the Docker socket is control over the machine. If nginr runs in a container, put a socket proxy in between and use <code>docker tcp://docker:2375</code>. The <a href="https://github.com/svviitzerland/nginr/blob/main/docker/compose.labels.yaml">compose file</a> does that. If nginr runs as a <a href="#service">service</a>, add <code>SupplementaryGroups=docker</code> with <code>sudo systemctl edit nginr</code>, under <code>[Service]</code>.</p></div>
 </section><section id="cache"><h2>Response cache</h2>
 <pre><code>cache {
 	ttl 1m            # for responses without cache headers
@@ -366,7 +366,7 @@ request_body {
 	block_bots ai               # crawlers that say they collect for AI
 }</code></pre>
 <p>Uploaded files are not inspected, only their names. The same goes for bodies sent as images, video or another binary type, so make sure your app checks the <code>Content-Type</code> before it parses one. A long upload is checked part by part while it passes, so only a single form field has to fit in <code>max_body</code>. An attack found that late ends the upload. Bodies that are compressed are unpacked first. A body nginr can not read, like a broken multipart form, counts as an attack because parsers disagree about it.</p>
-<h3>What it can and can not do</h3>
+<h3>What it can and can not do (yet)</h3>
 <div class="tscroll"><table><tr><th>Test set</th><th>Requests</th><th>Blocked</th></tr>
 <tr><td>open-appsec attacks</td><td>73,924</td><td>95.9%</td></tr>
 <tr><td>GoTestWAF attacks, OWASP set</td><td>234</td><td>94.9%</td></tr>
@@ -374,7 +374,7 @@ request_body {
 <tr><td>open-appsec normal browsing</td><td>104,113</td><td>0.34%</td></tr>
 </table></div>
 <p>The rules were tuned with the first two sets, so expect less on unseen attacks. The CRS tests include many single words that nginr leaves alone on purpose. The browsing sample was not used for tuning. Most of what it blocked there is analytics scripts sending random looking data.</p>
-<p>This is a second line of defence and not a reason to skip updates. It is not the OWASP Core Rule Set. It can not absorb a flood larger than your network link and it has no list of bad addresses from other sites. A CDN does both, and <code>waf</code> works well behind one.</p>
+<p>This is a second line of defence and not a reason to skip updates. It is not the OWASP Core Rule Set. It can not absorb a flood larger than your network link. A CDN can, and <code>waf</code> works well behind one. For a list of addresses that attacked other sites, add <a href="#waf">CrowdSec</a>.</p>
 <h3>What it costs</h3>
 <div class="tscroll"><table><tr><th>4 vCPU Graviton3, 128 connections</th><th>Without</th><th>With <code>waf</code></th></tr>
 <tr><td>Static file 1 KB</td><td>629k</td><td>590k</td></tr>
@@ -466,7 +466,7 @@ nginr stop       # finish in flight requests, then exit</code></pre>
 <tr><td>Apache</td><td>One block per virtual host</td><td><a href="https://github.com/svviitzerland/nginr/blob/main/docs/migrate/apache.md">Full guide</a></td></tr>
 <tr><td>HAProxy</td><td>One block per frontend</td><td><a href="https://github.com/svviitzerland/nginr/blob/main/docs/migrate/haproxy.md">Full guide</a></td></tr>
 </table></div>
-<p>The guides show the old and the new way side by side and list what nginr can not do. To switch without downtime, <a href="https://github.com/svviitzerland/nginr/blob/main/docs/migrate/README.md">run both next to each other first</a>.</p>
+<p>The guides show the old and the new way side by side and list what nginr can not do yet. To switch without downtime, <a href="https://github.com/svviitzerland/nginr/blob/main/docs/migrate/README.md">run both next to each other first</a>.</p>
 <h3 id="from-nginx">nginx</h3>
 <pre><code>nginr adapt --nginx /etc/nginx/nginx.conf --out Nginrfile
 nginr validate --config Nginrfile</code></pre>

@@ -657,7 +657,7 @@ impl ReverseProxy {
     /// Proxy one request. `rbuf` starts at the request body, `ureq` holds the serialized
     /// upstream head. Ok(keep_alive) once a response went out, Err to drop the client.
     #[allow(clippy::too_many_arguments)]
-    pub async fn fast_run<S: FastIo>(
+    pub(crate) async fn fast_run<S: FastIo>(
         &self,
         io: &mut S,
         w: crate::fast::Wr<'_>,
