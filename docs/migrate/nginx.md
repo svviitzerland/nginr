@@ -93,6 +93,7 @@ This covers WordPress, Laravel and most others. A `.php` file runs only if it ex
 
 ## What behaves differently
 
+* nginx answers a name it does not know with the first server of that port. nginr only answers the names in the file. Add a `:80 { }` site if you need a default.
 * `allow` and `deny` in a location add to the outer ones. In nginx they replace them. The converter warns when your config depends on that.
 * `header` adds to the outer ones too. In nginx one `add_header` in a location drops all the outer ones.
 * Files that start with a dot, like `.git` and `.env`, are not served.

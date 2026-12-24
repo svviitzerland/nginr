@@ -16,6 +16,7 @@ const HEADER: &str = "# Converted from nginx.conf by nginr adapt — review warn
 
 /// http-level directives copied into every server that does not set them itself.
 const INHERITED: &[&str] = &[
+    "http2",
     "gzip",
     "client_max_body_size",
     "ssl_certificate",
@@ -1863,8 +1864,8 @@ mod tests {
         assert!(!c.nginrfile.contains("handle_errors {"), "{}", c.nginrfile);
         assert!(c.warnings.iter().any(|w| w.contains("runs a script")));
         let c = conv(
-            "server { listen 81 http2; root /app; location / { try_files $uri @app; }
-                       location @app { proxy_set_header X-A b; proxy_pass http://127.0.0.1:3000; } }",
+            "http { http2 on; server { listen 81; root /app; location / { try_files $uri @app; }
+                       location @app { proxy_set_header X-A b; proxy_pass http://127.0.0.1:3000; } } }",
         );
         let o = &c.nginrfile;
         assert!(o.contains("\t\tprotocols h1 h2 h2c\n"), "{o}");
