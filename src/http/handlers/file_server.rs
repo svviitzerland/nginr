@@ -5,18 +5,21 @@
 use crate::config::parser::Node;
 use crate::http::{BoxFut, Ctx, Handler, HandlerResult, Next, Req, Resp, error_response};
 use bytes::Bytes;
-use futures_util::TryStreamExt;
 use http::{HeaderValue, Method, Response, StatusCode, header};
 use http_body_util::{BodyExt, StreamBody};
 use std::cell::RefCell;
 use std::collections::HashMap;
+use std::fs::File;
+use std::io::{Read, Seek};
 use std::path::{Component, Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime};
-use tokio::io::{AsyncReadExt, AsyncSeekExt};
 
 /// Files up to this size are served from memory once read (open file cache).
 const SMALL_FILE: u64 = 1024 * 1024;
+/// How much of a file is read at once, at most and to begin with where one connection can
+/// ask for many.
 const CHUNK: usize = 128 * 1024;
+const FIRST: usize = 16 * 1024;
 
 #[derive(Clone)]
 pub struct Meta {
@@ -604,29 +607,42 @@ impl FileServer {
         }
         let builder = resp;
 
-        let mut f = match tokio::fs::File::open(&file_path).await {
-            Ok(f) => f,
+        // Open, check and read the start in one go: each trip to another thread takes time.
+        let at = file_path.clone();
+        let begin = match req.version {
+            http::Version::HTTP_2 | http::Version::HTTP_3 => FIRST,
+            _ => CHUNK,
+        };
+        let buf = room(len, begin);
+        let open = move || {
+            let mut f = std::fs::File::open(&at)?;
+            // A file that only grew is served as far as it was. Anything else would be the
+            // name and the length of one file with the bytes of another.
+            if strict
+                && let Ok(m) = f.metadata()
+                && (m.len() < size || m.modified().is_ok_and(|t| t != mtime))
+            {
+                return Ok(None);
+            }
+            if start > 0 {
+                f.seek(std::io::SeekFrom::Start(start))?;
+            }
+            read_part(f, buf).map(Some)
+        };
+        let (f, first) = match blocking(open).await {
+            Ok(Some(x)) => x,
+            Ok(None) => {
+                forget(&file_path);
+                forget(path);
+                return None;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => {
+                return Some(error_response(StatusCode::INTERNAL_SERVER_ERROR));
+            }
             Err(_) => return Some(error_response(StatusCode::NOT_FOUND)),
         };
-        // A file that only grew is served as far as it was. Anything else would be the
-        // name and the length of one file with the bytes of another.
-        if strict
-            && let Ok(m) = f.metadata().await
-            && (m.len() < size || m.modified().is_ok_and(|t| t != mtime))
-        {
-            forget(&file_path);
-            forget(path);
-            return None;
-        }
-        if start > 0 && f.seek(std::io::SeekFrom::Start(start)).await.is_err() {
-            return Some(error_response(StatusCode::INTERNAL_SERVER_ERROR));
-        }
-        let reader = f.take(len);
-        let stream = tokio_util::io::ReaderStream::with_capacity(reader, CHUNK)
-            .map_ok(http_body::Frame::data)
-            .map_err(|e| Box::new(e) as crate::http::BoxError);
         let mut resp = builder;
-        *resp.body_mut() = StreamBody::new(stream).boxed_unsync();
+        *resp.body_mut() = StreamBody::new(rest_of(f, first, len, begin)).boxed_unsync();
         Some(resp)
     }
 }
@@ -655,6 +671,63 @@ impl Handler for FileServer {
     fn fast(&self) -> Option<crate::http::FastKind<'_>> {
         Some(crate::http::FastKind::Files(self))
     }
+}
+
+async fn blocking<T: Send + 'static>(
+    f: impl FnOnce() -> std::io::Result<T> + Send + 'static,
+) -> std::io::Result<T> {
+    let r = tokio::task::spawn_blocking(f).await;
+    r.unwrap_or_else(|e| Err(std::io::Error::other(e)))
+}
+
+/// Room for the next `size` bytes, or for `left` if that is less. To be called by the
+/// worker and not by the thread that reads: there are hundreds of those, and the allocator
+/// would keep some memory for each.
+fn room(left: u64, size: usize) -> Room {
+    let n = left.min(size as u64) as usize;
+    (Vec::with_capacity(n), n)
+}
+type Room = (Vec<u8>, usize);
+
+/// Fill `b` with the next bytes of a file.
+fn read_part(f: File, (mut b, n): Room) -> std::io::Result<(File, Bytes)> {
+    let n = n as u64;
+    if (&f).take(n).read_to_end(&mut b)? == 0 {
+        // it got shorter: the length that was promised cannot be kept
+        return Err(std::io::ErrorKind::UnexpectedEof.into());
+    }
+    Ok((f, b.into()))
+}
+
+/// A file from its first part on, `left` bytes in all. The parts begin small and grow, so
+/// that a client that asks for many files and takes none of them costs little.
+fn rest_of(
+    f: File,
+    first: Bytes,
+    left: u64,
+    size: usize,
+) -> impl futures_util::Stream<Item = Result<http_body::Frame<Bytes>, crate::http::BoxError>> {
+    let start = (Some(f), Some(first), left, size);
+    futures_util::stream::try_unfold(start, |(mut f, first, left, size)| async move {
+        if left == 0 {
+            return Ok(None);
+        }
+        let (part, size) = match first {
+            Some(p) => (p, size),
+            None => {
+                let Some(file) = f.take() else {
+                    return Ok(None);
+                };
+                let size = (size * 2).min(CHUNK);
+                let buf = room(left, size);
+                let (file, p) = blocking(move || read_part(file, buf)).await?;
+                f = Some(file);
+                (p, size)
+            }
+        };
+        let left = left - part.len() as u64;
+        Ok(Some((http_body::Frame::data(part), (f, None, left, size))))
+    })
 }
 
 /// File times are finer than the seconds HTTP dates have.
@@ -961,5 +1034,28 @@ mod tests {
         assert!(accepts("gzip, br;q=0.9", "br"));
         assert!(!accepts("gzip, br;q=0", "br"));
         assert!(accepts("*", "zstd"));
+    }
+
+    /// A file comes whole and in small parts first. One that got shorter is an error and not
+    /// a shorter answer.
+    #[tokio::test]
+    async fn a_file_is_read_in_growing_parts() {
+        use futures_util::StreamExt;
+        let dir = tempfile::tempdir().unwrap();
+        let at = dir.path().join("f");
+        let data: Vec<u8> = (0..700_001u32).map(|i| (i % 251) as u8).collect();
+        std::fs::write(&at, &data).unwrap();
+        let read = async |left: u64| {
+            let (f, first) = read_part(File::open(&at).unwrap(), room(left, FIRST)).unwrap();
+            let parts = rest_of(f, first, left, FIRST).collect::<Vec<_>>().await;
+            let bytes = |p: Result<http_body::Frame<Bytes>, _>| p.ok()?.into_data().ok();
+            parts.into_iter().map(bytes).collect::<Vec<_>>()
+        };
+        let parts: Vec<Bytes> = read(700_001).await.into_iter().flatten().collect();
+        let sizes: Vec<usize> = parts.iter().map(|p| p.len() / 1024).collect();
+        assert_eq!(sizes, [16, 32, 64, 128, 128, 128, 128, 59]);
+        assert_eq!(parts.concat(), data);
+        assert_eq!(read(10).await, [Some(Bytes::copy_from_slice(&data[..10]))]);
+        assert_eq!(read(700_002).await.last(), Some(&None));
     }
 }
