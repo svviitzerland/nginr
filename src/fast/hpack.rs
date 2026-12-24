@@ -114,7 +114,7 @@ fn build_huffman() -> Box<[Step]> {
     table.into_boxed_slice()
 }
 
-fn huffman_decode(src: &[u8], out: &mut Vec<u8>) -> Result<(), Damaged> {
+pub(super) fn huffman_decode(src: &[u8], out: &mut Vec<u8>) -> Result<(), Damaged> {
     let table = &**HUFF;
     let mut state = 0usize;
     let mut ok = true;
@@ -175,7 +175,7 @@ impl Fields {
         self.buf.clear();
         self.idx.clear();
     }
-    fn push(&mut self, name: &[u8], value: &[u8]) {
+    pub(super) fn push(&mut self, name: &[u8], value: &[u8]) {
         let start = self.buf.len() as u32;
         self.buf.extend_from_slice(name);
         let mid = self.buf.len() as u32;
@@ -190,7 +190,20 @@ impl Fields {
             )
         })
     }
-    fn size(&self) -> usize {
+    /// A field whose parts are written in place.
+    pub(super) fn add(
+        &mut self,
+        name: impl FnOnce(&mut Vec<u8>) -> Result<(), Damaged>,
+        value: impl FnOnce(&mut Vec<u8>) -> Result<(), Damaged>,
+    ) -> Result<(), Damaged> {
+        let start = self.buf.len() as u32;
+        name(&mut self.buf)?;
+        let mid = self.buf.len() as u32;
+        value(&mut self.buf)?;
+        self.idx.push((start, mid, self.buf.len() as u32));
+        Ok(())
+    }
+    pub(super) fn size(&self) -> usize {
         self.buf.len() + self.idx.len() * 32
     }
 }
@@ -212,7 +225,7 @@ pub struct Decoder {
     scratch: Vec<u8>,
 }
 
-fn int(src: &[u8], pos: &mut usize, prefix: u8) -> Result<usize, Damaged> {
+pub(super) fn int(src: &[u8], pos: &mut usize, prefix: u8) -> Result<usize, Damaged> {
     let mask = (1u16 << prefix) as usize - 1;
     let mut v = *src.get(*pos).ok_or(Damaged)? as usize & mask;
     *pos += 1;
@@ -362,7 +375,7 @@ impl Decoder {
     }
 }
 
-fn put_int(out: &mut Vec<u8>, first: u8, prefix: u8, mut v: usize) {
+pub(super) fn put_int(out: &mut Vec<u8>, first: u8, prefix: u8, mut v: usize) {
     let mask = (1u16 << prefix) as usize - 1;
     if v < mask {
         out.push(first | v as u8);

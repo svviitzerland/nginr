@@ -1299,6 +1299,8 @@ dependencies = [
  "parking_lot 0.13.0",
  "percent-encoding",
  "quinn",
+ "quinn-proto",
+ "quinn-udp",
  "rcgen",
  "regex",
  "reqwest",

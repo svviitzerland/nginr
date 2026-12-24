@@ -8,9 +8,12 @@
 //! bytes already read, and that connection stays there. Strictness is the security model:
 //! the fast lane never guesses at ambiguous framing, it declines.
 
+pub mod fields;
 pub mod files;
 pub mod h2;
+pub mod h3;
 pub mod hpack;
+pub mod qpack;
 
 use crate::config::build::{ListenerKind, Runtime};
 use crate::http::route::Entry;
@@ -122,6 +125,8 @@ pub struct Extra {
     pub h1: Box<[u8]>,
     /// The same fields as an HPACK fragment.
     pub h2: Box<[u8]>,
+    /// And as a QPACK fragment.
+    pub h3: Box<[u8]>,
     /// Fields of a proxied response that these replace (lowercase).
     pub strip: Box<[Box<str>]>,
 }
@@ -149,7 +154,7 @@ const OWN_FIELDS: [&str; 16] = [
 fn extra(kinds: &[FastKind], proxied: bool) -> Option<Extra> {
     use crate::http::handlers::headers::FixedMode;
     let mut seen: Vec<&str> = Vec::new();
-    let mut e = (Vec::new(), Vec::new(), Vec::new());
+    let mut e = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
     for k in kinds {
         let FastKind::Header(h) = k else { continue };
         for (name, value, mode) in h.fixed_fields()? {
@@ -171,12 +176,14 @@ fn extra(kinds: &[FastKind], proxied: bool) -> Option<Extra> {
             e.0.extend_from_slice(value.as_bytes());
             e.0.extend_from_slice(b"\r\n");
             hpack::put_field(&mut e.1, name, value.as_bytes());
+            qpack::put_field(&mut e.3, name, value.as_bytes());
         }
     }
     Some(Extra {
         h1: e.0.into(),
         h2: e.1.into(),
         strip: e.2.into(),
+        h3: e.3.into(),
     })
 }
 

@@ -11,6 +11,7 @@ pub mod h3;
 pub mod handler;
 pub mod listener;
 pub mod proxy_protocol;
+pub mod quic;
 pub mod workers;
 
 use crate::config::build::{ListenerKind, Runtime};
@@ -274,7 +275,7 @@ impl Server {
         let mut udp = Vec::new();
         for addr in rt.listeners.keys() {
             if wanted(addr) && !quic.contains_key(addr) {
-                udp.push((*addr, h3::bind(*addr).map_err(|e| e.to_string())?));
+                udp.push((*addr, h3::bind(*addr, n).map_err(|e| e.to_string())?));
             }
         }
         commit();
@@ -285,10 +286,10 @@ impl Server {
             }
             keep
         });
-        for (addr, sock) in udp {
+        for (addr, socks) in udp {
             let cancel = CancellationToken::new();
             quic.insert(addr, cancel.clone());
-            workers::handles()[0].spawn(h3::serve(self.clone(), addr, sock, cancel));
+            h3::serve(self, addr, socks, &cancel);
         }
         drop(quic);
         let removed: Vec<SocketAddr> = ls

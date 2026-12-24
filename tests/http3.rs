@@ -20,7 +20,7 @@ async fn start(port: u16, body: &str) -> Arc<nginr::server::Server> {
     nginr::init_crypto();
     let dir = tempfile::tempdir().unwrap().keep();
     let src = format!(
-        "{{\n\tadmin off\n\tstorage {}\n\tgrace_period 3s\n\tservers {{\n\t\tprotocols h1 h2 h3\n\t}}\n}}\nhttps://localhost:{port} {{\n{body}\n}}\n",
+        "{{\n\tadmin off\n\tstorage {}\n\tgrace_period 3s\n\tservers {{\n\t\tprotocols h1 h2 h3\n\t\ttimeouts {{\n\t\t\tread_header 1s\n\t\t}}\n\t}}\n}}\nhttps://localhost:{port} {{\n{body}\n}}\n",
         dir.display()
     );
     let rt = nginr::config::build::load_str(&src, "test").unwrap();
@@ -29,7 +29,17 @@ async fn start(port: u16, body: &str) -> Arc<nginr::server::Server> {
     s
 }
 
-async fn connect(port: u16) -> (Client, quinn::Connection) {
+async fn connect(port: u16) -> (Client, quinn::Endpoint) {
+    let (conn, ep) = quic(port).await;
+    let (mut driver, send) = h3::client::new(h3_quinn::Connection::new(conn))
+        .await
+        .unwrap();
+    tokio::spawn(async move { std::future::poll_fn(|cx| driver.poll_close(cx)).await });
+    (send, ep)
+}
+
+/// A bare QUIC connection, to send what a proper client never would.
+async fn quic(port: u16) -> (quinn::Connection, quinn::Endpoint) {
     #[derive(Debug)]
     struct Any(Arc<rustls::crypto::CryptoProvider>);
     use rustls::client::danger::*;
@@ -82,11 +92,7 @@ async fn connect(port: u16) -> (Client, quinn::Connection) {
         .unwrap()
         .await
         .unwrap();
-    let (mut driver, send) = h3::client::new(h3_quinn::Connection::new(conn.clone()))
-        .await
-        .unwrap();
-    tokio::spawn(async move { std::future::poll_fn(|cx| driver.poll_close(cx)).await });
-    (send, conn)
+    (conn, ep)
 }
 
 async fn ask(
@@ -229,18 +235,14 @@ async fn requests_reach_an_http1_app_whole() {
     assert!(b.contains("chunked") && b.ends_with("0\r\n\r\n"), "{b}");
 
     // a length that is not true must not shift where the app sees the next request
-    // too short is an error, and of what is too long the app gets the announced part
-    let (r, _) = ask(&mut c, "POST", u("/"), &[("content-length", "9")], parts)
-        .await
-        .unwrap();
-    assert_eq!(r.status(), 400);
-    let (r, b) = ask(&mut c, "POST", u("/"), &[("content-length", "3")], parts)
-        .await
-        .unwrap();
-    assert!(r.status() == 400 || text(b).ends_with("\r\n\r\nhel"));
+    // a length that is not true never reaches the app
+    for (n, body) in [("3", parts), ("9", parts)] {
+        let r = ask(&mut c, "POST", u("/"), &[("content-length", n)], body).await;
+        assert!(r.is_err(), "length {n}: {r:?}");
+    }
     for bad in [("transfer-encoding", "chunked"), ("connection", "x")] {
-        let (r, _) = ask(&mut c, "GET", u("/"), &[bad], &[]).await.unwrap();
-        assert_eq!(r.status(), 400, "{bad:?}");
+        let r = ask(&mut c, "GET", u("/"), &[bad], &[]).await;
+        assert!(r.is_err(), "{bad:?}: {r:?}");
     }
     let big = vec![b'a'; 5000];
     let (r, _) = ask(&mut c, "POST", u("/"), &[], &[&big]).await.unwrap();
@@ -272,4 +274,120 @@ async fn shutdown_answers_what_is_open_and_does_not_wait_for_the_idle() {
         "{:?}",
         t.elapsed()
     );
+}
+
+/// A phone that leaves the Wi-Fi goes on from another address. The kernel then brings its
+/// packets to any of the workers.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_client_may_change_its_address() {
+    let port = free_port();
+    start(port, "\trespond ok").await;
+    let url = format!("https://localhost:{port}/");
+    let (mut c, ep) = connect(port).await;
+    for i in 0..20 {
+        let r = tokio::time::timeout(
+            Duration::from_secs(5),
+            ask(&mut c, "GET", url.clone(), &[], &[]),
+        );
+        let (_, b) = r.await.unwrap_or_else(|_| panic!("move {i}")).unwrap();
+        assert_eq!(b, b"ok");
+        ep.rebind(std::net::UdpSocket::bind("127.0.0.1:0").unwrap())
+            .unwrap();
+    }
+}
+
+/// `GET https://localhost/` as one HEADERS frame.
+const GET: &[u8] = b"\x01\x10\x00\x00\xd1\xd7\xc1\x50\x09localhost";
+
+#[tokio::test(flavor = "multi_thread")]
+async fn abuse_ends() {
+    let port = free_port();
+    start(port, "\trespond ok").await;
+    // the request that the rest of this test takes apart
+    let (q, _e) = quic(port).await;
+    let (mut tx, mut rx) = q.open_bi().await.unwrap();
+    tx.write_all(GET).await.unwrap();
+    tx.finish().unwrap();
+    let r = rx.read_to_end(1000).await.unwrap();
+    assert!(r.ends_with(b"\x00\x02ok"), "{r:?}");
+
+    // half a request is not waited for longer than `read_header`
+    let (mut tx, mut rx) = q.open_bi().await.unwrap();
+    tx.write_all(&GET[..9]).await.unwrap();
+    let r = tokio::time::timeout(Duration::from_secs(4), rx.read_to_end(1000)).await;
+    assert!(r.expect("still open").is_err());
+
+    // requests that are cancelled at once cost the client its connection
+    let flood = async {
+        while let Ok((mut tx, mut rx)) = q.open_bi().await {
+            let _ = tx.write_all(GET).await;
+            let _ = tx.reset(0x10cu32.into());
+            let _ = rx.stop(0x10cu32.into());
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(20), flood)
+        .await
+        .expect("a flood goes on");
+    match q.closed().await {
+        quinn::ConnectionError::ApplicationClosed(c) => {
+            assert_eq!(c.error_code.into_inner(), 0x107)
+        }
+        e => panic!("{e}"),
+    }
+    // and nobody else notices
+    let (mut c, _e) = connect(port).await;
+    let url = format!("https://localhost:{port}/");
+    let (r, _) = ask(&mut c, "GET", url, &[], &[]).await.unwrap();
+    assert_eq!(r.status(), 200);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn large_bodies_in_both_directions() {
+    // an app that sends the body back while it still arrives
+    let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let app = l.local_addr().unwrap().port();
+    const N: usize = 5_000_000;
+    tokio::spawn(async move {
+        while let Ok((mut s, _)) = l.accept().await {
+            tokio::spawn(async move {
+                let mut b = Vec::new();
+                let at = loop {
+                    if let Some(i) = b.windows(4).position(|w| w == b"\r\n\r\n") {
+                        break i + 4;
+                    }
+                    s.read_buf(&mut b).await.unwrap();
+                };
+                let h = format!("HTTP/1.1 200 OK\r\nContent-Length: {N}\r\n\r\n");
+                s.write_all(h.as_bytes()).await.unwrap();
+                s.write_all(&b[at..]).await.unwrap();
+                let (mut r, mut w) = s.split();
+                let _ = tokio::io::copy(&mut r, &mut w).await;
+            });
+        }
+    });
+    let port = free_port();
+    start(port, &format!("\treverse_proxy 127.0.0.1:{app}")).await;
+    let (mut c, _e) = connect(port).await;
+    let body: Vec<u8> = (0..N as u32).map(|i| (i % 249) as u8).collect();
+    let r = http::Request::post(format!("https://localhost:{port}/"))
+        .header("content-length", N)
+        .body(())
+        .unwrap();
+    let (mut tx, mut rx) = c.send_request(r).await.unwrap().split();
+    let sent = Bytes::from(body.clone());
+    let up = tokio::spawn(async move {
+        for i in (0..N).step_by(70_000) {
+            tx.send_data(sent.slice(i..(i + 70_000).min(N)))
+                .await
+                .unwrap();
+        }
+        tx.finish().await.unwrap();
+    });
+    assert_eq!(rx.recv_response().await.unwrap().status(), 200);
+    let mut got = Vec::new();
+    while let Some(mut d) = rx.recv_data().await.unwrap() {
+        got.extend_from_slice(&d.copy_to_bytes(d.remaining()));
+    }
+    up.await.unwrap();
+    assert!(got == body, "{} bytes came back", got.len());
 }

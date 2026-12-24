@@ -83,5 +83,12 @@ test = false
 doc = false
 bench = false
 
+[[bin]]
+name = "h3"
+path = "fuzz_targets/h3.rs"
+test = false
+doc = false
+bench = false
+
 # not a member of the main package's workspace
 [workspace]

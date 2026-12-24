@@ -2,7 +2,7 @@
 //! bytes plus body, and so is every compressed variant. A hit is a hash lookup and a copy
 //! into the write buffer. Compression runs once per file version, not once per request.
 
-use super::{Head, hpack};
+use super::{Head, hpack, qpack};
 use crate::http::handlers::encode::{self, Enc};
 use crate::http::handlers::file_server;
 use bytes::Bytes;
@@ -52,12 +52,29 @@ impl FilesPlan {
     }
 }
 
+/// The same fields for HTTP/2 and HTTP/3.
+#[derive(Default)]
+struct Both {
+    h2: Vec<u8>,
+    h3: Vec<u8>,
+}
+
+impl Both {
+    fn put(&mut self, name: &str, value: &[u8]) {
+        hpack::put_field(&mut self.h2, name, value);
+        qpack::put_field(&mut self.h3, name, value);
+    }
+}
+
 struct Variant {
     /// Entity headers that differ per encoding, each line CRLF-terminated. ETag first.
     head: Box<[u8]>,
     /// The same fields as an HPACK fragment, and how much of it is the ETag.
     h2: Box<[u8]>,
     h2_etag: usize,
+    /// And as a QPACK fragment.
+    h3: Box<[u8]>,
+    h3_etag: usize,
     /// How much of `head` a 304 repeats.
     h1_validators: usize,
     body: Bytes,
@@ -75,6 +92,7 @@ struct Entry {
     /// Headers every response for this file carries, 304 included.
     common: Box<[u8]>,
     common_h2: Box<[u8]>,
+    common_h3: Box<[u8]>,
     identity: Variant,
     compressible: bool,
     variants: [Option<Variant>; 3],
@@ -161,17 +179,17 @@ fn load(plan: &FilesPlan, url_path: &str) -> Option<Entry> {
     let compressible = varies && plan.enc.as_ref().is_some_and(|e| size >= e.min_len);
     let modified = httpdate::fmt_http_date(mtime);
     let mut common = Vec::with_capacity(160);
-    let mut common_h2 = Vec::with_capacity(96);
+    let mut common_b = Both::default();
     common.extend_from_slice(b"Content-Type: ");
     common.extend_from_slice(ctype.as_bytes());
     common.extend_from_slice(b"\r\nLast-Modified: ");
     common.extend_from_slice(modified.as_bytes());
     common.extend_from_slice(b"\r\n");
-    hpack::put_field(&mut common_h2, "content-type", ctype.as_bytes());
-    hpack::put_field(&mut common_h2, "last-modified", modified.as_bytes());
+    common_b.put("content-type", ctype.as_bytes());
+    common_b.put("last-modified", modified.as_bytes());
     if varies {
         common.extend_from_slice(b"Vary: Accept-Encoding\r\n");
-        hpack::put_field(&mut common_h2, "vary", b"Accept-Encoding");
+        common_b.put("vary", b"Accept-Encoding");
     }
     let length = size.to_string();
     let mut head = Vec::with_capacity(96);
@@ -182,11 +200,11 @@ fn load(plan: &FilesPlan, url_path: &str) -> Option<Entry> {
     head.extend_from_slice(b"Content-Length: ");
     head.extend_from_slice(length.as_bytes());
     head.extend_from_slice(b"\r\n");
-    let mut h2 = Vec::with_capacity(64);
-    hpack::put_field(&mut h2, "etag", etag.as_bytes());
-    hpack::put_field(&mut h2, "accept-ranges", b"bytes");
-    let h2_etag = h2.len();
-    hpack::put_field(&mut h2, "content-length", length.as_bytes());
+    let mut b = Both::default();
+    b.put("etag", etag.as_bytes());
+    b.put("accept-ranges", b"bytes");
+    let (h2_etag, h3_etag) = (b.h2.len(), b.h3.len());
+    b.put("content-length", length.as_bytes());
     Some(Entry {
         checked: Instant::now(),
         path,
@@ -199,11 +217,14 @@ fn load(plan: &FilesPlan, url_path: &str) -> Option<Entry> {
             .unwrap_or(0),
         etag: etag.into_bytes().into_boxed_slice(),
         common: common.into_boxed_slice(),
-        common_h2: common_h2.into_boxed_slice(),
+        common_h2: common_b.h2.into(),
+        common_h3: common_b.h3.into(),
         identity: Variant {
             head: head.into_boxed_slice(),
-            h2: h2.into_boxed_slice(),
+            h2: b.h2.into(),
             h2_etag,
+            h3: b.h3.into(),
+            h3_etag,
             h1_validators,
             body,
         },
@@ -249,15 +270,17 @@ fn make_variant(e: &Entry, enc: Enc, level: Option<i32>) -> Option<Variant> {
     let mut weak = Vec::with_capacity(e.etag.len() + 2);
     weak.extend_from_slice(b"W/");
     weak.extend_from_slice(&e.etag);
-    let mut h2 = Vec::with_capacity(64);
-    hpack::put_field(&mut h2, "etag", &weak);
-    let h2_etag = h2.len();
-    hpack::put_field(&mut h2, "content-encoding", enc.name().as_bytes());
-    hpack::put_field(&mut h2, "content-length", length.as_bytes());
+    let mut b = Both::default();
+    b.put("etag", &weak);
+    let (h2_etag, h3_etag) = (b.h2.len(), b.h3.len());
+    b.put("content-encoding", enc.name().as_bytes());
+    b.put("content-length", length.as_bytes());
     Some(Variant {
         head: head.into_boxed_slice(),
-        h2: h2.into_boxed_slice(),
+        h2: b.h2.into(),
         h2_etag,
+        h3: b.h3.into(),
+        h3_etag,
         h1_validators,
         body,
     })
@@ -302,6 +325,10 @@ pub struct Hit<'a> {
     /// The same as HPACK fragments.
     pub common_h2: &'a [u8],
     pub head_h2: &'a [u8],
+    /// And as QPACK fragments.
+    pub common_h3: &'a [u8],
+    pub head_h3: &'a [u8],
+    pub extra_h3: &'a [u8],
     /// None when the response has no body (HEAD, 304, empty file).
     pub body: Option<&'a Bytes>,
     /// The Content-Length sent, if one was.
@@ -393,11 +420,15 @@ pub fn lookup<R>(plan: &FilesPlan, q: &Query, now: Instant, f: impl FnOnce(Hit) 
             Some(i) => e.variants[i].as_ref()?,
             None => &e.identity,
         };
-        let (head, head_h2) = if status == 304 {
+        let (head, head_h2, head_h3) = if status == 304 {
             // validators only: no entity length for a response without a body
-            (&v.head[..v.h1_validators], &v.h2[..v.h2_etag])
+            (
+                &v.head[..v.h1_validators],
+                &v.h2[..v.h2_etag],
+                &v.h3[..v.h3_etag],
+            )
         } else {
-            (&*v.head, &*v.h2)
+            (&*v.head, &*v.h2, &*v.h3)
         };
         let bodyless = status == 304 || q.head_only || v.body.is_empty();
         Some(f(Hit {
@@ -406,6 +437,9 @@ pub fn lookup<R>(plan: &FilesPlan, q: &Query, now: Instant, f: impl FnOnce(Hit) 
             head,
             common_h2: &e.common_h2,
             head_h2,
+            common_h3: &e.common_h3,
+            head_h3,
+            extra_h3: &plan.extra.h3,
             body: (!bodyless).then_some(&v.body),
             length: (status != 304).then_some(v.body.len() as u64),
             extra: &plan.extra.h1,

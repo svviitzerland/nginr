@@ -7,6 +7,8 @@ repository = "https://github.com/svviitzerland/nginr"
 edition = "2024"
 
 [dependencies]
+quinn-proto = { version = "0.11.19", default-features = false, features = ["rustls-aws-lc-rs"] }
+quinn-udp = { version = "0.5.16", default-features = false }
 ahash = "0.8.17"
 arc-swap = "1.9.5"
 async-compression = { version = "0.4.54", features = ["tokio", "gzip", "brotli", "zstd"] }
@@ -49,11 +51,11 @@ tracing = "0.1.45"
 tracing-subscriber = { version = "0.3.24", features = ["env-filter", "json"] }
 webpki-roots = "1.0.12"
 x509-parser = "0.18.1"
+
+[dev-dependencies]
 h3 = "0.0.9"
 h3-quinn = "0.0.12"
 quinn = { version = "0.11.12", default-features = false, features = ["runtime-tokio", "rustls-aws-lc-rs"] }
-
-[dev-dependencies]
 bcrypt = "0.19.3"
 bytes = "1.12.2"
 http-body-util = "0.1.5"
