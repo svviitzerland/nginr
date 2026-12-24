@@ -43,7 +43,7 @@ where
     if req.version() >= http::Version::HTTP_2 {
         join_cookies(req.headers_mut());
     }
-    if !crate::http::host_ok(&req) {
+    if !crate::http::host_ok(&req) || crate::http::hidden_dots(req.uri().path()) {
         let r = crate::http::error_response(StatusCode::BAD_REQUEST);
         metrics_observe(&r, &Ctx::new(remote, local, tls, "/".parse().unwrap()));
         return Ok(r);

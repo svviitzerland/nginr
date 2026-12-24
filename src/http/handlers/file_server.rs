@@ -90,6 +90,10 @@ pub fn stat(p: &Path) -> Option<Meta> {
     m
 }
 
+fn forget(p: &Path) {
+    TL.with(|c| c.borrow_mut().meta.remove(p));
+}
+
 fn hot(
     path: &Path,
     size: u64,
@@ -116,7 +120,7 @@ fn hot(
         let d = std::fs::read(path).ok()?;
         if d.len() as u64 != size {
             // it changed since `stat` last looked
-            TL.with(|c| c.borrow_mut().meta.remove(path));
+            forget(path);
             return None;
         }
         Some(Bytes::from(d))
@@ -290,21 +294,6 @@ impl FileServer {
         Ok(fs)
     }
 
-    pub fn simple(root: PathBuf, browse: bool) -> FileServer {
-        FileServer {
-            root: Some(root),
-            index: vec!["index.html".into(), "index.htm".into()],
-            browse,
-            hide: vec![],
-            precompressed: vec![("br", "br"), ("zstd", "zst"), ("gzip", "gz")],
-            pass_thru: false,
-            pass_dirs: false,
-            status: None,
-            dotfiles: false,
-            markdown: false,
-        }
-    }
-
     /// The fast lane serves plain file hits itself. Options that change what a hit looks
     /// like keep the site on the full pipeline.
     pub fn fast_plan(
@@ -448,6 +437,25 @@ impl FileServer {
     }
 
     async fn serve_file(&self, req: &http::request::Parts, path: &Path, meta: Meta) -> Resp {
+        match self.try_file(req, path, meta, true).await {
+            Some(r) => r,
+            // it was replaced since `stat` last looked, which has forgotten it now
+            None => match stat(path) {
+                Some(m) => self.try_file(req, path, m, false).await,
+                None => None,
+            }
+            .unwrap_or_else(|| error_response(StatusCode::NOT_FOUND)),
+        }
+    }
+
+    /// None if the file is not the one that `meta` describes and `strict` asks for that.
+    async fn try_file(
+        &self,
+        req: &http::request::Parts,
+        path: &Path,
+        meta: Meta,
+        strict: bool,
+    ) -> Option<Resp> {
         // Precompressed sidecar?
         let mut encoding = None;
         let mut file_path = path.to_path_buf();
@@ -477,7 +485,7 @@ impl FileServer {
         }
         let load = |m: &Meta| hot(&file_path, m.len, m.mtime, encoding, path);
         let Some(hot) = load(&file_meta).or_else(|| load(&stat(&file_path)?)) else {
-            return error_response(StatusCode::NOT_FOUND);
+            return Some(error_response(StatusCode::NOT_FOUND));
         };
         let (size, mtime) = (hot.size, hot.mtime);
         let etag: &str = &hot.etag_str;
@@ -521,17 +529,17 @@ impl FileServer {
             _ => false,
         };
         if changed {
-            return error_response(StatusCode::PRECONDITION_FAILED);
+            return Some(error_response(StatusCode::PRECONDITION_FAILED));
         }
         // then If-None-Match, and If-Modified-Since only without it
         if let Some(hit) = named(header::IF_NONE_MATCH, true) {
             if hit {
-                return not_modified(resp);
+                return Some(not_modified(resp));
             }
         } else if let Some(Ok(t)) = field(header::IF_MODIFIED_SINCE).map(httpdate::parse_http_date)
             && unix_secs(mtime) <= unix_secs(t)
         {
-            return not_modified(resp);
+            return Some(not_modified(resp));
         }
 
         // Range (single range only; multi-range falls back to full content)
@@ -554,7 +562,7 @@ impl FileServer {
                             header::CONTENT_RANGE,
                             HeaderValue::from_str(&format!("bytes */{size}")).unwrap(),
                         );
-                        return resp;
+                        return Some(resp);
                     }
                     RangeResult::Ignore => {}
                 }
@@ -581,7 +589,7 @@ impl FileServer {
         }
 
         if req.method == Method::HEAD || len == 0 {
-            return resp;
+            return Some(resp);
         }
 
         // Small files: serve from memory (open file cache).
@@ -592,16 +600,26 @@ impl FileServer {
                 data.clone()
             };
             *resp.body_mut() = crate::http::full_body(body);
-            return resp;
+            return Some(resp);
         }
         let builder = resp;
 
         let mut f = match tokio::fs::File::open(&file_path).await {
             Ok(f) => f,
-            Err(_) => return error_response(StatusCode::NOT_FOUND),
+            Err(_) => return Some(error_response(StatusCode::NOT_FOUND)),
         };
+        // A file that only grew is served as far as it was. Anything else would be the
+        // name and the length of one file with the bytes of another.
+        if strict
+            && let Ok(m) = f.metadata().await
+            && (m.len() < size || m.modified().is_ok_and(|t| t != mtime))
+        {
+            forget(&file_path);
+            forget(path);
+            return None;
+        }
         if start > 0 && f.seek(std::io::SeekFrom::Start(start)).await.is_err() {
-            return error_response(StatusCode::INTERNAL_SERVER_ERROR);
+            return Some(error_response(StatusCode::INTERNAL_SERVER_ERROR));
         }
         let reader = f.take(len);
         let stream = tokio_util::io::ReaderStream::with_capacity(reader, CHUNK)
@@ -609,7 +627,7 @@ impl FileServer {
             .map_err(|e| Box::new(e) as crate::http::BoxError);
         let mut resp = builder;
         *resp.body_mut() = StreamBody::new(stream).boxed_unsync();
-        resp
+        Some(resp)
     }
 }
 

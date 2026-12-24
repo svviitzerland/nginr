@@ -68,9 +68,19 @@ const TIMED_OUT: Fail = Fail::Upstream {
 struct UpConn {
     stream: TcpStream,
     buf: BytesMut,
-    /// When it went idle, and for how long the upstream said it keeps idle connections.
+    /// When it went idle, and for how long it may be used from then on.
     since: Instant,
-    keep_for: Option<Duration>,
+    keep_for: Duration,
+}
+
+impl UpConn {
+    fn usable(&self, now: Instant) -> bool {
+        // An idle upstream has nothing to say. Readable means it closed (or sent junk).
+        // The runtime tracks readiness, so this costs a syscall only in that case.
+        now.duration_since(self.since) < self.keep_for
+            && matches!(self.stream.try_read(&mut [0u8; 1]),
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock)
+    }
 }
 
 struct HostPool {
@@ -83,38 +93,38 @@ thread_local! {
 }
 
 /// `now` is the caller's reading of the clock: one per request is enough.
-fn pool_take(host: &Arc<str>, idle_timeout: Duration, now: Instant) -> Option<UpConn> {
+fn pool_take(host: &Arc<str>, now: Instant) -> Option<UpConn> {
     POOL.with(|p| {
         let mut p = p.borrow_mut();
         let hp = p
             .iter_mut()
             .find(|h| Arc::ptr_eq(&h.host, host) || h.host == *host)?;
         while let Some(c) = hp.idle.pop() {
-            // An upstream that announces its own idle timeout closes at that moment. Using
-            // the connection close to it races with that close: retire it a second early.
-            let limit = match c.keep_for {
-                Some(k) => idle_timeout.min(k.saturating_sub(Duration::from_secs(1))),
-                None => idle_timeout,
-            };
-            if now.duration_since(c.since) >= limit {
-                continue;
-            }
-            // An idle upstream has nothing to say. Readable means it closed (or sent junk).
-            // The runtime tracks readiness, so this costs a syscall only in that case.
-            let mut probe = [0u8; 1];
-            match c.stream.try_read(&mut probe) {
-                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => return Some(c),
-                _ => continue,
+            if c.usable(now) {
+                return Some(c);
             }
         }
         None
     })
 }
 
+/// Close what nobody will use again. True if nothing is left.
+pub(super) fn sweep(now: Instant) -> bool {
+    POOL.with(|p| {
+        let mut p = p.borrow_mut();
+        p.retain_mut(|h| {
+            h.idle.retain(|c| c.usable(now));
+            !h.idle.is_empty()
+        });
+        p.is_empty()
+    })
+}
+
 fn pool_put(host: &Arc<str>, c: UpConn, max_idle: usize) {
-    if max_idle == 0 {
+    if max_idle == 0 || c.keep_for.is_zero() {
         return;
     }
+    super::h1pool::keep_swept();
     POOL.with(|p| {
         let mut p = p.borrow_mut();
         let i = match p
@@ -123,9 +133,6 @@ fn pool_put(host: &Arc<str>, c: UpConn, max_idle: usize) {
         {
             Some(i) => i,
             None => {
-                if p.len() >= 256 {
-                    p.retain(|h| !h.idle.is_empty());
-                }
                 p.push(HostPool {
                     host: host.clone(),
                     idle: Vec::new(),
@@ -743,8 +750,7 @@ impl ReverseProxy {
                     let can_retry = (connect || replayable && job.idempotent && status == 502)
                         && (attempt <= self.retries
                             || (!self.try_duration.is_zero()
-                                && started.elapsed() < self.try_duration))
-                        && tried.len() < self.ups.len().max(1) + self.retries;
+                                && started.elapsed() < self.try_duration));
                     if can_retry {
                         if tried.len() >= self.ups.len() {
                             tried.clear();
@@ -797,7 +803,7 @@ impl ReverseProxy {
                     stream,
                     buf: BytesMut::with_capacity(8 * 1024),
                     since: Instant::now(),
-                    keep_for: None,
+                    keep_for: Duration::ZERO,
                 })
             }
             _ => Err(Fail::Upstream {
@@ -823,8 +829,9 @@ impl ReverseProxy {
         first: bool,
     ) -> Result<(bool, u16, Instant), Fail> {
         // One deadline covers connecting, sending the request and reading the response
-        // head, as it does on the full pipeline.
-        let deadline = self
+        // head, as it does on the full pipeline. It starts again when the last of a request
+        // body has left: how long a client takes to send that is not up to the upstream.
+        let mut deadline = self
             .resp_header_timeout
             .map(|t| tokio::time::Instant::now() + t);
         // How old an idle connection is must be judged now. The reading taken when the
@@ -835,8 +842,7 @@ impl ReverseProxy {
         } else {
             Instant::now()
         };
-        let (mut conn, mut reused) = match pool_take(&up.hostport, self.tcfg.idle_timeout, checkout)
-        {
+        let (mut conn, mut reused) = match pool_take(&up.hostport, checkout) {
             Some(c) => (c, true),
             None => (
                 within(deadline, self.dial(up)).await.ok_or(TIMED_OUT)??,
@@ -931,16 +937,21 @@ impl ReverseProxy {
                     }
                     Ok::<(), std::io::Error>(())
                 };
-                match within(deadline, relay).await {
-                    Some(Ok(())) => {}
-                    Some(Err(e)) if e.kind() == std::io::ErrorKind::TimedOut => {
+                // `read_idle` bounds every step of it
+                match relay.await {
+                    Ok(()) => {}
+                    Err(e) if e.kind() == std::io::ErrorKind::TimedOut => {
                         return Err(TIMED_OUT);
                     }
-                    Some(Err(_)) => return Err(upstream_err()),
-                    None => return Err(TIMED_OUT),
+                    Err(_) => return Err(upstream_err()),
                 }
                 rbuf.advance(take);
                 left -= take as u64;
+            }
+            if rest > 0 {
+                deadline = self
+                    .resp_header_timeout
+                    .map(|t| tokio::time::Instant::now() + t);
             }
             let r = within(deadline, self.read_head(io, rbuf, &mut conn, wbuf, job, w))
                 .await
@@ -1071,7 +1082,8 @@ impl ReverseProxy {
             if conn.buf.capacity() > 2 * RELAY_CHUNK {
                 conn.buf = BytesMut::with_capacity(8 * 1024);
             }
-            conn.keep_for = head.keep_for.map(|s| Duration::from_secs(s as u64));
+            let announced = head.keep_for.map(|s| Duration::from_secs(s as u64));
+            conn.keep_for = super::h1pool::usable_for(self.tcfg.idle_timeout, announced);
             conn.since = done;
             pool_put(&up.hostport, conn, self.tcfg.max_idle_per_host);
         }

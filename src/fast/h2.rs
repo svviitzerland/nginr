@@ -12,7 +12,7 @@
 
 use super::fields::Req;
 use super::hpack::{self, Decoder, Fields};
-use super::{ConnCx, FastIo, files};
+use super::{ConnCx, FastIo, Queue, files};
 use bytes::{Buf, Bytes, BytesMut};
 use http_body_util::BodyExt;
 use std::collections::{HashMap, VecDeque};
@@ -20,10 +20,10 @@ use std::future::poll_fn;
 use std::net::SocketAddr;
 use std::pin::Pin;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
-use tokio::sync::{Notify, mpsc};
+use tokio::sync::mpsc;
 
 const PREFACE: &[u8] = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n";
 /// Largest frame we accept (the protocol default, which we never raise).
@@ -33,15 +33,19 @@ const MAX_HEADER_LIST: usize = 64 * 1024;
 const HEADER_TABLE: usize = 4096;
 const DEFAULT_WINDOW: i64 = 65535;
 const MAX_WINDOW: i64 = 0x7fff_ffff;
-/// Connection-level receive window. Per-stream windows stay at the default and are only
-/// refilled as the request body is consumed, which is what bounds memory.
-const CONN_WINDOW: i64 = 1 << 20;
+/// Connection-level receive window. It is larger than all stream windows together and so
+/// never the limit: those are refilled as request bodies are consumed, which is what
+/// bounds memory.
+const CONN_WINDOW: i64 = 16 << 20;
+/// A stream window starts at the default. That is one round trip of 64 KB, which makes an
+/// upload from far away crawl, so it doubles up to this while the handler keeps up.
+const STREAM_WINDOW: i64 = 2 << 20;
+/// How much the windows of one connection may grow by, all streams together.
+const GROWTH: i64 = 4 << 20;
 /// Bodies up to this size are written with their headers when the windows allow.
 const INLINE_BODY: usize = 64 * 1024;
 /// Stop producing output and write once this much is pending.
 const WBUF_HIGH: usize = 256 * 1024;
-/// A response task pauses while this much of its stream is waiting for the client.
-const STREAM_BUFFER: usize = 256 * 1024;
 /// A request body with a declared length up to this is received and checked in full
 /// before the request runs, so a handler or upstream never sees one that is malformed.
 const HOLD_BODY: u64 = 16 * 1024;
@@ -81,13 +85,6 @@ const COMPRESSION_ERROR: u32 = 9;
 const CANCEL: u32 = 8;
 const ENHANCE_YOUR_CALM: u32 = 0xb;
 
-/// Shared between a response task and the connection, for back-pressure and cancellation.
-struct Shared {
-    queued: AtomicUsize,
-    closed: AtomicBool,
-    notify: Notify,
-}
-
 struct Stream {
     send_win: i64,
     out: VecDeque<Bytes>,
@@ -99,9 +96,11 @@ struct Stream {
     body_tx: Option<mpsc::UnboundedSender<Part>>,
     body_left: Option<u64>,
     recv_win: i64,
+    /// What `recv_win` is refilled to.
+    recv_max: i64,
     recv_unacked: u32,
     remote_closed: bool,
-    shared: Option<Arc<Shared>>,
+    shared: Option<Arc<Queue>>,
     /// A request waiting for the rest of its body before it runs.
     held: Option<Box<Held>>,
     /// The body of a held request so far.
@@ -140,6 +139,7 @@ impl Stream {
             body_tx: None,
             body_left: None,
             recv_win: DEFAULT_WINDOW,
+            recv_max: DEFAULT_WINDOW,
             recv_unacked: 0,
             remote_closed: true,
             shared: None,
@@ -187,6 +187,10 @@ struct Conn<'a> {
     conn_send: i64,
     conn_recv: i64,
     conn_recv_unacked: u32,
+    /// What is left of `GROWTH`.
+    growth: i64,
+    /// Response data of all streams that waits for the client.
+    queued: Arc<AtomicUsize>,
     peer_initial: i64,
     peer_max_frame: usize,
     /// A header block still waiting for CONTINUATION frames: stream, END_STREAM, bytes.
@@ -265,14 +269,14 @@ impl<'a> Conn<'a> {
             return;
         };
         self.held_n -= s.held.is_some() as usize;
+        self.growth += s.recv_max - DEFAULT_WINDOW;
         // a handler still waiting on an upstream must not outlive its stream
         if let Some(t) = &s.task {
             t.abort();
         }
         if let Some(sh) = s.shared {
             self.bridged -= 1;
-            sh.closed.store(true, Ordering::Relaxed);
-            sh.notify.notify_one();
+            sh.close();
         }
     }
 
@@ -622,7 +626,7 @@ impl<'a> Conn<'a> {
         } else {
             // padding is consumed here and now
             s.recv_unacked += total - data.len() as u32;
-            if s.recv_unacked as i64 >= DEFAULT_WINDOW / 2 {
+            if s.recv_unacked as i64 >= s.recv_max / 2 {
                 refill = s.recv_unacked;
                 s.recv_win += refill as i64;
                 s.recv_unacked = 0;
@@ -875,11 +879,7 @@ impl<'a> Conn<'a> {
         let Some(s) = self.streams.get_mut(&id) else {
             return;
         };
-        let shared = Arc::new(Shared {
-            queued: AtomicUsize::new(0),
-            closed: AtomicBool::new(false),
-            notify: Notify::new(),
-        });
+        let shared = Queue::new(&self.queued);
         s.shared = Some(shared.clone());
         self.bridged += 1;
         let (key, remote, local) = (self.cx.key, self.cx.remote, self.local);
@@ -933,8 +933,13 @@ impl<'a> Conn<'a> {
                     && !s.draining
                 {
                     s.recv_unacked += n;
-                    if s.recv_unacked as i64 >= DEFAULT_WINDOW / 2 && !s.remote_closed {
-                        let n = s.recv_unacked;
+                    if s.recv_unacked as i64 >= s.recv_max / 2 && !s.remote_closed {
+                        // half a window was taken: the handler reads, so let more come
+                        let more = s.recv_max.min(STREAM_WINDOW - s.recv_max);
+                        let more = more.min(self.growth);
+                        self.growth -= more;
+                        s.recv_max += more;
+                        let n = s.recv_unacked + more as u32;
                         s.recv_win += n as i64;
                         s.recv_unacked = 0;
                         self.window_update(id, n);
@@ -961,13 +966,12 @@ impl<'a> Conn<'a> {
         s.out.clear();
         // body data that was queued and is now discarded still counts against the window:
         // hand it all back so the client is able to finish
-        let back = DEFAULT_WINDOW - s.recv_win;
-        s.recv_win = DEFAULT_WINDOW;
+        let back = s.recv_max - s.recv_win;
+        s.recv_win = s.recv_max;
         s.recv_unacked = 0;
         if let Some(sh) = s.shared.take() {
             self.bridged -= 1;
-            sh.closed.store(true, Ordering::Relaxed);
-            sh.notify.notify_one();
+            sh.close();
         }
         if back > 0 {
             self.window_update(id, back as u32);
@@ -1013,10 +1017,7 @@ impl<'a> Conn<'a> {
                     s.end_sent = true;
                 }
                 if let Some(sh) = &s.shared {
-                    let before = sh.queued.fetch_sub(n, Ordering::Relaxed);
-                    if before >= STREAM_BUFFER && before - n < STREAM_BUFFER {
-                        sh.notify.notify_one();
-                    }
+                    sh.sub(n);
                 }
             }
             if full {
@@ -1113,7 +1114,7 @@ async fn respond(
     resp: Result<crate::http::Resp, crate::http::Abort>,
     id: u32,
     ev: mpsc::UnboundedSender<Ev>,
-    shared: Arc<Shared>,
+    shared: Arc<Queue>,
     head_only: bool,
 ) {
     let Ok(resp) = resp else {
@@ -1144,7 +1145,7 @@ async fn respond(
         return;
     }
     loop {
-        if shared.closed.load(Ordering::Relaxed) {
+        if shared.is_closed() {
             return;
         }
         match body.frame().await {
@@ -1161,16 +1162,12 @@ async fn respond(
                     if data.is_empty() {
                         continue;
                     }
-                    shared.queued.fetch_add(data.len(), Ordering::Relaxed);
+                    shared.add(data.len());
                     if ev.send(Ev::Data { id, data }).is_err() {
                         return;
                     }
                     // wait while the client is slower than the handler
-                    while shared.queued.load(Ordering::Relaxed) >= STREAM_BUFFER
-                        && !shared.closed.load(Ordering::Relaxed)
-                    {
-                        shared.notify.notified().await;
-                    }
+                    shared.room().await;
                 }
                 Err(frame) => {
                     if let Ok(trailers) = frame.into_trailers() {
@@ -1211,6 +1208,8 @@ pub async fn serve<S: FastIo>(io: &mut S, cx: ConnCx<'_>, local: SocketAddr) {
         conn_send: DEFAULT_WINDOW,
         conn_recv: CONN_WINDOW,
         conn_recv_unacked: 0,
+        growth: GROWTH,
+        queued: Arc::default(),
         peer_initial: DEFAULT_WINDOW,
         peer_max_frame: MAX_FRAME,
         cont: None,

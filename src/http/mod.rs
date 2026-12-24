@@ -381,6 +381,20 @@ pub fn canonical_path(raw: &str) -> Cow<'_, str> {
     Cow::Owned(out)
 }
 
+/// Whether a path has a dot segment with parameters, as in `/public/..;/admin`. Tomcat and
+/// other Java servers read that as `..`, everyone else as a name. So there is no path that
+/// access rules could judge which is right for every backend, and nothing honest sends it.
+pub fn hidden_dots(raw: &str) -> bool {
+    if !raw.contains(';') && !raw.contains("%3") {
+        return false;
+    }
+    let decoded = percent_encoding::percent_decode_str(raw).decode_utf8_lossy();
+    decoded.split('/').any(|seg| {
+        seg.split_once(';')
+            .is_some_and(|(name, _)| matches!(name, "." | ".."))
+    })
+}
+
 /// Encode a decoded path so it can go back into a URI.
 pub fn encode_path(path: &str) -> String {
     use percent_encoding::{AsciiSet, CONTROLS};

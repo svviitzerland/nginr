@@ -217,7 +217,16 @@ fn parse_global(nodes: &[Node]) -> Result<GlobalOptions, String> {
                     }
                 }
             }
-            "log" | "order" => {} // accepted for Caddyfile compatibility
+            // accepted so that a Caddyfile loads
+            "log" | "order" => tracing::warn!(
+                "{}: '{}' has no effect in the global options, {}",
+                n.loc(),
+                n.name,
+                match n.name.as_str() {
+                    "log" => "put it into the sites",
+                    _ => "directives run in the order of nginr",
+                }
+            ),
             o => return Err(format!("{}: unknown global option '{o}'", n.loc())),
         }
     }
@@ -232,6 +241,10 @@ pub struct BuildCtx {
     pub tasks: Vec<Task>,
     /// The addresses of the site being built.
     pub site: String,
+    /// How many directives of a kind this site has so far, see [`BuildCtx::name`].
+    seen: HashMap<&'static str, usize>,
+    /// The caches of this configuration by zone.
+    pub zones: HashMap<String, Arc<crate::http::handlers::cache::Store>>,
 }
 
 impl BuildCtx {
@@ -241,10 +254,16 @@ impl BuildCtx {
             matchers: HashMap::new(),
             tasks: vec![],
             site: String::new(),
+            seen: HashMap::new(),
+            zones: HashMap::new(),
         }
     }
-    pub fn detached() -> Self {
-        Self::new(GlobalOptions::default())
+    /// A name for a directive that keeps state. It stays the same when lines around it are
+    /// added or removed, so a reload finds what was there before.
+    pub fn name(&mut self, kind: &'static str) -> String {
+        let n = self.seen.entry(kind).or_default();
+        *n += 1;
+        format!("{} {kind} {n}", self.site)
     }
     /// Register a background task owned by this configuration generation.
     pub fn spawn(&mut self, f: impl Future<Output = ()> + Send + 'static) {
@@ -730,6 +749,7 @@ pub fn build(mut doc: Document, source: String) -> Result<Runtime, String> {
         // Compile the route once per site block.
         b.matchers.clear();
         b.site = site.addresses.join(",");
+        b.seen.clear();
         let entries = compile_block(&directives, &mut b, true)?;
         let mut errors = Vec::new();
         for d in &site.directives {

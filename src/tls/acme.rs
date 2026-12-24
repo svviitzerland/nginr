@@ -144,6 +144,21 @@ async fn account(cfg: &AcmeCfg) -> Result<Account, String> {
     Ok(acct)
 }
 
+/// The ACME client waits forever for an answer. One CA that takes a request and says
+/// nothing would keep every other certificate from being renewed.
+async fn within<T>(
+    limit: Duration,
+    what: &str,
+    f: impl Future<Output = Result<T, String>>,
+) -> Result<T, String> {
+    let late = |_| Err(format!("{what}: the CA did not answer in time"));
+    tokio::time::timeout(limit, f).await.unwrap_or_else(late)
+}
+
+const ANSWER: Duration = Duration::from_secs(60);
+/// For an order from its challenges to the certificate.
+const ORDER: Duration = Duration::from_secs(300);
+
 /// `replaces` tells the CA which certificate this one renews.
 pub async fn obtain(
     cfg: &AcmeCfg,
@@ -151,27 +166,29 @@ pub async fn obtain(
     replaces: Option<CertificateIdentifier<'_>>,
 ) -> Result<(), String> {
     tracing::info!(%domain, ca = %cfg.ca, "obtaining certificate");
-    let acct = account(cfg).await?;
+    let acct = within(ANSWER, "account", account(cfg)).await?;
     let ids = [Identifier::Dns(domain.to_string())];
     let mut order = NewOrder::new(&ids);
     if let Some(r) = replaces {
         order = order.replaces(r);
     }
-    let mut order = acct
-        .new_order(&order)
-        .await
-        .map_err(|e| format!("new order: {e}"))?;
+    let new = async {
+        let o = acct.new_order(&order).await;
+        o.map_err(|e| format!("new order: {e}"))
+    };
+    let mut order = within(ANSWER, "new order", new).await?;
     let dns = cfg.dns.get(domain).cloned();
     let mut tokens = Vec::new();
     let mut records = Vec::new();
-    let result = issue(
+    let limit = ORDER + dns.as_ref().map_or(Duration::ZERO, |d| d.wait);
+    let issue = issue(
         &mut order,
         domain,
         dns.as_deref(),
         &mut tokens,
         &mut records,
-    )
-    .await;
+    );
+    let result = within(limit, "order", issue).await;
     {
         let mut c = CHALLENGES.write();
         for t in &tokens {
@@ -314,11 +331,11 @@ async fn renewal(cfg: &AcmeCfg, cert: &Stored) -> Result<((i64, i64), i64), Stri
         return Err("no account yet".into());
     }
     let id = cert.id()?;
-    let (info, again) = account(cfg)
-        .await?
-        .renewal_info(&id)
-        .await
-        .map_err(|e| e.to_string())?;
+    let ask = async {
+        let info = account(cfg).await?.renewal_info(&id).await;
+        info.map_err(|e| e.to_string())
+    };
+    let (info, again) = within(ANSWER, "renewal", ask).await?;
     let w = info.suggested_window;
     let again = again.as_secs().clamp(3600, 86400) as i64;
     Ok(((w.start.unix_timestamp(), w.end.unix_timestamp()), again))
@@ -470,5 +487,24 @@ mod tests {
                 assert!((DAY..=2 * DAY).contains(&pick(v, (DAY, 2 * DAY))));
             }
         }
+    }
+
+    /// Takes connections and never says a word. The clock is not a real one: it jumps to
+    /// the next timer as soon as there is nothing else to do.
+    #[tokio::test(start_paused = true)]
+    async fn a_silent_ca_is_given_up_on() {
+        crate::init_crypto();
+        let ca = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = AcmeCfg {
+            ca: format!("https://{}/directory", ca.local_addr().unwrap()),
+            email: None,
+            storage: dir.path().to_path_buf(),
+            root: None,
+            dns: Default::default(),
+        };
+        let r = tokio::time::timeout(Duration::from_secs(3600), obtain(&cfg, "a.test", None));
+        let e = r.await.expect("still waiting after an hour").unwrap_err();
+        assert!(e.contains("did not answer in time"), "{e}");
     }
 }

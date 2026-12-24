@@ -15,14 +15,16 @@
 use crate::config::build::BuildCtx;
 use crate::config::parser::Node;
 use crate::http::placeholder::Template;
-use crate::http::{BoxFut, Ctx, Handler, HandlerResult, Next, Req, Resp};
+use crate::http::{Body, BoxFut, Ctx, Handler, HandlerResult, Next, Req, Resp};
 use bytes::{Bytes, BytesMut};
 use http::{HeaderMap, HeaderValue, Method, Response, StatusCode, header};
 use http_body_util::BodyExt;
 use moka::sync::Cache as Moka;
 use parking_lot::Mutex;
 use std::collections::HashMap;
-use std::sync::{Arc, LazyLock};
+use std::pin::Pin;
+use std::sync::{Arc, LazyLock, Weak};
+use std::task::{Context, Poll};
 use std::time::{Duration, Instant, SystemTime};
 use tokio::sync::RwLock;
 
@@ -144,6 +146,8 @@ fn for_cdn(text: &str) -> Option<Vec<(String, Option<String>)>> {
 }
 
 pub struct Store {
+    /// `max_size` and how long anything is kept.
+    limits: (u64, Duration),
     data: Moka<String, Arc<Entry>>,
     locks: Mutex<HashMap<String, Arc<RwLock<()>>>>,
 }
@@ -151,6 +155,7 @@ pub struct Store {
 impl Store {
     fn new(max_size: u64, max_age: Duration) -> Store {
         Store {
+            limits: (max_size, max_age),
             data: Moka::builder()
                 .weigher(|k: &String, v: &Arc<Entry>| {
                     (k.len() + v.body.len() + 256).min(u32::MAX as usize) as u32
@@ -169,16 +174,33 @@ impl Store {
     }
 }
 
-/// Cache zones by name — kept across reloads.
-pub static ZONES: LazyLock<Mutex<HashMap<String, Arc<Store>>>> =
-    LazyLock::new(|| Mutex::new(HashMap::new()));
+/// Cache zones by name. A reload finds the ones it still uses here, and the others are gone
+/// with the last configuration that had them.
+static ZONES: LazyLock<Mutex<HashMap<String, Weak<Store>>>> = LazyLock::new(Default::default);
+
+/// The store of a zone. Within one configuration the first one to name a zone sets its
+/// limits. With other limits than before it starts empty.
+fn zone_store(b: &mut BuildCtx, name: String, max_size: u64, max_age: Duration) -> Arc<Store> {
+    if let Some(s) = b.zones.get(&name) {
+        return s.clone();
+    }
+    let mut z = ZONES.lock();
+    z.retain(|_, s| s.strong_count() > 0);
+    let old = z.get(&name).and_then(Weak::upgrade);
+    let s = old
+        .filter(|s| s.limits == (max_size, max_age))
+        .unwrap_or_else(|| Arc::new(Store::new(max_size, max_age)));
+    z.insert(name.clone(), Arc::downgrade(&s));
+    b.zones.insert(name, s.clone());
+    s
+}
 
 pub fn purge_all() -> usize {
     let z = ZONES.lock();
-    for s in z.values() {
-        s.clear();
-    }
-    z.len()
+    z.values()
+        .filter_map(Weak::upgrade)
+        .map(|s| s.clear())
+        .count()
 }
 
 /// The right to fill one key. Dropping it lets the next request try, whatever became of
@@ -245,8 +267,7 @@ impl Cache {
         let mut stale = Duration::from_secs(60);
         let mut max_size = 256 * 1024 * 1024u64;
         let mut max_item = 8 * 1024 * 1024usize;
-        // a snippet has one location in every site that imports it
-        let mut zone = format!("{} {}", n.loc(), b.site);
+        let mut zone = b.name("cache");
         let mut key = "{method}|{scheme}|{hostport}|{uri}".to_string();
         let mut lock_timeout = Duration::from_secs(5);
         for c in n.children() {
@@ -268,11 +289,7 @@ impl Cache {
                 other => return Err(format!("{}: unknown cache option '{other}'", c.loc())),
             }
         }
-        let store = ZONES
-            .lock()
-            .entry(zone)
-            .or_insert_with(|| Arc::new(Store::new(max_size, max_ttl + stale)))
-            .clone();
+        let store = zone_store(b, zone, max_size, max_ttl + stale);
         Ok(Cache {
             store,
             ttl,
@@ -299,14 +316,16 @@ impl Cache {
         let mut k = self.base_key(req, ctx);
         // Vary: Accept-Encoding is common enough to fold into the key.
         // All that a client accepts, so that it never gets an encoding it did not name.
-        let ae = req
+        let ae: Vec<&str> = req
             .headers()
-            .get(header::ACCEPT_ENCODING)
-            .and_then(|v| v.to_str().ok())
-            .unwrap_or("");
+            .get_all(header::ACCEPT_ENCODING)
+            .iter()
+            .filter_map(|v| v.to_str().ok())
+            .collect();
+        let ae = ae.join(",");
         k.push('|');
         for (enc, c) in ENCODINGS {
-            if super::file_server::accepts(ae, enc) {
+            if super::file_server::accepts(&ae, enc) {
                 k.push(c);
             }
         }
@@ -314,6 +333,23 @@ impl Cache {
             k.push('*');
         }
         k
+    }
+
+    /// Whether everyone who shares `key` can read this encoding. The client that asked may
+    /// have named one that the key does not know.
+    fn readable(key: &str, h: &HeaderMap) -> bool {
+        let known = key.rsplit('|').next().unwrap_or("");
+        h.get_all(header::CONTENT_ENCODING).iter().all(|v| {
+            v.to_str().is_ok_and(|v| {
+                v.split(',').map(str::trim).all(|e| {
+                    e.is_empty()
+                        || e.eq_ignore_ascii_case("identity")
+                        || ENCODINGS
+                            .iter()
+                            .any(|(n, c)| e.eq_ignore_ascii_case(n) && known.contains(*c))
+                })
+            })
+        })
     }
 
     /// Forget every variant of a page.
@@ -344,6 +380,12 @@ impl Cache {
             return None;
         }
         if h.contains_key(header::SET_COOKIE) {
+            return None;
+        }
+        // events are for now, and the end that a copy would wait for may never come
+        if h.get(header::CONTENT_TYPE)
+            .is_some_and(|v| v.as_bytes().starts_with(b"text/event-stream"))
+        {
             return None;
         }
         // a field may come more than once, and one that is not text says nothing we can trust
@@ -452,57 +494,105 @@ impl Cache {
         r
     }
 
-    /// Buffer the body up to `max_item`. Returns either the full body, or a response
-    /// that streams the already-read prefix followed by the rest.
-    async fn buffer(&self, resp: Resp) -> Result<(http::response::Parts, Bytes), Resp> {
+    /// Read the body, up to `max_item` and for as long as it is quick.
+    async fn buffer(&self, resp: Resp) -> Read {
         let (parts, mut body) = resp.into_parts();
-        if let Some(len) = parts
+        let len = parts
             .headers
             .get(header::CONTENT_LENGTH)
             .and_then(|v| v.to_str().ok())
-            .and_then(|v| v.parse::<usize>().ok())
-            && len > self.max_item
-        {
-            return Err(Response::from_parts(parts, body));
+            .and_then(|v| v.parse::<usize>().ok());
+        if len.is_some_and(|l| l > self.max_item) {
+            return Read::Pass(Response::from_parts(parts, body));
         }
         let mut buf = BytesMut::new();
+        let quick = tokio::time::sleep(QUICK);
+        tokio::pin!(quick);
         loop {
-            match body.frame().await {
-                None => break,
+            let next = tokio::select! {
+                biased;
+                f = body.frame() => f,
+                // with a length there is an end to wait for
+                _ = &mut quick, if len.is_none() => return Read::Part(parts, buf, body),
+            };
+            match next {
+                None => return Read::Whole(parts, buf.freeze()),
                 Some(Ok(f)) => {
                     if let Ok(d) = f.into_data() {
                         buf.extend_from_slice(&d);
                         if buf.len() > self.max_item {
-                            // too big: stitch prefix + remainder
-                            let prefix = buf.freeze();
-                            let rest = body;
-                            let chained = crate::http::full_body(prefix)
-                                .map_frame(|f| f)
-                                .boxed_unsync();
-                            let s = futures_util::stream::unfold(
-                                (Some(chained), rest),
-                                |(first, mut rest)| async move {
-                                    if let Some(mut f) = first
-                                        && let Some(fr) = f.frame().await
-                                    {
-                                        return Some((fr, (None, rest)));
-                                    }
-                                    rest.frame().await.map(|fr| (fr, (None, rest)))
-                                },
-                            );
-                            return Err(Response::from_parts(
-                                parts,
-                                http_body_util::StreamBody::new(s).boxed_unsync(),
-                            ));
+                            return Read::Part(parts, buf, body);
                         }
                     }
                 }
                 Some(Err(_)) => {
-                    return Err(crate::http::error_response(StatusCode::BAD_GATEWAY));
+                    return Read::Pass(crate::http::error_response(StatusCode::BAD_GATEWAY));
                 }
             }
         }
-        Ok((parts, buf.freeze()))
+    }
+}
+
+/// How long a client waits for a response of unknown length to be complete. After that it
+/// gets what there is and the rest as it comes: it may be a stream without an end.
+const QUICK: Duration = Duration::from_millis(250);
+
+enum Read {
+    Whole(http::response::Parts, Bytes),
+    /// The beginning, and what is still to come.
+    Part(http::response::Parts, BytesMut, Body),
+    /// Not for the cache.
+    Pass(Resp),
+}
+
+/// A body on its way to the client, and the copy that goes into the cache if it ends well.
+struct Tee {
+    first: Option<Bytes>,
+    rest: Body,
+    copy: Option<Saved>,
+}
+
+struct Saved {
+    fill: Fill,
+    status: StatusCode,
+    headers: HeaderMap,
+    policy: Policy,
+    body: BytesMut,
+    max: usize,
+}
+
+impl http_body::Body for Tee {
+    type Data = Bytes;
+    type Error = crate::http::BoxError;
+    fn poll_frame(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<Option<Result<http_body::Frame<Bytes>, Self::Error>>> {
+        if let Some(b) = self.first.take() {
+            return Poll::Ready(Some(Ok(http_body::Frame::data(b))));
+        }
+        let f = std::task::ready!(Pin::new(&mut self.rest).poll_frame(cx));
+        match &f {
+            Some(Ok(f)) => {
+                if let Some(d) = f.data_ref()
+                    && let Some(c) = &mut self.copy
+                {
+                    if c.body.len() + d.len() > c.max {
+                        self.copy = None;
+                    } else {
+                        c.body.extend_from_slice(d);
+                    }
+                }
+            }
+            Some(Err(_)) => self.copy = None,
+            None => {
+                if let Some(c) = self.copy.take() {
+                    let e = Entry::whole(c.status, c.headers, c.body.freeze(), &c.policy);
+                    c.fill.store(Arc::new(e));
+                }
+            }
+        }
+        Poll::Ready(f)
     }
 }
 
@@ -662,6 +752,7 @@ impl Handler for Cache {
                 ctx.cache_status = Some("REVALIDATED");
                 return Ok(Self::respond(&entry, "REVALIDATED", head, &have));
             }
+            let keep = keep && Self::readable(&key, resp.headers());
             let Some(policy) = (if guard.is_some() && keep {
                 self.policy(resp.status(), resp.headers())
             } else {
@@ -677,12 +768,8 @@ impl Handler for Cache {
                 return Ok(resp);
             };
             let out = match self.buffer(resp).await {
-                Ok((parts, body)) => {
-                    let mut headers = parts.headers.clone();
-                    headers.remove(header::CONNECTION);
-                    headers.remove(header::TRANSFER_ENCODING);
-                    headers.insert(header::CONTENT_LENGTH, HeaderValue::from(body.len()));
-                    let entry = Entry::new(parts.status, headers, body, Some(&policy));
+                Read::Whole(parts, body) => {
+                    let entry = Entry::whole(parts.status, parts.headers, body, &policy);
                     let entry = Arc::new(entry);
                     if let Some(g) = &guard {
                         g.store(entry.clone());
@@ -693,9 +780,29 @@ impl Handler for Cache {
                     }
                     r
                 }
-                Err(r) => r,
+                Read::Part(mut parts, body, rest) => {
+                    let first = body.clone().freeze();
+                    let copy = guard
+                        .filter(|_| body.len() <= self.max_item)
+                        .map(|fill| Saved {
+                            fill,
+                            status: parts.status,
+                            headers: parts.headers.clone(),
+                            policy,
+                            body,
+                            max: self.max_item,
+                        });
+                    let miss = HeaderValue::from_static("MISS");
+                    parts.headers.insert("x-cache", miss);
+                    let tee = Tee {
+                        first: Some(first).filter(|b| !b.is_empty()),
+                        rest,
+                        copy,
+                    };
+                    Response::from_parts(parts, tee.boxed_unsync())
+                }
+                Read::Pass(r) => r,
             };
-            drop(guard);
             ctx.cache_status = Some("MISS");
             Ok(out)
         })
@@ -715,6 +822,14 @@ impl Entry {
             stale_busy: p.map_or(Duration::ZERO, |p| p.stale_busy),
             stale_error: p.map_or(Duration::ZERO, |p| p.stale_error),
         }
+    }
+
+    /// An entry for a body that is complete.
+    fn whole(status: StatusCode, mut headers: HeaderMap, body: Bytes, p: &Policy) -> Entry {
+        headers.remove(header::CONNECTION);
+        headers.remove(header::TRANSFER_ENCODING);
+        headers.insert(header::CONTENT_LENGTH, HeaderValue::from(body.len()));
+        Entry::new(status, headers, body, Some(p))
     }
 
     fn label(&self, r: &mut Resp, status_label: &'static str) {

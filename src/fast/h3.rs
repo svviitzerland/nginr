@@ -8,7 +8,7 @@
 
 use super::fields::Req;
 use super::hpack::Fields;
-use super::{files, qpack};
+use super::{Queue, files, qpack};
 use crate::http::{BoxError, Resp};
 use crate::server::{LocalRt, Server};
 use bytes::{Buf, Bytes};
@@ -20,10 +20,10 @@ use std::collections::{HashMap, VecDeque};
 use std::net::SocketAddr;
 use std::pin::Pin;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::AtomicUsize;
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
-use tokio::sync::{Notify, mpsc};
+use tokio::sync::mpsc;
 
 /// Request headers larger than this in total are refused.
 const MAX_FIELDS: usize = 64 * 1024;
@@ -32,8 +32,6 @@ const HANDSHAKE: Duration = Duration::from_secs(10);
 /// Bodies up to this size are copied behind their headers. That is cheaper than keeping
 /// track of one more piece.
 const COPY_BODY: usize = 4 * 1024;
-/// A response task pauses while this much of its stream is waiting for the client.
-const STREAM_BUFFER: usize = 256 * 1024;
 /// How much of a request body may wait for its handler.
 const BODY_BUFFER: usize = 64 * 1024;
 /// What a piece of a body costs on top of its bytes.
@@ -233,14 +231,6 @@ impl Frames {
     }
 }
 
-/// Shared between a response task and the connection, for back-pressure and cancellation.
-#[derive(Default)]
-struct Shared {
-    queued: AtomicUsize,
-    closed: AtomicBool,
-    notify: Notify,
-}
-
 /// A piece of a request body on its way to the full pipeline.
 enum Part {
     Data(Bytes),
@@ -272,7 +262,7 @@ struct Stream {
     since: Instant,
     out: VecDeque<Bytes>,
     out_end: bool,
-    shared: Option<Arc<Shared>>,
+    shared: Option<Arc<Queue>>,
     task: Option<tokio::task::AbortHandle>,
 }
 
@@ -304,8 +294,7 @@ impl Drop for Stream {
             t.abort();
         }
         if let Some(s) = &self.shared {
-            s.closed.store(true, Ordering::Relaxed);
-            s.notify.notify_one();
+            s.close();
         }
     }
 }
@@ -329,6 +318,8 @@ pub struct Msg {
 
 enum Act {
     Write(Bytes),
+    /// The last piece, which is often the whole response.
+    Last(Bytes),
     End,
     Reset,
     Consumed(usize),
@@ -372,6 +363,8 @@ pub struct Env {
 
 pub struct Conn {
     env: Env,
+    /// Response data of all streams that waits for the client.
+    queued: Arc<AtomicUsize>,
     streams: HashMap<StreamId, Stream, ahash::RandomState>,
     uni: HashMap<StreamId, Uni, ahash::RandomState>,
     /// Which of the streams that exist once are there: control, encoder, decoder.
@@ -400,6 +393,7 @@ impl Conn {
     pub fn new(env: Env, now: Instant) -> Conn {
         Conn {
             env,
+            queued: Arc::default(),
             streams: HashMap::default(),
             uni: HashMap::default(),
             single: [false; 3],
@@ -760,7 +754,7 @@ impl Conn {
     /// Start the handler of a request.
     fn dispatch(&mut self, id: StreamId, s: &mut Stream) {
         let Some(h) = s.held.take() else { return };
-        let shared = Arc::<Shared>::default();
+        let shared = Queue::new(&self.queued);
         s.shared = Some(shared.clone());
         let (key, remote, local) = (self.env.key, self.env.remote, self.env.local);
         let wire = self.wire(id);
@@ -778,11 +772,13 @@ impl Conn {
 
     pub fn on_msg(&mut self, q: &mut Connection, now: Instant, m: Msg) {
         let id = m.id;
+        let last = matches!(m.act, Act::Last(_));
         let Some(s) = self.streams.get_mut(&id) else {
             return;
         };
         match m.act {
-            Act::Write(b) => {
+            Act::Write(b) | Act::Last(b) => {
+                s.out_end = last;
                 if s.out.is_empty() {
                     // it did not wait for the client until now
                     self.moved = self.moved.max(now);
@@ -1054,8 +1050,7 @@ fn send(
                 Ok(w) => {
                     *moved = now;
                     if let Some(sh) = &s.shared {
-                        sh.queued.fetch_sub(w.bytes, Ordering::Relaxed);
-                        sh.notify.notify_one();
+                        sh.sub(w.bytes);
                     }
                 }
                 Err(WriteError::Blocked) => return false,
@@ -1203,9 +1198,9 @@ impl Body for ChanBody {
 }
 
 /// Send a response of the full pipeline back through the connection.
-async fn respond(resp: Resp, wire: Wire, shared: Arc<Shared>, head_only: bool) {
+async fn respond(resp: Resp, wire: Wire, shared: Arc<Queue>, head_only: bool) {
     let write = |b: Vec<u8>| {
-        shared.queued.fetch_add(b.len(), Ordering::Relaxed);
+        shared.add(b.len());
         wire.send(Act::Write(b.into()))
     };
     let (parts, mut body) = resp.into_parts();
@@ -1237,14 +1232,37 @@ async fn respond(resp: Resp, wire: Wire, shared: Arc<Shared>, head_only: bool) {
     }
     let at = seal(&mut b);
     b.drain(..at);
+    let last = |b: Vec<u8>| {
+        shared.add(b.len());
+        wire.send(Act::Last(b.into()));
+    };
+    if head_only || bodiless || body.is_end_stream() {
+        return last(b);
+    }
+    // a small body goes along with the head, and mostly that is all there is
+    let mut first = super::at_hand(&mut body).await;
+    if let Some(Some(Ok(f))) = &first
+        && let Some(d) = f.data_ref()
+        && d.len() <= COPY_BODY
+    {
+        if !d.is_empty() {
+            frame_head(&mut b, DATA, d.len());
+            b.extend_from_slice(d);
+        }
+        first = None;
+        if body.is_end_stream() {
+            return last(b);
+        }
+    }
     if !write(b) {
         return;
     }
-    if head_only || bodiless || body.is_end_stream() {
-        wire.send(Act::End);
-        return;
-    }
-    while let Some(frame) = body.frame().await {
+    loop {
+        let next = match first.take() {
+            Some(f) => f,
+            None => body.frame().await,
+        };
+        let Some(frame) = next else { break };
         let Ok(frame) = frame else {
             wire.send(Act::Reset);
             return;
@@ -1254,16 +1272,14 @@ async fn respond(resp: Resp, wire: Wire, shared: Arc<Shared>, head_only: bool) {
             Ok(data) => {
                 let mut b = Vec::with_capacity(16);
                 frame_head(&mut b, DATA, data.len());
-                shared.queued.fetch_add(data.len(), Ordering::Relaxed);
+                shared.add(data.len());
                 if !write(b) || !wire.send(Act::Write(data)) {
                     return;
                 }
                 // wait while the client is slower than the handler
-                while shared.queued.load(Ordering::Relaxed) >= STREAM_BUFFER {
-                    if shared.closed.load(Ordering::Relaxed) {
-                        return;
-                    }
-                    shared.notify.notified().await;
+                shared.room().await;
+                if shared.is_closed() {
+                    return;
                 }
             }
             Err(frame) => {

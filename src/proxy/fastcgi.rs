@@ -17,13 +17,15 @@ use crate::http::{
     BoxError, BoxFut, Ctx, Handler, HandlerResult, Next, Req, Resp, canonical_path, encode_path,
     error_response, request_host,
 };
+use crate::proxy::watch;
 use crate::util::Cidr;
 use bytes::{Buf, BufMut, Bytes, BytesMut};
 use http::{HeaderName, HeaderValue, StatusCode, header};
 use http_body_util::{BodyExt, StreamBody};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicUsize, Ordering};
-use std::time::Duration;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::time::{Duration, Instant};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
 const BEGIN: u8 = 1;
@@ -352,11 +354,13 @@ impl PhpFastCgi {
             Addr::Unix(p) => p.display().to_string().into(),
         });
         let (r, w) = tokio::io::split(io);
-        let writer = tokio::spawn(send(w, params, req.into_body()));
+        let moved = Arc::new(AtomicU64::new(watch::now_ms()));
+        let writer = tokio::spawn(send(w, params, req.into_body(), moved.clone()));
         let mut rd = Records {
             io: r,
             buf: BytesMut::with_capacity(8192),
             limit: self.read_timeout,
+            moved,
             _writer: AbortOnDrop(writer),
         };
         let mut head = BytesMut::new();
@@ -471,7 +475,13 @@ fn record(out: &mut BytesMut, kind: u8, data: &[u8]) {
     out.put_slice(data);
 }
 
-async fn send(mut w: impl AsyncWrite + Unpin, params: BytesMut, mut body: crate::http::Body) {
+/// `moved` tells the reader when the request last did, on the clock of [`watch::now_ms`].
+async fn send(
+    mut w: impl AsyncWrite + Unpin,
+    params: BytesMut,
+    mut body: crate::http::Body,
+    moved: Arc<AtomicU64>,
+) {
     let mut out = BytesMut::with_capacity(params.len() + 64);
     record(&mut out, BEGIN, &[0, 1, 0, 0, 0, 0, 0, 0]); // responder, one request
     for c in params.chunks(65528) {
@@ -483,6 +493,7 @@ async fn send(mut w: impl AsyncWrite + Unpin, params: BytesMut, mut body: crate:
             return; // PHP may answer without reading everything
         }
         out.clear();
+        moved.store(watch::now_ms(), Ordering::Relaxed);
         match body.frame().await {
             Some(Ok(f)) => {
                 for c in f.data_ref().into_iter().flat_map(|d| d.chunks(65528)) {
@@ -495,6 +506,7 @@ async fn send(mut w: impl AsyncWrite + Unpin, params: BytesMut, mut body: crate:
                 return;
             }
             None => {
+                moved.store(watch::now_ms(), Ordering::Relaxed);
                 record(&mut out, STDIN, &[]);
                 let _ = w.write_all(&out).await;
                 let _ = w.flush().await;
@@ -508,6 +520,9 @@ struct Records<R> {
     io: R,
     buf: BytesMut,
     limit: Duration,
+    /// When the request body last moved. PHP says nothing until it has all of it, and how
+    /// long that takes is up to the client.
+    moved: Arc<AtomicU64>,
     _writer: AbortOnDrop,
 }
 
@@ -536,11 +551,19 @@ impl<R: AsyncRead + Unpin> Records<R> {
                     _ => {}
                 }
             }
-            let n = tokio::time::timeout(self.limit, self.io.read_buf(&mut self.buf))
-                .await
-                .map_err(|_| {
-                    std::io::Error::new(std::io::ErrorKind::TimedOut, "no answer in time")
-                })??;
+            let from = Instant::now();
+            let n = loop {
+                let end = from.max(watch::at(self.moved.load(Ordering::Relaxed))) + self.limit;
+                let read = self.io.read_buf(&mut self.buf);
+                match tokio::time::timeout_at(end.into(), read).await {
+                    Ok(r) => break r?,
+                    Err(_) if watch::at(self.moved.load(Ordering::Relaxed)) + self.limit > end => {}
+                    Err(_) => {
+                        let e = std::io::ErrorKind::TimedOut;
+                        return Err(std::io::Error::new(e, "no answer in time"));
+                    }
+                }
+            };
             if n == 0 {
                 return Err(std::io::ErrorKind::UnexpectedEof.into());
             }
@@ -586,6 +609,7 @@ pub async fn fuzz(data: &[u8]) {
         io: data,
         buf: BytesMut::new(),
         limit: Duration::from_secs(5),
+        moved: Default::default(),
         _writer: AbortOnDrop(tokio::spawn(async {})),
     };
     let mut out = Vec::new();
@@ -649,6 +673,7 @@ mod tests {
                 io: b.as_ref(),
                 buf: BytesMut::new(),
                 limit: Duration::from_secs(1),
+                moved: Default::default(),
                 _writer: AbortOnDrop(tokio::spawn(async {})),
             };
             while let Ok(Some(d)) = rd.next().await {

@@ -504,9 +504,7 @@ impl Handler for ReverseProxy {
                     | http::Method::DELETE
                     | http::Method::TRACE
             );
-            let may_retry = !upgrade
-                && self.ups.len() > 1
-                && (self.retries > 0 || !self.try_duration.is_zero());
+            let may_retry = !upgrade && (self.retries > 0 || !self.try_duration.is_zero());
             let (parts, body) = req.into_parts();
             let mut parts = Some(parts);
             let mut body = Some(body);
@@ -582,7 +580,7 @@ impl Handler for ReverseProxy {
                         &up.hostport,
                         out_req,
                         self.tcfg.dial_timeout,
-                        self.tcfg.idle_timeout,
+                        idempotent,
                         &in_use,
                     );
                     let wait = HeadWait {
@@ -590,6 +588,8 @@ impl Handler for ReverseProxy {
                         idle: self.read_idle,
                         dial: self.tcfg.dial_timeout,
                         progress,
+                        sent: sent.clone(),
+                        bodyless: replayable,
                         t0: t0_body,
                         probe: || match in_use.lock().as_ref() {
                             None => Probe::Dialing,
@@ -624,6 +624,8 @@ impl Handler for ReverseProxy {
                         idle: self.read_idle,
                         dial: self.tcfg.dial_timeout,
                         progress,
+                        sent: sent.clone(),
+                        bodyless: replayable,
                         t0: t0_body,
                         probe: || match &*picked.connection_metadata() {
                             None => Probe::Dialing,
@@ -678,13 +680,17 @@ impl Handler for ReverseProxy {
                             ));
                         }
                         let (mut rparts, rbody) = resp.into_parts();
+                        let keep = h1pool::usable_for(
+                            self.tcfg.idle_timeout,
+                            announced_idle(&rparts.headers),
+                        );
                         strip_hop(&mut rparts.headers, false);
                         if !self.header_down.is_empty() {
                             apply(&self.header_down, &mut rparts.headers, &snapshot, ctx);
                         }
                         let pool = pooled_sender.map(|(s, mark)| {
                             let key = up.hostport.clone();
-                            (s, mark, key, max_idle, sent)
+                            (s, mark, key, max_idle, keep, sent)
                         });
                         let guarded = GuardedBody {
                             inner: rbody,
@@ -741,8 +747,7 @@ impl Handler for ReverseProxy {
                             && !upgrade
                             && (attempt <= self.retries
                                 || (!self.try_duration.is_zero()
-                                    && started.elapsed() < self.try_duration))
-                            && tried.len() < self.ups.len().max(1) + self.retries;
+                                    && started.elapsed() < self.try_duration));
                         if can_retry {
                             if tried.len() >= self.ups.len() {
                                 tried.clear(); // allow cycling during try_duration
@@ -857,6 +862,9 @@ struct HeadWait<P> {
     dial: Duration,
     /// When the request body last moved, on the clock of [`watch::now_ms`].
     progress: Arc<std::sync::atomic::AtomicU64>,
+    sent: Arc<Sent>,
+    /// The request has no body.
+    bodyless: bool,
     t0: Instant,
     probe: P,
 }
@@ -874,6 +882,19 @@ impl<P: Fn() -> Probe> HeadWait<P> {
         (last.saturating_add(ms(self.idle)), dialing)
     }
 
+    /// When `hard` is over. It starts when the last of a request body has left, because how
+    /// long a client takes to send that is not up to the upstream. Until then only `idle`
+    /// counts.
+    fn end(&self) -> Option<Instant> {
+        let hard = self.hard?;
+        if self.bodyless {
+            return Some(self.t0 + hard);
+        }
+        let moved = watch::at(self.progress.load(Ordering::Relaxed));
+        let done = self.sent.done.load(Ordering::Acquire);
+        done.then(|| self.t0.max(moved) + hard)
+    }
+
     async fn run<F: Future>(&self, fut: F) -> Option<F::Output> {
         /// How often to look whether a connection being set up is ready, so the idle
         /// limit starts from that moment.
@@ -884,20 +905,22 @@ impl<P: Fn() -> Probe> HeadWait<P> {
         {
             return Some(r);
         }
-        let end = self.hard.map(|h| self.t0 + h);
         loop {
             let (due, dialing) = self.due();
             let mut until = watch::at(due);
             if dialing {
                 until = until.min(Instant::now() + LOOK);
             }
-            if let Some(end) = end {
-                until = until.min(end);
+            if let Some(h) = self.hard {
+                // while the body is on its way, look again before the limit could be over
+                until = until.min(self.end().unwrap_or_else(|| Instant::now() + h));
             }
             match tokio::time::timeout_at(until.into(), fut.as_mut()).await {
                 Ok(r) => return Some(r),
                 Err(_) => {
-                    if end.is_some_and(|e| Instant::now() >= e) || watch::now_ms() >= self.due().0 {
+                    if self.end().is_some_and(|e| Instant::now() >= e)
+                        || watch::now_ms() >= self.due().0
+                    {
                         return None;
                     }
                 }
@@ -906,13 +929,23 @@ impl<P: Fn() -> Probe> HeadWait<P> {
     }
 }
 
+/// What an upstream says in `Keep-Alive: timeout=`.
+fn announced_idle(h: &http::HeaderMap) -> Option<Duration> {
+    let v = h.get("keep-alive")?.to_str().ok()?;
+    let t = v
+        .split(',')
+        .find_map(|p| p.trim().strip_prefix("timeout="))?;
+    t.trim().parse().ok().map(Duration::from_secs)
+}
+
 /// A pooled connection in use, and what it takes to give it back: the pool's name and size,
-/// and whether the request was sent completely.
+/// how long the connection may be idle, and whether the request was sent completely.
 type Lent = (
     hyper::client::conn::http1::SendRequest<crate::http::Body>,
     watch::Mark,
     Arc<str>,
     usize,
+    Duration,
     Arc<Sent>,
 );
 
@@ -932,10 +965,10 @@ impl Drop for GuardedBody {
         self.state = None;
         // an empty body (204, 304, HEAD) is never polled, but its connection is reusable
         if self.inner.is_end_stream()
-            && let Some((sender, mark, key, max, sent)) = self.pool.take()
+            && let Some((sender, mark, key, max, keep, sent)) = self.pool.take()
             && sent.done.load(Ordering::Acquire)
         {
-            h1pool::put_idle(&key, sender, mark, max);
+            h1pool::put_idle(&key, sender, mark, max, keep);
         }
     }
 }
@@ -969,10 +1002,10 @@ impl HttpBody for GuardedBody {
         match r {
             Poll::Ready(None) => {
                 self.state = None;
-                if let Some((sender, mark, key, max, sent)) = self.pool.take()
+                if let Some((sender, mark, key, max, keep, sent)) = self.pool.take()
                     && sent.done.load(Ordering::Acquire)
                 {
-                    h1pool::put_idle(&key, sender, mark, max);
+                    h1pool::put_idle(&key, sender, mark, max, keep);
                 }
                 Poll::Ready(None)
             }
@@ -1057,25 +1090,4 @@ async fn active_health(ups: Arc<Vec<Upstream>>, client: Client, cfg: HealthCfg) 
             }
         }
     }
-}
-
-/// Build a simple proxy from the command line (`nginr reverse-proxy`).
-pub fn simple(to: &[String], insecure: bool) -> Result<ReverseProxy, String> {
-    let src = format!(
-        "reverse_proxy {} {{\n lb_policy round_robin\n{}}}\n",
-        to.join(" "),
-        if insecure {
-            " transport http {\n  tls_insecure_skip_verify\n }\n"
-        } else {
-            ""
-        }
-    );
-    let doc = crate::config::parser::parse_str(
-        &format!("x {{\n{src}}}"),
-        "cli",
-        std::path::Path::new("."),
-    )
-    .map_err(|e| e.to_string())?;
-    let mut b = BuildCtx::detached();
-    ReverseProxy::build(&doc.sites[0].directives[0], &mut b)
 }
