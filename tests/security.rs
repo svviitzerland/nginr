@@ -306,6 +306,16 @@ async fn another_spelling_of_a_path_is_the_same_path() {
         assert_eq!(get(loc, p).await, 400, "{p}");
     }
     assert_eq!(get(strip, "/api/a;v=1/..b;c").await, 200);
+    let (up, seen) = recorder().await;
+    let p = free_port();
+    let _s = start(
+        "",
+        &format!(":{p} {{\n\treverse_proxy 127.0.0.1:{up}\n}}\n"),
+    )
+    .await;
+    assert_eq!(get(p, "/x/..;/admin").await, 400);
+    assert_eq!(get(p, "/x/a;b/admin?..;/").await, 200);
+    assert!(!seen.lock().unwrap().join("\n").contains("/x/..;"));
     assert_eq!(get(auth, "/index.html").await, 200);
     assert_eq!(get(loc, "/index.html").await, 200);
     let r = raw(

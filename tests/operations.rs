@@ -462,3 +462,114 @@ async fn a_slow_page_is_passed_on_and_kept() {
         assert!(r.contains("MISS") && !r.ends_with("0\r\n\r\n"), "{r}");
     }
 }
+
+/// Everybody gets an endless stream at once, also the second one to ask. For a kind of
+/// answer that nothing is known about, only the first in line waits, and only once.
+#[tokio::test(flavor = "multi_thread")]
+async fn nobody_queues_for_the_end_of_a_stream() {
+    let up = upstream(|mut s, _| async move {
+        let Some(r) = request(&mut s).await else {
+            return;
+        };
+        let kind = match r.starts_with("GET /lines") {
+            true => "application/x-ndjson",
+            false => "text/plain",
+        };
+        let head = format!("HTTP/1.1 200 OK\r\nContent-Type: {kind}\r\n\r\nline\n");
+        let _ = s.write_all(head.as_bytes()).await;
+        tokio::time::sleep(Duration::from_secs(60)).await;
+    })
+    .await;
+    let p = free_port();
+    let _s = start(
+        "",
+        &format!(":{p} {{\n\tcache {{\n\t\tttl 1m\n\t\tlock_timeout 1s\n\t}}\n\treverse_proxy 127.0.0.1:{up}\n}}\n"),
+    )
+    .await;
+    let open = async |path: &str| {
+        let t = Instant::now();
+        let mut c = TcpStream::connect(("127.0.0.1", p)).await.unwrap();
+        let req = format!("GET {path} HTTP/1.1\r\nHost: t\r\n\r\n");
+        c.write_all(req.as_bytes()).await.unwrap();
+        let mut got = Vec::new();
+        while !got.windows(4).any(|w| w == b"line") {
+            assert!(c.read_buf(&mut got).await.unwrap() > 0);
+        }
+        (c, t.elapsed())
+    };
+    let mut held = Vec::new();
+    for i in 0..3 {
+        let (c, took) = open("/lines").await;
+        assert!(took < Duration::from_millis(600), "{i}: {took:?}");
+        held.push(c);
+    }
+    for i in 0..4 {
+        let (c, took) = open("/text").await;
+        let most = if i == 1 { 1700 } else { 600 };
+        assert!(took < Duration::from_millis(most), "{i}: {took:?}");
+        held.push(c);
+    }
+}
+
+/// What keeps state belongs to one directive of one site. Neither a neighbor on another
+/// address, nor a change of places, nor a config that is turned down mixes it up.
+#[tokio::test(flavor = "multi_thread")]
+async fn state_stays_where_it_belongs() {
+    let name = |name: &'static str| {
+        upstream(move |mut s, _| async move {
+            while request(&mut s).await.is_some() {
+                let a = format!("HTTP/1.1 200 OK\r\nContent-Length: 1\r\n\r\n{name}");
+                let _ = s.write_all(a.as_bytes()).await;
+            }
+        })
+    };
+    let (a, b) = (name("a").await, name("b").await);
+    let dir = tempfile::tempdir().unwrap();
+    let (p, q) = (free_port(), free_port());
+    let file = dir.path().join("Nginrfile");
+    let head = format!("{{\n\tadmin off\n\tstorage {}\n}}\n", dir.path().display());
+    // two caches that are the same but for the app behind them
+    let one = |m: &str, up: u16| {
+        format!(
+            "\t@{m} header X-App {m}\n\thandle @{m} {{\n\t\tcache {{\n\t\t\tttl 1m\n\t\t}}\n\t\treverse_proxy 127.0.0.1:{up}\n\t}}\n"
+        )
+    };
+    let limit = |l: &str| format!(":{q} {{\n\trate_limit {l}\n\trespond fine\n}}\n");
+    let first = format!(
+        "{head}:{p} {{\n{}{}}}\n{}",
+        one("a", a),
+        one("b", b),
+        limit("1r/h")
+    );
+    std::fs::write(&file, &first).unwrap();
+    nginr::init_crypto();
+    let rt = nginr::config::build::load_file(&file).unwrap();
+    let s = Server::new(rt, Some(file.clone()));
+    s.start().await.unwrap();
+    let ask = async || {
+        for (m, up) in [("X-App: a\r\n", "a"), ("X-App: b\r\n", "b")] {
+            let r = get(p, "/", m).await;
+            assert!(r.ends_with(up), "{m}: {r}");
+        }
+    };
+    ask().await;
+    ask().await;
+    assert!(get(q, "/", "").await.starts_with("HTTP/1.1 200"));
+    assert!(get(q, "/", "").await.starts_with("HTTP/1.1 429"));
+    let swapped = format!(
+        "{head}:{p} {{\n{}{}}}\n{}",
+        one("b", b),
+        one("a", a),
+        limit("1r/h")
+    );
+    std::fs::write(&file, &swapped).unwrap();
+    s.reload_from_file().await.unwrap();
+    ask().await;
+    // other limits, and then a mistake
+    let bad = format!("{head}{}:{p} {{\n\tbogus\n}}\n", limit("9r/m"));
+    std::fs::write(&file, &bad).unwrap();
+    assert!(s.reload_from_file().await.is_err());
+    std::fs::write(&file, &swapped).unwrap();
+    s.reload_from_file().await.unwrap();
+    assert!(get(q, "/", "").await.starts_with("HTTP/1.1 429"));
+}

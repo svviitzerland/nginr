@@ -517,9 +517,10 @@ async fn the_window_grows_with_an_upload_that_is_read() {
             while window == 0 {
                 let mut h = [0u8; 9];
                 let next = tokio::time::timeout(Duration::from_secs(2), r.read_exact(&mut h));
-                if next.await.is_err() {
-                    break;
-                }
+                match next.await {
+                    Ok(r) => r.expect("the connection ended"),
+                    Err(_) => break,
+                };
                 let mut p = vec![0; u32::from_be_bytes([0, h[0], h[1], h[2]]) as usize];
                 r.read_exact(&mut p).await.unwrap();
                 assert!(h[3] != 3 && h[3] != 7, "refused: {h:?} {p:?}");
@@ -588,8 +589,9 @@ async fn a_client_that_takes_nothing_is_not_read_ahead_for() {
     }
     s.write_all(&out).await.unwrap();
     s.flush().await.unwrap();
-    let mut before = 0;
+    let (mut before, started) = (0, std::time::Instant::now());
     loop {
+        assert!(started.elapsed().as_secs() < 20, "no end: {before} bytes");
         tokio::time::sleep(Duration::from_millis(500)).await;
         let now = SENT.load(Ordering::SeqCst);
         if now == before && now > 0 {
@@ -597,9 +599,12 @@ async fn a_client_that_takes_nothing_is_not_read_ahead_for() {
         }
         before = now;
     }
-    println!("taken from the upstream: {} KB", before / 1024);
-    assert!(
-        before < 40 << 20,
-        "{before} bytes for a client that reads none"
+    let system = 100 * common::swallowed().await;
+    println!(
+        "taken: {} KB, the system: {} KB",
+        before >> 10,
+        system >> 10
     );
+    let ours = before.saturating_sub(system);
+    assert!(ours < 25 << 20, "{ours} bytes for a client that reads none");
 }

@@ -490,8 +490,9 @@ async fn a_client_that_takes_nothing_is_not_read_ahead_for() {
         s.finish().await.unwrap();
         open.push(s);
     }
-    let mut before = 0;
+    let (mut before, started) = (0, std::time::Instant::now());
     loop {
+        assert!(started.elapsed().as_secs() < 20, "no end: {before} bytes");
         tokio::time::sleep(Duration::from_millis(500)).await;
         let now = SENT.load(Ordering::SeqCst);
         if now == before && now > 0 {
@@ -499,9 +500,12 @@ async fn a_client_that_takes_nothing_is_not_read_ahead_for() {
         }
         before = now;
     }
-    println!("taken from the upstream: {} KB", before / 1024);
-    assert!(
-        before < 40 << 20,
-        "{before} bytes for a client that reads none"
+    let system = 100 * common::swallowed().await;
+    println!(
+        "taken: {} KB, the system: {} KB",
+        before >> 10,
+        system >> 10
     );
+    let ours = before.saturating_sub(system);
+    assert!(ours < 25 << 20, "{ours} bytes for a client that reads none");
 }

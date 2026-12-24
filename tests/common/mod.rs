@@ -19,3 +19,28 @@ pub fn free_port() -> u16 {
     }
     panic!("no free port");
 }
+
+/// How much the system takes for a reader that stopped after the beginning.
+#[allow(dead_code)]
+pub async fn swallowed() -> usize {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mut c = tokio::net::TcpStream::connect(l.local_addr().unwrap())
+        .await
+        .unwrap();
+    let (mut s, _) = l.accept().await.unwrap();
+    let _ = socket2::SockRef::from(&s).set_send_buffer_size(4096);
+    let reader = tokio::spawn(async move {
+        let mut b = vec![0; 64 * 1024];
+        c.read_exact(&mut b).await.unwrap();
+        std::future::pending::<()>().await;
+        drop(c);
+    });
+    let (mut n, b) = (0, [0; 4096]);
+    let wait = std::time::Duration::from_millis(500);
+    while let Ok(Ok(w)) = tokio::time::timeout(wait, s.write(&b)).await {
+        n += w;
+    }
+    reader.abort();
+    n
+}
