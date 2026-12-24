@@ -608,6 +608,10 @@ impl ReverseProxy {
                 }
                 continue;
             }
+            // its connection must not be shared afterwards: the full pipeline sees to that
+            if eq(n, "authorization") && super::binds_connection(hd.value) {
+                return false;
+            }
             if n.len() >= 15 && n.as_bytes()[..12].eq_ignore_ascii_case(b"x-forwarded-") {
                 if eq(n, "x-forwarded-for") {
                     if xff.is_some() {

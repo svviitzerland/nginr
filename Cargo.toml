@@ -27,7 +27,7 @@ httpdate = "1.0.4"
 hyper = { version = "1.13.1", features = ["full"] }
 hyper-rustls = { version = "0.27.11", default-features = false, features = ["http1", "http2", "tls12", "webpki-roots", "logging", "aws-lc-rs"] }
 hyper-util = { version = "0.1.22", features = ["full"] }
-instant-acme = { version = "0.8.6", default-features = false, features = ["hyper-rustls", "rcgen", "aws-lc-rs"] }
+instant-acme = { version = "0.8.6", default-features = false, features = ["hyper-rustls", "rcgen", "aws-lc-rs", "time", "x509-parser"] }
 libc = "0.2.192"
 mimalloc = "0.1.52"
 mime_guess = "2.0.5"

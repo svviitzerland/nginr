@@ -41,6 +41,9 @@ pub struct SiteBlock {
 pub struct Document {
     pub global: Vec<Node>,
     pub sites: Vec<SiteBlock>,
+    /// What `import` can name.
+    #[serde(skip)]
+    pub snippets: HashMap<String, Vec<Node>>,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -77,7 +80,9 @@ pub fn parse_file(path: &Path) -> Result<Document, ParseError> {
 
 pub fn parse_str(src: &str, file: &str, base_dir: &Path) -> Result<Document, ParseError> {
     let mut snippets = HashMap::new();
-    parse_with(src, file, base_dir, &mut snippets, 0)
+    let mut doc = parse_with(src, file, base_dir, &mut snippets, 0)?;
+    doc.snippets = snippets;
+    Ok(doc)
 }
 
 fn parse_with(

@@ -9,6 +9,7 @@
 
 pub mod handler;
 pub mod listener;
+pub mod proxy_protocol;
 pub mod workers;
 
 use crate::config::build::{ListenerKind, Runtime};
@@ -46,6 +47,36 @@ impl Drop for ConnSlot {
         }
         self.server.active.fetch_sub(1, Ordering::Relaxed);
         metrics::CONNECTIONS_ACTIVE.dec();
+    }
+}
+
+impl ConnSlot {
+    /// Read the PROXY header of a balancer we trust and take the client's place in the
+    /// limits. A connection without one is refused: it would count as the balancer's.
+    async fn client(
+        &mut self,
+        stream: &mut tokio::net::TcpStream,
+        rt: &Runtime,
+        peer: SocketAddr,
+    ) -> Option<SocketAddr> {
+        let read = proxy_protocol::read(stream);
+        let client = match tokio::time::timeout(Duration::from_secs(5), read).await {
+            Ok(Ok(c)) => c?,
+            Ok(Err(e)) => {
+                tracing::debug!(%peer, "refused: {e}");
+                return None;
+            }
+            Err(_) => return None,
+        };
+        let max = rt.global.max_connections_per_ip;
+        if max > 0 {
+            if !self.server.per_ip.enter(client.ip(), max) {
+                metrics::CONNECTIONS_SHED.inc();
+                return None;
+            }
+            self.per_ip = Some(client.ip());
+        }
+        Some(client)
     }
 }
 
@@ -122,11 +153,20 @@ impl Server {
     pub async fn start(self: &Arc<Self>) -> Result<(), String> {
         let rt = self.current.load_full();
         prepare_tls(&rt)?;
+        crate::http::handlers::ban::restore(&rt.global.storage);
+        crate::admin::serve_status(self);
         self.sync_listeners(&rt, || {})?;
         #[cfg(unix)]
         listener::close_unused();
         self.start_tasks(&rt);
         crate::admin::start(self.clone(), &rt).await;
+        tokio::spawn(async {
+            loop {
+                tokio::time::sleep(Duration::from_secs(10)).await;
+                crate::http::handlers::ban::save();
+            }
+        });
+        crate::docker::start(self, rt.global.docker.as_ref());
         for (addr, l) in &rt.listeners {
             let kind = match (&l.kind, l.tls) {
                 (ListenerKind::Tcp(_), _) => "tcp",
@@ -152,6 +192,19 @@ impl Server {
                 }
             });
         }
+        match &rt.global.crowdsec {
+            Some(c) => {
+                let work = c.clone().sparing(&rt.global.trusted_proxies).follow();
+                let tok = token.clone();
+                tokio::spawn(async move {
+                    tokio::select! {
+                        _ = tok.cancelled() => {}
+                        _ = work => {}
+                    }
+                });
+            }
+            None => crate::crowdsec::clear(),
+        }
         if !rt.certs.internal.is_empty() {
             let names = rt.certs.internal.clone();
             let tok = token.clone();
@@ -169,11 +222,7 @@ impl Server {
             });
         }
         if !rt.certs.acme.is_empty() {
-            let cfg = crate::tls::acme::AcmeCfg {
-                ca: rt.global.acme_ca.clone(),
-                email: rt.global.email.clone(),
-                storage: rt.global.storage.clone(),
-            };
+            let cfg = crate::tls::acme::AcmeCfg::of(rt);
             let domains = rt.certs.acme.clone();
             let tok = token.clone();
             tokio::spawn(async move {
@@ -274,7 +323,16 @@ impl Server {
                         drop(stream);
                         continue;
                     }
-                    let per_ip = rt.global.max_connections_per_ip;
+                    // behind a balancer the client is known once its header is read
+                    let relayed = rt
+                        .global
+                        .proxy_protocol
+                        .iter()
+                        .any(|c| c.contains(remote.ip()));
+                    let per_ip = match relayed {
+                        true => 0,
+                        false => rt.global.max_connections_per_ip,
+                    };
                     if per_ip > 0 && !self.per_ip.enter(remote.ip(), per_ip) {
                         metrics::CONNECTIONS_SHED.inc();
                         drop(stream);
@@ -293,8 +351,9 @@ impl Server {
                         per_ip: (per_ip > 0).then(|| remote.ip()),
                         _open: self.conns.token(),
                     };
-                    self.conns
-                        .spawn(Self::connection(stream, addr, remote, local, rt, slot));
+                    self.conns.spawn(Self::connection(
+                        stream, addr, remote, local, rt, slot, relayed,
+                    ));
                 }
                 Err(e) => {
                     // EMFILE/ENFILE etc.: back off briefly rather than spinning
@@ -310,13 +369,20 @@ impl Server {
     /// larger paths (TLS, HTTP/2, the full pipeline, TCP proxying) live in their own
     /// allocation, made only when a connection takes them.
     async fn connection(
-        stream: tokio::net::TcpStream,
+        mut stream: tokio::net::TcpStream,
         key: SocketAddr,
-        remote: SocketAddr,
+        mut remote: SocketAddr,
         local: SocketAddr,
         rt: LocalRt,
-        slot: ConnSlot,
+        mut slot: ConnSlot,
+        relayed: bool,
     ) {
+        if relayed {
+            match Box::pin(slot.client(&mut stream, &rt, remote)).await {
+                Some(r) => remote = r,
+                None => return,
+            }
+        }
         // the slot holds the server for as long as the connection lives
         let me = &slot.server;
         let Some(lcfg) = rt.listeners.get(&key) else {
@@ -341,7 +407,6 @@ impl Server {
                         .await;
                     return;
                 }
-                let mut stream = stream;
                 let pre = if fast {
                     match me.fast_lane(&mut stream, key, remote, false, &rt).await {
                         Some(pre) => pre,
@@ -558,6 +623,25 @@ impl Server {
     /// Validate and apply a new configuration without dropping connections.
     pub async fn apply(self: &Arc<Self>, rt: Runtime) -> Result<(), String> {
         let _g = self.reload_lock.lock().await;
+        // containers came or went since this was built
+        let rt = match rt.global.docker.is_some() && rt.containers != crate::docker::version() {
+            true => crate::config::build::load_str(&rt.source, &rt.file)?,
+            false => rt,
+        };
+        // a new config may have fixed what kept a certificate from being issued
+        crate::tls::acme::try_again();
+        self.switch(rt).await
+    }
+
+    /// The current config again, with the containers that run now.
+    pub async fn rebuild(self: &Arc<Self>) -> Result<(), String> {
+        let _g = self.reload_lock.lock().await;
+        let cur = self.current.load_full();
+        let rt = crate::config::build::load_str(&cur.source, &cur.file)?;
+        self.switch(rt).await
+    }
+
+    async fn switch(self: &Arc<Self>, rt: Runtime) -> Result<(), String> {
         prepare_tls(&rt)?;
         let rt = Arc::new(rt);
         self.sync_listeners(&rt, || {
@@ -577,6 +661,7 @@ impl Server {
             crate::tls::STORE.set_default(n);
         }
         crate::admin::start(self.clone(), &rt).await;
+        crate::docker::start(self, rt.global.docker.as_ref());
         metrics::CONFIG_RELOADS.inc();
         tracing::info!("configuration reloaded");
         Ok(())
@@ -614,6 +699,7 @@ impl Server {
         {
             tracing::warn!("grace period elapsed; closing remaining connections");
         }
+        crate::http::handlers::ban::save();
     }
 
     /// Zero-downtime binary upgrade: spawn the (possibly new) executable with our listening
@@ -629,6 +715,8 @@ impl Server {
             }
             spec.push_str(&format!("{addr}={};", fds.join(",")));
         }
+        // the new process reads the bans and keeps the file from then on
+        crate::http::handlers::ban::hand_over(true);
         let exe = std::env::current_exe().map_err(|e| e.to_string())?;
         let args: Vec<String> = std::env::args().skip(1).collect();
         let mut child = std::process::Command::new(exe)
@@ -650,6 +738,7 @@ impl Server {
         // Collect it if it ends while we are still here, which means it did not take over.
         std::thread::spawn(move || {
             if let Ok(st) = child.wait() {
+                crate::http::handlers::ban::hand_over(false);
                 tracing::error!(pid, "the new process ended ({st}), this one keeps serving");
             }
         });
@@ -749,11 +838,7 @@ pub fn prepare_tls(rt: &Runtime) -> Result<(), String> {
         let ck = crate::tls::load_manual(cert, key)?;
         crate::tls::STORE.insert(names, ck);
     }
-    let acme = crate::tls::acme::AcmeCfg {
-        ca: rt.global.acme_ca.clone(),
-        email: rt.global.email.clone(),
-        storage: rt.global.storage.clone(),
-    };
+    let acme = crate::tls::acme::AcmeCfg::of(rt);
     for d in &rt.certs.acme {
         crate::tls::acme::load_cached(&acme, d);
     }

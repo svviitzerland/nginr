@@ -27,6 +27,7 @@ pub const ORDER: &[&str] = &[
     "request_body",
     "ban",
     "waf",
+    "challenge",
     "redir",
     "rewrite",
     "uri",
@@ -34,6 +35,7 @@ pub const ORDER: &[&str] = &[
     // before basic_auth, so that guessing passwords is limited too
     "rate_limit",
     "basic_auth",
+    "forward_auth",
     "request_header",
     "encode",
     "cache",
@@ -44,6 +46,8 @@ pub const ORDER: &[&str] = &[
     "error",
     "respond",
     "metrics",
+    "status",
+    "php_fastcgi",
     "reverse_proxy",
     "file_server",
 ];

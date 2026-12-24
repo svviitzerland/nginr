@@ -194,7 +194,20 @@ pub fn compress_bytes(data: &[u8], enc: Enc, level: Option<i32>) -> Option<Vec<u
     matches!(done, Some(Ok(_))).then_some(out)
 }
 
+/// Responses that may be compressed at the same time. Each one holds up to half a megabyte
+/// for as long as its client takes to read it, so slow clients could use up the memory.
+/// Whoever comes on top of that gets the plain response.
+const MAX_ENCODERS: usize = 512;
+static ENCODERS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(MAX_ENCODERS);
+
+/// How far back a stream may refer: 256 KB. Larger windows cost memory and gain nothing on
+/// the size of a web page.
+const WINDOW_LOG: u32 = 18;
+
 pub fn compress(resp: Resp, enc: Enc, level: Option<i32>) -> Resp {
+    let Ok(turn) = ENCODERS.try_acquire() else {
+        return vary(resp);
+    };
     let (mut parts, body) = resp.into_parts();
     parts.headers.remove(header::CONTENT_LENGTH);
     parts.headers.remove(header::ACCEPT_RANGES);
@@ -228,27 +241,50 @@ pub fn compress(resp: Resp, enc: Enc, level: Option<i32>) -> Resp {
     let body = match enc {
         Enc::Gzip => {
             let lvl = quality(enc, level);
-            boxed(ReaderStream::new(GzipEncoder::with_quality(reader, lvl)))
+            boxed(
+                ReaderStream::new(GzipEncoder::with_quality(reader, lvl)),
+                turn,
+            )
         }
         Enc::Br => {
-            let lvl = quality(enc, level);
-            boxed(ReaderStream::new(BrotliEncoder::with_quality(reader, lvl)))
+            use async_compression::brotli::EncoderParams;
+            let p = EncoderParams::default()
+                .quality(quality(enc, level))
+                .window_size(WINDOW_LOG as i32);
+            boxed(
+                ReaderStream::new(BrotliEncoder::with_params(reader, p)),
+                turn,
+            )
         }
         Enc::Zstd => {
             let lvl = quality(enc, level);
-            boxed(ReaderStream::new(ZstdEncoder::with_quality(reader, lvl)))
+            let window = [async_compression::zstd::CParameter::window_log(WINDOW_LOG)];
+            boxed(
+                ReaderStream::new(ZstdEncoder::with_quality_and_params(reader, lvl, &window)),
+                turn,
+            )
         }
     };
     http::Response::from_parts(parts, body)
 }
 
-fn boxed<S>(s: S) -> crate::http::Body
+fn vary(mut resp: Resp) -> Resp {
+    resp.headers_mut()
+        .append(header::VARY, HeaderValue::from_static("Accept-Encoding"));
+    resp
+}
+
+fn boxed<S>(s: S, turn: tokio::sync::SemaphorePermit<'static>) -> crate::http::Body
 where
     S: futures_util::Stream<Item = std::io::Result<Bytes>> + Send + 'static,
 {
     StreamBody::new(
-        s.map_ok(http_body::Frame::data)
-            .map_err(|e| Box::new(e) as crate::http::BoxError),
+        s.map_ok(move |b| {
+            // held until the body is gone
+            let _turn = &turn;
+            http_body::Frame::data(b)
+        })
+        .map_err(|e| Box::new(e) as crate::http::BoxError),
     )
     .boxed_unsync()
 }
@@ -282,8 +318,7 @@ impl Handler for Encode {
                 .and_then(|v| v.to_str().ok())
                 .is_some_and(|ct| compressible(ct) && !ct.starts_with("text/event-stream"));
             if varies && !resp.headers().contains_key(header::CONTENT_ENCODING) {
-                resp.headers_mut()
-                    .append(header::VARY, HeaderValue::from_static("Accept-Encoding"));
+                resp = vary(resp);
             }
             Ok(resp)
         })

@@ -76,6 +76,8 @@ pub static WAF_BLOCKED: Counter = Counter::new();
 pub static WAF_DETECTED: Counter = Counter::new();
 pub static WAF_PARTIAL: Counter = Counter::new();
 pub static BANS: Counter = Counter::new();
+pub static CHALLENGED: Counter = Counter::new();
+pub static CROWDSEC_BLOCKED: Counter = Counter::new();
 pub static CONFIG_RELOADS: Counter = Counter::new();
 
 /// Latency histogram buckets (seconds).
@@ -242,6 +244,18 @@ pub fn render() -> String {
         "Clients shut out by ban",
         "counter",
         BANS.get(),
+    );
+    c(
+        "nginr_challenged_total",
+        "Requests answered with a puzzle by challenge",
+        "counter",
+        CHALLENGED.get(),
+    );
+    c(
+        "nginr_crowdsec_blocked_total",
+        "Requests refused because CrowdSec lists the client",
+        "counter",
+        CROWDSEC_BLOCKED.get(),
     );
     c(
         "nginr_config_reloads_total",

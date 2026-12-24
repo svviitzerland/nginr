@@ -5,6 +5,7 @@ use crate::http::matcher::{HostPattern, MatcherSet};
 use crate::http::route::{Entry, compile_block};
 use crate::logging::AccessLog;
 use crate::proxy::stream::StreamProxy;
+use crate::tls::dns::Dns;
 use crate::util::{Cidr, parse_duration};
 use parking_lot::Mutex;
 use std::collections::{BTreeMap, HashMap};
@@ -27,12 +28,20 @@ pub struct GlobalOptions {
     pub admin: Option<String>,
     pub email: Option<String>,
     pub acme_ca: String,
+    /// Root certificate of a private ACME CA (step-ca, Pebble).
+    pub acme_ca_root: Option<PathBuf>,
+    /// DNS provider for every site that has none of its own.
+    pub acme_dns: Option<Arc<Dns>>,
     pub storage: PathBuf,
     pub http_port: u16,
     pub https_port: u16,
     pub auto_https: AutoHttps,
     pub grace_period: Duration,
     pub trusted_proxies: Vec<Cidr>,
+    /// Balancers that start each connection with a PROXY header.
+    pub proxy_protocol: Vec<Cidr>,
+    pub docker: Option<crate::docker::Cfg>,
+    pub crowdsec: Option<crate::crowdsec::Cfg>,
     pub debug: bool,
     pub max_connections: usize,
     /// Connections one client address may hold at once (0: no limit). IPv6 clients are
@@ -82,12 +91,17 @@ impl Default for GlobalOptions {
             admin: Some("localhost:2019".into()),
             email: None,
             acme_ca: LETS_ENCRYPT.into(),
+            acme_ca_root: None,
+            acme_dns: None,
             storage: default_storage(),
             http_port: 80,
             https_port: 443,
             auto_https: AutoHttps::On,
             grace_period: Duration::from_secs(10),
             trusted_proxies: vec![],
+            proxy_protocol: vec![],
+            docker: None,
+            crowdsec: None,
             debug: false,
             max_connections: 0,
             max_connections_per_ip: 0,
@@ -121,6 +135,8 @@ fn parse_global(nodes: &[Node]) -> Result<GlobalOptions, String> {
             }
             "email" => g.email = Some(need()?.to_string()),
             "acme_ca" => g.acme_ca = need()?.to_string(),
+            "acme_ca_root" => g.acme_ca_root = Some(need()?.into()),
+            "acme_dns" => g.acme_dns = Some(Arc::new(Dns::build(n)?)),
             "acme_staging" => g.acme_ca = LETS_ENCRYPT_STAGING.into(),
             "storage" => g.storage = need()?.into(),
             "http_port" => {
@@ -159,6 +175,20 @@ fn parse_global(nodes: &[Node]) -> Result<GlobalOptions, String> {
                     }
                 }
             }
+            "proxy_protocol" => {
+                need()?;
+                for a in &n.args {
+                    if a == "private_ranges" {
+                        g.proxy_protocol.extend(Cidr::private_ranges());
+                    } else {
+                        g.proxy_protocol.push(
+                            Cidr::parse(a).ok_or_else(|| format!("{}: bad CIDR {a}", n.loc()))?,
+                        );
+                    }
+                }
+            }
+            "docker" => g.docker = Some(crate::docker::Cfg::build(n)?),
+            "crowdsec" => g.crowdsec = Some(crate::crowdsec::Cfg::build(n)?),
             "debug" => g.debug = true,
             "workers" => {
                 g.workers = Some(
@@ -393,6 +423,8 @@ impl HostRouter {
 pub struct CertPlan {
     pub acme: Vec<String>,
     pub internal: Vec<String>,
+    /// Names in `acme` that are validated through DNS.
+    pub dns: HashMap<String, Arc<Dns>>,
     pub manual: Vec<(Vec<String>, PathBuf, PathBuf)>,
 }
 
@@ -402,6 +434,10 @@ pub struct Runtime {
     pub certs: CertPlan,
     pub tasks: Mutex<Vec<Task>>,
     pub source: String,
+    /// Where `source` came from.
+    pub file: String,
+    /// The state of the containers this was built with.
+    pub containers: u64,
     pub doc: Document,
 }
 
@@ -479,6 +515,7 @@ fn is_local_name(h: &str) -> bool {
 
 struct SiteTls {
     mode: TlsMode,
+    dns: Option<Arc<Dns>>,
 }
 
 fn site_tls(site: &SiteBlock) -> Result<Option<SiteTls>, String> {
@@ -486,6 +523,10 @@ fn site_tls(site: &SiteBlock) -> Result<Option<SiteTls>, String> {
         if d.name != "tls" {
             continue;
         }
+        let dns = match d.children().iter().find(|c| c.name == "dns") {
+            Some(c) => Some(Arc::new(Dns::build(c)?)),
+            None => None,
+        };
         let mode = match d.args.as_slice() {
             [m] if m == "internal" => TlsMode::Internal,
             [m] if m == "off" => TlsMode::None,
@@ -511,13 +552,19 @@ fn site_tls(site: &SiteBlock) -> Result<Option<SiteTls>, String> {
                 ));
             }
         };
-        return Ok(Some(SiteTls { mode }));
+        return Ok(Some(SiteTls { mode, dns }));
     }
     Ok(None)
 }
 
-pub fn build(doc: Document, source: String) -> Result<Runtime, String> {
+pub fn build(mut doc: Document, source: String) -> Result<Runtime, String> {
     let global = parse_global(&doc.global)?;
+    let containers = crate::docker::version();
+    if global.docker.is_some() {
+        // last: a host the file serves stays with the file
+        let found = crate::docker::sites(&doc.snippets);
+        doc.sites.extend(found);
+    }
     let mut b = BuildCtx::new(global.clone());
     let mut listeners: BTreeMap<SocketAddr, ListenerCfg> = BTreeMap::new();
     let mut certs = CertPlan::default();
@@ -645,7 +692,8 @@ pub fn build(doc: Document, source: String) -> Result<Runtime, String> {
                 } else {
                     TlsMode::None
                 }
-            } else if is_local_name(&host) || host.starts_with("*.") {
+            } else if is_local_name(&host) || (host.starts_with("*.") && global.acme_dns.is_none())
+            {
                 TlsMode::Internal
             } else {
                 TlsMode::Acme
@@ -664,6 +712,19 @@ pub fn build(doc: Document, source: String) -> Result<Runtime, String> {
             if has_host {
                 match &mode {
                     TlsMode::Acme => {
+                        let dns = tls_dir.as_ref().and_then(|t| t.dns.clone());
+                        match dns.or_else(|| global.acme_dns.clone()) {
+                            Some(d) => {
+                                certs.dns.insert(host.clone(), d);
+                            }
+                            None if host.starts_with("*.") => {
+                                return Err(format!(
+                                    "{}:{}: a public certificate for {host} needs a DNS provider: tls {{ dns cloudflare <token> }}",
+                                    site.file, site.line
+                                ));
+                            }
+                            None => {}
+                        }
                         if !certs.acme.contains(&host) {
                             certs.acme.push(host.clone());
                         }
@@ -787,6 +848,8 @@ pub fn build(doc: Document, source: String) -> Result<Runtime, String> {
         certs,
         tasks: Mutex::new(std::mem::take(&mut b.tasks)),
         source,
+        file: String::new(),
+        containers,
         doc,
     })
 }
@@ -818,7 +881,9 @@ pub fn load_str(src: &str, file: &str) -> Result<Runtime, String> {
         .map(|p| p.to_path_buf())
         .unwrap_or_else(|| PathBuf::from("."));
     let doc = super::parser::parse_str(src, file, &base).map_err(|e| e.0)?;
-    build(doc, src.to_string())
+    let mut rt = build(doc, src.to_string())?;
+    rt.file = file.to_string();
+    Ok(rt)
 }
 
 pub fn load_file(path: &std::path::Path) -> Result<Runtime, String> {

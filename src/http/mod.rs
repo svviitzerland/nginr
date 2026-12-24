@@ -221,6 +221,20 @@ pub fn full_body(b: impl Into<Bytes>) -> Body {
         .boxed_unsync()
 }
 
+/// Collect a body. None: it is longer than `max`.
+pub async fn read_body(mut body: Body, max: usize) -> Result<Option<Bytes>, BoxError> {
+    let mut out = bytes::BytesMut::new();
+    while let Some(f) = body.frame().await {
+        if let Ok(d) = f?.into_data() {
+            if out.len() + d.len() > max {
+                return Ok(None);
+            }
+            out.extend_from_slice(&d);
+        }
+    }
+    Ok(Some(out.freeze()))
+}
+
 pub fn text_response(status: StatusCode, body: impl Into<Bytes>) -> Resp {
     let mut r = Response::new(full_body(body));
     *r.status_mut() = status;

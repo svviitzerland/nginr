@@ -66,7 +66,7 @@ pub fn init(storage: &Path) -> Result<PathBuf, String> {
 
 /// Write a secret that only this user may read, from the moment the file exists. Replacing
 /// it is atomic: a crash leaves the old file or the new one.
-pub(super) fn write_private(p: &Path, s: &str) -> Result<(), String> {
+pub(crate) fn write_private(p: &Path, s: &str) -> Result<(), String> {
     write_atomic(p, s, 0o600)
 }
 

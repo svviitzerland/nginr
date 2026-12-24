@@ -8,7 +8,7 @@
 //!
 //! What fail2ban does by reading logs, without the logs. It counts the answers of
 //! everything behind it: failed logins, `waf`, `rate_limit` and the application itself.
-//! Bans are shared by every site that has a `ban` and survive a reload.
+//! Bans are shared by every site that has a `ban` and survive a reload and a restart.
 
 use super::limits::client_key;
 use crate::config::build::BuildCtx;
@@ -20,8 +20,10 @@ use http::{HeaderValue, StatusCode, header};
 use parking_lot::Mutex;
 use std::collections::HashMap;
 use std::net::IpAddr;
-use std::sync::LazyLock;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{LazyLock, OnceLock};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 #[derive(Clone, Copy)]
 struct Slot {
@@ -54,6 +56,80 @@ fn drop_slot(s: &Slot) {
     }
 }
 
+static FILE: OnceLock<PathBuf> = OnceLock::new();
+/// Bans that are not in the file yet, or lifted ones that still are.
+static CHANGED: AtomicBool = AtomicBool::new(false);
+/// Another process keeps the file now.
+static HANDED_OVER: AtomicBool = AtomicBool::new(false);
+
+fn wall() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs())
+}
+
+/// Read the bans an earlier process left behind.
+pub fn restore(storage: &Path) {
+    let file = storage.join("bans.json");
+    if FILE.set(file.clone()).is_err() {
+        return;
+    }
+    let Ok(b) = std::fs::read(&file) else { return };
+    let old: Vec<(IpAddr, u64)> = match serde_json::from_slice(&b) {
+        Ok(v) => v,
+        Err(e) => {
+            tracing::warn!("ignoring {}: {e}", file.display());
+            return;
+        }
+    };
+    let (now, wall) = (now_ms(), wall());
+    let mut n = 0;
+    for (ip, until) in old.into_iter().filter(|(_, u)| *u > wall) {
+        let key = client_key(ip);
+        let mut m = shard(key).lock();
+        if m.len() >= MAX || m.contains_key(&key) {
+            continue;
+        }
+        m.insert(
+            key,
+            Slot {
+                ip,
+                since: now,
+                count: 0,
+                until: now + (until - wall).saturating_mul(1000),
+            },
+        );
+        BANNED.fetch_add(1, Ordering::Relaxed);
+        n += 1;
+    }
+    if n > 0 {
+        tracing::info!("{n} ban(s) still in force");
+    }
+}
+
+/// Write the bans down if there is anything new.
+pub fn save() {
+    let Some(file) = FILE.get() else { return };
+    if HANDED_OVER.load(Ordering::Acquire) || !CHANGED.swap(false, Ordering::AcqRel) {
+        return;
+    }
+    let wall = wall();
+    let all: Vec<(IpAddr, u64)> = list().into_iter().map(|(ip, s)| (ip, wall + s)).collect();
+    let text = serde_json::to_string(&all).unwrap_or_default();
+    if let Some(d) = file.parent() {
+        let _ = std::fs::create_dir_all(d);
+    }
+    if let Err(e) = crate::tls::internal::write_private(file, &text) {
+        tracing::warn!("bans will not survive a restart: {e}");
+    }
+}
+
+/// An upgrade starts a new process, or it failed to.
+pub fn hand_over(to_new: bool) {
+    save();
+    HANDED_OVER.store(to_new, Ordering::Release);
+}
+
 /// Addresses banned now, with the seconds left.
 pub fn list() -> Vec<(IpAddr, u64)> {
     let now = now_ms();
@@ -81,6 +157,7 @@ pub fn lift(ip: Option<IpAddr>) -> usize {
             !go
         });
     }
+    CHANGED.fetch_or(n > 0, Ordering::AcqRel);
     n
 }
 
@@ -189,6 +266,7 @@ impl Ban {
             }
             s.until = now + self.length;
             s.count = 0;
+            CHANGED.store(true, Ordering::Release);
             crate::metrics::BANS.inc();
             tracing::warn!(client = %ip, "banned for {}s", self.length.div_ceil(1000));
         }

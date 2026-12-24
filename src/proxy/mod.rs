@@ -3,6 +3,7 @@
 //! per-worker connection pool (see h1pool), the rest go through hyper's client.
 
 pub mod fast;
+pub mod fastcgi;
 pub mod h1pool;
 pub mod ketama;
 pub mod stream;
@@ -70,7 +71,7 @@ const HOP: &[HeaderName] = &[
     header::UPGRADE,
 ];
 
-fn strip_hop(h: &mut HeaderMap, keep_upgrade: bool) {
+pub(crate) fn strip_hop(h: &mut HeaderMap, keep_upgrade: bool) {
     let listed: Vec<HeaderName> = h
         .get_all(header::CONNECTION)
         .iter()
@@ -129,6 +130,20 @@ fn is_upgrade(req: &Req) -> bool {
                 v.split(',')
                     .any(|t| t.trim().eq_ignore_ascii_case("upgrade"))
             })
+}
+
+/// Whether a request logs in with NTLM or Kerberos. An upstream ties such a login to the
+/// connection it came on: everything sent later on that connection counts as the same user.
+/// So the connection may not be used for anybody else.
+pub(crate) fn binds_connection(authorization: &[u8]) -> bool {
+    let scheme = authorization
+        .trim_ascii_start()
+        .split(|b| b.is_ascii_whitespace())
+        .next()
+        .unwrap_or_default();
+    [&b"ntlm"[..], b"negotiate", b"nego2", b"kerberos"]
+        .iter()
+        .any(|s| scheme.eq_ignore_ascii_case(s))
 }
 
 fn status_matches(pat: &str, s: StatusCode) -> bool {
@@ -539,6 +554,16 @@ impl Handler for ReverseProxy {
                     Ok(p) => p,
                     Err(s) => return Ok(error_response(s)),
                 };
+                let bound = p
+                    .headers
+                    .get_all(header::AUTHORIZATION)
+                    .iter()
+                    .any(|v| binds_connection(v.as_bytes()));
+                let max_idle = if bound {
+                    0
+                } else {
+                    self.tcfg.max_idle_per_host
+                };
                 let b = match body.take() {
                     Some(b) => b,
                     None => crate::http::empty_body(),
@@ -604,7 +629,16 @@ impl Handler for ReverseProxy {
                     let picked =
                         hyper_util::client::legacy::connect::capture_connection(&mut out_req);
                     let h2c = self.h2c;
-                    let fut = transport::client(&self.tcfg).request(out_req);
+                    let client = if bound {
+                        // no pool, and so no connection that others use
+                        transport::client(&TransportCfg {
+                            max_idle_per_host: 0,
+                            ..self.tcfg.clone()
+                        })
+                    } else {
+                        transport::client(&self.tcfg)
+                    };
+                    let fut = client.request(out_req);
                     let wait = HeadWait {
                         hard: self.resp_header_timeout,
                         idle: self.read_idle,
@@ -670,7 +704,7 @@ impl Handler for ReverseProxy {
                         }
                         let pool = pooled_sender.map(|(s, mark)| {
                             let key = up.hostport.clone();
-                            (s, mark, key, self.tcfg.max_idle_per_host, sent)
+                            (s, mark, key, max_idle, sent)
                         });
                         let guarded = GuardedBody {
                             inner: rbody,

@@ -649,7 +649,7 @@ fn parse_listen(ctx: &mut Ctx, d: &Dir) -> Option<Listen> {
     };
     if d.args.iter().any(|a| a == "proxy_protocol") {
         ctx.warn(format!(
-            "line {}: listen ... proxy_protocol not converted",
+            "line {}: listen ... proxy_protocol: add the global option `proxy_protocol <address of the balancer>`",
             d.line
         ));
     }
@@ -1044,6 +1044,10 @@ fn emit_block(
                     d.line
                 ));
                 out.push(ind(n, &todo(d)));
+            }
+            "fastcgi_pass" if a.len() == 1 && !a[0].contains('$') => {
+                out.push(ind(n, &format!("php_fastcgi {}", a[0])));
+                strong = true;
             }
             "fastcgi_pass" | "uwsgi_pass" | "scgi_pass" | "grpc_pass" => {
                 ctx.warn(format!(
@@ -1700,10 +1704,7 @@ mod tests {
             "{o}"
         );
         assert!(o.contains("\t# TODO nginx: set $foo \"bar baz\";"), "{o}");
-        assert!(
-            o.contains("\t\t# TODO nginx: fastcgi_pass unix:/run/php.sock;"),
-            "{o}"
-        );
+        assert!(o.contains("\t\tphp_fastcgi unix:/run/php.sock"), "{o}");
         assert!(
             o.contains("# TODO nginx: location @fallback { proxy_pass http://x; }"),
             "{o}"
@@ -1714,7 +1715,6 @@ mod tests {
         );
         for w in [
             "proxy_cache_valid",
-            "fastcgi_pass",
             "@fallback",
             "`if`",
             "include snippets/ssl.conf",
