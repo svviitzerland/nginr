@@ -17,12 +17,12 @@ use super::limits::client_key;
 use crate::config::build::BuildCtx;
 use crate::config::parser::Node;
 use crate::http::{BoxFut, Ctx, Handler, HandlerResult, Next, Req, full_body, request_host};
-use crate::util::{Cidr, IpSet, parse_duration};
+use crate::util::IpSet;
 use aws_lc_rs::{digest, hmac};
 use http::{HeaderValue, Response, StatusCode, header};
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
-use std::time::{Duration, SystemTime};
+use std::time::SystemTime;
 
 const COOKIE: &str = "nginr_pass";
 static KEY: OnceLock<hmac::Key> = OnceLock::new();
@@ -88,15 +88,12 @@ impl Challenge {
                         .ok_or_else(|| format!("{}: difficulty is 1 to 24", o.loc()))?
                 }
                 "valid" => {
-                    c.valid = parse_duration(a0)
-                        .filter(|d| *d >= Duration::from_secs(60))
-                        .ok_or_else(|| format!("{}: valid needs at least 1m", o.loc()))?
-                        .as_secs()
+                    c.valid = o.duration()?.as_secs();
+                    if c.valid < 60 {
+                        return Err(format!("{}: valid needs at least 1m", o.loc()));
+                    }
                 }
-                "allow" => {
-                    let nets: Option<Vec<Cidr>> = o.args.iter().map(|a| Cidr::parse(a)).collect();
-                    c.allow = IpSet::new(&nets.ok_or_else(|| format!("{}: bad address", o.loc()))?);
-                }
+                "allow" => c.allow = IpSet::new(&o.networks()?),
                 x => return Err(format!("{}: unknown challenge option '{x}'", o.loc())),
             }
         }

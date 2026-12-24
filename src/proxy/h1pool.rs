@@ -14,9 +14,11 @@ use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
 type Sender = SendRequest<Body>;
+/// An unused connection, and since when.
+type Idle = (Sender, Mark, Instant);
 
 thread_local! {
-    static IDLE: RefCell<HashMap<Box<str>, Vec<(Sender, Mark, Instant)>, ahash::RandomState>> = RefCell::new(HashMap::default());
+    static IDLE: RefCell<HashMap<Box<str>, Vec<Idle>, ahash::RandomState>> = RefCell::new(HashMap::default());
 }
 
 pub enum PoolError {

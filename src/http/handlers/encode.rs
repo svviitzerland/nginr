@@ -52,14 +52,8 @@ impl Encode {
         let mut level = None;
         for c in n.children() {
             match c.name.as_str() {
-                "minimum_length" => {
-                    min_len = c
-                        .args
-                        .first()
-                        .and_then(|v| crate::util::parse_size(v))
-                        .ok_or_else(|| format!("{}: bad minimum_length", c.loc()))?
-                }
-                "level" => level = c.args.first().and_then(|v| v.parse().ok()),
+                "minimum_length" => min_len = c.size()?,
+                "level" => level = Some(c.number()?),
                 "zstd" | "br" | "gzip" => encs.push(parse(&c.name)?),
                 other => return Err(format!("{}: unknown encode option '{other}'", c.loc())),
             }

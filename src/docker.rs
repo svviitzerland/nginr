@@ -16,7 +16,8 @@
 //! path and snippets of the Nginrfile. It can not hold directives, and a host that the
 //! Nginrfile serves itself stays with the Nginrfile.
 
-use crate::config::parser::{Node, SiteBlock};
+use crate::config::build::{Runtime, build};
+use crate::config::parser::{Document, Node, SiteBlock};
 use crate::server::Server;
 use http_body_util::{BodyExt, Empty, Limited};
 use hyper::body::Incoming;
@@ -111,7 +112,7 @@ impl Container {
         if state.contains("(unhealthy)") || state.contains("(health: starting)") {
             return Ok(None);
         }
-        let hosts = list(hosts);
+        let hosts = list(&hosts.to_ascii_lowercase());
         if hosts.is_empty() {
             return Err("the nginr label has no host name".into());
         }
@@ -192,16 +193,49 @@ fn node(name: &str, args: &[&str], block: Option<Vec<Node>>) -> Node {
     }
 }
 
-/// The sites of the containers found last.
-pub fn sites(snippets: &HashMap<String, Vec<Node>>) -> Vec<SiteBlock> {
-    compile(&FOUND.lock(), snippets)
+type Snippets = HashMap<String, Vec<Node>>;
+
+impl Container {
+    /// The first snippet it asks for that does not exist.
+    fn missing(&self, snippets: &Snippets) -> Option<&str> {
+        let mut names = self.imports.iter().map(String::as_str);
+        names.find(|i| !snippets.contains_key(*i))
+    }
 }
 
-fn compile(all: &[Container], snippets: &HashMap<String, Vec<Node>>) -> Vec<SiteBlock> {
+/// The sites of the containers found last.
+pub fn sites(snippets: &Snippets) -> Vec<SiteBlock> {
+    let found = FOUND.lock();
+    for c in found.iter() {
+        if let Some(name) = c.missing(snippets) {
+            tracing::error!(
+                "docker: {} is not served: the Nginrfile has no snippet ({name})",
+                c.name
+            );
+        }
+    }
+    compile(&found, snippets)
+}
+
+/// A config as the file has it, without the sites of containers.
+fn without(doc: &Document) -> Document {
+    let mut doc = doc.clone();
+    doc.sites.retain(|s| s.line > 0);
+    doc
+}
+
+/// Build a config again, with the containers that run now.
+pub fn again(rt: &Runtime) -> Result<Runtime, String> {
+    build(without(&rt.doc), rt.source.clone())
+}
+
+/// A container that asks for a snippet that does not exist gets no site: the snippet can be
+/// the one that keeps people out.
+fn compile(all: &[Container], snippets: &Snippets) -> Vec<SiteBlock> {
     // host, then path: longer ones first, no path last
     type Paths<'a> = BTreeMap<(std::cmp::Reverse<usize>, &'a str), Vec<&'a Container>>;
     let mut hosts: BTreeMap<&str, Paths> = BTreeMap::new();
-    for c in all {
+    for c in all.iter().filter(|c| c.missing(snippets).is_none()) {
         let path = c.path.as_deref().unwrap_or("");
         for h in &c.hosts {
             let paths = hosts.entry(h).or_default();
@@ -221,14 +255,7 @@ fn compile(all: &[Container], snippets: &HashMap<String, Vec<Node>>) -> Vec<Site
                     continue;
                 }
                 done.push(name);
-                let Some(s) = snippets.get(name) else {
-                    tracing::error!(
-                        "docker: {}: the Nginrfile has no snippet ({name})",
-                        cs[0].name
-                    );
-                    continue;
-                };
-                for n in s {
+                for n in snippets.get(name).into_iter().flatten() {
                     // these belong to the site, not to a path of it
                     let whole = ["tls", "log", "handle_errors", "bind"].contains(&n.name.as_str());
                     match whole && !plain {
@@ -274,6 +301,7 @@ pub fn start(server: &Arc<Server>, want: Option<&Cfg>) {
     if let Some((_, tok)) = cur.take() {
         tok.cancel();
         FOUND.lock().clear();
+        VERSION.fetch_add(1, Ordering::Release);
     }
     let Some(cfg) = want.cloned() else { return };
     let tok = CancellationToken::new();
@@ -290,8 +318,9 @@ pub fn start(server: &Arc<Server>, want: Option<&Cfg>) {
 
 async fn follow(server: Arc<Server>, cfg: Cfg) {
     let mut down = false;
+    let mut told = Vec::new();
     loop {
-        match watch(&server, &cfg, &mut down).await {
+        match watch(&server, &cfg, &mut down, &mut told).await {
             Ok(()) => {}
             Err(e) if !down => {
                 down = true;
@@ -308,11 +337,16 @@ async fn follow(server: Arc<Server>, cfg: Cfg) {
 }
 
 /// List the containers, then again after every event. Ends when the connection does.
-async fn watch(server: &Arc<Server>, cfg: &Cfg, down: &mut bool) -> Result<(), String> {
+async fn watch(
+    server: &Arc<Server>,
+    cfg: &Cfg,
+    down: &mut bool,
+    told: &mut Vec<String>,
+) -> Result<(), String> {
     // first the events, so that nothing between the two is missed
     let filter = "%7B%22type%22%3A%5B%22container%22%5D%2C%22event%22%3A%5B%22start%22%2C%22die%22%2C%22pause%22%2C%22unpause%22%2C%22health_status%22%5D%7D";
     let mut events = get(cfg, &format!("/events?filters={filter}")).await?;
-    refresh(server, cfg).await?;
+    refresh(server, cfg, told).await?;
     if std::mem::take(down) {
         tracing::info!("docker: connected again");
     }
@@ -332,11 +366,36 @@ async fn watch(server: &Arc<Server>, cfg: &Cfg, down: &mut bool) -> Result<(), S
             }
             Err(_) => {} // look again now and then
         }
-        refresh(server, cfg).await?;
+        refresh(server, cfg, told).await?;
     }
 }
 
-async fn refresh(server: &Arc<Server>, cfg: &Cfg) -> Result<(), String> {
+/// The containers that can be served, and what is wrong with the others. One that does not
+/// fit must not hold up the rest.
+fn usable(doc: &Document, found: &[Container]) -> (Vec<Container>, Vec<String>) {
+    let mut base = without(doc);
+    base.global.retain(|n| n.name != "docker");
+    let check = |cs: &[Container]| {
+        let mut doc = base.clone();
+        doc.sites.extend(compile(cs, &doc.snippets));
+        build(doc, String::new()).map(drop)
+    };
+    if check(found).is_ok() {
+        return (found.to_vec(), Vec::new());
+    }
+    let (mut good, mut errors) = (Vec::new(), Vec::new());
+    for c in found {
+        good.push(c.clone());
+        if let Err(e) = check(&good) {
+            good.pop();
+            errors.push(format!("{} is not served: {e}", c.name));
+        }
+    }
+    (good, errors)
+}
+
+/// List the containers and apply what changed. `told` has the complaints made last time.
+async fn refresh(server: &Arc<Server>, cfg: &Cfg, told: &mut Vec<String>) -> Result<(), String> {
     let body = get(cfg, "/containers/json").await?;
     let read = Limited::new(body, 64 * 1024 * 1024).collect();
     let b = tokio::time::timeout(Duration::from_secs(20), read)
@@ -354,50 +413,39 @@ async fn refresh(server: &Arc<Server>, cfg: &Cfg) -> Result<(), String> {
         .filter_map(|c| c["NetworkSettings"]["Networks"].as_object())
         .flat_map(|n| n.keys().cloned())
         .collect();
-    let mut found = Vec::new();
+    let (mut found, mut errors) = (Vec::new(), Vec::new());
     for v in &all {
         match Container::read(v, cfg, &ours) {
-            Ok(Some(c)) => found.push(c),
-            Ok(None) => {}
+            Ok(c) => found.extend(c),
             Err(e) => {
-                tracing::error!(container = %v["Names"][0].as_str().unwrap_or("?"), "docker: {e}")
+                let name = v["Names"][0].as_str().unwrap_or("?");
+                errors.push(format!(
+                    "{} is not served: {e}",
+                    name.trim_start_matches('/')
+                ));
             }
         }
     }
     found.sort_by(|a, b| a.name.cmp(&b.name));
-    if *FOUND.lock() == found {
+    let now = server.current.load_full();
+    let current = |new: &[Container]| *FOUND.lock() == new && now.containers == version();
+    if !current(&found) {
+        let (good, more) = usable(&now.doc, &found);
+        found = good;
+        errors.extend(more);
+    }
+    for e in errors.iter().filter(|e| !told.contains(e)) {
+        tracing::error!("docker: {e}");
+    }
+    *told = errors;
+    if current(&found) {
         return Ok(());
     }
-    // one container with a broken snippet must not hold up the others
-    let doc = server.current.load().doc.clone();
-    let good: Vec<Container> = found
-        .iter()
-        .filter(|c| {
-            let one = crate::config::parser::Document {
-                global: doc
-                    .global
-                    .iter()
-                    .filter(|n| n.name != "docker")
-                    .cloned()
-                    .collect(),
-                sites: compile(std::slice::from_ref(c), &doc.snippets),
-                snippets: Default::default(),
-            };
-            match crate::config::build::build(one, String::new()) {
-                Ok(_) => true,
-                Err(e) => {
-                    tracing::error!(container = %c.name, "docker: {e}");
-                    false
-                }
-            }
-        })
-        .cloned()
-        .collect();
-    let names: Vec<String> = good
+    let names: Vec<String> = found
         .iter()
         .map(|c| format!("{} -> {}", c.hosts.join(", "), c.name))
         .collect();
-    let old = std::mem::replace(&mut *FOUND.lock(), good);
+    let old = std::mem::replace(&mut *FOUND.lock(), found);
     VERSION.fetch_add(1, Ordering::Release);
     if let Err(e) = server.rebuild().await {
         tracing::error!("docker: the new containers are not used: {e}");

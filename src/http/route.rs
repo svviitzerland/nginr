@@ -53,7 +53,7 @@ pub const ORDER: &[&str] = &[
 ];
 
 /// Directives handled elsewhere (site-level) and skipped in routes.
-const SITE_LEVEL: &[&str] = &["tls", "log", "handle_errors", "bind"];
+pub const SITE_LEVEL: &[&str] = &["tls", "log", "handle_errors", "bind"];
 
 fn order_of(n: &Node) -> usize {
     // a limit per user can only run once the user is known
@@ -139,7 +139,7 @@ pub fn compile_block(nodes: &[Node], b: &mut BuildCtx, sorted: bool) -> Result<V
         for n in &items {
             if order_of(n) == 2 * ORDER.len() && !crate::http::handlers::is_known(&n.name) {
                 b.matchers = saved;
-                return Err(format!("{}: unknown directive '{}'", n.loc(), n.name));
+                return Err(crate::http::handlers::unknown(n));
             }
         }
         items.sort_by_key(|n| order_of(n)); // stable: keeps relative order

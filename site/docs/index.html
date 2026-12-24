@@ -44,7 +44,7 @@
 <pre><code>NGINR_VERSION=v0.2.0 sh install.sh          # a specific version
 NGINR_INSTALL_DIR=$HOME/.local/bin sh install.sh   # another folder</code></pre>
 <h3>Docker</h3>
-<p>The image is 6 MB. It holds one static binary, runs without root and works on a read only disk.</p>
+<p>The image is a download of less than 7 MB. It holds one static binary, runs without root and works on a read only disk.</p>
 <pre><code>docker run -d --name nginr -p 80:80 -p 443:443 \
   -v ./Nginrfile:/etc/nginr/Nginrfile:ro -v ./public:/srv:ro -v nginr:/data \
   nginrhq/nginr</code></pre>
@@ -75,6 +75,17 @@ api.example.com {
 	reverse_proxy app1:8080 app2:8080
 }</code></pre>
 <div class="note"><p>Both sites get certificates from Let's Encrypt, renewals, HTTP to HTTPS redirects and HTTP/2. You did not write any of that.</p></div>
+<h3 id="service">Run it as a service</h3>
+<p>On Linux with systemd, copy the <a href="https://github.com/svviitzerland/nginr/blob/main/dist/nginr.service">service file</a> and put your config in <code>/etc/nginr/Nginrfile</code>. nginr then starts with the machine, under a user of its own.</p>
+<pre><code>sudo mkdir -p /etc/nginr &amp;&amp; sudo cp Nginrfile /etc/nginr/
+sudo curl -fsSLo /etc/systemd/system/nginr.service \
+  https://raw.githubusercontent.com/svviitzerland/nginr/main/dist/nginr.service
+sudo systemctl daemon-reload
+sudo systemctl enable --now nginr
+
+sudo systemctl reload nginr    # after a change
+journalctl -u nginr            # the log</code></pre>
+<p>Certificates are kept in <code>/var/lib/nginr</code>. The files you serve have to be readable for everybody.</p>
 </section><section id="nginrfile"><h2>The Nginrfile</h2>
 <p>A config is a list of sites. Each site starts with one or more addresses and holds directives in braces.</p>
 <pre><code>{
@@ -254,7 +265,7 @@ services:
 <tr><td><code>nginr.import</code></td><td>Snippets of the Nginrfile to use</td></tr>
 <tr><td><code>nginr.network</code></td><td>Network to reach it on. Also an option of <code>docker</code> for all</td></tr>
 </table></div>
-<p>Containers with the same host share the load. A host that is in the Nginrfile stays with the Nginrfile.</p>
+<p>Containers with the same host share the load. A host that is in the Nginrfile stays with the Nginrfile. A container has one port and one path. One that asks for a snippet that does not exist, or that clashes with another site, is not served. The log says why, and the others keep running.</p>
 <div class="note"><p>Access to the Docker socket is control over the machine. If nginr runs in a container, put a socket proxy in between and use <code>docker tcp://docker:2375</code>. The <a href="https://github.com/svviitzerland/nginr/blob/main/docker/compose.labels.yaml">compose file</a> does that.</p></div>
 </section><section id="cache"><h2>Response cache</h2>
 <pre><code>cache {

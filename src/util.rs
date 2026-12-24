@@ -60,6 +60,20 @@ impl Cidr {
     }
 }
 
+/// How many letters have to change to get from one word to the other.
+pub fn distance(a: &str, b: &str) -> usize {
+    let mut row: Vec<usize> = (0..=b.len()).collect();
+    for (i, x) in a.bytes().enumerate() {
+        let mut corner = std::mem::replace(&mut row[0], i + 1);
+        for (j, y) in b.bytes().enumerate() {
+            let change = corner + (x != y) as usize;
+            corner = row[j + 1];
+            row[j + 1] = change.min(corner + 1).min(row[j] + 1);
+        }
+    }
+    row[b.len()]
+}
+
 /// A set of addresses that stays fast with a hundred thousand entries: sorted ranges that
 /// do not overlap, found by binary search. IPv4 and IPv6 are kept apart.
 #[derive(Debug, Default, Clone)]

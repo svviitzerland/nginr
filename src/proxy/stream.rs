@@ -125,19 +125,13 @@ impl StreamProxy {
         let mut idle_timeout = None;
         let mut send_proxy = None;
         for c in n.children() {
-            let dur = || {
-                c.args
-                    .first()
-                    .and_then(|v| crate::util::parse_duration(v))
-                    .ok_or_else(|| format!("{}: needs a duration", c.loc()))
-            };
             match c.name.as_str() {
                 "to" => specs.extend(c.args.iter().cloned()),
                 "lb_policy" => policy_args = c.args.clone(),
-                "dial_timeout" => dial_timeout = dur()?,
-                "max_duration" => idle_timeout = Some(dur()?),
-                "max_fails" => max_fails = c.args.first().and_then(|v| v.parse().ok()).unwrap_or(1),
-                "fail_duration" | "fail_timeout" => fail_duration = dur()?,
+                "dial_timeout" => dial_timeout = c.duration()?,
+                "max_duration" => idle_timeout = Some(c.duration()?),
+                "max_fails" => max_fails = c.number()?,
+                "fail_duration" | "fail_timeout" => fail_duration = c.duration()?,
                 "proxy_protocol" => {
                     send_proxy = match c.args.first().map(String::as_str) {
                         Some("v1") => Some(false),
@@ -153,7 +147,9 @@ impl StreamProxy {
             if let Some(w) = s.strip_prefix("weight=") {
                 if let Some(last) = ups.last_mut() {
                     let last: &mut Upstream = last;
-                    last.weight = w.parse().unwrap_or(1);
+                    last.weight = w
+                        .parse()
+                        .map_err(|_| format!("{}: bad value in '{s}'", n.loc()))?;
                 }
                 continue;
             }
@@ -192,7 +188,11 @@ impl StreamProxy {
         remote: SocketAddr,
         local: SocketAddr,
     ) {
-        if !self.permitted(remote.ip()) || crate::crowdsec::blocks(remote.ip()) {
+        if !self.permitted(remote.ip()) {
+            return;
+        }
+        if crate::crowdsec::blocks(remote.ip()) {
+            crate::metrics::CROWDSEC_BLOCKED.inc();
             return;
         }
         // Hash policies key on the client address.

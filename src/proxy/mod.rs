@@ -180,38 +180,26 @@ impl ReverseProxy {
         let mut resp_header_timeout = None;
         let mut read_idle = Duration::from_secs(300);
         let mut tls_upstream = false;
-        let dur = |c: &Node| {
-            c.args
-                .first()
-                .and_then(|v| crate::util::parse_duration(v))
-                .ok_or_else(|| format!("{}: {} needs a duration", c.loc(), c.name))
-        };
         for c in n.children() {
             match c.name.as_str() {
                 "to" => specs.extend(c.args.iter().cloned()),
                 "lb_policy" => policy_args = c.args.clone(),
-                "lb_retries" => retries = c.args.first().and_then(|v| v.parse().ok()),
-                "lb_try_duration" => try_duration = dur(c)?,
+                "lb_retries" => retries = Some(c.number()?),
+                "lb_try_duration" => try_duration = c.duration()?,
                 "lb_try_interval" => {}
                 "health_uri" | "health_path" => health.uri = c.args.first().cloned(),
                 "health_interval" => {
-                    health.interval = dur(c)?;
+                    health.interval = c.duration()?;
                     if health.interval.is_zero() {
                         return Err(format!("{}: health_interval must be above 0", c.loc()));
                     }
                 }
-                "health_timeout" => health.timeout = dur(c)?,
+                "health_timeout" => health.timeout = c.duration()?,
                 "health_status" => health.status = c.args.first().cloned(),
-                "health_port" => health.port = c.args.first().and_then(|v| v.parse().ok()),
+                "health_port" => health.port = Some(c.number()?),
                 "health_body" => health.body_contains = c.args.first().cloned(),
-                "max_fails" => {
-                    max_fails = c
-                        .args
-                        .first()
-                        .and_then(|v| v.parse().ok())
-                        .ok_or_else(|| format!("{}: bad max_fails", c.loc()))?
-                }
-                "fail_duration" | "fail_timeout" => fail_duration = dur(c)?,
+                "max_fails" => max_fails = c.number()?,
+                "fail_duration" | "fail_timeout" => fail_duration = c.duration()?,
                 "unhealthy_status" => unhealthy_status = c.args.clone(),
                 "header_up" => header_up.push(parse_op(
                     c.args
@@ -227,18 +215,7 @@ impl ReverseProxy {
                     &c.args[1..],
                     c,
                 )?),
-                "trusted_proxies" => {
-                    for a in &c.args {
-                        if a == "private_ranges" {
-                            trusted.extend(Cidr::private_ranges());
-                        } else {
-                            trusted.push(
-                                Cidr::parse(a)
-                                    .ok_or_else(|| format!("{}: bad CIDR {a}", c.loc()))?,
-                            );
-                        }
-                    }
-                }
+                "trusted_proxies" => trusted.extend(c.networks()?),
                 "flush_interval" | "buffer_requests" | "buffer_responses" => {} // always streaming
                 "transport" => {
                     if c.args.first().map(String::as_str) != Some("http") {
@@ -246,12 +223,12 @@ impl ReverseProxy {
                     }
                     for t in c.children() {
                         match t.name.as_str() {
-                            "dial_timeout" => tcfg.dial_timeout = dur(t)?,
+                            "dial_timeout" => tcfg.dial_timeout = t.duration()?,
                             "response_header_timeout" | "read_timeout" => {
-                                resp_header_timeout = Some(dur(t)?)
+                                resp_header_timeout = Some(t.duration()?)
                             }
                             "read_idle_timeout" => {
-                                read_idle = dur(t)?;
+                                read_idle = t.duration()?;
                                 if read_idle.is_zero() {
                                     // off
                                     read_idle = Duration::from_secs(u32::MAX as u64);
@@ -261,12 +238,11 @@ impl ReverseProxy {
                                 if t.args.first().map(String::as_str) == Some("off") {
                                     tcfg.max_idle_per_host = 0;
                                 } else {
-                                    tcfg.idle_timeout = dur(t)?;
+                                    tcfg.idle_timeout = t.duration()?;
                                 }
                             }
                             "keepalive_idle_conns" | "keepalive_idle_conns_per_host" => {
-                                tcfg.max_idle_per_host =
-                                    t.args.first().and_then(|v| v.parse().ok()).unwrap_or(32)
+                                tcfg.max_idle_per_host = t.number()?
                             }
                             "tls" => tls_upstream = true,
                             "tls_insecure_skip_verify" => {
@@ -899,16 +875,20 @@ impl<P: Fn() -> Probe> HeadWait<P> {
     }
 }
 
+/// A pooled connection in use, and what it takes to give it back: the pool's name and size,
+/// and whether the request was sent completely.
+type Lent = (
+    hyper::client::conn::http1::SendRequest<crate::http::Body>,
+    watch::Mark,
+    Arc<str>,
+    usize,
+    Arc<Sent>,
+);
+
 struct GuardedBody {
     inner: hyper::body::Incoming,
     state: Option<upstream::Busy>,
-    pool: Option<(
-        hyper::client::conn::http1::SendRequest<crate::http::Body>,
-        watch::Mark,
-        Arc<str>,
-        usize,
-        Arc<Sent>,
-    )>,
+    pool: Option<Lent>,
     /// Runs while the upstream is silent in the middle of a response.
     idle: Option<Pin<Box<tokio::time::Sleep>>>,
     limit: Duration,

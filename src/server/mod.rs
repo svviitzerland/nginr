@@ -625,7 +625,7 @@ impl Server {
         let _g = self.reload_lock.lock().await;
         // containers came or went since this was built
         let rt = match rt.global.docker.is_some() && rt.containers != crate::docker::version() {
-            true => crate::config::build::load_str(&rt.source, &rt.file)?,
+            true => crate::docker::again(&rt)?,
             false => rt,
         };
         // a new config may have fixed what kept a certificate from being issued
@@ -636,8 +636,7 @@ impl Server {
     /// The current config again, with the containers that run now.
     pub async fn rebuild(self: &Arc<Self>) -> Result<(), String> {
         let _g = self.reload_lock.lock().await;
-        let cur = self.current.load_full();
-        let rt = crate::config::build::load_str(&cur.source, &cur.file)?;
+        let rt = crate::docker::again(&self.current.load_full())?;
         self.switch(rt).await
     }
 

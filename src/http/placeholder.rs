@@ -29,7 +29,8 @@ enum Var {
     Cookie(String),
     Label(usize),
     PathSeg(usize),
-    Var(String),
+    /// Set by `vars` or a regular expression.
+    Named(String),
     RequestId,
     UpstreamHostPort,
     ErrStatus,
@@ -185,11 +186,11 @@ fn parse_var(name: &str) -> Option<Var> {
                 return l.parse().ok().map(Var::PathSeg);
             }
             if let Some(l) = n.strip_prefix("vars.") {
-                return Some(Var::Var(l.to_string()));
+                return Some(Var::Named(l.to_string()));
             }
             if n.starts_with("re.") || n.starts_with("http.regexp.") {
                 // regex captures from path_regexp matchers: {re.name.1}
-                return Some(Var::Var(n.replacen("http.regexp.", "re.", 1)));
+                return Some(Var::Named(n.replacen("http.regexp.", "re.", 1)));
             }
             return None;
         }
@@ -288,7 +289,7 @@ fn render_var(v: &Var, req: &Req, ctx: &Ctx, out: &mut String) {
                 out.push_str(s);
             }
         }
-        Var::Var(name) => {
+        Var::Named(name) => {
             if let Some(v) = ctx.vars.get(name) {
                 out.push_str(v);
             }

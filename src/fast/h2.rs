@@ -676,7 +676,7 @@ impl<'a> Conn<'a> {
         // always decode: the compression state must follow even for refused streams
         let r = match self.dec.decode(block, &mut fields) {
             Ok(()) => self.request(id, &fields, end_stream),
-            Err(()) => Err(COMPRESSION_ERROR),
+            Err(_) => Err(COMPRESSION_ERROR),
         };
         self.fields = fields;
         r

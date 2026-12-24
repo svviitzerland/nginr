@@ -98,6 +98,8 @@ Whoever can write to the Docker socket controls the machine, and mounting it `:r
 
 Containers with the same host share the load. With different paths they share the site. A container that has a health check gets requests once it is healthy.
 
+A container that asks for a snippet that does not exist is not served, because the snippet could be the one that keeps people out. The log says so.
+
 If a host is in the Nginrfile as well, the file wins. A label can not hold directives, so a container can pick from what you allow and nothing more.
 
 ## Middlewares are snippets
@@ -182,6 +184,7 @@ Response caching, the firewall and automatic bans are part of nginr as well: `ca
 
 ## What nginr can not do
 
+* Several ports or paths for one container. Write a site in the Nginrfile for the second one
 * Kubernetes, Swarm services, Nomad, Consul, ECS and key value stores as a source of routes
 * HTTP/3, UDP
 * TCP routing by host name (SNI)

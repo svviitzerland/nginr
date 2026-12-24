@@ -545,7 +545,7 @@ async fn containers_become_sites() {
         port,
         &format!("\thttp_port {port}\n\tdocker tcp://127.0.0.1:{docker}\n"),
         &format!(
-            "(guard) {{\n\theader X-Guard on\n}}\n(broken) {{\n\tnonsense\n}}\n\
+            "(guard) {{\n\theader X-Guard on\n}}\n(broken) {{\n\tnonsense\n}}\n(secure) {{\n\ttls internal\n}}\n\
              http://mine.test:{port} {{\n\trespond file\n}}\n"
         ),
     )
@@ -582,6 +582,19 @@ async fn containers_become_sites() {
             r#""nginr":"http://bad.test","nginr.import":"broken""#,
         ),
         c("none", b, r#""other":"x""#),
+        // a snippet that does not exist may be the one that guards the site
+        c(
+            "typo",
+            b,
+            r#""nginr":"http://typo.test","nginr.import":"gaurd""#,
+        ),
+        // HTTPS on a port that speaks HTTP: must not hold up the others
+        c(
+            "clash",
+            b,
+            &format!(r#""nginr":"clash.test:{port}","nginr.import":"secure""#),
+        ),
+        c("upper", a, r#""nginr":"http://UPPER.test""#),
     ]);
     until("the site is there", async || {
         ask("app.test", "/").await.starts_with("HTTP/1.1 200")
@@ -599,7 +612,11 @@ async fn containers_become_sites() {
     );
     assert!(ask("app.test", "/apix").await.contains("GET /apix "));
     assert!(ask("mine.test", "/").await.ends_with("file"));
-    assert!(ask("bad.test", "/").await.starts_with("HTTP/1.1 404"));
+    assert!(ask("upper.test", "/").await.starts_with("HTTP/1.1 200"));
+    for host in ["bad.test", "typo.test", "clash.test"] {
+        let r = ask(host, "/").await;
+        assert!(r.starts_with("HTTP/1.1 404"), "{host}: {r}");
+    }
     // a reload keeps them, and a container that goes takes its site along
     s.signal(libc::SIGHUP);
     tokio::time::sleep(Duration::from_millis(500)).await;

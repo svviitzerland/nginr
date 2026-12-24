@@ -161,32 +161,8 @@ fn parse_global(nodes: &[Node]) -> Result<GlobalOptions, String> {
                 g.grace_period =
                     parse_duration(need()?).ok_or_else(|| format!("{}: bad duration", n.loc()))?
             }
-            "trusted_proxies" => {
-                for a in &n.args {
-                    if a == "static" {
-                        continue;
-                    }
-                    if a == "private_ranges" {
-                        g.trusted_proxies.extend(Cidr::private_ranges());
-                    } else {
-                        g.trusted_proxies.push(
-                            Cidr::parse(a).ok_or_else(|| format!("{}: bad CIDR {a}", n.loc()))?,
-                        );
-                    }
-                }
-            }
-            "proxy_protocol" => {
-                need()?;
-                for a in &n.args {
-                    if a == "private_ranges" {
-                        g.proxy_protocol.extend(Cidr::private_ranges());
-                    } else {
-                        g.proxy_protocol.push(
-                            Cidr::parse(a).ok_or_else(|| format!("{}: bad CIDR {a}", n.loc()))?,
-                        );
-                    }
-                }
-            }
+            "trusted_proxies" => g.trusted_proxies.extend(n.networks()?),
+            "proxy_protocol" => g.proxy_protocol.extend(n.networks()?),
             "docker" => g.docker = Some(crate::docker::Cfg::build(n)?),
             "crowdsec" => g.crowdsec = Some(crate::crowdsec::Cfg::build(n)?),
             "debug" => g.debug = true,
@@ -204,37 +180,22 @@ fn parse_global(nodes: &[Node]) -> Result<GlobalOptions, String> {
                         .map_err(|_| format!("{}: bad bind address", n.loc()))?,
                 )
             }
-            "max_connections" => {
-                g.max_connections = need()?
-                    .parse()
-                    .map_err(|_| format!("{}: bad number", n.loc()))?
-            }
-            "max_connections_per_ip" => {
-                g.max_connections_per_ip = need()?
-                    .parse()
-                    .map_err(|_| format!("{}: bad number", n.loc()))?
-            }
+            "max_connections" => g.max_connections = n.number()?,
+            "max_connections_per_ip" => g.max_connections_per_ip = n.number()?,
             "server_header" => g.server_header = a0 != Some("off"),
             "fast_lane" => g.fast_lane = a0 != Some("off"),
             "cpu_affinity" => g.cpu_affinity = a0 != Some("off"),
             "servers" => {
                 for c in n.children() {
                     match c.name.as_str() {
-                        "max_connections" => {
-                            g.max_connections =
-                                c.args.first().and_then(|v| v.parse().ok()).unwrap_or(0)
-                        }
+                        "max_connections" => g.max_connections = c.number()?,
                         "protocols" => {
                             g.h2 = c.args.iter().any(|p| p == "h2");
                             g.h2c = c.args.iter().any(|p| p == "h2c");
                         }
                         "timeouts" => {
                             for t in c.children() {
-                                let d = t
-                                    .args
-                                    .first()
-                                    .and_then(|v| parse_duration(v))
-                                    .ok_or_else(|| format!("{}: bad duration", t.loc()))?;
+                                let d = t.duration()?;
                                 match t.name.as_str() {
                                     "read_header" => g.read_header_timeout = d,
                                     "idle" => g.idle_timeout = d,
@@ -244,15 +205,7 @@ fn parse_global(nodes: &[Node]) -> Result<GlobalOptions, String> {
                                 }
                             }
                         }
-                        "trusted_proxies" => {
-                            for a in &c.args {
-                                if let Some(ci) = Cidr::parse(a) {
-                                    g.trusted_proxies.push(ci);
-                                } else if a == "private_ranges" {
-                                    g.trusted_proxies.extend(Cidr::private_ranges());
-                                }
-                            }
-                        }
+                        "trusted_proxies" => g.trusted_proxies.extend(c.networks()?),
                         o => return Err(format!("{}: unknown servers option '{o}'", c.loc())),
                     }
                 }
@@ -434,8 +387,6 @@ pub struct Runtime {
     pub certs: CertPlan,
     pub tasks: Mutex<Vec<Task>>,
     pub source: String,
-    /// Where `source` came from.
-    pub file: String,
     /// The state of the containers this was built with.
     pub containers: u64,
     pub doc: Document,
@@ -860,7 +811,6 @@ pub fn build(mut doc: Document, source: String) -> Result<Runtime, String> {
         certs,
         tasks: Mutex::new(std::mem::take(&mut b.tasks)),
         source,
-        file: String::new(),
         containers,
         doc,
     })
@@ -893,9 +843,7 @@ pub fn load_str(src: &str, file: &str) -> Result<Runtime, String> {
         .map(|p| p.to_path_buf())
         .unwrap_or_else(|| PathBuf::from("."));
     let doc = super::parser::parse_str(src, file, &base).map_err(|e| e.0)?;
-    let mut rt = build(doc, src.to_string())?;
-    rt.file = file.to_string();
-    Ok(rt)
+    build(doc, src.to_string())
 }
 
 pub fn load_file(path: &std::path::Path) -> Result<Runtime, String> {
@@ -952,6 +900,37 @@ mod tests {
             .err()
             .unwrap();
         assert!(wild.contains("DNS provider"), "{wild}");
+    }
+
+    #[test]
+    fn bad_values_are_not_skipped() {
+        for bad in [
+            "{\n servers {\n  trusted_proxies 10.0.0.0/99\n }\n}\n:80 {\n respond x\n}",
+            "{\n servers {\n  max_connections many\n }\n}\n:80 {\n respond x\n}",
+            ":80 {\n encode {\n  level fast\n }\n}",
+            ":80 {\n rate_limit 1r/s {\n  burst x\n }\n}",
+            ":80 {\n reverse_proxy localhost:99999\n}",
+            ":80 {\n reverse_proxy localhost:80 {\n  lb_retries x\n }\n}",
+            ":80 {\n reverse_proxy localhost:80 {\n  health_port x\n }\n}",
+            "tcp/:80 {\n proxy a:1 {\n  max_fails x\n }\n}",
+            "tcp/:80 {\n proxy a:1 weight=x\n}",
+        ] {
+            assert!(load_str(bad, "t").is_err(), "{bad}");
+        }
+        let caddy =
+            "{\n servers {\n  trusted_proxies static private_ranges\n }\n}\n:80 {\n respond x\n}";
+        assert_eq!(
+            load_str(caddy, "t").unwrap().global.trusted_proxies.len(),
+            6
+        );
+    }
+
+    #[test]
+    fn a_typo_gets_a_hint() {
+        let e = |d: &str| load_str(&format!(":80 {{\n {d}\n}}"), "t").err().unwrap();
+        assert!(e("reverse_prxy a:1").contains("Did you mean 'reverse_proxy'?"));
+        assert!(e("file_sever").contains("Did you mean 'file_server'?"));
+        assert!(!e("lua_block").contains("Did you mean"));
     }
 
     #[test]

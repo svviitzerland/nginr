@@ -128,7 +128,10 @@ impl PhpFastCgi {
             })?);
         }
         if p.ups.is_empty() {
-            return Err(format!("{}: php_fastcgi needs an address", n.loc()));
+            return Err(format!(
+                "{}: php_fastcgi needs an address such as php:9000 or unix//run/php/php-fpm.sock",
+                n.loc()
+            ));
         }
         for c in n.children() {
             let a0 = || {
@@ -137,10 +140,6 @@ impl PhpFastCgi {
                     .cloned()
                     .ok_or_else(|| format!("{}: {} needs a value", c.loc(), c.name))
             };
-            let dur = || {
-                crate::util::parse_duration(&a0()?)
-                    .ok_or_else(|| format!("{}: bad duration", c.loc()))
-            };
             match c.name.as_str() {
                 "root" => p.root = Some(a0()?.trim_end_matches('/').to_string()),
                 "index" => p.index = a0()?.trim_start_matches('/').to_string(),
@@ -148,8 +147,8 @@ impl PhpFastCgi {
                     [k, v] => p.env.push((k.clone(), Template::parse(v))),
                     _ => return Err(format!("{}: usage: env <name> <value>", c.loc())),
                 },
-                "dial_timeout" => p.dial_timeout = dur()?,
-                "read_timeout" => p.read_timeout = dur()?,
+                "dial_timeout" => p.dial_timeout = c.duration()?,
+                "read_timeout" => p.read_timeout = c.duration()?,
                 o => return Err(format!("{}: unknown php_fastcgi option '{o}'", c.loc())),
             }
         }
@@ -195,7 +194,6 @@ impl PhpFastCgi {
         Pick::Pass
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn params(
         &self,
         req: &Req,

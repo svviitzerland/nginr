@@ -9,13 +9,14 @@
 <h3 align="center">Fast as nginx. Easy as Caddy. Secure by default.</h3>
 
 <p align="center">
-  <a href="https://svviitzerland.github.io/nginr/">Website</a> ·
-  <a href="https://svviitzerland.github.io/nginr/docs/">Docs</a> ·
   <a href="#install">Install</a> ·
   <a href="#quick-start">Quick start</a> ·
+  <a href="#docker">Docker</a> ·
+  <a href="#moving-from-another-server">Moving to nginr</a> ·
+  <a href="#features">Features</a> ·
   <a href="#security">Security</a> ·
   <a href="#benchmarks">Benchmarks</a> ·
-  <a href="#moving-from-another-server">Moving to nginr</a>
+  <a href="https://svviitzerland.github.io/nginr/docs/">Docs</a>
 </p>
 
 <p align="center">
@@ -27,17 +28,132 @@
   <a href="https://rustyard.store/apps/nginr/"><img alt="Listed on Rustyard" src="https://rustyard.store/badge.svg"></a>
 </p>
 
-nginr (say "engine rust") is a web server, reverse proxy and load balancer written in Rust.
+nginr (say "engine rust") is a web server, reverse proxy and load balancer in one small binary.
 
-It takes the best ideas in web serving and puts them in one small binary.
+```nginr
+example.com {
+	reverse_proxy localhost:3000
+}
+```
 
-* **Fast, from nginx:** the worker model. One worker per CPU core, each with its own sockets, caches and upstream pool. Nothing on the request path is shared between cores.
-* **Easy, from Caddy:** HTTPS is automatic. The config is a few readable lines. Errors tell you the file and line.
-* **Secure, inspired by Pingora:** Cloudflare moved off nginx to a Rust proxy to get memory safety at the edge. nginr makes the same choice of language, with its own code and safe defaults on top.
+These three lines put your app on the internet with HTTPS, a certificate that renews itself, HTTP/2 and WebSocket.
+
+## Install
+
+Linux and macOS, x86_64 and ARM64:
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/svviitzerland/nginr/main/install.sh | sh
+```
+
+Docker:
+
+```sh
+docker run -d --name nginr -p 80:80 -p 443:443 -v ./public:/srv:ro -v nginr:/data nginrhq/nginr
+```
+
+<details>
+<summary>By hand, or from source</summary>
+
+Download a file from [Releases](https://github.com/svviitzerland/nginr/releases) and put the binary on your `PATH`:
+
+```sh
+tar xzf nginr-v0.2.0-x86_64-unknown-linux-gnu.tar.gz
+sudo install -m 755 nginr-v0.2.0-x86_64-unknown-linux-gnu/nginr /usr/local/bin/
+```
+
+Or build it with `cargo build --release`.
+
+The install script does the same. It checks the SHA-256 checksum first, and on Linux it lets nginr use ports 80 and 443 without root.
+
+</details>
+
+## Quick start
+
+**1. Try it without a config.** This serves a folder on http://localhost:8080.
+
+```sh
+nginr file-server --root ./public --listen :8080
+```
+
+**2. Write a file named `Nginrfile`.** Point your domain at the machine first, so that nginr can get the certificate.
+
+```nginr
+example.com {
+	root * /srv/www
+	encode
+	file_server
+}
+
+api.example.com {
+	rate_limit 100r/s
+	reverse_proxy app1:8080 app2:8080 {
+		health_uri /health
+	}
+}
+```
+
+**3. Check it and run it.**
+
+```sh
+nginr validate
+nginr run
+```
+
+After a change, `nginr reload` applies it without dropping a connection.
+
+To start it with the machine, use the [systemd service](https://svviitzerland.github.io/nginr/docs/#service).
+
+The [docs](https://svviitzerland.github.io/nginr/docs/) explain every directive with an example.
+
+## Docker
+
+The image is a download of less than 7 MB. It runs without root and on a read only disk. Certificates are kept in `/data`, so keep that volume.
+
+To use your own config, put an `Nginrfile` in a folder and mount the folder:
+
+```sh
+docker run -d --name nginr -p 80:80 -p 443:443 -v ./config:/etc/nginr:ro -v nginr:/data nginrhq/nginr
+docker exec nginr nginr reload   # after a change
+```
+
+There is a [compose file](docker/compose.yaml) to copy. The same image is on GitHub as `ghcr.io/svviitzerland/nginr`.
+
+### Sites from container labels
+
+Label a container and nginr serves it, with a certificate. When the container stops, the site goes with it.
+
+```yaml
+services:
+  app:
+    image: my/app
+    labels:
+      nginr: app.example.com
+      nginr.port: 3000
+```
+
+Containers without the label stay private. Copy the [compose file for labels](docker/compose.labels.yaml) to start. The [Traefik guide](docs/migrate/traefik.md#labels) explains every label.
+
+## Moving from another server
+
+| From | How | |
+|---|---|---|
+| nginx | `nginr adapt` converts your config | [Guide](docs/migrate/nginx.md) |
+| Caddy | Your `Caddyfile` mostly runs as it is | [Guide](docs/migrate/caddy.md) |
+| Traefik | Container labels, with fewer of them | [Guide](docs/migrate/traefik.md) |
+| Nginx Proxy Manager | Three lines per proxy host | [Guide](docs/migrate/nginx-proxy-manager.md) |
+| Apache | One block per virtual host | [Guide](docs/migrate/apache.md) |
+| HAProxy | One block per frontend | [Guide](docs/migrate/haproxy.md) |
+
+Each guide shows the old and the new config side by side and says what nginr can not do. You can [switch without downtime](docs/migrate/README.md#switching-without-downtime).
 
 ## Why nginr
 
-You should not have to choose between fast, easy and secure.
+It takes one idea from each of three servers:
+
+* **Fast like nginx.** One worker per CPU core, and nothing on the request path is shared between them.
+* **Easy like Caddy.** HTTPS is automatic, the config is short, and an error names the file and line.
+* **Safe like Pingora.** Written in Rust, so whole classes of memory bugs can not happen in its own code.
 
 | | nginx | Caddy | Pingora | **nginr** |
 |---|:---:|:---:|:---:|:---:|
@@ -56,32 +172,53 @@ You should not have to choose between fast, easy and secure.
 | Reload without restarting workers | | ✅ | | ✅ |
 | Converts your nginx.conf | | | | ✅ |
 
-## Security
+## Features
 
-nginr is written in Rust, so its own parsers and handlers can not overflow a buffer or use freed memory. The few lines of `unsafe` are direct system calls: handing sockets to a new process during upgrades, pinning workers to cores and steering connections to them. Some libraries below it are still C, mainly AWS-LC for cryptography, zstd and the memory allocator.
+**Serving**
+* Static files with ETag, ranges, precompressed files and directory listings
+* zstd, Brotli and gzip compression
+* `try_files` for single page apps
+* PHP through PHP-FPM, for WordPress, Laravel and others
+
+**Proxying**
+* HTTP/1.1, HTTP/2, h2c, WebSocket and plain TCP
+* Load balancing: round robin, weighted, least connections, sticky by IP, header or cookie, and more
+* Active and passive health checks, retries and failover
+* Response cache that asks your app once when many clients want the same page
+* Sites from container labels
+* PROXY protocol, in both directions
+
+**HTTPS and access**
+* Certificates from Let's Encrypt or your own CA, and a local CA for `localhost` and `*.test`
+* Wildcard certificates through DNS, with Cloudflare or a service of your own
+* Web application firewall, automatic bans, rate limits and CrowdSec block lists
+* Login with a password, or through Authelia, Authentik or oauth2-proxy
+* `challenge`, a small puzzle for browsers that keeps scrapers out
+
+**Operations**
+* Reload the config or upgrade the binary without dropping a connection
+* Prometheus metrics, a status page and an admin API
+* Access logs as JSON
+
+## Security
 
 On by default:
 
-* **HTTPS everywhere.** Certificates are issued and renewed for you. HTTP redirects to HTTPS.
-* **Modern TLS only.** TLS 1.2 and 1.3 through rustls and AWS-LC, with post-quantum key exchange (X25519MLKEM768) preferred.
-* **No path traversal.** `..` and its encoded forms can not leave the site root. Symbolic links you put there are followed.
-* **No leaked dotfiles.** `.git`, `.env` and other hidden files answer 404. `.well-known` still works.
-* **One path, one rule.** `/%61dmin`, `//admin` and `/x/../admin` are all `/admin` to your access rules.
-* **No spoofed client IPs.** `X-Forwarded-For` from clients is replaced unless they are a trusted proxy.
-* **Slowloris resistant.** Time limits on headers, bodies, responses and TLS handshakes.
-* **Locked admin API.** It listens on localhost only and blocks DNS rebinding and cross-site requests.
-* **Safe passwords.** Basic auth only accepts bcrypt hashes, checked off the request path.
+* **HTTPS everywhere**, with TLS 1.2 and 1.3 and post-quantum key exchange. HTTP redirects to it.
+* **No way out of the site folder.** `..` and its encoded forms do not work. Symbolic links you put there are followed.
+* **Hidden files stay hidden.** `.git` and `.env` answer 404.
+* **One path, one rule.** `/%61dmin`, `//admin` and `/x/../admin` all count as `/admin`.
+* **Real client addresses.** `X-Forwarded-For` counts only when a proxy you trust sends it.
+* **Time limits** on headers, bodies, responses and handshakes, against clients that are slow on purpose.
+* **A locked admin API**, on localhost only.
 
-One line away, with no plugins:
+nginr uses a few lines of `unsafe` Rust for system calls. Some libraries below it are C, mainly AWS-LC for cryptography, zstd and the memory allocator.
 
-* **`waf`** inspects paths, queries, cookies, forms, JSON and uploads for SQL injection, XSS, command injection, path traversal and more.
-* **`ban`** shuts out clients that keep failing, like fail2ban without the log parsing.
-* **`rate_limit`**, **`allow`**, **`deny`** and **`request_body`** limit who gets in and how much they send.
-* **`max_connections`** and **`max_connections_per_ip`** shed load.
+Releases come with checksums and signed build provenance. Found a problem? See [SECURITY.md](SECURITY.md).
 
 ### The firewall
 
-```
+```nginr
 example.com {
 	waf
 	ban 10 in 1m for 1h
@@ -89,7 +226,7 @@ example.com {
 }
 ```
 
-We measured it on public test sets. Read these numbers together, because a filter that blocks everything also detects everything.
+`waf` looks for SQL injection, XSS, command injection, path traversal and more. `ban` shuts out clients that keep failing. Start with `waf detect` to see what it would block.
 
 | Test set | Result |
 |---|---:|
@@ -98,17 +235,13 @@ We measured it on public test sets. Read these numbers together, because a filte
 | [OWASP CRS](https://github.com/coreruleset/coreruleset) regression tests, level 1, 2,085 requests | 27.6% blocked |
 | Normal browsing from open-appsec, 104,113 requests | 0.34% blocked |
 
-The rules were tuned with the first two sets, so expect less on attacks nobody has seen. The browsing sample was not used for tuning. The CRS row is low because CRS also reacts to single words such as a Java class name, and nginr does not.
+The rules were tuned with the first two sets, so expect less on attacks nobody has seen. The third row is low because nginr has a small set of precise rules and not the OWASP Core Rule Set.
 
-This is a small set of precise rules. It is not the OWASP Core Rule Set and it does not replace Cloudflare. A server can not absorb a flood larger than its own network link, and it does not know which addresses attacked someone else a minute ago. If you need that, put a CDN in front and keep `waf` on behind it. Start with `waf detect` to see what it would block.
-
-It is also cheap. On a 4 vCPU Graviton3 server `waf` cost 6% of the throughput for static files, 3% for a plain proxy and 11% for proxied requests with the headers, cookies and query of a real browser. Memory grew by 11 MB. Without `waf` in the config nothing changes.
-
-Releases are built in GitHub Actions with signed build provenance and SHA-256 checksums. The installer verifies the checksum before it installs anything. Found a problem? See [SECURITY.md](SECURITY.md).
+It does not replace Cloudflare. No server can absorb a flood larger than its own network link. If you need that, put a CDN in front and keep `waf` on behind it. [More on what it can do and what it costs](https://svviitzerland.github.io/nginr/docs/#waf).
 
 ## Benchmarks
 
-Same 4 vCPU AWS Graviton3 server, same files, same backend. nginx and Caddy tuned as their own docs suggest. Requests per second unless noted, median of three runs.
+Requests per second on the same 4 vCPU AWS Graviton3 server, median of three runs. nginx and Caddy are tuned as their own docs suggest.
 
 | Test | **nginr** | nginx 1.31 | Caddy 2 | vs nginx |
 |---|---:|---:|---:|---:|
@@ -124,152 +257,13 @@ Same 4 vCPU AWS Graviton3 server, same files, same backend. nginx and Caddy tune
 | Memory, HTTPS load | **43 MB** | 153 MB | 100 MB | 3.6x less |
 | Memory, 10k connections | **61 MB** | 141 MB | 513 MB | 2.3x less |
 
-nginr is ahead of nginx in every test and far ahead of Caddy. Two results need context. nginr compresses a file once and reuses the result, while nginx and Caddy compress on every request, and that is the whole gzip gap. In the HTTP/2 test nginr reached the network limit of the machine with a little over half its CPU in use, so its real ceiling is higher. Full method in the [docs](https://svviitzerland.github.io/nginr/docs/#benchmarks).
+Two results need context. nginr compresses a file once and keeps the result, while nginx and Caddy compress it for every request. That is the whole gzip gap. In the HTTP/2 test nginr reached the network limit of the machine, so it could do more.
 
-### At the same request rate
-
-Three identical 1 vCPU machines, one server on each. All three are sent the same number of requests per second at the same moment, and that number is raised step by step. No request failed on any of them.
-
-Plain HTTP, 1 KB file. At 100k requests per second nginr uses 51% of the CPU and nginx 90%. Caddy stops keeping up at 17k and nginx at 116k. nginr still answers 199k.
-
-![Requests answered, p99 latency, CPU and memory over HTTP](assets/bench-static.png)
-
-HTTPS, same file. At 70k requests per second nginr uses 52% of the CPU and nginx 88%. Caddy stops keeping up at 16k and nginx at 82k. nginr still answers 138k with a p99 of 6 ms.
+The next chart shows three identical 1 vCPU machines that get the same number of HTTPS requests at the same moment, step by step. Caddy stops keeping up at 16k per second and nginx at 82k. nginr still answers 138k.
 
 ![Requests answered, p99 latency, CPU and memory over HTTPS](assets/bench-tls.png)
 
-Once a server gets more requests than it can answer they queue up, which is why its latency climbs into seconds.
-
-## Install
-
-Linux and macOS, x86_64 and ARM64.
-
-```sh
-curl -fsSL https://raw.githubusercontent.com/svviitzerland/nginr/main/install.sh | sh
-```
-
-The script picks the right binary, checks its SHA-256 checksum and installs it to `/usr/local/bin`. On Linux it also lets nginr bind ports 80 and 443 without running as root.
-
-Prefer to do it by hand? Download a binary from [Releases](https://github.com/svviitzerland/nginr/releases), check it and put it on your `PATH`.
-
-```sh
-tar xzf nginr-v0.2.0-x86_64-unknown-linux-gnu.tar.gz
-sudo install -m 755 nginr-v0.2.0-x86_64-unknown-linux-gnu/nginr /usr/local/bin/
-```
-
-Building from source works too: `cargo build --release`.
-
-### Docker
-
-The image is 6 MB. It holds one static binary and nothing else, runs without root and works on a read only disk.
-
-```sh
-docker run -d --name nginr -p 80:80 -p 443:443 \
-  -v ./Nginrfile:/etc/nginr/Nginrfile:ro -v ./public:/srv:ro -v nginr:/data \
-  nginrhq/nginr
-```
-
-Certificates are kept in `/data`. After you change the config run `docker exec nginr nginr reload`. There is a [compose file](docker/compose.yaml) to copy from. `nginrhq/nginr` is the official image. The same image is on GitHub as `ghcr.io/svviitzerland/nginr`.
-
-### Sites from container labels
-
-Add `docker` to the global options and label your containers. nginr adds the route and the certificate, and removes them when the container stops.
-
-```yaml
-services:
-  app:
-    image: my/app
-    labels:
-      nginr: app.example.com
-      nginr.port: 3000
-```
-
-Containers without the label stay private. The [compose file for labels](docker/compose.labels.yaml) has the whole setup, with read only access to Docker. The [Traefik guide](docs/migrate/traefik.md) explains every label.
-
-## Quick start
-
-Serve a folder.
-
-```sh
-nginr file-server --root ./public --browse
-```
-
-Put an app behind HTTPS. nginr gets the certificate for you.
-
-```sh
-nginr reverse-proxy --from example.com --to localhost:3000
-```
-
-Or write a `Nginrfile`.
-
-```
-example.com {
-	encode zstd gzip
-	root * /srv/www
-	file_server
-}
-
-api.example.com {
-	rate_limit 100r/s
-	reverse_proxy app1:8080 app2:8080 {
-		lb_policy least_conn
-		health_uri /health
-	}
-}
-```
-
-Then run it.
-
-```sh
-nginr run
-```
-
-That is a full production setup. Both sites get certificates from Let's Encrypt, renew them on time, redirect HTTP to HTTPS and speak HTTP/2.
-
-## What you get
-
-**Serving**
-* Static files with ETag, ranges, precompressed `.br` `.zst` `.gz` files and directory listings
-* zstd, Brotli and gzip compression on the fly
-* `try_files` for single page apps
-* PHP through PHP-FPM with `php_fastcgi`, for WordPress, Laravel and others
-
-**Proxying**
-* HTTP/1.1, HTTP/2, h2c and WebSocket
-* Round robin, weighted, least connections, power of two choices, IP hash, URI hash, header hash, cookie hash and Ketama consistent hashing
-* Active and passive health checks, retries and failover
-* Response cache with a cache lock, so a burst of misses hits your app once
-* TCP proxy with `tcp/` site addresses
-* PROXY protocol, in both directions
-* Sites from container labels
-
-**Security**
-* Automatic HTTPS with ACME, plus a local CA for `localhost` and `*.test`
-* Wildcard certificates through DNS, with Cloudflare or a service of your own
-* TLS 1.3 with post-quantum key exchange (X25519MLKEM768)
-* Web application firewall, automatic bans and block lists from CrowdSec
-* `challenge`, a small puzzle for browsers that keeps scrapers out
-* `forward_auth` for Authelia, Authentik, oauth2-proxy and others
-* Basic auth, IP allow and deny lists, rate limiting and request size limits
-
-**Operations**
-* Hot reload with `nginr reload`, applied to open connections at once
-* Binary upgrade with `nginr upgrade`, no dropped connections
-* Admin API, Prometheus metrics and a status page
-* JSON access logs written off the request path
-
-## Moving from another server
-
-| From | Guide |
-|---|---|
-| nginx | `nginr adapt` converts your config. [Guide](docs/migrate/nginx.md) |
-| Caddy | Your `Caddyfile` mostly runs as it is. [Guide](docs/migrate/caddy.md) |
-| Traefik | Container labels, with fewer of them. [Guide](docs/migrate/traefik.md) |
-| Nginx Proxy Manager | Three lines per proxy host. [Guide](docs/migrate/nginx-proxy-manager.md) |
-| Apache | [Guide](docs/migrate/apache.md) |
-| HAProxy | [Guide](docs/migrate/haproxy.md) |
-
-Every guide shows the old and the new way side by side and lists what nginr can not do. [Start here](docs/migrate/README.md) for a switch without downtime.
+The [docs](https://svviitzerland.github.io/nginr/docs/#benchmarks) have the full method, and [the same chart for plain HTTP](assets/bench-static.png) is here too.
 
 ## Commands
 
@@ -288,7 +282,7 @@ Every guide shows the old and the new way side by side and lists what nginr can 
 
 ## Credits
 
-nginr stands on the shoulders of [nginx](https://nginx.org), [Caddy](https://caddyserver.com) and [Pingora](https://github.com/cloudflare/pingora). Their code and their users taught us what to build. Thank you.
+Thank you to [nginx](https://nginx.org), [Caddy](https://caddyserver.com) and [Pingora](https://github.com/cloudflare/pingora). Their code and their users taught us what to build.
 
 ## License
 

@@ -58,6 +58,18 @@ pub fn is_known(name: &str) -> bool {
     KNOWN.contains(&name)
 }
 
+/// The complaint about a directive that does not exist, with the one that was probably meant.
+pub fn unknown(n: &Node) -> String {
+    let near = crate::http::route::ORDER
+        .iter()
+        .chain(crate::http::route::SITE_LEVEL)
+        .map(|k| (crate::util::distance(&n.name, k), k))
+        .min()
+        .filter(|(d, _)| *d <= 2 && *d < n.name.len() / 2);
+    let hint = near.map_or(String::new(), |(_, k)| format!(". Did you mean '{k}'?"));
+    format!("{}: unknown directive '{}'{hint}", n.loc(), n.name)
+}
+
 pub fn build(n: &Node, b: &mut BuildCtx) -> Result<SharedHandler, String> {
     Ok(match n.name.as_str() {
         "respond" => Arc::new(Respond::build(n)?),
@@ -89,7 +101,7 @@ pub fn build(n: &Node, b: &mut BuildCtx) -> Result<SharedHandler, String> {
         )?),
         "status" => Arc::new(StatusH),
         "metrics" => Arc::new(MetricsH),
-        other => return Err(format!("{}: unknown directive '{other}'", n.loc())),
+        _ => return Err(unknown(n)),
     })
 }
 

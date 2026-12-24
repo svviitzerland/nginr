@@ -1,10 +1,12 @@
 //! Parses tokens into a generic directive tree, expanding snippets and imports.
 
 use super::lexer::{Kind, Token, tokenize};
+use crate::util::Cidr;
 use serde::Serialize;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::Duration;
 
 #[derive(Debug, Clone, Serialize)]
 pub struct Node {
@@ -24,6 +26,41 @@ impl Node {
     }
     pub fn children(&self) -> &[Node] {
         self.block.as_deref().unwrap_or(&[])
+    }
+
+    fn first<T>(&self, what: &str, read: impl Fn(&str) -> Option<T>) -> Result<T, String> {
+        let v = self.args.first().map(String::as_str).unwrap_or("");
+        read(v).ok_or_else(|| match v {
+            "" => format!("{}: {} needs a {what}", self.loc(), self.name),
+            _ => format!("{}: {} needs a {what}, not '{v}'", self.loc(), self.name),
+        })
+    }
+    /// The value of an option such as `max_fails 3`.
+    pub fn number<T: std::str::FromStr>(&self) -> Result<T, String> {
+        self.first("number", |v| v.parse().ok())
+    }
+    pub fn duration(&self) -> Result<Duration, String> {
+        self.first("duration such as 10s", crate::util::parse_duration)
+    }
+    pub fn size(&self) -> Result<u64, String> {
+        self.first("size such as 10MB", crate::util::parse_size)
+    }
+    /// Networks, with `private_ranges` for all private ones.
+    pub fn networks(&self) -> Result<Vec<Cidr>, String> {
+        if self.args.is_empty() {
+            return Err(format!("{}: {} needs an address", self.loc(), self.name));
+        }
+        let mut out = Vec::new();
+        for a in &self.args {
+            match a.as_str() {
+                "static" => {} // Caddy's word for a list that does not change
+                "private_ranges" => out.extend(Cidr::private_ranges()),
+                _ => out.push(
+                    Cidr::parse(a).ok_or_else(|| format!("{}: bad address '{a}'", self.loc()))?,
+                ),
+            }
+        }
+        Ok(out)
     }
 }
 
