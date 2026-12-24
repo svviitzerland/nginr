@@ -132,7 +132,7 @@ nginr fmt --overwrite</code></pre>
 	file_server
 }</code></pre>
 <p>Matchers: <code>path</code>, <code>path_regexp</code>, <code>host</code>, <code>method</code>, <code>header</code>, <code>header_regexp</code>, <code>query</code>, <code>remote_ip</code>, <code>client_ip</code>, <code>protocol</code> and <code>not</code>.</p>
-<p>Paths are compared after decoding. <code>/%61dmin</code>, <code>//admin</code> and <code>/x/../admin</code> all match <code>/admin</code>, so a rule can not be dodged by spelling a path another way. The upstream still gets the path as it was sent.</p>
+<p>Paths are compared after decoding. <code>/%61dmin</code>, <code>//admin</code> and <code>/x/../admin</code> all match <code>/admin</code>, so a rule can not be dodged by spelling a path another way. The upstream still gets the path as it was sent. <code>/..;/</code>, which some app servers read as <code>/../</code>, is refused with a 400.</p>
 <h3>handle and handle_path</h3>
 <p><code>handle</code> blocks are exclusive. The most specific one wins. <code>handle_path</code> also strips the matched prefix.</p>
 <pre><code>handle_path /api/* {
@@ -204,6 +204,7 @@ reverse_proxy unix//run/app.sock</code></pre>
 	}
 }</code></pre>
 <p>An upstream that sends nothing for <code>read_idle_timeout</code> (5 minutes by default) is given up on, so a hung backend can not pile up connections. If the response had not started the client gets a 504. If it had, the response is cut off there. If the upstream announces its own idle limit with <code>Keep-Alive: timeout=</code>, pooled connections are retired just before it. That removes the random 502 you get when a proxy reuses a connection the backend is closing.</p>
+<p><code>response_header_timeout</code> starts when the request has been sent in full, so a slow upload does not count against the upstream.</p>
 </section><section id="load-balancing"><h2>Load balancing</h2>
 <pre><code>reverse_proxy app1:8080 app2:8080 app3:8080 {
 	lb_policy least_conn
@@ -220,6 +221,7 @@ reverse_proxy unix//run/app.sock</code></pre>
 <tr><td><code>ketama {key}</code></td><td>Sticky by any placeholder</td></tr>
 </table></div>
 <p>Hash policies use Ketama consistent hashing, so adding a server moves as few clients as possible.</p>
+<p>Retries also work with a single upstream. <code>lb_try_duration 5s</code> keeps trying for that long, which covers the restart of an app.</p>
 </section><section id="health-checks"><h2>Health checks</h2>
 <pre><code>reverse_proxy app1:8080 app2:8080 {
 	health_uri /health
@@ -275,7 +277,7 @@ services:
 	max_size 512MB
 }
 reverse_proxy app:8080</code></pre>
-<p>Cache-Control and Expires are respected. A cache lock lets one request refresh a key while others wait, so a burst of misses hits your app once. Responses carry <code>X-Cache: HIT</code> or <code>MISS</code>.</p>
+<p>Cache-Control and Expires are respected. A cache lock lets one request refresh a key while others wait, so a burst of misses hits your app once. Responses carry <code>X-Cache: HIT</code> or <code>MISS</code>. The cache survives a reload. Event streams (<code>text/event-stream</code>) pass through as they come. So does any answer without a length that takes longer than 250 ms, and it is still kept if it ends.</p>
 <p>An expired response with an ETag or a Last-Modified date is checked with the upstream first and kept if it did not change (<code>X-Cache: REVALIDATED</code>). A successful POST, PUT, PATCH or DELETE removes what is cached for that URL. <code>CDN-Cache-Control</code> is for the cache only, <code>must-revalidate</code> and <code>stale-if-error</code> win over <code>stale</code>.</p>
 </section><section id="tcp"><h2>TCP proxy</h2>
 <pre><code>tcp/:5432 {
