@@ -44,7 +44,7 @@
 <pre><code>NGINR_VERSION=v0.2.0 sh install.sh          # a specific version
 NGINR_INSTALL_DIR=$HOME/.local/bin sh install.sh   # another folder</code></pre>
 <h3>Docker</h3>
-<p>The image is a download of less than 7 MB. It holds one static binary, runs without root and works on a read only disk.</p>
+<p>The image is a download of about 7 MB. It holds one static binary, runs without root and works on a read only disk.</p>
 <pre><code>docker run -d --name nginr -p 80:80 -p 443:443 \
   -v ./Nginrfile:/etc/nginr/Nginrfile:ro -v ./public:/srv:ro -v nginr:/data \
   nginrhq/nginr</code></pre>
