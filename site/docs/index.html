@@ -277,7 +277,7 @@ services:
 	max_size 512MB
 }
 reverse_proxy app:8080</code></pre>
-<p>Cache-Control and Expires are respected. A cache lock lets one request refresh a key while others wait, so a burst of misses hits your app once. Responses carry <code>X-Cache: HIT</code> or <code>MISS</code>. The cache survives a reload. Event streams (<code>text/event-stream</code>) pass through as they come. So does any answer without a length that takes longer than 250 ms, and it is still kept if it ends.</p>
+<p>Cache-Control and Expires are respected. A cache lock lets one request refresh a key while others wait, so a burst of misses hits your app once. Responses carry <code>X-Cache: HIT</code> or <code>MISS</code>. The cache survives a reload. Event streams (<code>text/event-stream</code>) pass through as they come. So does any answer without a length that takes longer than 250 ms, and it is still kept if it ends. Clients that ask for the same page meanwhile wait at most 5 seconds in all, then they go to the app themselves. Line by line formats without a length, like <code>application/x-ndjson</code>, are only cached when the app says for how long.</p>
 <p>An expired response with an ETag or a Last-Modified date is checked with the upstream first and kept if it did not change (<code>X-Cache: REVALIDATED</code>). A successful POST, PUT, PATCH or DELETE removes what is cached for that URL. <code>CDN-Cache-Control</code> is for the cache only, <code>must-revalidate</code> and <code>stale-if-error</code> win over <code>stale</code>.</p>
 </section><section id="tcp"><h2>TCP proxy</h2>
 <pre><code>tcp/:5432 {
