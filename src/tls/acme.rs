@@ -156,7 +156,7 @@ async fn within<T>(
 }
 
 const ANSWER: Duration = Duration::from_secs(60);
-/// For an order from its challenges to the certificate.
+/// For the CA to check a challenge or to issue the certificate, asked again and again.
 const ORDER: Duration = Duration::from_secs(300);
 
 /// `replaces` tells the CA which certificate this one renews.
@@ -180,15 +180,14 @@ pub async fn obtain(
     let dns = cfg.dns.get(domain).cloned();
     let mut tokens = Vec::new();
     let mut records = Vec::new();
-    let limit = ORDER + dns.as_ref().map_or(Duration::ZERO, |d| d.wait);
-    let issue = issue(
+    let result = issue(
         &mut order,
         domain,
         dns.as_deref(),
         &mut tokens,
         &mut records,
-    );
-    let result = within(limit, "order", issue).await;
+    )
+    .await;
     {
         let mut c = CHALLENGES.write();
         for t in &tokens {
@@ -232,8 +231,13 @@ async fn issue(
     records: &mut Vec<super::dns::Record>,
 ) -> Result<(String, String), String> {
     let mut auths = order.authorizations();
-    while let Some(a) = auths.next().await {
-        let mut a = a.map_err(|e| e.to_string())?;
+    // Every step has its limit and not all of them together: `present` must not be cut off
+    // between making a record and saying which. It has a limit of its own.
+    loop {
+        let next = async { auths.next().await.transpose().map_err(|e| e.to_string()) };
+        let Some(mut a) = within(ANSWER, "authorization", next).await? else {
+            break;
+        };
         match a.status {
             AuthorizationStatus::Valid => continue,
             AuthorizationStatus::Pending => {}
@@ -264,14 +268,12 @@ async fn issue(
                 tokens.push(token);
             }
         }
-        ch.set_ready()
-            .await
-            .map_err(|e| format!("set_ready: {e}"))?;
+        let ready = async { ch.set_ready().await.map_err(|e| format!("set_ready: {e}")) };
+        within(ANSWER, "challenge", ready).await?;
     }
-    let status = order
-        .poll_ready(&RetryPolicy::default())
-        .await
-        .map_err(|e| e.to_string())?;
+    let policy = RetryPolicy::default();
+    let ready = async { order.poll_ready(&policy).await.map_err(|e| e.to_string()) };
+    let status = within(ORDER, "order", ready).await?;
     if status != OrderStatus::Ready {
         let hint = match dns {
             Some(_) => "did the TXT record reach the name servers? A longer `wait` may help",
@@ -285,14 +287,16 @@ async fn issue(
         rcgen::CertificateParams::new(vec![domain.to_string()]).map_err(|e| e.to_string())?;
     params.distinguished_name = rcgen::DistinguishedName::new();
     let csr = params.serialize_request(&kp).map_err(|e| e.to_string())?;
-    order
-        .finalize_csr(csr.der())
-        .await
-        .map_err(|e| format!("finalize: {e}"))?;
-    let chain = order
-        .poll_certificate(&RetryPolicy::default())
-        .await
-        .map_err(|e| format!("certificate: {e}"))?;
+    let finalize = async {
+        let r = order.finalize_csr(csr.der()).await;
+        r.map_err(|e| format!("finalize: {e}"))
+    };
+    within(ANSWER, "finalize", finalize).await?;
+    let chain = async {
+        let r = order.poll_certificate(&policy).await;
+        r.map_err(|e| format!("certificate: {e}"))
+    };
+    let chain = within(ORDER, "certificate", chain).await?;
     Ok((chain, kp.serialize_pem()))
 }
 

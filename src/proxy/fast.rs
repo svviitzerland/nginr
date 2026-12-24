@@ -93,14 +93,15 @@ thread_local! {
 }
 
 /// `now` is the caller's reading of the clock: one per request is enough.
-fn pool_take(host: &Arc<str>, now: Instant) -> Option<UpConn> {
+/// The pool is shared: `idle_timeout` is that of the proxy that asks.
+fn pool_take(host: &Arc<str>, now: Instant, idle_timeout: Duration) -> Option<UpConn> {
     POOL.with(|p| {
         let mut p = p.borrow_mut();
         let hp = p
             .iter_mut()
             .find(|h| Arc::ptr_eq(&h.host, host) || h.host == *host)?;
         while let Some(c) = hp.idle.pop() {
-            if c.usable(now) {
+            if now.duration_since(c.since) < idle_timeout && c.usable(now) {
                 return Some(c);
             }
         }
@@ -206,7 +207,6 @@ fn hop(name: &str) -> bool {
     }
 }
 
-/// Parse an upstream response head and write the client's version of it into `out`.
 /// Whether `buf` holds nothing but interim (1xx) responses, the last one perhaps in part.
 fn only_interim(mut buf: &[u8]) -> bool {
     while !buf.is_empty() {
@@ -269,6 +269,21 @@ async fn upstream_read<S: FastIo>(
     }
 }
 
+fn push_int(out: &mut Vec<u8>, mut n: u64) {
+    let mut b = [0u8; 20];
+    let mut at = b.len();
+    loop {
+        at -= 1;
+        b[at] = b'0' + (n % 10) as u8;
+        n /= 10;
+        if n == 0 {
+            break;
+        }
+    }
+    out.extend_from_slice(&b[at..]);
+}
+
+/// Parse an upstream response head and write the client's version of it into `out`.
 fn response_head(
     buf: &[u8],
     out: &mut Vec<u8>,
@@ -277,9 +292,10 @@ fn response_head(
     client_close: bool,
     extra: &crate::fast::Extra,
 ) -> RespParse {
-    let mut slots = [httparse::EMPTY_HEADER; MAX_RESP_HEADERS];
-    let mut resp = httparse::Response::new(&mut slots);
-    let len = match resp.parse(buf) {
+    let mut slots = [std::mem::MaybeUninit::<httparse::Header>::uninit(); MAX_RESP_HEADERS];
+    let mut resp = httparse::Response::new(&mut []);
+    let parser = httparse::ParserConfig::default();
+    let len = match parser.parse_response_with_uninit_headers(&mut resp, buf, &mut slots) {
         Ok(httparse::Status::Complete(n)) => n,
         Ok(httparse::Status::Partial) => return RespParse::Partial,
         Err(_) => return RespParse::Bad,
@@ -418,7 +434,7 @@ fn response_head(
     } else if let Some(n) = length {
         if status != 204 {
             out.extend_from_slice(b"Content-Length: ");
-            out.extend_from_slice(n.to_string().as_bytes());
+            push_int(out, n);
             out.extend_from_slice(b"\r\n");
         }
         if bodyless {
@@ -754,7 +770,7 @@ impl ReverseProxy {
                     if can_retry {
                         if tried.len() >= self.ups.len() {
                             tried.clear();
-                            tokio::time::sleep(Duration::from_millis(250)).await;
+                            tokio::time::sleep(self.pause(attempt, started)).await;
                         }
                         continue;
                     }
@@ -842,7 +858,8 @@ impl ReverseProxy {
         } else {
             Instant::now()
         };
-        let (mut conn, mut reused) = match pool_take(&up.hostport, checkout) {
+        let (mut conn, mut reused) = match pool_take(&up.hostport, checkout, self.tcfg.idle_timeout)
+        {
             Some(c) => (c, true),
             None => (
                 within(deadline, self.dial(up)).await.ok_or(TIMED_OUT)??,

@@ -118,19 +118,21 @@ pub struct Rate {
     roll: Mutex<()>,
 }
 
-static SHARED: LazyLock<Mutex<HashMap<String, Weak<Rate>>>> = LazyLock::new(Default::default);
+/// By name and interval. A config that is turned down in the end must not replace anything.
+type Shared = HashMap<(String, Duration), Weak<Rate>>;
+static SHARED: LazyLock<Mutex<Shared>> = LazyLock::new(Default::default);
 
 impl Rate {
     /// The counts under `name`, which go on for as long as a configuration uses them.
     pub fn shared(name: String, interval: Duration) -> Arc<Rate> {
         let mut m = SHARED.lock();
         m.retain(|_, r| r.strong_count() > 0);
-        let old = m.get(&name).and_then(Weak::upgrade);
-        if let Some(r) = old.filter(|r| r.interval == interval) {
+        let key = (name, interval);
+        if let Some(r) = m.get(&key).and_then(Weak::upgrade) {
             return r;
         }
         let r = Arc::new(Rate::new(interval));
-        m.insert(name, Arc::downgrade(&r));
+        m.insert(key, Arc::downgrade(&r));
         r
     }
 

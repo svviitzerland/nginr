@@ -69,6 +69,11 @@ impl Gate {
         if crate::crowdsec::blocks(client) {
             return false;
         }
+        if target.bytes().any(|b| b == b';' || b == b'%')
+            && crate::http::hidden_dots(target.split('?').next().unwrap_or(""))
+        {
+            return false;
+        }
         if let Some(h) = &self.ban
             && let Some(FastKind::Ban(b)) = h.fast()
             && b.banned(client).is_some()

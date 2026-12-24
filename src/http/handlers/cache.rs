@@ -146,16 +146,20 @@ fn for_cdn(text: &str) -> Option<Vec<(String, Option<String>)>> {
 }
 
 pub struct Store {
-    /// `max_size` and how long anything is kept.
-    limits: (u64, Duration),
     data: Moka<String, Arc<Entry>>,
-    locks: Mutex<HashMap<String, Arc<RwLock<()>>>>,
+    locks: Mutex<HashMap<String, Slot>>,
+}
+
+/// A key that is being filled.
+struct Slot {
+    lock: Arc<RwLock<()>>,
+    /// Since when its body is on the way to the client that asked first.
+    passing: Option<Instant>,
 }
 
 impl Store {
     fn new(max_size: u64, max_age: Duration) -> Store {
         Store {
-            limits: (max_size, max_age),
             data: Moka::builder()
                 .weigher(|k: &String, v: &Arc<Entry>| {
                     (k.len() + v.body.len() + 256).min(u32::MAX as usize) as u32
@@ -174,9 +178,11 @@ impl Store {
     }
 }
 
-/// Cache zones by name. A reload finds the ones it still uses here, and the others are gone
-/// with the last configuration that had them.
-static ZONES: LazyLock<Mutex<HashMap<String, Weak<Store>>>> = LazyLock::new(Default::default);
+/// Cache zones by name and limits. A reload finds the ones it still uses here, and the
+/// others are gone with the last configuration that had them. A configuration that is turned
+/// down in the end must not replace anything, so other limits are another entry.
+type Zones = HashMap<(String, u64, Duration), Weak<Store>>;
+static ZONES: LazyLock<Mutex<Zones>> = LazyLock::new(Default::default);
 
 /// The store of a zone. Within one configuration the first one to name a zone sets its
 /// limits. With other limits than before it starts empty.
@@ -186,11 +192,10 @@ fn zone_store(b: &mut BuildCtx, name: String, max_size: u64, max_age: Duration) 
     }
     let mut z = ZONES.lock();
     z.retain(|_, s| s.strong_count() > 0);
-    let old = z.get(&name).and_then(Weak::upgrade);
-    let s = old
-        .filter(|s| s.limits == (max_size, max_age))
-        .unwrap_or_else(|| Arc::new(Store::new(max_size, max_age)));
-    z.insert(name.clone(), Arc::downgrade(&s));
+    let key = (name.clone(), max_size, max_age);
+    let old = z.get(&key).and_then(Weak::upgrade);
+    let s = old.unwrap_or_else(|| Arc::new(Store::new(max_size, max_age)));
+    z.insert(key, Arc::downgrade(&s));
     b.zones.insert(name, s.clone());
     s
 }
@@ -224,10 +229,24 @@ impl Drop for Fill {
 impl Fill {
     /// False when the key was invalidated while the answer was on its way: that answer may
     /// be from before the change.
-    fn current(&self, locks: &HashMap<String, Arc<RwLock<()>>>) -> bool {
-        locks
-            .get(&self.key)
-            .is_some_and(|l| Arc::ptr_eq(l, tokio::sync::OwnedRwLockWriteGuard::rwlock(&self.lock)))
+    fn current(&self, locks: &HashMap<String, Slot>) -> bool {
+        locks.get(&self.key).is_some_and(|s| {
+            Arc::ptr_eq(
+                &s.lock,
+                tokio::sync::OwnedRwLockWriteGuard::rwlock(&self.lock),
+            )
+        })
+    }
+
+    /// The body is slow, or has no end. Whoever asks from now on waits for `lock_timeout`
+    /// from this moment, all of them together and not each on its own.
+    fn passing(&self) {
+        let mut locks = self.store.locks.lock();
+        if self.current(&locks)
+            && let Some(s) = locks.get_mut(&self.key)
+        {
+            s.passing = Some(Instant::now());
+        }
     }
 
     fn store(&self, e: Arc<Entry>) {
@@ -267,7 +286,7 @@ impl Cache {
         let mut stale = Duration::from_secs(60);
         let mut max_size = 256 * 1024 * 1024u64;
         let mut max_item = 8 * 1024 * 1024usize;
-        let mut zone = b.name("cache");
+        let mut zone = b.name(n);
         let mut key = "{method}|{scheme}|{hostport}|{uri}".to_string();
         let mut lock_timeout = Duration::from_secs(5);
         for c in n.children() {
@@ -451,7 +470,7 @@ impl Cache {
         };
         let fresh_for = lifetime
             .map(Duration::from_secs)
-            .or(self.ttl)?
+            .or(self.ttl.filter(|_| !endless(h)))?
             .checked_sub(Duration::from_secs(age))
             .filter(|d| !d.is_zero())?;
         let strict = has("must-revalidate") || has("proxy-revalidate") || has("s-maxage");
@@ -533,6 +552,31 @@ impl Cache {
     }
 }
 
+/// Kinds of answers that are written line by line for as long as there is something to say.
+/// Without a length, and without a word from the app about how long it is good for, nobody
+/// should wait for the end of one.
+fn endless(h: &HeaderMap) -> bool {
+    let kind = h
+        .get(header::CONTENT_TYPE)
+        .map_or(&b""[..], |v| v.as_bytes());
+    let kind = kind
+        .split(|b| *b == b';')
+        .next()
+        .unwrap_or(b"")
+        .trim_ascii();
+    !h.contains_key(header::CONTENT_LENGTH)
+        && [
+            &b"application/x-ndjson"[..],
+            b"application/ndjson",
+            b"application/jsonl",
+            b"application/stream+json",
+            b"application/json-seq",
+            b"multipart/x-mixed-replace",
+        ]
+        .iter()
+        .any(|k| kind.eq_ignore_ascii_case(k))
+}
+
 /// How long a client waits for a response of unknown length to be complete. After that it
 /// gets what there is and the rest as it comes: it may be a stream without an end.
 const QUICK: Duration = Duration::from_millis(250);
@@ -557,8 +601,22 @@ struct Saved {
     status: StatusCode,
     headers: HeaderMap,
     policy: Policy,
+    /// When the response came. How long the client takes to read it does not make it newer.
+    came: (Instant, SystemTime),
     body: BytesMut,
     max: usize,
+}
+
+impl Saved {
+    fn finish(self) {
+        let e = Entry::whole(self.status, self.headers, self.body.freeze(), &self.policy);
+        let (stored, stored_wall) = self.came;
+        self.fill.store(Arc::new(Entry {
+            stored,
+            stored_wall,
+            ..e
+        }));
+    }
 }
 
 impl http_body::Body for Tee {
@@ -573,6 +631,12 @@ impl http_body::Body for Tee {
         }
         let f = std::task::ready!(Pin::new(&mut self.rest).poll_frame(cx));
         match &f {
+            // nothing comes after them, and not everyone asks again
+            Some(Ok(f)) if f.is_trailers() => {
+                if let Some(c) = self.copy.take() {
+                    c.finish();
+                }
+            }
             Some(Ok(f)) => {
                 if let Some(d) = f.data_ref()
                     && let Some(c) = &mut self.copy
@@ -587,8 +651,7 @@ impl http_body::Body for Tee {
             Some(Err(_)) => self.copy = None,
             None => {
                 if let Some(c) = self.copy.take() {
-                    let e = Entry::whole(c.status, c.headers, c.body.freeze(), &c.policy);
-                    c.fill.store(Arc::new(e));
+                    c.finish();
                 }
             }
         }
@@ -645,16 +708,20 @@ impl Handler for Cache {
                 if head {
                     break None; // don't fill from HEAD
                 }
-                let (lock, writer) = {
+                let (lock, writer, passing) = {
                     let mut locks = self.store.locks.lock();
                     match locks.get(&key) {
-                        Some(l) => (l.clone(), None),
+                        Some(s) => (s.lock.clone(), None, s.passing),
                         None => {
                             let l = Arc::new(RwLock::new(()));
                             // taken before anyone else can see it
                             let g = l.clone().try_write_owned().ok();
-                            locks.insert(key.clone(), l.clone());
-                            (l, g)
+                            let slot = Slot {
+                                lock: l.clone(),
+                                passing: None,
+                            };
+                            locks.insert(key.clone(), slot);
+                            (l, g, None)
                         }
                     }
                 };
@@ -675,7 +742,11 @@ impl Handler for Cache {
                     ctx.cache_status = Some("STALE");
                     return Ok(Self::respond(s, "STALE", head, &have));
                 }
-                let _ = tokio::time::timeout(self.lock_timeout, lock.read()).await;
+                let gone = passing.map_or(Duration::ZERO, |t| t.elapsed());
+                let left = self.lock_timeout.saturating_sub(gone);
+                if !left.is_zero() {
+                    let _ = tokio::time::timeout(left, lock.read()).await;
+                }
                 waited = true;
             };
 
@@ -767,6 +838,7 @@ impl Handler for Cache {
                     .insert("x-cache", HeaderValue::from_static("MISS"));
                 return Ok(resp);
             };
+            let came = (Instant::now(), SystemTime::now());
             let out = match self.buffer(resp).await {
                 Read::Whole(parts, body) => {
                     let entry = Entry::whole(parts.status, parts.headers, body, &policy);
@@ -781,6 +853,9 @@ impl Handler for Cache {
                     r
                 }
                 Read::Part(mut parts, body, rest) => {
+                    if let Some(g) = &guard {
+                        g.passing();
+                    }
                     let first = body.clone().freeze();
                     let copy = guard
                         .filter(|_| body.len() <= self.max_item)
@@ -789,6 +864,7 @@ impl Handler for Cache {
                             status: parts.status,
                             headers: parts.headers.clone(),
                             policy,
+                            came,
                             body,
                             max: self.max_item,
                         });

@@ -235,14 +235,22 @@ fn parse_global(nodes: &[Node]) -> Result<GlobalOptions, String> {
 
 type Task = Pin<Box<dyn Future<Output = ()> + Send>>;
 
+/// Directives that remember something from one request to the next.
+const STATEFUL: [&str; 2] = ["cache", "rate_limit"];
+
+type Places = HashMap<String, Option<String>>;
+
 pub struct BuildCtx {
     pub global: GlobalOptions,
     pub matchers: HashMap<String, Arc<MatcherSet>>,
     pub tasks: Vec<Task>,
     /// The addresses of the site being built.
     pub site: String,
-    /// How many directives of a kind this site has so far, see [`BuildCtx::name`].
-    seen: HashMap<&'static str, usize>,
+    /// What keeps state in this site: how many there are of a kind, and by their place in
+    /// the file the text of the outermost block. None when a snippet puts one place into
+    /// several. Then the names that are given away. See [`BuildCtx::name`].
+    state: HashMap<String, (usize, Places)>,
+    names: std::collections::HashSet<String>,
     /// The caches of this configuration by zone.
     pub zones: HashMap<String, Arc<crate::http::handlers::cache::Store>>,
 }
@@ -254,16 +262,55 @@ impl BuildCtx {
             matchers: HashMap::new(),
             tasks: vec![],
             site: String::new(),
-            seen: HashMap::new(),
+            state: HashMap::new(),
+            names: Default::default(),
             zones: HashMap::new(),
         }
     }
-    /// A name for a directive that keeps state. It stays the same when lines around it are
-    /// added or removed, so a reload finds what was there before.
-    pub fn name(&mut self, kind: &'static str) -> String {
-        let n = self.seen.entry(kind).or_default();
-        *n += 1;
-        format!("{} {kind} {n}", self.site)
+    /// Start with a site: who it is, and all its directives.
+    fn enter(&mut self, site: String, all: &[Node]) {
+        self.site = site;
+        self.names.clear();
+        self.state.clear();
+        for top in all {
+            self.find_state(top, top);
+        }
+    }
+    fn find_state(&mut self, d: &Node, top: &Node) {
+        if STATEFUL.contains(&d.name.as_str()) {
+            let (n, places) = self.state.entry(d.name.clone()).or_default();
+            *n += 1;
+            let text = serde_json::to_string(top).unwrap_or_default();
+            places
+                .entry(d.loc())
+                .and_modify(|t| *t = t.take().filter(|t| *t == text))
+                .or_insert(Some(text.clone()));
+        }
+        for c in d.children() {
+            self.find_state(c, top);
+        }
+    }
+    /// A name for a directive that keeps state, so that a reload finds what was there. The
+    /// only one of its kind keeps it wherever it moves and whatever changes in it. One of
+    /// several is known by the text of the block it is in. Where even that does not tell
+    /// them apart the name is a new one: better to start empty than with another's pages.
+    pub fn name(&mut self, d: &Node) -> String {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static NEW: AtomicU64 = AtomicU64::new(0);
+        let mut name = format!("{} {}", self.site, d.name);
+        if let Some((n, places)) = self.state.get(&d.name)
+            && *n > 1
+        {
+            match places.get(&d.loc()) {
+                Some(Some(text)) => name += text,
+                _ => name += &format!(" new {}", NEW.fetch_add(1, Ordering::Relaxed)),
+            }
+        }
+        // more than one in the same block
+        while !self.names.insert(name.clone()) {
+            name.push('+');
+        }
+        name
     }
     /// Register a background task owned by this configuration generation.
     pub fn spawn(&mut self, f: impl Future<Output = ()> + Send + 'static) {
@@ -748,8 +795,9 @@ pub fn build(mut doc: Document, source: String) -> Result<Runtime, String> {
         }
         // Compile the route once per site block.
         b.matchers.clear();
-        b.site = site.addresses.join(",");
-        b.seen.clear();
+        let ips: Vec<String> = bind_ips.iter().map(IpAddr::to_string).collect();
+        let who = format!("{} on {}", site.addresses.join(","), ips.join(","));
+        b.enter(who, &site.directives);
         let entries = compile_block(&directives, &mut b, true)?;
         let mut errors = Vec::new();
         for d in &site.directives {

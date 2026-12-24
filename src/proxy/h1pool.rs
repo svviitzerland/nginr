@@ -16,8 +16,8 @@ use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
 type Sender = SendRequest<Body>;
-/// An unused connection, and until when it may be used.
-type Idle = (Sender, Mark, Instant);
+/// An unused connection, since when, and for how long at most.
+type Idle = (Sender, Mark, Instant, Duration);
 
 thread_local! {
     static IDLE: RefCell<HashMap<Box<str>, Vec<Idle>, ahash::RandomState>> = RefCell::new(HashMap::default());
@@ -49,7 +49,7 @@ pub fn keep_swept() {
             let here = IDLE.with(|m| {
                 let mut m = m.borrow_mut();
                 m.retain(|_, list| {
-                    list.retain(|(s, _, until)| !s.is_closed() && now < *until);
+                    list.retain(|(s, _, t, keep)| !s.is_closed() && now.duration_since(*t) < *keep);
                     !list.is_empty()
                 });
                 m.is_empty()
@@ -79,13 +79,14 @@ impl std::fmt::Display for PoolError {
 }
 
 /// An idle connection that is still open, or None.
-fn take_idle(hostport: &str) -> Option<(Sender, Mark)> {
+fn take_idle(hostport: &str, idle_timeout: Duration) -> Option<(Sender, Mark)> {
     IDLE.with(|m| {
         let mut m = m.borrow_mut();
         let list = m.get_mut(hostport)?;
         let now = Instant::now();
-        while let Some((s, m, until)) = list.pop() {
-            if !s.is_closed() && now < until {
+        while let Some((s, m, t, keep)) = list.pop() {
+            // the pool is shared, and whoever put it there may have had a longer limit
+            if !s.is_closed() && now.duration_since(t) < keep.min(idle_timeout) {
                 return Some((s, m));
             }
         }
@@ -98,16 +99,16 @@ pub fn put_idle(hostport: &str, s: Sender, mark: Mark, max_idle: usize, keep: Du
         return;
     }
     keep_swept();
-    let until = Instant::now() + keep;
+    let idle = (s, mark, Instant::now(), keep);
     IDLE.with(|m| {
         let mut m = m.borrow_mut();
         if let Some(list) = m.get_mut(hostport) {
             if list.len() < max_idle {
-                list.push((s, mark, until));
+                list.push(idle);
             }
             return;
         }
-        m.insert(hostport.into(), vec![(s, mark, until)]);
+        m.insert(hostport.into(), vec![idle]);
     });
 }
 
@@ -152,11 +153,12 @@ pub async fn send(
     hostport: &str,
     req: http::Request<Body>,
     dial_timeout: Duration,
+    idle_timeout: Duration,
     idempotent: bool,
     in_use: &InUse,
 ) -> Result<(http::Response<hyper::body::Incoming>, Sender, Mark), PoolError> {
     let mut req = req;
-    if let Some((mut s, mark)) = take_idle(hostport)
+    if let Some((mut s, mark)) = take_idle(hostport, idle_timeout)
         // it is idle, so this is a formality: never wait on it for long
         && (s.is_ready()
             || matches!(

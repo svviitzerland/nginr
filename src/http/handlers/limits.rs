@@ -231,7 +231,7 @@ impl RateLimit {
             )
         })?;
         Ok(RateLimit {
-            rate: Rate::shared(b.name("rate_limit"), window),
+            rate: Rate::shared(b.name(n), window),
             limit: limit + burst,
             key,
             window,
