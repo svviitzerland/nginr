@@ -38,10 +38,9 @@ There is no `xcaddy`. The parts above are in the binary.
 |---|---|
 | `php_fastcgi` with `split`, `try_files` or `capture_stderr` | drop them, the rest works |
 | `reverse_proxy … { transport fastcgi }` | `php_fastcgi` |
-| `reverse_proxy unix//run/app.sock` | let the app listen on a port of localhost |
 | `@m expression …` | the matching named matchers: `path`, `method`, `header`, `query`, `not` |
 | `servers { client_ip_headers … }` | `X-Forwarded-For` is always the one that is read |
-| `log { output file x { roll_size … } }` | the roll options have no effect, use `logrotate` with `copytruncate` |
+| `log { output file x }` rolls at 100 MiB by itself | add `roll_size 100MiB`, old files are `x.1`, `x.2` and so on, not compressed |
 
 ## Certificates
 

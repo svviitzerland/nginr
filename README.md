@@ -166,7 +166,7 @@ You should not have to choose between fast, easy and secure.
 * PHP through PHP-FPM with `php_fastcgi`, for WordPress, Laravel and others
 
 **Proxying**
-* HTTP/1.1, HTTP/2, h2c and WebSocket
+* HTTP/1.1, HTTP/2, h2c and WebSocket, over TCP or a unix socket
 * Round robin, weighted, least connections, power of two choices, IP hash, URI hash, header hash, cookie hash and Ketama consistent hashing
 * Active and passive health checks, retries and failover
 * Response cache with a cache lock, so a burst of misses hits your app once
@@ -186,7 +186,7 @@ You should not have to choose between fast, easy and secure.
 * Hot reload with `nginr reload`, applied to open connections at once
 * Binary upgrade with `nginr upgrade`, no dropped connections
 * Admin API, Prometheus metrics and a status page
-* JSON access logs written off the request path
+* JSON access logs written off the request path, with rotation
 
 ## Security
 

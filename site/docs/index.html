@@ -190,7 +190,8 @@ request_header X-Request-Id {request_id}</code></pre>
 </section><section id="reverse-proxy"><h2>Reverse proxy</h2>
 <pre><code>reverse_proxy localhost:3000
 reverse_proxy https://api.internal:8443
-reverse_proxy h2c://grpc:50051</code></pre>
+reverse_proxy h2c://grpc:50051
+reverse_proxy unix//run/app.sock</code></pre>
 <p>WebSockets just work. nginr keeps the client Host header for HTTP upstreams and sets correct <code>X-Forwarded-For</code>, <code>-Proto</code> and <code>-Host</code> headers. Incoming forwarded headers are only trusted from <code>trusted_proxies</code>.</p>
 <pre><code>reverse_proxy app:8080 {
 	header_up X-Real-IP {remote_host}
@@ -274,7 +275,8 @@ services:
 	max_size 512MB
 }
 reverse_proxy app:8080</code></pre>
-<p>Cache-Control and Expires are respected. A cache lock lets one request refresh a key while others wait, so a burst of misses hits your app once. Responses carry <code>x-cache: HIT</code> or <code>MISS</code>.</p>
+<p>Cache-Control and Expires are respected. A cache lock lets one request refresh a key while others wait, so a burst of misses hits your app once. Responses carry <code>X-Cache: HIT</code> or <code>MISS</code>.</p>
+<p>An expired response with an ETag or a Last-Modified date is checked with the upstream first and kept if it did not change (<code>X-Cache: REVALIDATED</code>). A successful POST, PUT, PATCH or DELETE removes what is cached for that URL. <code>CDN-Cache-Control</code> is for the cache only, <code>must-revalidate</code> and <code>stale-if-error</code> win over <code>stale</code>.</p>
 </section><section id="tcp"><h2>TCP proxy</h2>
 <pre><code>tcp/:5432 {
 	proxy db1:5432 db2:5432 {
@@ -416,6 +418,15 @@ challenge @pages {
 	output file /var/log/nginr/access.log
 	format json        # or common, console
 }</code></pre>
+<p>To keep the log from filling the disk, let it roll:</p>
+<pre><code>log {
+	output file /var/log/nginr/access.log {
+		roll_size 100MiB
+		roll_keep 10       # access.log.1 to access.log.10
+		roll_keep_for 30d  # and none older than this
+	}
+}</code></pre>
+<p><code>logrotate</code> works too, without <code>copytruncate</code> and without a signal. nginr sees within a second that the file was moved and starts a new one.</p>
 <p>Each worker collects its own lines and a background thread writes them every 100 ms, so logging costs a request almost nothing and a slow disk never slows one. Lines from different workers can land slightly out of order. Sort on <code>ts</code> if order matters. Sites with <code>log</code> still run on the fast engines.</p>
 </section><section id="global-options"><h2>Global options</h2>
 <pre><code>{
