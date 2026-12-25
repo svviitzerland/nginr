@@ -252,7 +252,7 @@ impl<'f> Req<'f> {
         // An HTTP/1 server is about to read this. Whatever could end a line or a word in it,
         // or has a meaning of its own, is not for a shortcut.
         let clean = |v: &[u8]| v.iter().all(|b| (0x21..0x7f).contains(b));
-        if !clean(self.path) || self.path.contains(&b'#') {
+        if !clean(self.path) || self.path.contains(&b'#') || !clean(self.authority) {
             return None;
         }
         let path = std::str::from_utf8(self.path).ok()?;
