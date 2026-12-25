@@ -33,6 +33,8 @@
     <a class="brand" href="../" aria-label="nginr, home"><img src="../assets/logo.svg" alt="" width="22" height="24">nginr</a>
     <nav aria-label="Main">
       <a href="../architecture/" aria-current="page">How it works</a>
+      <a href="../#ai">AI</a>
+      <a class="wide mid" href="../#interface">Interface</a>
       <a class="wide" href="../#benchmarks">Speed</a>
       <a class="wide" href="../#security">Security</a>
       <a class="wide mid" href="../plugins/">Plugins</a>
@@ -50,7 +52,7 @@
   <div class="steps">
     <section class="step" id="map" data-step>
       <h1>How nginr works</h1>
-      <p class="simple">Think of a reception desk. Visitors come in on the left, your apps are on the right, and four workers stand between them. Each worker looks after its own visitors from start to finish, so nobody waits for another desk.</p>
+      <p class="simple">Think of a reception desk. Visitors come in on the left, your apps and AI models are on the right, and four workers stand between them. Each worker looks after its own visitors from start to finish, so nobody waits for another desk.</p>
       <div class="keys">
         <button class="btn" type="button" data-act="file">Open a picture</button>
         <button class="btn plain" type="button" data-act="proxy">Use an app</button>
@@ -138,6 +140,22 @@
       <div><dt>HTTP/2 and HTTP/3 clients</dt><dd>A proxied request without a body takes the short way as well. The answer goes from the backend's bytes straight into the client's compressed headers. A request with a body runs on the full pipeline.</dd></div>
     </dl>
     </section>
+    <section class="step" id="ai" data-step>
+      <h2>AI takes the same door <sup class="flag ai">Experimental</sup></h2>
+      <p class="simple">Your apps ask nginr as if it were the AI. It checks the key of the app, puts the real one in its place and asks a model. If that one is down, the next one on your list answers.</p>
+      <div class="keys">
+        <button class="btn" type="button" data-act="ask">Ask an AI</button>
+        <button class="btn plain" type="button" data-act="hush" aria-pressed="false">Take Claude down</button>
+      </div>
+      <h3 class="curious">Curious? Pick one.</h3>
+      <dl class="facts">
+      <div><dt>When the next one is asked</dt><dd>After no connection, no answer in time, too many requests, any error of the server, or a refused key. The one that failed is left alone for 10 seconds, or as long as it says itself.</dd></div>
+      <div><dt>Two languages</dt><dd>Models speak the language of OpenAI or that of Anthropic. nginr translates only if your app speaks the other one, also while the answer is still coming.</dd></div>
+      <div><dt>A begun answer stays</dt><dd>Once the first words are out, nginr does not switch models. If the line breaks, your app gets an error and not half an answer that looks whole.</dd></div>
+      <div><dt>Where the keys are</dt><dd>Those of your providers are encrypted on disk with AES-256-GCM. Of the keys for your apps only a hash is kept.</dd></div>
+      <div><dt>What is written down</dt><dd>Which key asked, who answered and how many tokens it took. Questions and answers are not logged.</dd></div>
+    </dl>
+    </section>
     <section class="step" id="limits" data-step>
       <h2>Nobody can block the line</h2>
       <p class="simple">Some visitors go silent, by accident or on purpose. nginr is patient, but not forever. Pick a moment to go silent.</p>
@@ -181,7 +199,7 @@
       <button class="turn" type="button" data-home>Reset the view</button>
     </div>
     <nav class="dots" aria-label="Chapters">
-      <a href="#map">The whole machine</a><a href="#lanes">A short way and a careful way</a><a href="#memory">Quiet visitors cost almost nothing</a><a href="#files">Answers that are ready before you ask</a><a href="#proxy">A broken app is skipped</a><a href="#limits">Nobody can block the line</a><a href="#reload">New settings, no closing time</a>
+      <a href="#map">The whole machine</a><a href="#lanes">A short way and a careful way</a><a href="#memory">Quiet visitors cost almost nothing</a><a href="#files">Answers that are ready before you ask</a><a href="#proxy">A broken app is skipped</a><a href="#ai">AI takes the same door</a><a href="#limits">Nobody can block the line</a><a href="#reload">New settings, no closing time</a>
     </nav>
   </div>
 </div>
@@ -216,7 +234,7 @@
   <div class="wrap foot">
     <div>
       <a class="brand" href="../"><img src="../assets/logo.svg" alt="" width="28" height="30">nginr</a>
-      <p>Free and open source. Written in Rust, with thanks to nginx, Caddy and Pingora for the ideas.</p>
+      <p>For your web and your AI. Free, open source and written in Rust, with thanks to nginx, Caddy and Pingora for the ideas.</p>
     </div>
     <nav aria-label="Start">
       <h2>Start</h2>
@@ -227,6 +245,8 @@
     <nav aria-label="Learn">
       <h2>Learn</h2>
       <a href="../architecture/">How it works</a>
+      <a href="../#ai">AI</a>
+      <a href="../#interface">Web interface</a>
       <a href="../docs/">Docs</a>
       <a href="../plugins/">Plugins</a>
       <a href="../docs/#benchmarks">Benchmarks</a>
