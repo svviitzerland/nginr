@@ -6,7 +6,6 @@
   const show = $('[data-show]');
   if (!show) return;
   const calm = matchMedia('(prefers-reduced-motion: reduce)').matches;
-  const rest = ms => new Promise(r => setTimeout(r, ms));
   const ui = $('[data-ui]', show);
   const win = $('[data-win]', show);
 
@@ -106,7 +105,7 @@
     roll.inert = true;
     ui.append(veil);
     shut = close;
-    // the tour must not pull the page to itself
+    // the story must not pull the page to itself
     if (byHand) $('input:not(:disabled), button', box)?.focus({ preventScroll: true });
   };
 
@@ -246,6 +245,7 @@
   }
   function open(id) {
     page = id;
+    cap.textContent = PAGES[id][0];
     same(PAGES[id][1]);
     paint();
     roll.scrollTop = 0;
@@ -275,161 +275,203 @@
   }).observe(win);
 
   /* ---------- light and dark, wide and narrow ---------- */
-  function look(to) {
+  function look(to, now) {
     const set = () => {
       ui.dataset.theme = to;
       turn.replaceChildren(icon(to === 'dark' ? 'moon' : 'sun'));
-      $$('[data-look]', show).forEach(b => b.setAttribute('aria-pressed', String(b.dataset.look === to)));
     };
-    if (calm || !document.startViewTransition || ui.dataset.theme === to) set(); else document.startViewTransition(set);
+    if (now || calm || !document.startViewTransition || ui.dataset.theme === to) set(); else document.startViewTransition(set);
   }
   look('dark');
-  $$('[data-look]', show).forEach(b => b.addEventListener('click', () => look(b.dataset.look)));
   const size = to => {
     win.classList.toggle('phone', to === 'phone');
     $$('[data-size]', show).forEach(b => b.setAttribute('aria-pressed', String(b.dataset.size === to)));
   };
   $$('[data-size]', show).forEach(b => b.addEventListener('click', () => size(b.dataset.size)));
 
-  /* ---------- a guided tour, with a hand that clicks ---------- */
-  const guide = $('[data-tour]', show);
+  /* ---------- the ride: the page stands still and scrolling plays the story ---------- */
+  const ride = $('[data-ride]', show);
+  const cap = $('[data-cap]', show);
   let byHand = true;
-  let trip = 0;
+  open('overview');
+  cap.textContent = 'Try it';
+  same('nginr site list', 'Click around. The data is made up. This is the same in a terminal.');
+
+  // the wheel moves the page, not what is in the window, until somebody clicks into it
+  addEventListener('pointerdown', e => win.classList.toggle('held', win.contains(e.target)));
+  win.addEventListener('focusin', () => { if (byHand) win.classList.add('held'); });
+  // no room for it on a phone that lies on its side
+  if (calm || innerHeight < 560) return;
+  show.classList.add('rides');
+
+  const socket = $('[data-socket]', show);
+  const s = window.Iso(socket, 26);
+  s.block(0, 0, 0, 8, 6, 1.3, 'lit');
+  s.face(null, 'slot', [[2.4, 1.6, 1.3], [5.6, 1.6, 1.3], [5.6, 4.4, 1.3], [2.4, 4.4, 1.3]]);
+  s.sign(null, -0.02, 1.3, 0.1, 1.1, './assets/logo-sign.svg');
+  const card = s.group('card3');
+  s.block(2.5, 1.7, 0.9, 3, 2.6, 1.1, 'open', card);
+  s.block(3.2, 2.3, 2, 1.6, 1.4, 0.3, 'warm', card);
+  s.tag([4, 3, 3.6], 'web interface', 'middle', 0, card);
+  s.tag([4, 6.4, 0], 'nginr', 'middle', 24);
+  s.fit(8);
+  // room for the card while it is out
+  const [x, y, w, t] = socket.getAttribute('viewBox').split(' ').map(Number);
+  socket.setAttribute('viewBox', `${x} ${y - 110} ${w} ${t + 110}`);
+
   const hand = h('div', { class: 'hand', 'aria-hidden': 'true' });
   hand.innerHTML = '<svg viewBox="0 0 26 30" width="26" height="30"><path d="M3 2.500v20l5.300-4.600 3.600 8.300 3.800-1.700-3.600-8.100 7-.6Z"/></svg>';
   win.append(hand);
-  const stop = () => {
-    trip++;
-    byHand = true;
-    hand.className = 'hand';
-    guide.textContent = 'Show me around';
-  };
-  const tour = async () => {
-    stop();
-    const mine = trip;
-    const gone = () => mine !== trip;
-    shut?.();
-    byHand = false;
-    guide.textContent = 'Stop';
-    const at = async (q, click = true) => {
-      const e = typeof q === 'string' ? $(q, ui) : q;
-      if (gone() || !e) return null;
-      const r = e.getBoundingClientRect();
-      const w = win.getBoundingClientRect();
-      hand.style.transform = `translate(${r.left - w.left + Math.min(r.width / 2, 120)}px, ${r.top - w.top + r.height / 2}px)`;
-      hand.classList.add('on');
-      await rest(calm ? 100 : 950);
-      if (gone()) return null;
-      if (click) { hand.classList.add('hit'); await rest(130); hand.classList.remove('hit'); if (gone()) return null; e.click(); }
-      await rest(350);
-      return e;
-    };
-    const type = async (name, text) => {
-      const e = await at(`.form3 input[name="${name}"]`, false);
-      if (!e) return;
-      for (let i = 1; i <= text.length; i++) {
-        if (gone()) return;
-        e.value = text.slice(0, i);
-        e.dispatchEvent(new Event('input'));
-        await rest(calm ? 0 : 45);
-      }
-      await rest(250);
-    };
-    const free = (list, k, name) => { let n = name; for (let i = 2; list.some(o => o[k] === n); i++) n = name.replace(/^(\w+)/, `$1${i}`); return n; };
-    open('overview');
-    await rest(1600);
-    await at('[data-page="sites"]');
-    await at('[data-id="add-site"]');
-    await type('address', free(sites, 'address', 'app.example.com'));
-    await type('to', 'localhost:5000');
-    await at('.form3 [type="submit"]');
-    if (gone()) return;
-    await rest(3400);
-    await at('[data-page="ai"]');
-    await rest(500);
-    await at('[data-id="add-key"]');
-    await type('name', free(keys, 'name', 'phone'));
-    await type('limit', '200k/day');
-    await at('.form3 [type="submit"]');
-    if (gone()) return;
-    await rest(2200);
-    await at('[data-page="safety"]');
-    if (gone()) return;
-    await rest(1700);
-    await at('.turn3');
-    if (gone()) return;
-    await rest(1600);
-    await at('[data-page="overview"]');
-    if (!gone()) stop();
-  };
-  guide.addEventListener('click', () => (byHand ? tour() : (stop(), shut?.())));
-  // whoever takes over is alone with the page. Clicks of the hand itself do not count.
-  ['pointerdown', 'keydown', 'wheel'].forEach(t => win.addEventListener(t, e => { if (e.isTrusted && !byHand) { stop(); } }, { passive: true }));
 
-  /* ---------- plugged in or not ---------- */
-  const plug = $('[data-plug]', show);
-  const typed = $('[data-typed]', show);
-  const socket = $('[data-socket]', show);
-  {
-    const s = window.Iso(socket, 26);
-    s.block(0, 0, 0, 8, 6, 1.3, 'lit');
-    s.face(null, 'slot', [[2.4, 1.6, 1.3], [5.6, 1.6, 1.3], [5.6, 4.4, 1.3], [2.4, 4.4, 1.3]]);
-    s.sign(null, -0.02, 1.3, 0.1, 1.1, './assets/logo-sign.svg');
-    const g = s.group('card3');
-    s.block(2.5, 1.7, 0.9, 3, 2.6, 1.1, 'open', g);
-    s.block(3.2, 2.3, 2, 1.6, 1.4, 0.3, 'warm', g);
-    s.tag([4, 3, 3.6], 'web interface', 'middle', 0, g);
-    s.tag([4, 6.4, 0], 'nginr', 'middle', 24);
-    s.fit(8);
-    // room for the card while it is out
-    const [x, y, w, t] = socket.getAttribute('viewBox').split(' ').map(Number);
-    socket.setAttribute('viewBox', `${x} ${y - 110} ${w} ${t + 110}`);
-  }
-  let moving = 0;
+  // where each part begins, where its button leads, and its words
+  const END = 5.9;
   const CMD = 'sudo nginr add ui';
-  const unplug = () => {
-    moving++;
-    stop();
-    shut?.();
-    show.classList.add('bare');
-    ui.inert = true;
-    socket.classList.remove('in');
-    typed.textContent = 'sudo nginr remove ui';
-    plug.textContent = 'Plug it in';
-    plug.classList.remove('plain');
+  const PARTS = [
+    [-9, 1, 'Plug it in', 'One command, and nginr has a page of its own.', CMD],
+    [1.45, 2.2, 'Add a site', 'Say where your app runs. The certificate comes by itself.', 'nginr site add app.example.com localhost:5000'],
+    [2.95, 3.5, 'Use your AI', 'Each app gets its own key, with a limit if you like.', 'nginr ai key phone --limit 200k/day'],
+    [4.1, 4.4, 'Stay safe', 'See who was kept out, and let a friend back in.', ''],
+    [4.85, END, 'Your turn', 'Light or dark, click around. The data is made up.', ''],
+  ];
+  // what is on the screen from a moment on. The hand goes to what is pressed next.
+  const SITE = { page: 'sites', form: siteForm };
+  const KEY = { page: 'ai', site: 2, form: keyForm };
+  const KEYS = [
+    [-9, { page: 'overview' }],
+    [1.45, { page: 'overview', hand: '[data-page="sites"]' }],
+    [1.7, { page: 'sites', hand: '[data-id="add-site"]' }],
+    [1.9, { ...SITE, hand: '[name="address"]' }],
+    [2.25, { ...SITE, hand: '[name="to"]' }],
+    [2.5, { ...SITE, hand: '[type="submit"]' }],
+    [2.62, { page: 'sites', site: 1 }],
+    [2.82, { page: 'sites', site: 2, hand: '[data-page="ai"]' }],
+    [3.05, { page: 'ai', site: 2, hand: '[data-id="add-key"]' }],
+    [3.25, { ...KEY, hand: '[name="name"]' }],
+    [3.45, { ...KEY, hand: '[name="limit"]' }],
+    [3.68, { ...KEY, hand: '[type="submit"]' }],
+    [3.8, { page: 'ai', site: 2, key: true }],
+    [4.1, { page: 'ai', site: 2, key: true, hand: '[data-page="safety"]' }],
+    [4.3, { page: 'safety', site: 2, key: true }],
+    [4.7, { page: 'safety', site: 2, key: true, hand: '[data-page="overview"]' }],
+    [4.88, { page: 'overview', site: 2, key: true, hand: '.turn3' }],
+    [5.6, { page: 'overview', site: 2, key: true, light: true }],
+  ];
+  const TYPED = [['address', 'app.example.com', 1.95, 2.22], ['to', 'localhost:5000', 2.28, 2.48], ['name', 'phone', 3.28, 3.43], ['limit', '200k/day', 3.48, 3.66]];
+  const part = (p, a, b) => Math.min(1, Math.max(0, (p - a) / (b - a)));
+  const last = (list, p) => list.reduce((n, k, i) => (p >= k[0] ? i : n), 0);
+
+  const rail = $('[data-rail]', show);
+  const bars = PARTS.map(([, to, name]) => h('button', { type: 'button', onclick: () => {
+    scrollTo({ top: scrollY + ride.getBoundingClientRect().top + to / END * room(), behavior: 'smooth' });
+  } }, h('i'), name));
+  rail.append(...bars);
+  const room = () => ride.offsetHeight - ride.firstElementChild.offsetHeight;
+
+  const newSite = { address: 'app.example.com', kind: 'proxy', to: 'localhost:5000', all: 0, bad: 0, ms: 0 };
+  const newKey = { name: 'phone', models: 'All models', used: 0, limit: '200k/day', max: 200 };
+  const put = (list, o, on, id) => {
+    const i = list.indexOf(o);
+    if (on && i < 0 && !list.some(e => e[id] === o[id])) { list.push(o); fresh = o; }
+    if (!on && i >= 0) list.splice(i, 1);
   };
-  const plugIn = async () => {
-    const mine = ++moving;
-    plug.textContent = 'Unplug it';
-    plug.classList.add('plain');
-    if (!calm) {
-      for (let i = 0; i <= CMD.length; i++) { typed.textContent = CMD.slice(0, i) || ' '; await rest(38); if (mine !== moving) return; }
-      socket.classList.add('in');
-      await rest(750);
-      if (mine !== moving) return;
+  let key = 0;
+  let form3 = null;
+  let theme = false;
+  const enter = k => {
+    byHand = false;
+    win.classList.remove('held');
+    if (form3 !== k.form || (k.form && !shut)) {
+      shut?.();
+      form3 = k.form;
+      if (!k.form) form3 = undefined;
     }
-    typed.textContent = CMD;
-    show.classList.remove('bare');
-    ui.inert = false;
-    await rest(1300);
+    newSite.waits = k.site === 1;
+    put(sites, newSite, k.site, 'address');
+    put(keys, newKey, k.key, 'name');
+    page = k.page;
+    paint();
+    roll.scrollTop = 0;
+    // what was just added has to be on the screen
+    const news = (k.key && page === 'ai' && keys.indexOf(newKey)) || (k.site && page === 'sites' && sites.indexOf(newSite));
+    const li = news > 0 && $$('.rows', body)[page === 'ai' ? 1 : 0].children[news];
+    if (li) roll.scrollTop = li.offsetTop + li.offsetHeight + 110 - roll.clientHeight;
+    if (k.form && !shut) k.form();
+    if (theme !== !!k.light) { theme = !!k.light; ui.dataset.theme = ''; look(theme ? 'light' : 'dark', true); }
+    byHand = true;
   };
-  plug.addEventListener('click', () => (show.classList.contains('bare') ? plugIn() : unplug()));
-  open('overview');
-  same('nginr site list', 'Try it. The data is made up. This is the same in a terminal.');
-  // it plugs itself in for whoever comes by, and shows itself once
-  if (!calm) {
-    unplug();
-    typed.textContent = CMD;
-    const io = new IntersectionObserver(async es => {
-      if (!es.some(e => e.isIntersecting)) return;
-      io.disconnect();
-      if (!show.classList.contains('bare')) return;
-      await rest(500);
-      if (!show.classList.contains('bare')) return;
-      const mine = moving + 1;
-      await plugIn();
-      if (mine === moving && byHand && !shut && page === 'overview') tour();
-    }, { threshold: 0.45 });
-    io.observe(win.parentElement);
-  }
+  const point = k => {
+    const e = k.hand && ($(`.form3 ${k.hand}`, ui) || $(k.hand, ui));
+    hand.classList.toggle('on', !!e);
+    if (!e) return;
+    // where it is without the tilt of the window
+    let [left, top] = [0, 0];
+    for (let n = e; n && n !== win; n = n.offsetParent) { left += n.offsetLeft - n.scrollLeft; top += n.offsetTop - n.scrollTop; }
+    hand.style.transform = `translate(${left + Math.min(e.offsetWidth / 2, 120)}px, ${top + e.offsetHeight / 2}px)`;
+  };
+  // the light page, a picture that grows out of the switch
+  let sun = null;
+  const dawn = q => {
+    if (!q || q === 1) { sun?.remove(); sun = null; return; }
+    if (!sun) {
+      sun = ui.cloneNode(true);
+      sun.dataset.theme = 'light';
+      sun.classList.add('sun');
+      sun.inert = true;
+      sun.setAttribute('aria-hidden', 'true');
+      $('.turn3', sun).replaceChildren(icon('sun'));
+      hand.before(sun);
+    }
+    const [r, w] = [turn.getBoundingClientRect(), ui.getBoundingClientRect()];
+    sun.style.clipPath = `circle(${q * 125}% at ${r.left - w.left + 20}px ${r.top - w.top + 20}px)`;
+  };
+
+  let at = null;
+  let going = 0;
+  let chapter = -1;
+  const play = () => {
+    const goal = Math.min(END, -ride.getBoundingClientRect().top / room() * END);
+    // far away there is nothing to see, so nothing has to glide
+    if (at === null || goal < -2.5) at = goal;
+    at += (goal - at) * 0.13;
+    if (Math.abs(goal - at) < 0.002) at = goal;
+    const p = at;
+
+    const k = last(KEYS, p);
+    if (k !== key) { key = k; enter(KEYS[k][1]); point(KEYS[k][1]); say(); }
+    if (form3 && shut) {
+      TYPED.forEach(([name, text, a, b]) => {
+        const e = $(`.form3 [name="${name}"]`, ui);
+        const now = text.slice(0, Math.round(text.length * part(p, a, b)));
+        if (!e || e.value === now || win.classList.contains('held')) return;
+        e.value = now;
+        e.dispatchEvent(new Event('input'));
+      });
+    }
+    const c = last(PARTS, p);
+    if (c !== chapter) { chapter = c; say(); bars.forEach((b, i) => b.toggleAttribute('aria-current', i === c)); }
+    if (!c) $('[data-same]', show).textContent = CMD.slice(0, Math.round(CMD.length * part(p, -0.6, 0.05))) || ' ';
+    bars.forEach((b, i) => b.style.setProperty('--full', part(p, Math.max(-0.6, PARTS[i][0]), PARTS[i + 1]?.[0] ?? END)));
+
+    // the card falls into its place, then the window grows out of it
+    const drop = part(p, 0, 0.42) ** 2;
+    card.style.transform = `translate(${-104 * (1 - drop)}px, ${-112 * (1 - drop)}px)`;
+    const up = 1 - (1 - part(p, 0.45, 1)) ** 3;
+    socket.style.opacity = 1 - part(p, 0.45, 0.62);
+    win.style.transform = up < 1 ? `translateY(${(1 - up) * 14}%) rotateX(${(1 - up) * 66}deg) scale(${0.6 + up * 0.4})` : '';
+    win.style.opacity = part(p, 0.45, 0.6);
+    win.style.visibility = up ? '' : 'hidden';
+    dawn(part(p, 4.98, 5.6));
+    going = at === goal ? 0 : requestAnimationFrame(play);
+  };
+  const say = () => {
+    const [, , name, text, code] = PARTS[Math.max(0, chapter)];
+    cap.textContent = name;
+    same(code, text);
+  };
+  const wake = () => { if (!going) going = requestAnimationFrame(play); };
+  addEventListener('scroll', wake, { passive: true });
+  addEventListener('resize', () => { wake(); point(KEYS[key][1]); });
+  // whoever takes over does not need the hand
+  win.addEventListener('pointerdown', () => hand.classList.remove('on'));
+  play();
 })();
