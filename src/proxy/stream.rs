@@ -146,9 +146,8 @@ impl StreamProxy {
                     let _busy = up.state.begin();
                     up.state.requests.inc();
                     // finds peers that vanished without a word
-                    let ka = socket2::TcpKeepalive::new().with_time(Duration::from_secs(60));
-                    let _ = socket2::SockRef::from(&inbound).set_tcp_keepalive(&ka);
-                    let _ = socket2::SockRef::from(&out).set_tcp_keepalive(&ka);
+                    // the client's side has it from the listener
+                    crate::server::listener::keep_alive(&out);
                     if let Some(v2) = self.send_proxy {
                         use tokio::io::AsyncWriteExt;
                         let h = crate::server::proxy_protocol::header(v2, remote, local);

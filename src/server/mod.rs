@@ -384,6 +384,7 @@ impl Server {
         steer: bool,
         cancel: CancellationToken,
     ) {
+        listener::keep_alive(&l);
         let mut steered = cfg!(target_os = "linux") && steer && workers::pinned();
         // registered once: doing it per connection would take the tokens' shared locks
         // on every accept
@@ -430,6 +431,7 @@ impl Server {
                         continue;
                     }
                     let _ = stream.set_nodelay(true);
+                    listener::accepted(&stream);
                     let local = stream
                         .local_addr()
                         .map(|l| SocketAddr::new(l.ip().to_canonical(), l.port()))

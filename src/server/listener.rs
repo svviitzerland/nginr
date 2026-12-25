@@ -4,6 +4,7 @@ use socket2::{Domain, Protocol, Socket, Type};
 use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::sync::LazyLock;
+use std::time::Duration;
 
 /// Socket option numbers differ on a few rare architectures, so steering stays off there.
 #[cfg(target_os = "linux")]
@@ -230,5 +231,49 @@ pub fn set_cloexec(fd: i32, on: bool) {
             };
             libc::fcntl(fd, libc::F_SETFD, nf);
         }
+    }
+}
+
+/// A connection that says nothing for this long is asked whether it is still there.
+pub const PROBE_AFTER: Duration = Duration::from_secs(60);
+pub const PROBE_EVERY: Duration = Duration::from_secs(15);
+/// How many times without an answer. So a client that lost its network without a word is
+/// gone after two minutes. For one that is there it also keeps routers from forgetting a
+/// quiet WebSocket.
+pub const PROBES: u32 = 4;
+
+pub fn keep_alive<S: std::os::fd::AsFd>(s: &S) {
+    let k = socket2::TcpKeepalive::new()
+        .with_time(PROBE_AFTER)
+        .with_interval(PROBE_EVERY)
+        .with_retries(PROBES);
+    let _ = socket2::SockRef::from(s).set_tcp_keepalive(&k);
+}
+
+/// Linux hands all of it on from the listener, so there is nothing to do for a connection.
+/// Others, macOS for one, hand on only that it is wanted, and not when.
+pub fn accepted<S: std::os::fd::AsFd>(_s: &S) {
+    #[cfg(not(target_os = "linux"))]
+    keep_alive(_s);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn accepted_connections_notice_a_client_that_vanished() {
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        keep_alive(&l);
+        let _c = tokio::net::TcpStream::connect(l.local_addr().unwrap())
+            .await
+            .unwrap();
+        let (s, _) = l.accept().await.unwrap();
+        accepted(&s);
+        let s = socket2::SockRef::from(&s);
+        assert!(s.keepalive().unwrap());
+        assert_eq!(s.tcp_keepalive_time().unwrap(), PROBE_AFTER);
+        assert_eq!(s.tcp_keepalive_interval().unwrap(), PROBE_EVERY);
+        assert_eq!(s.tcp_keepalive_retries().unwrap(), PROBES);
     }
 }

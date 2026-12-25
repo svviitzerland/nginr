@@ -178,7 +178,10 @@ fn build(cfg: &TransportCfg) -> Client {
     http.enforce_http(false);
     http.set_nodelay(true);
     http.set_connect_timeout(Some(cfg.dial_timeout));
-    http.set_keepalive(Some(Duration::from_secs(60)));
+    use crate::server::listener::{PROBE_AFTER, PROBE_EVERY, PROBES};
+    http.set_keepalive(Some(PROBE_AFTER));
+    http.set_keepalive_interval(Some(PROBE_EVERY));
+    http.set_keepalive_retries(Some(PROBES));
     http.set_happy_eyeballs_timeout(Some(Duration::from_millis(300)));
 
     let tls = tls_client_config(cfg.insecure);
