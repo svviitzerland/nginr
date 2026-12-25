@@ -663,8 +663,11 @@ impl Handler for ReverseProxy {
                         let grpc = out_req
                             .headers()
                             .get(header::CONTENT_TYPE)
-                            .is_some_and(|v| v.as_bytes().starts_with(b"application/grpc"));
-                        let own = h2c || renamed && grpc && !self.tcfg.h1_only;
+                            .and_then(|v| v.as_bytes().strip_prefix(b"application/grpc"))
+                            // `application/grpc-web` runs over HTTP/1.1 too
+                            .is_some_and(|more| !more.starts_with(b"-"));
+                        // calls that stay open fill a connection, and only this pool makes another
+                        let own = h2c || grpc && !upgrade && !self.tcfg.h1_only;
                         let h1_only = upgrade || renamed && !own;
                         let special = (bound || h1_only).then(|| TransportCfg {
                             // no pool, and so no connection that others use
@@ -768,6 +771,7 @@ impl Handler for ReverseProxy {
                             (s, mark, key, max_idle, keep, sent)
                         });
                         let guarded = GuardedBody {
+                            _place: rparts.extensions.remove(),
                             inner: rbody,
                             state: Some(st),
                             pool,
@@ -1061,6 +1065,8 @@ struct GuardedBody {
     inner: hyper::body::Incoming,
     state: Option<upstream::Busy>,
     pool: Option<Lent>,
+    /// On a shared HTTP/2 connection.
+    _place: Option<h2pool::Place>,
     /// Runs while the upstream is silent in the middle of a response.
     idle: Option<Pin<Box<tokio::time::Sleep>>>,
     limit: Duration,

@@ -668,6 +668,48 @@ async fn an_http2_app_is_told_the_name_of_the_site() {
     assert!(r.contains("http://inner.test/a?b false"), "{r}");
 }
 
+/// An app allows only so many streams on one connection. Calls that stay open must not keep
+/// the next one waiting.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_http2_app_with_full_connections_gets_another() {
+    let up = app(|_, s| async move {
+        let mut c = h2::server::Builder::new()
+            .max_concurrent_streams(2)
+            .handshake::<_, bytes::Bytes>(s)
+            .await
+            .unwrap();
+        let mut open = Vec::new();
+        while let Some(Ok((r, mut answer))) = c.accept().await {
+            let mut body = answer
+                .send_response(http::Response::new(()), false)
+                .unwrap();
+            let stays = r.uri().path() == "/stay";
+            body.send_data("hi".into(), !stays).unwrap();
+            open.push(body);
+        }
+    })
+    .await;
+    let port = free_port();
+    let _s = start(
+        "",
+        &format!(":{port} {{\n\treverse_proxy h2c://127.0.0.1:{up}\n}}\n"),
+    )
+    .await;
+    // more than all workers together could hold with one connection each
+    let mut calls = Vec::new();
+    for i in 0..100 {
+        let mut s = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+        s.write_all(b"GET /stay HTTP/1.1\r\nHost: a\r\n\r\n")
+            .await
+            .unwrap();
+        let mut b = [0; 1024];
+        let n = tokio::time::timeout(Duration::from_secs(3), s.read(&mut b)).await;
+        assert!(n.is_ok_and(|n| n.unwrap() > 0), "call {i} got no answer");
+        calls.push(s);
+    }
+    assert!(get(port, "").await.contains(" 200 "));
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn an_http2_app_that_restarts_is_found_again() {
     // closes each connection after one answer
