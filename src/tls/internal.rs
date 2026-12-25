@@ -210,6 +210,26 @@ pub fn on_demand(name: &str) -> Option<Arc<CertifiedKey>> {
     Some(ck)
 }
 
+/// Whether the name has a certificate of ours that is not about to end.
+pub(super) fn is_fresh(name: &str) -> bool {
+    let at = CONFIGURED.lock().get(name).copied();
+    at.is_some_and(|at| !old(at, SystemTime::now())) && super::STORE.has_exact(name)
+}
+
+/// Take note of which of these names have a certificate of ours from now on.
+pub(super) fn signed<'a>(
+    names: impl Iterator<Item = &'a String>,
+    ours: &std::collections::HashSet<String>,
+) {
+    let mut c = CONFIGURED.lock();
+    for n in names {
+        match ours.contains(n) {
+            true => c.insert(n.clone(), SystemTime::now()),
+            false => c.remove(n),
+        };
+    }
+}
+
 /// Make sure the names of the config have a certificate that is not about to end.
 pub fn ensure(names: &[String]) -> Result<(), String> {
     ensure_at(names, SystemTime::now())

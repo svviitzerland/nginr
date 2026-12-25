@@ -21,6 +21,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 const FILE: &str = "saved.json";
 const SECRET: &str = "secret.key";
 
+/// Whether this process has read the file before. Then it matters if that fails.
+static SEEN: AtomicBool = AtomicBool::new(false);
+
 /// Set while the server starts. A broken file is no reason not to start at all.
 pub static STARTING: AtomicBool = AtomicBool::new(false);
 
@@ -189,23 +192,25 @@ impl Saved {
         use std::io::ErrorKind::{NotFound, PermissionDenied};
         let p = storage.join(FILE);
         match std::fs::read(&p) {
-            Ok(b) => match serde_json::from_slice(&b) {
-                Err(e) if STARTING.load(Ordering::Relaxed) => {
-                    // every other site can still be served
-                    let to = storage.join(format!("{FILE}.broken"));
-                    std::fs::rename(&p, &to).map_err(|e| format!("{}: {e}", p.display()))?;
-                    tracing::error!(
-                        "{} can not be read ({e}). Going on without the sites, providers and keys \
+            Ok(b) => {
+                match serde_json::from_slice(&b).inspect(|_| SEEN.store(true, Ordering::Relaxed)) {
+                    Err(e) if STARTING.load(Ordering::Relaxed) => {
+                        // every other site can still be served
+                        let to = storage.join(format!("{FILE}.broken"));
+                        std::fs::rename(&p, &to).map_err(|e| format!("{}: {e}", p.display()))?;
+                        tracing::error!(
+                            "{} can not be read ({e}). Going on without the sites, providers and keys \
                          that were added by command. The file is kept as {}",
-                        p.display(),
-                        to.display()
-                    );
-                    Ok(Saved::default())
+                            p.display(),
+                            to.display()
+                        );
+                        Ok(Saved::default())
+                    }
+                    r => r.map_err(|e| format!("{}: {e}", p.display())),
                 }
-                r => r.map_err(|e| format!("{}: {e}", p.display())),
-            },
+            }
             Err(e) if e.kind() == NotFound => Ok(Saved::default()),
-            Err(e) if e.kind() == PermissionDenied => {
+            Err(e) if e.kind() == PermissionDenied && !SEEN.load(Ordering::Relaxed) => {
                 tracing::error!("{}: {e}", p.display());
                 Ok(Saved::default())
             }
@@ -230,6 +235,13 @@ pub async fn change<T>(
 ) -> Result<T, String> {
     let _turn = TURN.lock().await;
     let storage = server.current.load().global.storage.clone();
+    // what can not be read would be gone once this is written
+    let p = storage.join(FILE);
+    if let Err(e) = std::fs::File::open(&p)
+        && e.kind() != std::io::ErrorKind::NotFound
+    {
+        return Err(format!("{}: {e}", p.display()));
+    }
     let old = Saved::load(&storage)?;
     let mut new = old.clone();
     let out = f(&mut new, &storage)?;

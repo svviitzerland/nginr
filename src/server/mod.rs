@@ -65,7 +65,9 @@ impl ConnSlot {
     ) -> Option<SocketAddr> {
         let read = proxy_protocol::read(stream);
         let client = match tokio::time::timeout(Duration::from_secs(5), read).await {
-            Ok(Ok(c)) => c?,
+            Ok(Ok(Some(c))) => c,
+            // the balancer speaks for itself, to see whether we are alive
+            Ok(Ok(None)) => return Some(peer),
             Ok(Err(e)) => {
                 tracing::debug!(%peer, "refused: {e}");
                 return None;
@@ -165,7 +167,7 @@ impl Server {
     /// Bind listeners and start everything for the initial configuration.
     pub async fn start(self: &Arc<Self>) -> Result<(), String> {
         let rt = self.current.load_full();
-        prepare_tls(&rt)?;
+        crate::tls::prepare(&rt, None)?.commit();
         crate::http::handlers::ban::restore(&rt.global.storage);
         crate::ai::keys::restore(&rt.global.storage);
         crate::admin::serve_status(self);
@@ -173,7 +175,10 @@ impl Server {
         #[cfg(unix)]
         listener::close_unused();
         self.start_tasks(&rt);
-        crate::admin::start(self.clone(), &rt).await;
+        match crate::admin::prepare(&rt).await {
+            Ok(a) => a.commit(self.clone()),
+            Err(e) => tracing::warn!("{e}"),
+        }
         tokio::spawn(async {
             loop {
                 tokio::time::sleep(Duration::from_secs(10)).await;
@@ -739,6 +744,10 @@ impl Server {
     /// Validate and apply a new configuration without dropping connections.
     pub async fn apply(self: &Arc<Self>, rt: Runtime) -> Result<(), String> {
         let _g = self.reload_lock.lock().await;
+        self.go_on_with(rt).await
+    }
+
+    async fn go_on_with(self: &Arc<Self>, rt: Runtime) -> Result<(), String> {
         // containers came or went since this was built
         let rt = match rt.global.docker.is_some() && rt.containers != crate::docker::version() {
             true => crate::docker::again(&rt)?,
@@ -757,25 +766,16 @@ impl Server {
     }
 
     async fn switch(self: &Arc<Self>, rt: Runtime) -> Result<(), String> {
-        prepare_tls(&rt)?;
+        let certs = crate::tls::prepare(&rt, Some(&self.current.load()))?;
+        let admin = crate::admin::prepare(&rt).await?;
         let rt = Arc::new(rt);
         self.sync_listeners(&rt, || {
             self.current.store(rt.clone());
             self.cfg_gen.fetch_add(1, Ordering::Release);
+            certs.commit();
         })?;
         self.start_tasks(&rt);
-        let certs = &rt.certs;
-        if let Some(n) = certs
-            .manual
-            .iter()
-            .flat_map(|m| m.0.first())
-            .chain(&certs.acme)
-            .chain(&certs.internal)
-            .next()
-        {
-            crate::tls::STORE.set_default(n);
-        }
-        crate::admin::start(self.clone(), &rt).await;
+        admin.commit(self.clone());
         crate::docker::start(self, rt.global.docker.as_ref());
         metrics::CONFIG_RELOADS.inc();
         tracing::info!("configuration reloaded");
@@ -794,11 +794,14 @@ impl Server {
 
     /// Go on with this config. `name` is what errors call it.
     pub async fn load(self: &Arc<Self>, src: &str, name: &str) -> Result<(), String> {
+        // first: what is saved must not change between reading it and using it
+        let _g = self.reload_lock.lock().await;
         // an editor empties a file before it writes it
         if src.trim().is_empty() && !self.current.load().doc.sites.is_empty() {
             return Err(format!("{name} is empty, the config before it stays"));
         }
-        self.apply(crate::config::build::load_str(src, name)?).await
+        self.go_on_with(crate::config::build::load_str(src, name)?)
+            .await
     }
 
     /// The first time the connections get their time. If that is long, because of an
@@ -1065,25 +1068,6 @@ fn http_builder(rt: &Runtime) -> auto::Builder<TokioExecutor> {
         b = b.http1_only();
     }
     b
-}
-
-/// Make sure every certificate the config needs is available (or being obtained).
-pub fn prepare_tls(rt: &Runtime) -> Result<(), String> {
-    let needs_internal = !rt.certs.internal.is_empty() || !rt.certs.acme.is_empty();
-    if needs_internal || rt.listeners.values().any(|l| l.tls) {
-        crate::tls::internal::init(&rt.global.storage)?;
-    }
-    crate::tls::internal::set_on_demand(&rt.certs.internal);
-    crate::tls::internal::ensure(&rt.certs.internal)?;
-    for (names, cert, key) in &rt.certs.manual {
-        let ck = crate::tls::load_manual(cert, key)?;
-        crate::tls::STORE.insert(names, ck);
-    }
-    let acme = crate::tls::acme::AcmeCfg::of(rt);
-    for d in &rt.certs.acme {
-        crate::tls::acme::load_cached(&acme, d);
-    }
-    Ok(())
 }
 
 /// Process signals: HUP reload, USR2 upgrade, TERM/INT/QUIT graceful stop.

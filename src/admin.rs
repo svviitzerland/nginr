@@ -35,49 +35,64 @@ pub fn status() -> Option<String> {
     Some(status_page(&s))
 }
 
-/// (Re)start the admin listener if its address changed. Returns a boxed future to break the
-/// async type cycle start → route → Server::apply → start.
-pub fn start(
-    server: Arc<Server>,
-    rt: &Runtime,
-) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>> {
-    let want = rt.global.admin.clone();
-    Box::pin(start_inner(server, want))
+/// What the admin API does once a config is in use.
+pub enum Prepared {
+    /// It has the address already, or there is none.
+    Stay,
+    Off,
+    /// None: somebody still has the address and is about to give it up.
+    On(String, Option<tokio::net::TcpListener>),
 }
 
-async fn start_inner(server: Arc<Server>, want: Option<String>) {
-    {
-        let mut cur = RUNNING.lock();
-        match (&*cur, &want) {
-            (Some((a, _)), Some(w)) if a == w => return,
-            (None, None) => return,
-            _ => {}
-        }
-        if let Some((_, tok)) = cur.take() {
-            tok.cancel();
-        }
-    }
-    let Some(addr) = want else { return };
-    let bind = if addr.starts_with("localhost:") {
-        addr.replacen("localhost", "127.0.0.1", 1)
-    } else {
-        addr.clone()
+/// Take the address of a config. Nothing has changed until this is put to use. An error only
+/// if there is an admin API: without one there is nothing to lose.
+pub async fn prepare(rt: &Runtime) -> Result<Prepared, String> {
+    let now = RUNNING.lock().as_ref().map(|(a, _)| a.clone());
+    let Some(addr) = &rt.global.admin else {
+        return Ok(Prepared::Off);
     };
-    let tok = CancellationToken::new();
-    let l = match tokio::net::TcpListener::bind(&bind).await {
-        Ok(l) => Some(l),
-        // During an upgrade the old process has the address until it starts to drain.
+    let bind = match addr.strip_prefix("localhost:") {
+        Some(port) => format!("127.0.0.1:{port}"),
+        None => addr.clone(),
+    };
+    if now.as_ref() == Some(&bind) {
+        return Ok(Prepared::Stay);
+    }
+    let port = |a: &str| a.rsplit(':').next().map(str::to_string);
+    match tokio::net::TcpListener::bind(&bind).await {
+        Ok(l) => Ok(Prepared::On(bind, Some(l))),
+        // The one before has the same port, or, during an upgrade, the old process has the
+        // address until it starts to drain.
         Err(e)
             if e.kind() == std::io::ErrorKind::AddrInUse
-                && std::env::var_os(crate::server::listener::PARENT_ENV).is_some() =>
+                && (now.as_deref().and_then(port) == port(&bind)
+                    || now.is_none()
+                        && std::env::var_os(crate::server::listener::PARENT_ENV).is_some()) =>
         {
-            None
+            Ok(Prepared::On(bind, None))
         }
+        Err(e) if now.is_some() => Err(format!("admin API on {addr}: {e}")),
         Err(e) => {
             tracing::warn!("admin API not started on {addr}: {e}");
-            return;
+            Ok(Prepared::Stay)
         }
-    };
+    }
+}
+
+impl Prepared {
+    pub fn commit(self, server: Arc<Server>) {
+        let (bind, l) = match self {
+            Prepared::Stay => return,
+            Prepared::Off => return stop(),
+            Prepared::On(bind, l) => (bind, l),
+        };
+        stop();
+        serve(server, bind, l);
+    }
+}
+
+fn serve(server: Arc<Server>, addr: String, l: Option<tokio::net::TcpListener>) {
+    let tok = CancellationToken::new();
     if l.as_ref()
         .and_then(|l| l.local_addr().ok())
         .is_some_and(|a| !a.ip().is_loopback())
@@ -95,7 +110,7 @@ async fn start_inner(server: Arc<Server>, want: Option<String>) {
             Some(l) => l,
             None => tokio::select! {
                 _ = tok.cancelled() => return,
-                l = take_over(&bind) => {
+                l = take_over(&addr) => {
                     tracing::info!("admin API on http://{addr}");
                     l
                 }
@@ -119,9 +134,11 @@ async fn start_inner(server: Arc<Server>, want: Option<String>) {
                     let server = server.clone();
                     async move { Ok::<_, std::convert::Infallible>(route(req, server).await) }
                 });
-                let _ = hyper_util::server::conn::auto::Builder::new(TokioExecutor::new())
-                    .serve_connection(TokioIo::new(s), svc)
-                    .await;
+                let mut http = hyper_util::server::conn::auto::Builder::new(TokioExecutor::new());
+                http.http1()
+                    .timer(hyper_util::rt::TokioTimer::new())
+                    .header_read_timeout(std::time::Duration::from_secs(30));
+                let _ = http.serve_connection(TokioIo::new(s), svc).await;
             });
         }
     });
