@@ -11,40 +11,78 @@ permissions:
 
 concurrency:
   group: ci-${{ github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 
 env:
   CARGO_TERM_COLOR: always
 
 jobs:
+  # A change to the website does not have to wait for the tests of the server
+  changes:
+    name: what changed
+    runs-on: ubuntu-latest
+    outputs:
+      what: ${{ steps.what.outputs.what }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - id: what
+        env:
+          # a pull request against its base, dev against main, main against what it was
+          BASE: ${{ github.event_name == 'pull_request' && github.event.pull_request.base.sha || github.ref == 'refs/heads/main' && github.event.before || 'origin/main' }}
+        run: |
+          files=$(git diff --name-only --no-renames "$BASE...HEAD") || files=unknown
+          what=$(.github/scripts/changed.sh <<< "$files")
+          echo "what=$what" >> "$GITHUB_OUTPUT"
+          printf '%s\n\n%s\n' "This is a change of $what" "$files" | tee -a "$GITHUB_STEP_SUMMARY"
+
+  # The names are required on main, so all three always report. Without a change to the code
+  # they have next to nothing to do and need no machine of their own kind.
   test:
+    needs: changes
     name: test (${{ matrix.os }})
     strategy:
       fail-fast: false
       matrix:
         os: [ubuntu-latest, ubuntu-24.04-arm, macos-latest]
-    runs-on: ${{ matrix.os }}
+    runs-on: ${{ needs.changes.outputs.what == 'code' && matrix.os || 'ubuntu-latest' }}
+    env:
+      CODE: ${{ needs.changes.outputs.what == 'code' }}
+      DOCS: ${{ needs.changes.outputs.what == 'docs' && matrix.os == 'ubuntu-latest' }}
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - if: env.CODE == 'true' || env.DOCS == 'true'
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           persist-credentials: false
-      - run: rustup toolchain install stable --profile minimal --component rustfmt,clippy && rustup default stable
-      - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+      - if: env.CODE == 'true' || env.DOCS == 'true'
+        run: rustup toolchain install stable --profile minimal --component rustfmt,clippy && rustup default stable
+      - if: env.CODE == 'true' || env.DOCS == 'true'
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
         with:
           path: |
             ~/.cargo/registry
             ~/.cargo/git
             target
           key: ${{ runner.os }}-${{ runner.arch }}-cargo-${{ hashFiles('Cargo.lock') }}
-      - run: cargo fmt --check
-      - run: cargo clippy --all-targets --locked
-      - run: cargo test --locked
+      - if: env.CODE == 'true'
+        run: cargo fmt --check
+      - if: env.CODE == 'true'
+        run: cargo clippy --all-targets --locked
+      - if: env.CODE == 'true'
+        run: cargo test --locked
       - name: The fuzz targets still build
-        if: matrix.os == 'ubuntu-latest'
+        if: env.CODE == 'true' && matrix.os == 'ubuntu-latest'
         run: RUSTFLAGS="--cfg fuzzing" cargo check --manifest-path fuzz/Cargo.toml
+      - name: Configs and links in the guides
+        if: env.DOCS == 'true'
+        run: cargo test --locked --test docs
 
   image:
     name: container image
+    needs: changes
+    if: needs.changes.outputs.what == 'code'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
