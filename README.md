@@ -26,6 +26,10 @@
   <a href="https://rustyard.store/apps/nginr/"><img alt="Listed on Rustyard" src="https://rustyard.store/badge.svg"></a>
 </p>
 
+<p align="center">
+  <a href="https://svviitzerland.github.io/nginr/"><img alt="Visitors pass through nginr to three apps" src="assets/machine.gif" width="830"></a>
+</p>
+
 nginr (say "engine rust") is a web server, reverse proxy and load balancer written in Rust.
 
 It takes the best ideas in web serving and puts them in one small binary.

@@ -5,99 +5,110 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>nginr: fast as nginx, easy as Caddy, secure by default</title>
 <meta name="description" content="nginr is a web server, reverse proxy and load balancer in Rust. Faster than nginx, as easy as Caddy, with automatic HTTPS in one binary.">
-<meta name="theme-color" content="#ffffff">
+<meta name="theme-color" content="#14110f">
 <meta property="og:title" content="nginr: fast as nginx, easy as Caddy, secure by default">
 <meta property="og:description" content="nginr is a web server, reverse proxy and load balancer in Rust. Faster than nginx, as easy as Caddy, with automatic HTTPS in one binary.">
 <meta property="og:type" content="website">
+<meta property="og:url" content="https://svviitzerland.github.io/nginr/">
+<meta property="og:image" content="https://svviitzerland.github.io/nginr/assets/og.png">
+<meta property="og:image:width" content="1200">
+<meta property="og:image:height" content="630">
+<meta property="og:image:alt" content="A castle with the nginr sign over its gate guards a small town. Fast as nginx. Easy as Caddy. Secure by default.">
+<meta name="twitter:card" content="summary_large_image">
 <link rel="icon" href="./favicon.svg" type="image/svg+xml">
-<link rel="preload" href="./assets/fonts/archivo.woff2" as="font" type="font/woff2" crossorigin>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Onest:wght@400..800&amp;display=swap">
 <link rel="stylesheet" href="./assets/style.css">
+<link rel="stylesheet" href="./assets/home.css">
+<script src="./assets/site.js" defer></script>
+<script src="./assets/machine.js" defer></script>
+<script src="./assets/config.js" defer></script>
+<script src="./assets/iso.js" defer></script>
+<script src="./assets/home.js" defer></script>
 </head>
 <body>
 <a class="skip" href="#main">Skip to content</a>
 <header class="nav">
-  <div class="wrap">
-    <a class="brand" href="./"><img src="./assets/logo.svg" alt="" width="24" height="26">nginr</a>
+  <div class="bar">
+    <a class="brand" href="./" aria-label="nginr, home"><img src="./assets/logo.svg" alt="" width="22" height="24">nginr</a>
     <nav aria-label="Main">
-      <a href="./docs/">Docs</a>
-      <a href="architecture/">Architecture</a>
-      <a class="wide" href="#benchmarks">Benchmarks</a>
+      <a href="./architecture/">How it works</a>
+      <a class="wide" href="#benchmarks">Speed</a>
       <a class="wide" href="#security">Security</a>
-      <a href="https://github.com/svviitzerland/nginr">GitHub</a>
+      <a class="wide mid" href="./plugins/">Plugins</a>
+      <a href="./docs/">Docs</a>
     </nav>
+    <div class="right">
+      <a class="gh" href="https://github.com/svviitzerland/nginr" aria-label="nginr on GitHub"><svg viewBox="0 0 24 24" width="20" height="20" aria-hidden="true"><path fill="currentColor" d="M12 .7a11.500 11.500 0 0 0-3.640 22.410c.580.100.790-.250.790-.550v-2.150c-3.200.700-3.880-1.360-3.880-1.360-.530-1.330-1.280-1.690-1.280-1.690-1.050-.710.080-.700.080-.700 1.160.080 1.770 1.190 1.770 1.190 1.030 1.760 2.700 1.250 3.360.960.100-.750.400-1.250.730-1.540-2.550-.290-5.240-1.280-5.240-5.690 0-1.260.450-2.290 1.190-3.090-.120-.290-.520-1.460.110-3.050 0 0 .970-.310 3.160 1.180a11 11 0 0 1 5.760 0c2.190-1.490 3.150-1.180 3.150-1.180.630 1.590.230 2.760.120 3.050.740.800 1.180 1.830 1.180 3.090 0 4.420-2.690 5.390-5.260 5.680.410.360.780 1.060.780 2.140v3.170c0 .310.210.670.800.550A11.500 11.500 0 0 0 12 .7z"/></svg><span data-stars hidden><svg viewBox="0 0 24 24" width="15" height="15" aria-hidden="true"><path fill="currentColor" d="M12 2l3.100 6.500 7.100.900-5.200 4.900 1.300 7L12 17.900 5.700 21.300l1.300-7L1.800 9.400l7.100-.900z"/></svg><b></b></span></a>
+      <a class="btn" href="#build">Build a config</a>
+    </div>
   </div>
 </header>
 
 <main id="main">
+<svg class="wire" data-wire aria-hidden="true"><path/><path class="lit"/><circle r="5"/></svg>
 <section class="hero">
-  <div class="wrap">
-    <div>
-      <h1><span>Fast as nginx.</span><span>Easy as Caddy.</span><span>Secure by default.</span></h1>
-      <p class="lede">nginr is a web server, reverse proxy and load balancer written in Rust. One binary, a config you can read and HTTPS that sets itself up.</p>
-      <div class="cmd">
-        <code>curl -fsSL https://raw.githubusercontent.com/svviitzerland/nginr/main/install.sh | sh</code>
-        <button class="copy" type="button">Copy</button>
-      </div>
-      <p class="fine">Linux and macOS, x86_64 and ARM64. The script checks the SHA-256 before it installs.</p>
-      <div class="actions">
-        <a class="btn" href="./docs/#quick-start">Read the docs</a>
-        <a class="more" href="https://github.com/svviitzerland/nginr">View on GitHub</a>
-      </div>
+  <div class="wrap pitch">
+    <h1><span>Fast as nginx.</span> <span>Easy as Caddy.</span><br><span>Secure by default.</span></h1>
+    <p class="lede">nginr stands between your visitors and your website. It answers fast, keeps every connection private and shares the work between your apps.</p>
+    <div class="cmd">
+      <code>curl -fsSL https://raw.githubusercontent.com/svviitzerland/nginr/main/install.sh | sh</code>
+      <button class="copy" type="button">Copy</button>
     </div>
-    <div class="file">
-      <header><b>Nginrfile</b><span>two sites, HTTPS included</span></header>
-<pre><code>example.com {
-	<span class="k">root</span> * /srv/www
-	<span class="k">encode</span> zstd gzip
-	<span class="k">file_server</span>
-}
-
-api.example.com {
-	<span class="k">reverse_proxy</span> app1:8080 app2:8080 {
-		<span class="k">lb_policy</span> least_conn
-		<span class="k">health_uri</span> /health
-	}
-}</code></pre>
+    <p class="fine">Free, for Linux and macOS. <a href="./docs/#install">Docker and more</a></p>
+  </div>
+  <div class="stage" data-stage>
+    <canvas tabindex="0" role="img" aria-label="A 3D model of nginr. Visitors on the left come in through a front door to four workers side by side. Each worker has ready files and its own lines to the apps on the right. Drag or use the arrow keys to turn it."></canvas>
+  </div>
+  <div class="play" data-play>
+    <h2>Be a visitor and follow your request</h2>
+    <div class="keys" role="group" aria-label="What to do">
+      <button class="btn plain" type="button" data-do="file" aria-pressed="false">Open a picture</button>
+      <button class="btn plain" type="button" data-do="proxy" aria-pressed="false">Use an app</button>
+      <button class="btn plain" type="button" data-do="down" aria-pressed="false">Break app 2</button>
+    </div>
+    <div class="card told">
+      <p class="say" aria-live="polite">Press a button. The machine above shows where your request goes.</p>
+      <div class="steps" data-steps aria-hidden="true"></div>
     </div>
   </div>
 </section>
 
-<section class="sec">
+<section class="sec" id="what">
   <div class="wrap">
-    <h2>Four lines do the work of twenty</h2>
-    <p class="intro">Certificates, renewals, the redirect to HTTPS, HTTP/2 and the proxy headers are handled for you. You write what you want and nothing else.</p>
-    <div class="body pair">
-      <div class="file quiet">
-        <header><b>nginx.conf</b><span>plus certbot and a cron job</span></header>
-<pre><code>server {
-    listen 80;
-    server_name example.com;
-    return 301 https://$host$request_uri;
-}
-server {
-    listen 443 ssl;
-    http2 on;
-    server_name example.com;
-    ssl_certificate     /etc/letsencrypt/live/example.com/fullchain.pem;
-    ssl_certificate_key /etc/letsencrypt/live/example.com/privkey.pem;
-    gzip on;
-    location / {
-        proxy_pass http://127.0.0.1:3000;
-        proxy_set_header Host $host;
-        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
-        proxy_set_header X-Forwarded-Proto $scheme;
-    }
-}</code></pre>
-      </div>
-      <div class="file">
-        <header><b>Nginrfile</b><span>the same site</span></header>
-<pre><code>example.com {
-	<span class="k">encode</span> zstd gzip
-	<span class="k">reverse_proxy</span> localhost:3000
-}</code></pre>
-<pre><code><span class="c"># or with no file at all</span>
-nginr reverse-proxy --from example.com --to :3000</code></pre>
-      </div>
+    <h2>It does the boring work for you</h2>
+    <p class="intro">Everything here is in the one free download. Try each card.</p>
+    <div class="bento mt">
+      <article class="card c4 wide" data-card="share">
+        <div class="words"><h3>Shares the work</h3><p data-say>Three copies of your app take turns. Click one to break it and watch where visitors go.</p></div>
+        <svg class="pic" role="group" aria-label="nginr passes visitors to three apps"></svg>
+      </article>
+      <article class="card c2" data-card="greedy">
+        <div class="words"><h3>Slows down the greedy</h3><p data-say>This page allows 5 requests a second. Click as fast as you can.</p></div>
+        <div class="pips" data-pips aria-hidden="true"></div>
+        <button class="btn" type="button">Ask for the page</button>
+      </article>
+      <article class="card c3" data-card="lock">
+        <div class="words"><h3>Private from the start</h3><p>nginr gets the certificate for your domain and renews it in time. Drag through a year.</p></div>
+        <div class="address"><svg viewBox="0 0 20 24" width="16" height="20" aria-hidden="true"><path d="M5 10V7a5 5 0 0 1 10 0v3" fill="none" stroke="currentColor" stroke-width="2.4"/><rect x="2" y="10" width="16" height="12" rx="3" fill="currentColor"/></svg><span>https://example.com</span></div>
+        <p class="day" data-say aria-live="polite"></p>
+        <div class="year"><div class="cert" data-certs aria-hidden="true"></div>
+        <input type="range" min="0" max="364" value="0" aria-label="Day of the year"></div>
+      </article>
+      <article class="card c3" data-card="swap">
+        <div class="words"><h3>Change it while it runs</h3><p data-say>Visitors keep coming. Load new settings and see if anybody has to wait.</p></div>
+        <svg class="pic" role="img" aria-label="Visitors stream through nginr without a break"></svg>
+        <button class="btn" type="button">Load new settings</button>
+      </article>
+      <article class="card c2" data-card="size">
+        <div class="words"><h3>Small enough to forget</h3><p>One file with nothing else to install. The Docker image is a download of about 7 MB.</p></div>
+        <svg class="pic" role="img" aria-label="A small block on a large empty floor"></svg>
+      </article>
+      <article class="card c4 wide" data-card="move">
+        <div class="words"><h3>Brings your nginx settings along</h3><p data-say>One command rewrites them and marks what it can not translate.</p><button class="btn" type="button">Convert</button></div>
+        <div class="sheet"><b data-name>nginx.conf</b><pre><code data-sheet></code></pre></div>
+      </article>
     </div>
   </div>
 </section>
@@ -105,78 +116,117 @@ nginr reverse-proxy --from example.com --to :3000</code></pre>
 <section class="sec" id="benchmarks">
   <div class="wrap">
     <h2>Faster than nginx on the same machine</h2>
-    <p class="intro">One 4 vCPU AWS Graviton3 server, the same files and the same backend for all three. nginx and Caddy are tuned as their own docs suggest. Requests per second unless noted.</p>
-    <div class="body scroll">
-      <table class="bench">
-        <thead><tr><th>Test</th><th class="me">nginr</th><th>nginx 1.31</th><th class="cad">Caddy 2</th><th>vs nginx</th></tr></thead>
-        <tbody>
-          <tr><td>Static file, 1 KB</td><td class="me">714k</td><td>398k</td><td class="cad">56k</td><td class="x">1.8x</td></tr>
-          <tr><td>Static file, 10,000 connections</td><td class="me">552k</td><td>316k</td><td class="cad">48k</td><td class="x">1.7x</td></tr>
-          <tr><td>HTTPS, HTTP/1.1</td><td class="me">528k</td><td>295k</td><td class="cad">61k</td><td class="x">1.8x</td></tr>
-          <tr><td>HTTPS, HTTP/2</td><td class="me">1.27M</td><td>459k</td><td class="cad">29k</td><td class="x">2.8x</td></tr>
-          <tr><td>HTTPS, HTTP/3</td><td class="me">741k</td><td>430k</td><td class="cad">32k</td><td class="x">1.7x</td></tr>
-          <tr><td>New TLS connections</td><td class="me">18.0k</td><td>9.3k</td><td class="cad">7.5k</td><td class="x">1.9x</td></tr>
-          <tr><td>Reverse proxy</td><td class="me">280k</td><td>244k</td><td class="cad">31k</td><td class="x">1.15x</td></tr>
-          <tr><td>Reverse proxy, HTTP/3</td><td class="me">271k</td><td>235k</td><td class="cad">17k</td><td class="x">1.15x</td></tr>
-          <tr><td>gzip JSON</td><td class="me">693k</td><td>47k</td><td class="cad">29k</td><td class="x">15x</td></tr>
-          <tr><td>Memory, idle</td><td class="me">42 MB</td><td>115 MB</td><td class="cad">45 MB</td><td class="x">2.8x less</td></tr>
-          <tr><td>Memory, HTTPS load</td><td class="me">46 MB</td><td>123 MB</td><td class="cad">68 MB</td><td class="x">2.7x less</td></tr>
-          <tr><td>Memory, 10,000 connections</td><td class="me">66 MB</td><td>120 MB</td><td class="cad">507 MB</td><td class="x">1.8x less</td></tr>
-        </tbody>
-      </table>
-    </div>
-    <div class="notes">
-      <p>Two results need context. nginr compresses a file once and reuses the result, while nginx and Caddy compress on every request. That is the whole gzip gap. In the HTTP/2 test nginr reached the network limit of the machine with three of its four cores in use, so its real ceiling is higher than the number shown.</p>
-      <p><a class="more" href="./docs/#benchmarks">Method and full results</a></p>
+    <p class="intro">Three servers, one computer, the same job. The dots move as fast as each server answers.</p>
+    <div class="card race mt" data-race>
+      <div class="race-top">
+        <div class="tabs" role="group" aria-label="Test" data-tests></div>
+        <div class="flip" role="group" aria-label="View">
+          <button type="button" data-show="chart" aria-pressed="true">Chart</button><button type="button" data-show="table" aria-pressed="false">All numbers</button>
+        </div>
+      </div>
+      <div data-view="chart">
+        <div class="race-head"><h3 data-title></h3><p data-best></p></div>
+        <div class="lanes" data-lanes></div>
+        <p class="race-note" data-about></p>
+      </div>
+      <div data-view="table" class="scroll" hidden>
+        <table class="bench">
+          <thead><tr><th>Test</th><th class="me">nginr</th><th>nginx</th><th class="cad">Caddy</th><th>vs nginx</th></tr></thead>
+          <tbody data-rows></tbody>
+        </table>
+      </div>
+      <details class="how">
+        <summary>How we tested</summary>
+        <p>All three servers did the same job on the same computer, set up the way their own guides recommend. A second computer played the visitors. Each test ran three times and we show the middle result. We ran the tests ourselves, so <a href="./docs/#benchmarks">read the method</a> and try it on your own machine.</p>
+      </details>
     </div>
   </div>
 </section>
 
-<section class="sec">
+<section class="sec" id="compare">
   <div class="wrap">
-    <h2>Everything is in the binary</h2>
-    <p class="intro">No plugins to compile in and no paid edition. These ship in every release.</p>
-    <dl class="body list">
-      <div><dt>Automatic HTTPS</dt><dd>Certificates from Let's Encrypt, renewed on time. A local CA covers localhost and .test names.</dd></div>
-      <div><dt>A config you can read</dt><dd>A site is a few lines. Errors point to the file and line, with a hint on how to fix them.</dd></div>
-      <div><dt>Reverse proxy and load balancing</dt><dd>HTTP/1.1, HTTP/2 and WebSocket. Ten policies including least connections and consistent hashing.</dd></div>
-      <div><dt>Zero downtime</dt><dd>Reload the config or swap the binary while traffic flows. No dropped connections.</dd></div>
-      <div><dt>Health checks and a status page</dt><dd>Active and passive checks with live upstream state. nginx keeps active checks for its paid edition.</dd></div>
-      <div><dt>Rate limits, cache and access rules</dt><dd>Request limits, a response cache, IP allow and deny lists and basic auth, all built in.</dd></div>
-      <div><dt>Firewall and bans</dt><dd>Inspect requests for attacks and shut out clients that keep failing. No plugin and no rule files to update.</dd></div>
-      <div><dt>A 6 MB container</dt><dd>One static binary, no shell, no root. Runs on a read only disk.</dd></div>
-      <div><dt>TCP proxy</dt><dd>Balance databases and other raw TCP services with the same config file.</dd></div>
-      <div><dt>Moves in from nginx</dt><dd><code>nginr adapt</code> converts your nginx.conf and marks anything it can not translate.</dd></div>
-    </dl>
+    <h2>Say it in a few lines</h2>
+    <p class="intro">Both files do the same job. The one on the right leaves the routine to nginr.</p>
+    <div class="tabs mt" role="group" aria-label="Job" data-jobs></div>
+    <div class="pair">
+      <div class="file quiet"><header><b>nginx.conf</b><span data-count="nginx"></span></header><pre><code data-code="nginx"></code></pre></div>
+      <div class="file mine"><header><b>Nginrfile</b><span data-count="nginr"></span></header><pre><code data-code="nginr"></code></pre><p class="under" data-note></p></div>
+    </div>
+  </div>
+</section>
+
+<section class="sec" id="build">
+  <div class="wrap">
+    <h2>Build your config right here</h2>
+    <p class="intro">Answer in plain words. nginr's settings file writes itself, and the picture shows what every visitor passes.</p>
+    <form class="builder mt" data-builder>
+      <fieldset class="kinds"><legend>What do you want to put online?</legend>
+        <label><input type="radio" name="kind" value="app" checked><span><svg data-glyph="app" aria-hidden="true"></svg><b>An app</b><small>It runs on a port</small></span></label>
+        <label><input type="radio" name="kind" value="files"><span><svg data-glyph="files" aria-hidden="true"></svg><b>A website</b><small>A folder with pages</small></span></label>
+        <label><input type="radio" name="kind" value="both"><span><svg data-glyph="both" aria-hidden="true"></svg><b>Both</b><small>Pages and an app at /api</small></span></label>
+        <label><input type="radio" name="kind" value="share"><span><svg data-glyph="share" aria-hidden="true"></svg><b>A busy app</b><small>Three copies share it</small></span></label>
+      </fieldset>
+      <div class="ask">
+        <label class="input">Your domain<span><em>https://</em><input name="domain" value="example.com" autocomplete="off" spellcheck="false"></span></label>
+        <label class="input" data-for="app both">Where the app runs<span><input name="app" value="localhost:3000" autocomplete="off" spellcheck="false"></span></label>
+        <label class="input" data-for="files both">Folder with the pages<span><input name="root" value="/srv/www" autocomplete="off" spellcheck="false"></span></label>
+        <p class="wrong" role="status" data-wrong></p>
+        <fieldset class="extras"><legend>What should nginr take care of?</legend>
+          <label><input type="checkbox" value="compress" checked><span><b>Lighter pages</b><small>Compresses them on the way out</small></span></label>
+          <label><input type="checkbox" value="waf"><span><b>Block attacks</b><small>Refuses known tricks</small></span></label>
+          <label><input type="checkbox" value="ban"><span><b>Lock out attackers</b><small>10 refusals in a minute, out for an hour</small></span></label>
+          <label><input type="checkbox" value="limit"><span><b>Slow down the greedy</b><small>100 requests a second for each visitor</small></span></label>
+          <label><input type="checkbox" value="headers"><span><b>Safer browsing</b><small>Tells browsers to stay on HTTPS</small></span></label>
+          <label><input type="checkbox" value="www"><span><b>Catch www</b><small>Sends www visitors to your domain</small></span></label>
+          <label><input type="checkbox" value="log"><span><b>Visitor log</b><small>Writes down every request</small></span></label>
+          <label><input type="checkbox" value="h3"><span><b>HTTP/3</b><small>The newest way to connect</small></span></label>
+          <label data-for="app both share"><input type="checkbox" value="health"><span><b>Check the app</b><small>Asks it regularly if it is well</small></span></label>
+        </fieldset>
+      </div>
+      <div class="made">
+        <svg class="road" data-road role="img" aria-label="What a visitor passes on the way to your site and back"></svg>
+        <div class="file mine">
+          <header><b>Nginrfile</b><span><button class="copy" type="button" data-save>Download</button> <button class="copy" type="button" data-take>Copy</button></span></header>
+          <pre><code data-out></code></pre>
+          <p class="under" data-why aria-live="polite"></p>
+        </div>
+      </div>
+    </form>
   </div>
 </section>
 
 <section class="sec" id="security">
-  <div class="wrap split">
-    <div>
-      <h2>Secure without a hardening guide</h2>
-      <p class="intro">nginr is written in Rust, so its parsers can not overflow a buffer or use freed memory. Its HTTP/2 engine has no failures in the h2spec conformance suite.</p>
-      <a class="more" href="./docs/#security">How nginr stays secure</a>
+  <div class="wrap">
+    <h2>Try to break in</h2>
+    <p class="intro">These are real tricks. The answers are what nginr really says.</p>
+    <div class="card siege mt" data-siege>
+      <div class="tricks" role="group" aria-label="Send" data-tricks></div>
+      <div class="wall">
+        <svg class="pic" role="img" aria-label="nginr is a wall between the visitor and your site"></svg>
+        <div class="verdict" aria-live="polite"><code data-sent></code><p data-verdict></p></div>
+      </div>
     </div>
-    <dl class="list">
-      <div><dt>Modern TLS only</dt><dd>TLS 1.2 and 1.3 on rustls and AWS-LC, with post-quantum key exchange preferred.</dd></div>
-      <div><dt>Strict parsing</dt><dd>Ambiguous requests are refused, which closes the door on request smuggling.</dd></div>
-      <div><dt>Safe defaults</dt><dd>No path traversal, no served <code>.git</code> or <code>.env</code>, no spoofed X-Forwarded-For and timeouts against slow clients.</dd></div>
-      <div><dt>A firewall in one line</dt><dd><code>waf</code> stops common injection attacks and <code>ban</code> shuts out repeat offenders. <a href="./docs/#waf">Measured results</a></dd></div>
-      <div><dt>Locked admin API</dt><dd>Localhost only, with DNS rebinding and cross-site requests blocked.</dd></div>
-      <div><dt>Verifiable releases</dt><dd>Built in GitHub Actions with signed provenance and SHA-256 checksums.</dd></div>
-    </dl>
+    <div class="trio">
+      <div class="card"><h3>Built in a safer language</h3><p>nginr's own code is Rust, which rules out the memory mistakes behind many break-ins.</p></div>
+      <div class="card"><h3>Modern encryption only</h3><p>TLS 1.2 and 1.3, with a key exchange made to resist quantum computers.</p></div>
+      <div class="card"><h3>Downloads you can check</h3><p>Each release is signed, and the installer checks its fingerprint for you.</p></div>
+    </div>
+    <p class="mt"><a class="more" href="./docs/#security">How nginr stays secure</a></p>
   </div>
 </section>
 
-<section class="sec">
-  <div class="wrap">
-    <h2>Built on what already works</h2>
-    <p class="intro">nginr starts from three servers we respect and keeps the best idea of each.</p>
-    <div class="body three">
-      <div><h3>From nginx, the worker model</h3><p>One worker per CPU core with its own sockets, caches and connection pools. Nothing is shared on the request path.</p></div>
-      <div><h3>From Caddy, the experience</h3><p>Automatic HTTPS, a config that reads like plain text and a reload that takes one command.</p></div>
-      <div><h3>From Pingora, the safety</h3><p>Cloudflare left nginx for Rust to get memory safety and better connection reuse. nginr makes the same choice of language, with its own code.</p></div>
+<section class="sec" id="limits">
+  <div class="wrap honest">
+    <div>
+      <h2>Good to know before you switch</h2>
+      <p class="intro">nginr is young, and nginx has been in use for more than twenty years. This is what is missing today.</p>
+      <p><a class="more" href="architecture/#trade">All trade offs</a></p>
+    </div>
+    <div class="notes4">
+      <div class="card"><h3>No client certificates (yet)</h3><p>If visitors log in with a certificate (mTLS), keep the server that does it.</p></div>
+      <div class="card"><h3>No UDP, Lua or Kubernetes (yet)</h3><p>TCP works, and containers are found by their labels.</p></div>
+      <div class="card"><h3>One program</h3><p>If it crashes, all of it stops. Let systemd or Docker start it again.</p></div>
+      <div class="card"><h3>Plugins <sup class="flag">Experimental</sup></h3><p>Extras like a login with Google work today, but the way they plug in may change. <a href="./plugins/">See all plugins</a></p></div>
     </div>
   </div>
 </section>
@@ -184,33 +234,44 @@ nginr reverse-proxy --from example.com --to :3000</code></pre>
 <section class="sec end">
   <div class="wrap">
     <h2>Try it on your next site</h2>
-    <p class="intro">Install takes about ten seconds. If you run nginx or Caddy today, bring your config with you.</p>
+    <p class="intro">One line installs it. Your nginx or Caddy settings can come along.</p>
     <div class="cmd">
       <code>curl -fsSL https://raw.githubusercontent.com/svviitzerland/nginr/main/install.sh | sh</code>
       <button class="copy" type="button">Copy</button>
     </div>
-    <div class="actions">
-      <a class="btn" href="./docs/#quick-start">Quick start</a>
-      <a class="more" href="./docs/#migrate">Move from nginx, Caddy or Traefik</a>
-    </div>
+    <div class="keys"><a class="btn" href="./docs/#quick-start">Quick start</a><a class="btn plain" href="./docs/#migrate">Move to nginr</a></div>
   </div>
 </section>
 </main>
 
 <footer>
-  <div class="wrap">
-    <a class="brand" href="./"><img src="./assets/logo.svg" alt="" width="20" height="22">nginr</a>
-    <nav aria-label="Footer">
+  <div class="wrap foot">
+    <div>
+      <a class="brand" href="./"><img src="./assets/logo.svg" alt="" width="28" height="30">nginr</a>
+      <p>Free and open source. Written in Rust, with thanks to nginx, Caddy and Pingora for the ideas.</p>
+    </div>
+    <nav aria-label="Start">
+      <h2>Start</h2>
+      <a href="./docs/#install">Install</a>
+      <a href="./docs/#quick-start">Quick start</a>
+      <a href="./docs/#migrate">Move to nginr</a>
+    </nav>
+    <nav aria-label="Learn">
+      <h2>Learn</h2>
+      <a href="./architecture/">How it works</a>
       <a href="./docs/">Docs</a>
-      <a href="architecture/">Architecture</a>
+      <a href="./plugins/">Plugins</a>
+      <a href="./docs/#benchmarks">Benchmarks</a>
+    </nav>
+    <nav aria-label="Project">
+      <h2>Project</h2>
       <a href="https://github.com/svviitzerland/nginr">GitHub</a>
       <a href="https://github.com/svviitzerland/nginr/releases">Releases</a>
-      <a href="https://github.com/svviitzerland/nginr/blob/main/SECURITY.md">Security policy</a>
-      <a href="https://github.com/svviitzerland/nginr/blob/main/LICENSE">Apache 2.0</a>
+      <a href="https://github.com/svviitzerland/nginr/blob/main/SECURITY.md">Report a problem</a>
+      <a href="https://github.com/svviitzerland/nginr/blob/main/LICENSE">License, Apache 2.0</a>
     </nav>
-    <p>Open source, written in Rust. Inspired by nginx, Caddy and Pingora.</p>
   </div>
+  <canvas class="field-3d" data-field aria-hidden="true"></canvas>
 </footer>
-<script src="./assets/site.js" defer></script>
 </body>
 </html>

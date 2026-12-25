@@ -5,33 +5,45 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Docs · nginr</title>
 <meta name="description" content="nginr documentation: install, Nginrfile, reverse proxy, automatic HTTPS, security and migrating from nginx.">
-<meta name="theme-color" content="#ffffff">
+<meta name="theme-color" content="#14110f">
 <meta property="og:title" content="Docs · nginr">
 <meta property="og:description" content="nginr documentation: install, Nginrfile, reverse proxy, automatic HTTPS, security and migrating from nginx.">
 <meta property="og:type" content="website">
+<meta property="og:url" content="https://svviitzerland.github.io/nginr/docs/">
+<meta property="og:image" content="https://svviitzerland.github.io/nginr/assets/og.png">
+<meta property="og:image:width" content="1200">
+<meta property="og:image:height" content="630">
+<meta property="og:image:alt" content="A castle with the nginr sign over its gate guards a small town. Fast as nginx. Easy as Caddy. Secure by default.">
+<meta name="twitter:card" content="summary_large_image">
 <link rel="icon" href="../favicon.svg" type="image/svg+xml">
-<link rel="preload" href="../assets/fonts/archivo.woff2" as="font" type="font/woff2" crossorigin>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Onest:wght@400..800&amp;display=swap">
 <link rel="stylesheet" href="../assets/style.css">
 </head>
 <body>
 <a class="skip" href="#main">Skip to content</a>
 <header class="nav">
-  <div class="wrap">
-    <a class="brand" href="../"><img src="../assets/logo.svg" alt="" width="24" height="26">nginr</a>
+  <div class="bar">
+    <a class="brand" href="../" aria-label="nginr, home"><img src="../assets/logo.svg" alt="" width="22" height="24">nginr</a>
     <nav aria-label="Main">
-      <a href="./" aria-current="page">Docs</a>
-      <a href="../architecture/">Architecture</a>
-      <a class="wide" href="../#benchmarks">Benchmarks</a>
+      <a href="../architecture/">How it works</a>
+      <a class="wide" href="../#benchmarks">Speed</a>
       <a class="wide" href="../#security">Security</a>
-      <a href="https://github.com/svviitzerland/nginr">GitHub</a>
+      <a class="wide mid" href="../plugins/">Plugins</a>
+      <a href="../docs/" aria-current="page">Docs</a>
     </nav>
+    <div class="right">
+      <a class="gh" href="https://github.com/svviitzerland/nginr" aria-label="nginr on GitHub"><svg viewBox="0 0 24 24" width="20" height="20" aria-hidden="true"><path fill="currentColor" d="M12 .7a11.500 11.500 0 0 0-3.640 22.410c.580.100.790-.250.790-.550v-2.150c-3.200.700-3.880-1.360-3.880-1.360-.530-1.330-1.280-1.690-1.280-1.690-1.050-.710.080-.700.080-.700 1.160.080 1.770 1.190 1.770 1.190 1.030 1.760 2.700 1.250 3.360.960.100-.750.400-1.250.730-1.540-2.550-.290-5.240-1.280-5.240-5.690 0-1.260.450-2.290 1.190-3.090-.120-.290-.520-1.460.110-3.050 0 0 .970-.310 3.160 1.180a11 11 0 0 1 5.760 0c2.190-1.490 3.150-1.180 3.150-1.180.630 1.590.230 2.760.120 3.050.740.800 1.180 1.830 1.180 3.090 0 4.420-2.690 5.390-5.260 5.680.410.360.780 1.060.780 2.140v3.170c0 .310.210.670.800.550A11.500 11.500 0 0 0 12 .7z"/></svg><span data-stars hidden><svg viewBox="0 0 24 24" width="15" height="15" aria-hidden="true"><path fill="currentColor" d="M12 2l3.100 6.500 7.100.900-5.200 4.900 1.300 7L12 17.900 5.700 21.300l1.300-7L1.800 9.400l7.100-.900z"/></svg><b></b></span></a>
+      <a class="btn" href="../#build">Build a config</a>
+    </div>
   </div>
 </header>
 
 <main id="main" class="wrap">
-  <button class="btn plain doc-menu" type="button" aria-expanded="false" style="margin-top:20px">Sections</button>
+  <button class="btn plain doc-menu" type="button" aria-expanded="false">Sections</button>
   <div class="docs">
-    <aside class="side" aria-label="Docs"><h2>Start</h2><a href="#introduction">Introduction</a><a href="#install">Install</a><a href="#quick-start">Quick start</a><a href="../architecture/">Architecture</a><h2>Config</h2><a href="#nginrfile">The Nginrfile</a><a href="#addresses">Site addresses</a><a href="#matchers">Matchers and routing</a><h2>Serving</h2><a href="#static-files">Static files</a><a href="#compression">Compression</a><a href="#redirects">Redirects and rewrites</a><a href="#headers">Headers</a><h2>Proxy</h2><a href="#reverse-proxy">Reverse proxy</a><a href="#load-balancing">Load balancing</a><a href="#health-checks">Health checks</a><a href="#php">PHP</a><a href="#containers">Container labels</a><a href="#cache">Response cache</a><a href="#tcp">TCP proxy</a><h2>Security</h2><a href="#https">Automatic HTTPS</a><a href="#security">Security model</a><a href="#access">Access control and limits</a><a href="#waf">Firewall and bans</a><h2>Operate</h2><a href="#placeholders">Placeholders</a><a href="#logging">Logging</a><a href="#global-options">Global options</a><a href="#admin">Admin API and metrics</a><a href="#zero-downtime">Zero downtime</a><h2>More</h2><a href="#migrate">Move to nginr</a><a href="#benchmarks">Benchmarks</a><a href="#cli">CLI reference</a></aside>
+    <aside class="side" aria-label="Docs"><h2>Start</h2><a href="#introduction">Introduction</a><a href="#install">Install</a><a href="#quick-start">Quick start</a><a href="../architecture/">Architecture</a><h2>Config</h2><a href="#nginrfile">The Nginrfile</a><a href="#addresses">Site addresses</a><a href="#matchers">Matchers and routing</a><h2>Serving</h2><a href="#static-files">Static files</a><a href="#compression">Compression</a><a href="#redirects">Redirects and rewrites</a><a href="#headers">Headers</a><h2>Proxy</h2><a href="#reverse-proxy">Reverse proxy</a><a href="#load-balancing">Load balancing</a><a href="#health-checks">Health checks</a><a href="#php">PHP</a><a href="#containers">Container labels</a><a href="#cache">Response cache</a><a href="#tcp">TCP proxy</a><h2>Security</h2><a href="#https">Automatic HTTPS</a><a href="#security">Security model</a><a href="#access">Access control and limits</a><a href="#waf">Firewall and bans</a><h2>Operate</h2><a href="#placeholders">Placeholders</a><a href="#logging">Logging</a><a href="#global-options">Global options</a><a href="#admin">Admin API and metrics</a><a href="#zero-downtime">Zero downtime</a><h2>More</h2><a href="#plugins">Plugins <sup class="flag">Experimental</sup></a><a href="#migrate">Move to nginr</a><a href="#benchmarks">Benchmarks</a><a href="#cli">CLI reference</a></aside>
     <article class="prose"><section id="introduction">
 <h1>nginr docs</h1>
 <p class="lead">nginr is a web server, reverse proxy and load balancer in Rust. These docs are short on purpose. Each section shows the config you need and nothing more.</p>
@@ -41,7 +53,7 @@
 <pre><code>curl -fsSL https://raw.githubusercontent.com/svviitzerland/nginr/main/install.sh | sh</code></pre>
 <p>The script downloads the right binary from GitHub Releases, verifies its SHA-256 checksum and installs it to <code>/usr/local/bin</code>. On Linux it also allows nginr to bind ports 80 and 443 without root.</p>
 <h3>Options</h3>
-<pre><code>NGINR_VERSION=v0.4.1 sh install.sh          # a specific version
+<pre><code>NGINR_VERSION=vX.Y.Z sh install.sh          # a specific version
 NGINR_INSTALL_DIR=$HOME/.local/bin sh install.sh   # another folder</code></pre>
 <h3>Docker</h3>
 <p>The image is a download of about 7 MB. It holds one static binary, runs without root and works on a read only disk.</p>
@@ -51,12 +63,12 @@ NGINR_INSTALL_DIR=$HOME/.local/bin sh install.sh   # another folder</code></pre>
 <p>Keep the <code>/data</code> volume. It holds your certificates, and without it every restart asks Let's Encrypt for new ones until you hit a limit. The admin API stays inside the container, so reload with <code>docker exec nginr nginr reload</code>. nginr starts one worker per CPU the container may use. <code>nginrhq/nginr</code> is the official image. The same image is on GitHub as <code>ghcr.io/svviitzerland/nginr</code>.</p>
 <div class="note"><p>Mount the folder instead of the file if your editor replaces files when it saves. Docker keeps showing the old one otherwise.</p></div>
 <h3>Manual download</h3>
-<p>Grab a tarball from <a href="https://github.com/svviitzerland/nginr/releases">Releases</a>, check it and copy the binary.</p>
-<pre><code>tar xzf nginr-v0.4.1-x86_64-unknown-linux-gnu.tar.gz
-sudo install -m 755 nginr-v0.4.1-x86_64-unknown-linux-gnu/nginr /usr/local/bin/
+<p>Grab a tarball from <a href="https://github.com/svviitzerland/nginr/releases">Releases</a>, check it and copy the binary. Put the number of the release in place of <code>X.Y.Z</code>.</p>
+<pre><code>tar xzf nginr-vX.Y.Z-x86_64-unknown-linux-gnu.tar.gz
+sudo install -m 755 nginr-vX.Y.Z-x86_64-unknown-linux-gnu/nginr /usr/local/bin/
 sudo setcap cap_net_bind_service=+ep /usr/local/bin/nginr</code></pre>
 <h3>Verify a release</h3>
-<pre><code>gh attestation verify nginr-v0.4.1-x86_64-unknown-linux-gnu.tar.gz --repo svviitzerland/nginr</code></pre>
+<pre><code>gh attestation verify nginr-vX.Y.Z-x86_64-unknown-linux-gnu.tar.gz --repo svviitzerland/nginr</code></pre>
 </section><section id="quick-start"><h2>Quick start</h2>
 <p>No config needed for the common jobs.</p>
 <pre><code># serve the current folder on :8080
@@ -310,7 +322,7 @@ reverse_proxy app:8080</code></pre>
 <p>The token needs the permission to edit DNS of that zone and nothing else. <code>acme_dns cloudflare {$CF_TOKEN}</code> in the global options does the same for all sites. For Hetzner, netcup, Amazon Route 53 and DuckDNS, add a plugin first. Plugins are experimental and may still change.</p>
 <pre><code>sudo nginr add hetzner       # then write: dns hetzner {$HETZNER_TOKEN}
 nginr plugins                # all there are</code></pre>
-<p>A plugin runs in a sandbox and can only reach the API of its provider. <a href="https://github.com/svviitzerland/nginr/blob/main/docs/plugins.md">More about plugins</a> and how to write one. For any other provider, <code>dns httpreq https://my-service</code> posts the record to a service of your own at <code>/present</code> and <code>/cleanup</code>, as lego does. A record gets 20 seconds to spread, change that with <code>wait 1m</code>.</p>
+<p>A plugin runs in a sandbox and can only reach the API of its provider. <a href="#plugins">More about plugins</a> and how to write one. For any other provider, <code>dns httpreq https://my-service</code> posts the record to a service of your own at <code>/present</code> and <code>/cleanup</code>, as lego does. A record gets 20 seconds to spread, change that with <code>wait 1m</code>.</p>
 <p><code>acme_ca</code> and <code>acme_ca_root</code> point to a CA of your own.</p>
 <p>Run <code>nginr trust</code> once to make your machine trust the local CA.</p>
 <h3>HTTP/3</h3>
@@ -387,7 +399,7 @@ reverse_proxy app:8080 {
 }</code></pre>
 <p>The service is asked before every request. If it answers with 2xx the request goes on, with the headers in <code>copy_headers</code> added. Any other answer goes to the browser, usually a redirect to the login page. Headers with those names that a client sends itself are removed. If the service is down nobody gets in.</p>
 <h3 id="login">Login with Google, Keycloak and others</h3>
-<p>Without a service of your own, the plugin <code>oidc</code> does the login. Plugins are experimental.</p>
+<p>Without a service of your own, the plugin <code>oidc</code> does the login. <a href="#plugins">Plugins</a> are experimental.</p>
 <pre><code>sudo nginr add oidc</code></pre>
 <pre><code>app.example.com {
 	plugin oidc https://accounts.google.com {$ID} {$SECRET} {
@@ -523,6 +535,18 @@ challenge @pages {
 nginr upgrade    # new binary takes over the sockets
 nginr stop       # finish in flight requests, then exit</code></pre>
 <p>Signals work too: <code>HUP</code> reloads, <code>USR2</code> upgrades, <code>TERM</code> stops. A server that stops or hands over answers the requests that were on their way and tells each client to reconnect before it closes. In a container, replace the image instead of using <code>upgrade</code>. Use <code>nginr run --watch</code> during development to reload on save.</p>
+</section><section id="plugins"><h2>Plugins <sup class="flag">Experimental</sup></h2>
+<p>nginr has most things built in. What only some people need, like a login with Google, comes as a plugin.</p>
+<div class="note"><p>Plugins are new. Commands may still change, and a plugin may have to be installed again after an update. <a href="https://github.com/svviitzerland/nginr/issues">Tell us</a> how it works for you.</p></div>
+<pre><code>sudo nginr add oidc         # install or update
+nginr plugins               # what there is and what you have
+sudo nginr remove oidc</code></pre>
+<p>The <a href="../plugins/">plugin page</a> has all of them, with downloads and who made each one. Every plugin comes with its own setup guide.</p>
+<h3>Where it comes from</h3>
+<p>nginr does not fetch a plugin straight from its author. Each one is read first, and its fingerprint goes on a list. <code>nginr add</code> installs that exact file or nothing, and a plugin never updates on its own. <a href="../plugins/#safety">See how it works</a></p>
+<h3>What a plugin can do</h3>
+<p>It runs in a sandbox. It can not read your files and can only reach the hosts that <code>nginr add</code> shows you. It does see what you give it, such as an API token, and one that looks at requests sees their headers too.</p>
+<div class="next"><a href="../plugins/">All plugins</a><a href="https://github.com/svviitzerland/nginr/blob/main/docs/plugins.md">Full guide</a><a href="https://github.com/svviitzerland/nginr-plugins#write-your-own">Write a plugin</a></div>
 </section><section id="migrate"><h2>Move to nginr</h2>
 <div class="tscroll"><table><tr><th>From</th><th>How</th><th></th></tr>
 <tr><td>nginx</td><td><code>nginr adapt</code> converts the config</td><td><a href="https://github.com/svviitzerland/nginr/blob/main/docs/migrate/nginx.md">Full guide</a></td></tr>
@@ -576,8 +600,8 @@ tcp/:5432 {
 	}
 }</code></pre>
 </section><section id="benchmarks"><h2>Benchmarks</h2>
-<p>Two AWS Graviton3 machines in one placement group: a c7g.xlarge server with 4 vCPU and a c7g.4xlarge that runs the load generator and the backend on separate cores. nginr 0.4.1 ran next to nginx 1.31.11 and Caddy 2.11.9, all with HTTP/3 switched on. The tools are wrk, h2load and oha. Each run is 10 seconds after a warmup. Memory is the proportional share (PSS), so pages that nginx workers share count once. Numbers are the median of three runs. Requests per second unless noted.</p>
-<div class="tscroll"><table><tr><th>Test</th><th>nginr</th><th>nginx 1.31</th><th>Caddy 2</th></tr>
+<p>All three servers ran on the same cloud machine with four cores, tuned the way their own guides suggest. A second machine made the load and ran the app behind the proxy. Every number is the median of three runs of 10 seconds, after a warmup. Memory counts pages that nginx workers share only once. Requests a second unless noted. The versions, the machine and how to repeat it are in the <a href="https://github.com/svviitzerland/nginr/blob/main/docs/benchmarks.md">full report</a>.</p>
+<div class="tscroll"><table><tr><th>Test</th><th>nginr</th><th>nginx</th><th>Caddy</th></tr>
 <tr><td>Static file 1 KB, 256 connections</td><td><b>714k</b></td><td>398k</td><td>56k</td></tr>
 <tr><td>Static file 1 KB with access log</td><td><b>610k</b></td><td>382k</td><td>41k</td></tr>
 <tr><td>Static file 1 KB, 10,000 connections</td><td><b>552k</b></td><td>316k</td><td>48k</td></tr>
@@ -595,7 +619,7 @@ tcp/:5432 {
 </table></div>
 <h3>HTTP/3</h3>
 <p>Same machines, with the network at its usual packet size of 1,500 bytes. nginx ran with <code>quic_gso on</code>.</p>
-<div class="tscroll"><table><tr><th>Test</th><th>nginr</th><th>nginx 1.31</th><th>Caddy 2</th></tr>
+<div class="tscroll"><table><tr><th>Test</th><th>nginr</th><th>nginx</th><th>Caddy</th></tr>
 <tr><td>1 KB, 256 connections, 10 streams</td><td><b>741k</b></td><td>430k</td><td>32k</td></tr>
 <tr><td>1 KB, 36 connections, 100 streams</td><td><b>1.08M</b></td><td>544k</td><td>38k</td></tr>
 <tr><td>100 KB, 64 connections, 10 streams (network limit)</td><td>14.5k</td><td>14.4k</td><td>7.8k</td></tr>
@@ -637,18 +661,33 @@ tcp/:5432 {
 </main>
 
 <footer>
-  <div class="wrap">
-    <a class="brand" href="../"><img src="../assets/logo.svg" alt="" width="20" height="22">nginr</a>
-    <nav aria-label="Footer">
-      <a href="./">Docs</a>
-      <a href="../architecture/">Architecture</a>
+  <div class="wrap foot">
+    <div>
+      <a class="brand" href="../"><img src="../assets/logo.svg" alt="" width="28" height="30">nginr</a>
+      <p>Free and open source. Written in Rust, with thanks to nginx, Caddy and Pingora for the ideas.</p>
+    </div>
+    <nav aria-label="Start">
+      <h2>Start</h2>
+      <a href="../docs/#install">Install</a>
+      <a href="../docs/#quick-start">Quick start</a>
+      <a href="../docs/#migrate">Move to nginr</a>
+    </nav>
+    <nav aria-label="Learn">
+      <h2>Learn</h2>
+      <a href="../architecture/">How it works</a>
+      <a href="../docs/">Docs</a>
+      <a href="../plugins/">Plugins</a>
+      <a href="../docs/#benchmarks">Benchmarks</a>
+    </nav>
+    <nav aria-label="Project">
+      <h2>Project</h2>
       <a href="https://github.com/svviitzerland/nginr">GitHub</a>
       <a href="https://github.com/svviitzerland/nginr/releases">Releases</a>
-      <a href="https://github.com/svviitzerland/nginr/blob/main/SECURITY.md">Security policy</a>
-      <a href="https://github.com/svviitzerland/nginr/blob/main/LICENSE">Apache 2.0</a>
+      <a href="https://github.com/svviitzerland/nginr/blob/main/SECURITY.md">Report a problem</a>
+      <a href="https://github.com/svviitzerland/nginr/blob/main/LICENSE">License, Apache 2.0</a>
     </nav>
-    <p>Open source, written in Rust. Inspired by nginx, Caddy and Pingora.</p>
   </div>
+  <canvas class="field-3d" data-field aria-hidden="true"></canvas>
 </footer>
 <script src="../assets/site.js" defer></script>
 </body>

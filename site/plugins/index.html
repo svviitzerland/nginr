@@ -1,0 +1,145 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Plugins · nginr</title>
+<meta name="description" content="Extras for nginr, such as a login with Google or certificates through your DNS provider. Added with one command, kept in a sandbox.">
+<meta name="theme-color" content="#14110f">
+<meta property="og:title" content="Plugins · nginr">
+<meta property="og:description" content="Extras for nginr, such as a login with Google or certificates through your DNS provider. Added with one command, kept in a sandbox.">
+<meta property="og:type" content="website">
+<meta property="og:url" content="https://svviitzerland.github.io/nginr/plugins/">
+<meta property="og:image" content="https://svviitzerland.github.io/nginr/assets/og.png">
+<meta property="og:image:width" content="1200">
+<meta property="og:image:height" content="630">
+<meta property="og:image:alt" content="A castle with the nginr sign over its gate guards a small town. Fast as nginx. Easy as Caddy. Secure by default.">
+<meta name="twitter:card" content="summary_large_image">
+<link rel="icon" href="../favicon.svg" type="image/svg+xml">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Onest:wght@400..800&amp;display=swap">
+<link rel="stylesheet" href="../assets/style.css">
+<link rel="stylesheet" href="../assets/plugins.css">
+<script src="../assets/site.js" defer></script>
+<script src="../assets/iso.js" defer></script>
+<script src="../assets/plugins.js" defer></script>
+</head>
+<body>
+<a class="skip" href="#main">Skip to content</a>
+<header class="nav">
+  <div class="bar">
+    <a class="brand" href="../" aria-label="nginr, home"><img src="../assets/logo.svg" alt="" width="22" height="24">nginr</a>
+    <nav aria-label="Main">
+      <a href="../architecture/">How it works</a>
+      <a class="wide" href="../#benchmarks">Speed</a>
+      <a class="wide" href="../#security">Security</a>
+      <a class="wide mid" href="../plugins/" aria-current="page">Plugins</a>
+      <a href="../docs/">Docs</a>
+    </nav>
+    <div class="right">
+      <a class="gh" href="https://github.com/svviitzerland/nginr" aria-label="nginr on GitHub"><svg viewBox="0 0 24 24" width="20" height="20" aria-hidden="true"><path fill="currentColor" d="M12 .7a11.500 11.500 0 0 0-3.640 22.410c.580.100.790-.250.790-.550v-2.150c-3.200.700-3.880-1.360-3.880-1.360-.530-1.330-1.280-1.690-1.280-1.690-1.050-.710.080-.700.080-.700 1.160.080 1.770 1.190 1.770 1.190 1.030 1.760 2.700 1.250 3.360.960.100-.750.400-1.250.730-1.540-2.550-.290-5.240-1.280-5.240-5.690 0-1.260.450-2.290 1.190-3.090-.120-.290-.520-1.460.110-3.050 0 0 .970-.310 3.160 1.180a11 11 0 0 1 5.760 0c2.190-1.490 3.150-1.180 3.150-1.180.630 1.590.230 2.760.120 3.050.740.800 1.180 1.830 1.180 3.090 0 4.420-2.690 5.390-5.260 5.680.410.360.780 1.060.780 2.140v3.170c0 .310.210.670.800.550A11.500 11.500 0 0 0 12 .7z"/></svg><span data-stars hidden><svg viewBox="0 0 24 24" width="15" height="15" aria-hidden="true"><path fill="currentColor" d="M12 2l3.100 6.500 7.100.900-5.200 4.900 1.300 7L12 17.900 5.700 21.300l1.300-7L1.800 9.400l7.100-.900z"/></svg><b></b></span></a>
+      <a class="btn" href="../#build">Build a config</a>
+    </div>
+  </div>
+</header>
+
+<main id="main" class="shop-end">
+<section class="wrap shop">
+  <div>
+    <span class="flag">Experimental</span>
+    <h1>Plugins</h1>
+    <p class="lede">nginr has most things built in. For the rest there is a plugin. One command adds it, and nginr keeps running.</p>
+    <p class="only">Add only what you need</p>
+    <div class="cmd" data-turn><code>sudo nginr add <span>oidc</span></code><button class="copy" type="button">Copy</button></div>
+  </div>
+  <div class="shelf">
+    <svg data-shelf aria-hidden="true"></svg>
+    <p data-shelf-name aria-hidden="true">Point at a block to see what it adds.</p>
+  </div>
+</section>
+
+<section class="wrap" aria-label="All plugins">
+  <div class="tools">
+    <div class="tabs" role="group" aria-label="Who made it">
+      <button type="button" data-tier="all" aria-pressed="true">All <span></span></button>
+      <button type="button" data-tier="official" aria-pressed="false">Official <span></span></button>
+      <button type="button" data-tier="community" aria-pressed="false">Community <span></span></button>
+    </div>
+    <input type="search" data-find placeholder="Search, for example login" aria-label="Search plugins">
+    <div class="tabs" role="group" aria-label="Order">
+      <button type="button" data-sort="downloads" aria-pressed="true">Most downloaded</button>
+      <button type="button" data-sort="name" aria-pressed="false">A to Z</button>
+    </div>
+  </div>
+  <p class="total" data-total></p>
+  <p class="sr" data-said aria-live="polite"></p>
+  <div class="shelfs" data-plugins></div>
+  <noscript><p class="none">The list needs JavaScript. You can also read it <a href="https://github.com/svviitzerland/nginr-plugins#plugins">on GitHub</a>.</p></noscript>
+  <p class="none" data-none hidden>Nothing found. It may be built in, so have a look in the <a href="../docs/">docs</a>.</p>
+  <div class="card first" data-first hidden>
+    <span class="tier community">Community</span>
+    <h2>Yours could be the first</h2>
+    <p>There is no plugin from the community (yet). Write one, open a pull request, and it shows up here with your name.</p>
+    <a class="btn" href="https://github.com/svviitzerland/nginr-plugins#write-your-own">Write a plugin</a>
+  </div>
+</section>
+
+<section class="wrap safe" id="safety">
+  <div class="say">
+    <h2>Checked before it reaches you</h2>
+    <p>A plugin is code from somebody else. If their account gets stolen, the file can be swapped and nobody notices.</p>
+    <p>So we read each plugin first and note its fingerprint. nginr installs that exact file or nothing. There is nothing to build, and it never updates on its own.</p>
+    <div class="tabs" role="group" aria-label="Try it">
+      <button type="button" data-try="fine" aria-pressed="false">Add a plugin</button>
+      <button type="button" data-try="swap" aria-pressed="false">Swap the file</button>
+      <button type="button" data-try="nosy" aria-pressed="false">Let it snoop</button>
+    </div>
+  </div>
+  <div class="card check">
+    <svg data-check aria-hidden="true"></svg>
+    <p data-check-says aria-live="polite">Pick one and watch what nginr does.</p>
+  </div>
+</section>
+
+<section class="wrap tiers">
+  <h2>Who is behind a plugin</h2>
+  <div class="pair">
+    <div class="card"><span class="tier official">Official</span><h3>Made by us</h3><p>Written and updated together with nginr.</p></div>
+    <div class="card"><span class="tier community">Community</span><h3>Made by you</h3><p>Written by somebody else. We read the code before it gets on the list.</p></div>
+    <div class="card"><span class="tier both">Both</span><h3>Kept in a box</h3><p>No plugin can read your files. It only reaches the places on its card, and sees only what you give it.</p></div>
+  </div>
+</section>
+</main>
+
+<footer>
+  <div class="wrap foot">
+    <div>
+      <a class="brand" href="../"><img src="../assets/logo.svg" alt="" width="28" height="30">nginr</a>
+      <p>Free and open source. Written in Rust, with thanks to nginx, Caddy and Pingora for the ideas.</p>
+    </div>
+    <nav aria-label="Start">
+      <h2>Start</h2>
+      <a href="../docs/#install">Install</a>
+      <a href="../docs/#quick-start">Quick start</a>
+      <a href="../docs/#migrate">Move to nginr</a>
+    </nav>
+    <nav aria-label="Learn">
+      <h2>Learn</h2>
+      <a href="../architecture/">How it works</a>
+      <a href="../docs/">Docs</a>
+      <a href="../plugins/">Plugins</a>
+      <a href="../docs/#benchmarks">Benchmarks</a>
+    </nav>
+    <nav aria-label="Project">
+      <h2>Project</h2>
+      <a href="https://github.com/svviitzerland/nginr">GitHub</a>
+      <a href="https://github.com/svviitzerland/nginr/releases">Releases</a>
+      <a href="https://github.com/svviitzerland/nginr/blob/main/SECURITY.md">Report a problem</a>
+      <a href="https://github.com/svviitzerland/nginr/blob/main/LICENSE">License, Apache 2.0</a>
+    </nav>
+  </div>
+  <canvas class="field-3d" data-field aria-hidden="true"></canvas>
+</footer>
+</body>
+</html>
