@@ -1,136 +1,204 @@
 (() => {
-  const calm = matchMedia('(prefers-reduced-motion: reduce)').matches;
+  const stage = document.querySelector('[data-stage]');
+  if (!stage || !window.Machine) return;
+  const small = matchMedia('(max-width: 900px)');
+  const Y = -0.76;
+  // where the camera goes, and what the scene is about
+  const SCENES = {
+    map: { view: { yaw: Y, pitch: 0.58, at: [-0.9, 0.8, 0], span: 38 }, set: { mode: '', ambient: true }, say: 'Drag to turn the machine. Press a name to learn what it does.' },
+    lanes: { view: { yaw: Y, pitch: 0.5, at: [-0.4, 1.4, 1.2], span: 30 }, set: { mode: 'lanes', focus: 2 }, say: 'Below is the short way. Upstairs are the extra steps.' },
+    memory: { view: { yaw: Y, pitch: 0.66, at: [-2.4, 4.4, 0], span: 21 }, set: { mode: 'memory', focus: 3 }, say: 'Each small pin is a visitor who is connected but quiet.' },
+    files: { view: { yaw: Y, pitch: 0.68, at: [-3, 4, 0], span: 20 }, set: { mode: 'files', focus: 3 }, say: 'The same file, packed in up to four ways. Browsers choose the one they like.' },
+    proxy: { view: { yaw: -0.66, pitch: 0.6, at: [3.6, 1, 0], span: 30 }, set: { mode: 'proxy', focus: 1 }, say: 'Three copies of an app. They take turns.' },
+    limits: { view: { yaw: Y, pitch: 0.6, at: [-1, 0.6, 0], span: 36 }, set: { mode: 'limits', focus: 1 }, say: 'The ring shows how much patience is left.' },
+    reload: { view: { yaw: -0.52, pitch: 0.7, at: [-1, 2.2, 0.6], span: 25 }, set: { mode: 'reload' }, say: 'The small tile on each worker shows which settings it uses.' },
+  };
+  const fit = v => ({ ...v, tall: 0.62, put: small.matches ? [0.5, 0.56] : [0.5, 0.5], span: small.matches ? v.span * 0.97 : v.span });
+  const m = window.Machine(stage, fit(SCENES.map.view));
 
-  // looping diagrams only run while they are on screen
-  document.querySelectorAll('[data-loop] svg').forEach(svg => {
-    if (calm || !svg.pauseAnimations || !('IntersectionObserver' in window)) return;
-    svg.pauseAnimations();
-    new IntersectionObserver(es => es.forEach(e => {
-      if (e.isIntersecting) svg.unpauseAnimations(); else svg.pauseAnimations();
-    })).observe(svg);
+  /* ---------- names on the parts ---------- */
+  const { LANES, APPS, COLS, CLIENT_X, DECK } = m.at;
+  const all = ['', 'limits'];
+  m.tag('clients', [CLIENT_X, -8.3, 0], 'visitors', { in: [...all, 'lanes'], say: 'Everybody who opens your site, with any browser.' });
+  m.tag('kernel', [-10.7, LANES[0] - 1.6, 2.9], 'front door', { in: all, side: 'up', say: 'The operating system. On Linux it leads each visitor to the worker on the processor core where their data arrives.' });
+  m.tag('loop', [-5.8, LANES[0] - 1, 1.8], 'worker', { in: [''], side: 'up', say: 'There is one worker for each processor core. It looks after thousands of visitors by helping whoever is ready.' });
+  m.tag('cache', [-1, LANES[0] - 1.1, 0.5], 'ready files', { in: [''], side: 'up extra', say: 'Files that were asked for before, packed and ready. Each worker has a shelf of its own.' });
+  m.tag('flag', [2.45, LANES[0] - 0.6, 0.6], 'settings', { in: [''], side: 'up extra', say: 'Each worker always has the current settings at hand.' });
+  m.tag('pool', [6.2, LANES[0] - 1.3, 0.8], 'lines to apps', { in: [''], side: 'up extra', say: 'Open lines to your apps. Keeping them open saves dialing again.' });
+  m.tag('main', [-7, 9.3, 0], 'office', { in: [''], side: 'down', say: 'Loads your settings and renews certificates. It never holds up a visitor.' });
+  m.tag('nf', [-2.6, 9.3, 0], 'Nginrfile', { in: [''], side: 'down', say: 'Your settings, in one short file.' });
+  m.tag('log', [5.8, 9.3, 0], 'visitor log', { in: [''], side: 'down', say: 'Collects notes from all workers and writes them down ten times a second, so nobody waits for the disk.' });
+  m.tag('disk', [-1, -10.6, 1], 'disk', { in: [''], side: 'up', say: 'Your files. nginr looks here when a file is not on the shelf, and checks for changes at most once a second.' });
+  ['firewall', 'new address', 'too fast?', 'login', 'saved answers'].forEach((n, i) => m.tag('d' + i, [-2.6 + i * 1.7, LANES[2] - 1, DECK + 1.05], n, { in: ['lanes'], side: 'up extra' }));
+  m.tag('l2', [-0.9, LANES[2] + 1.5, 0.2], 'short way', { in: ['lanes'], side: 'down' });
+  m.tag('mp', [-0.7, LANES[3] + 1.5, 0.2], 'quiet visitors, about 2 KB each', { in: ['memory'], side: 'down' });
+  m.tag('mb', [5.6, LANES[3] - 1.6, 0.9], 'notepads to lend', { in: ['memory'], side: 'up' });
+  const forms = ['as it is', 'gzip', 'zstd', 'br'].map((n, i) => m.tag('f' + i, [COLS[i], LANES[3] - 1.05, 0.5], n, { in: ['files'], side: 'up' }));
+  const count = [0, 0, 0];
+  const apps = APPS.map((y, i) => m.tag('a' + i, [16.9, y, 0.4], `app ${i + 1}`, { in: ['', 'lanes', 'proxy', 'limits'], side: 'right' }));
+  const v = [m.tag('v1', [-2.65, 9.2, 0], '', { in: ['reload'], side: 'down' }), m.tag('v2', [0.05, 9.2, 0], '', { in: ['reload'], side: 'down' })];
+  LANES.forEach((y, i) => m.tag('w' + i, [-7.2, y + 1, 1.3], `worker ${i + 1}`, { in: ['reload'], side: 'left' }));
+  m.onversion = (n, text) => { v[n - 1].e.textContent = text; };
+  const paint = () => {
+    apps.forEach((t, i) => {
+      const off = !m.up[i];
+      const out = m.skipped(i);
+      t.e.classList.toggle('bad', off);
+      t.e.textContent = `app ${i + 1}` + (now === 'proxy' ? (out ? ' left out' : off ? ' broken' : `, ${count[i]}`) : '');
+    });
+    forms.forEach((t, i) => { t.e.style.opacity = m.made[i] ? 1 : 0.6; });
+  };
+  m.served = k => { count[k]++; paint(); };
+  m.onskip = () => { paint(); setTimeout(paint, 10100); };
+
+  /* ---------- buttons ---------- */
+  const QUIET = [
+    ['gate', 'A visitor knocks and then says nothing.', 'After 10 seconds nginr hangs up.'],
+    ['loop', 'A visitor stops in the middle of a sentence. An old trick to keep a server busy.', 'After 30 seconds nginr hangs up, even if a letter trickles in now and then.'],
+    ['loop', 'A visitor sends a file and stops halfway.', 'After 60 seconds without progress nginr hangs up. Slow is fine, silent is not.'],
+    ['app', 'The app took the question and says nothing.', 'After 5 minutes of silence nginr tells the visitor that the app did not answer.', true],
+    ['client', 'The answer is there, but the visitor does not take it.', 'After 30 seconds nginr hangs up.'],
+    ['loop', 'Everything is answered and nobody asks for more.', 'After 2 minutes nginr closes the line. Browsers open a new one when they need it.'],
+  ];
+  let now = 'map';
+  let busy = false;
+  let turn = 0;
+  const acts = {
+    file: () => m.file({ say: true, w: m.focus >= 0 ? m.focus : undefined }),
+    proxy: () => m.proxy({ say: true, w: m.focus >= 0 ? m.focus : undefined }),
+    full: () => m.full(),
+    burst: () => {
+      m.say('Forty visitors at once. Each worker takes a share and none waits for another.');
+      for (let i = 0; i < 40; i++) setTimeout(() => { if (now === 'map') (i % 3 ? m.file : m.proxy)({ w: i % 4, c: i % 5 }); }, i * 35);
+      return m.wait(1800);
+    },
+    dozen: () => {
+      m.say('Twelve visitors, shared between the apps that work.');
+      for (let i = 0; i < 12; i++) setTimeout(() => { if (now === 'proxy') m.proxy({ w: 1, c: i % 5 }); }, i * 160);
+      return m.wait(2400);
+    },
+    wake: () => m.wake(),
+    wake3: () => { [0, 500, 1000].forEach(t => setTimeout(() => { if (now === 'memory') m.wake(); }, t)); return m.wait(4500); },
+    reload: () => m.reload(false),
+    bad: () => m.reload(true),
+  };
+  [0, 1, 2, 3].forEach(i => { acts['f' + i] = async () => { await m.form(i); paint(); }; });
+  QUIET.forEach((q, i) => { acts['s' + i] = () => m.stall(...q); });
+  const downs = document.querySelector('[data-act="down"]');
+  const stopped = off => {
+    m.up[1] = !off;
+    downs.setAttribute('aria-pressed', String(off));
+    downs.textContent = off ? 'Repair app 2' : 'Break app 2';
+    paint();
+  };
+  document.querySelectorAll('[data-act]').forEach(b => b.addEventListener('click', async () => {
+    const what = b.dataset.act;
+    const scene = b.closest('[data-step]').id;
+    if (scene !== now) enter(scene);
+    if (what !== 'down') b.parentElement.querySelectorAll('.btn').forEach(o => o.classList.toggle('plain', o !== b));
+    if (what === 'down') {
+      stopped(m.up[1]);
+      m.say(m.up[1] ? 'App 2 works again. nginr tries it once its 10 seconds outside are over.' : 'App 2 is broken. nginr does not know yet. Send a visitor or two and watch.');
+      return;
+    }
+    // a new choice may cut a wait short, everything else ends first
+    if (busy && scene !== 'limits') return;
+    if (scene === 'limits') show(scene);
+    busy = true;
+    const mine = ++turn;
+    await acts[what]();
+    if (mine === turn) busy = false;
+  }));
+
+  /* ---------- chapters ---------- */
+  const steps = [...document.querySelectorAll('[data-step]')];
+  const links = [...document.querySelectorAll('.dots a')];
+  function show(id) {
+    const s = SCENES[id];
+    m.view = fit(s.view);
+    m.set(s.set);
+    m.say(s.say);
+  }
+  function enter(id) {
+    now = id;
+    busy = false;
+    turn++;
+    show(id);
+    stopped(false);
+    count.fill(0);
+    paint();
+    links.forEach(a => a.toggleAttribute('aria-current', a.hash === '#' + id));
+    if (id === 'reload') { const version = m.version(); m.onversion(version, 'in use'); m.onversion(3 - version, 'new file'); }
+  }
+  const seen = () => {
+    const mark = small.matches ? innerHeight * 0.78 : innerHeight * 0.5;
+    let id = steps[0].id;
+    steps.forEach(s => { if (s.getBoundingClientRect().top < mark) id = s.id; });
+    if (id !== now) enter(id);
+  };
+  let due = 0;
+  addEventListener('scroll', () => { if (!due) due = requestAnimationFrame(() => { due = 0; seen(); }); }, { passive: true });
+  small.addEventListener('change', () => show(now));
+  document.querySelector('[data-home]').addEventListener('click', () => m.home());
+  enter('map');
+  seen();
+
+  /* ---------- more to know: one question at a time ---------- */
+  document.querySelectorAll('.facts').forEach(dl => {
+    const box = document.createElement('p');
+    box.className = 'fact';
+    box.setAttribute('aria-live', 'polite');
+    const row = document.createElement('div');
+    row.className = 'chips';
+    [...dl.children].forEach(d => {
+      const b = document.createElement('button');
+      b.type = 'button';
+      b.innerHTML = d.querySelector('dt').innerHTML;
+      b.setAttribute('aria-pressed', 'false');
+      b.addEventListener('click', () => {
+        const on = b.getAttribute('aria-pressed') !== 'true';
+        row.querySelectorAll('button').forEach(o => o.setAttribute('aria-pressed', 'false'));
+        b.setAttribute('aria-pressed', String(on));
+        box.innerHTML = on ? d.querySelector('dd').innerHTML : '';
+      });
+      row.append(b);
+    });
+    // four at a time, the rest on request
+    const rest = [...row.children].slice(4);
+    if (rest.length > 1) {
+      rest.forEach(e => { e.hidden = true; });
+      const all = document.createElement('button');
+      all.type = 'button';
+      all.textContent = `${rest.length} more`;
+      all.addEventListener('click', () => { rest.forEach(e => { e.hidden = false; }); all.remove(); });
+      row.append(all);
+    }
+    dl.replaceWith(row, box);
   });
 
-  // two lanes: follow one request
-  const CASES = {
-    file: {
-      route: 'The Host header picks the site. Its plan was made when the config loaded. This site only serves files, so it runs on the fast lane.',
-      midTitle: 'File cache',
-      mid: 'The worker holds the file with its headers already written out as bytes, in every compressed form a client has asked for.',
-      end: 'Headers and body leave in one write. If the client sent several requests at once, their answers leave together.',
-    },
-    proxy: {
-      route: 'The Host header picks the site. Its plan says to pass everything to a backend, so it runs on the fast lane.',
-      midTitle: 'Upstream pool',
-      mid: 'A policy picks the backend. The worker takes an idle connection to it from its own pool, or opens one, and sends the request with correct forwarding headers.',
-      end: 'The answer is relayed as it arrives. The backend connection goes back to the pool for the next request.',
-    },
-    odd: {
-      route: 'Say this is a WebSocket upgrade, a Range request, or a site with rewrites and auth. The fast lane does not guess. It steps aside before it writes anything.',
-      midTitle: 'Handler chain',
-      mid: 'The full pipeline takes the same connection. The request runs through the handlers of the site in order: matchers, rewrites, auth, rate limits, cache, then the file server or the proxy.',
-      end: 'The answer is streamed to the client. An HTTP/1.1 connection stays with the full pipeline from here on.',
-    },
+  /* ---------- nginx and nginr side by side ---------- */
+  const SIDE = {
+    'You change the settings': ['Starts new workers. The old ones finish their visitors and leave.', 'Keeps its workers and hands them the new settings.', ''],
+    'A visitor arrives': ['The workers share one door, or get one each if you ask for it.', 'Each worker has a door of its own, on the core where the data arrives.', ''],
+    'An easy request comes in': ['Takes the same way as every other request.', 'Takes a short way made for files and apps.', ''],
+    'Something crashes': ['A supervisor starts a new worker. The other workers go on.', 'All of nginr stops, and systemd or Docker has to start it again.', 'nginx'],
   };
-
-  const route = document.querySelector('[data-route]');
-  if (route) {
-    const svg = route.querySelector('svg');
-    const runner = svg.querySelector('.runner');
-    const buttons = [...route.querySelectorAll('[data-case]')].filter(b => b.tagName === 'BUTTON');
-    const slot = name => route.querySelector(`[data-t="${name}"]`);
-    let frame = 0;
-
-    const run = name => {
-      cancelAnimationFrame(frame);
-      runner.classList.remove('go');
-      if (calm) return;
-      const path = svg.querySelector('.r-' + name);
-      const len = path.getTotalLength();
-      const t0 = performance.now();
-      const dur = 1500;
-      runner.classList.add('go');
-      const step = now => {
-        const k = Math.min(1, (now - t0) / dur);
-        // ease in and out, so the dot slows at both ends
-        const e = k < 0.5 ? 2 * k * k : 1 - Math.pow(-2 * k + 2, 2) / 2;
-        const p = path.getPointAtLength(len * e);
-        runner.setAttribute('cx', p.x);
-        runner.setAttribute('cy', p.y);
-        if (k < 1) frame = requestAnimationFrame(step); else runner.classList.remove('go');
-      };
-      frame = requestAnimationFrame(step);
+  const pickRow = document.querySelector('[data-side]');
+  const [a, b] = document.querySelectorAll('[data-who]');
+  Object.entries(SIDE).forEach(([name, t], i) => {
+    const e = document.createElement('button');
+    e.type = 'button';
+    e.textContent = name;
+    const show = () => {
+      pickRow.querySelectorAll('button').forEach(o => o.setAttribute('aria-pressed', String(o === e)));
+      a.querySelector('p').textContent = t[0];
+      b.querySelector('p').textContent = t[1];
+      a.classList.toggle('best', t[2] === 'nginx');
+      a.querySelector('span').textContent = t[2] === 'nginx' ? 'does this better' : '';
     };
-
-    const show = name => {
-      const c = CASES[name];
-      svg.dataset.case = name;
-      buttons.forEach(b => b.setAttribute('aria-pressed', String(b.dataset.case === name)));
-      Object.keys(c).forEach(k => { slot(k).textContent = c[k]; });
-      run(name);
-    };
-    buttons.forEach(b => b.addEventListener('click', () => show(b.dataset.case)));
-
-    // play the first one when the diagram comes into view
-    if ('IntersectionObserver' in window) {
-      const seen = new IntersectionObserver(es => {
-        if (es.some(e => e.isIntersecting)) { run(svg.dataset.case); seen.disconnect(); }
-      }, { threshold: 0.5 });
-      seen.observe(svg);
-    }
-  }
-
-  // reload: one pointer moves, nothing else does
-  const swap = document.querySelector('[data-swap]');
-  if (swap) {
-    const svg = swap.querySelector('svg');
-    const status = swap.querySelector('[data-status]');
-    const buttons = [...swap.querySelectorAll('[data-run]')];
-    const workers = [...svg.querySelectorAll('.w')];
-    const st = n => svg.querySelector(`.c${n} .st`);
-    const wait = ms => new Promise(r => setTimeout(r, calm ? 0 : ms));
-    let on = 1;
-    let busy = false;
-
-    const reset = () => {
-      on = 1;
-      svg.dataset.on = '1';
-      st(1).textContent = 'in use';
-      st(2).textContent = 'on disk';
-      workers.forEach(w => { w.classList.remove('new'); w.querySelector('.tag').textContent = 'v1'; });
-    };
-
-    const go = async kind => {
-      if (busy) return;
-      busy = true;
-      buttons.forEach(b => { b.disabled = true; });
-      if (on === 2) { reset(); await wait(250); }
-      status.textContent = 'Reading v2 and checking it. v1 keeps serving.';
-      st(2).textContent = 'being checked';
-      await wait(1100);
-      if (kind === 'bad') {
-        svg.classList.add('bad');
-        st(2).textContent = 'rejected: line 14';
-        status.textContent = 'v2 has an error on line 14. Nothing changed. v1 keeps serving.';
-        await wait(2200);
-        svg.classList.remove('bad');
-        st(2).textContent = 'on disk';
-      } else {
-        on = 2;
-        svg.dataset.on = '2';
-        st(1).textContent = 'finishing its requests';
-        st(2).textContent = 'in use';
-        status.textContent = 'The pointer moved. Each worker picks up v2 at its next request.';
-        for (const w of workers) {
-          await wait(260);
-          w.classList.add('new');
-          w.querySelector('.tag').textContent = 'v2';
-        }
-        await wait(500);
-        status.textContent = 'Serving with v2. No connection was closed.';
-      }
-      buttons.forEach(b => { b.disabled = false; });
-      busy = false;
-    };
-    buttons.forEach(b => b.addEventListener('click', () => go(b.dataset.run)));
-  }
+    e.addEventListener('click', show);
+    pickRow.append(e);
+    if (!i) show();
+  });
+  document.querySelectorAll('[data-glyph]').forEach(e => window.Iso.glyph(e, e.dataset.glyph));
 })();
