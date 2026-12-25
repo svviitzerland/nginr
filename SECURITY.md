@@ -31,5 +31,5 @@ Every release binary is built by GitHub Actions from a tagged commit, with a sig
 To check that a download really came from this repository:
 
 ```sh
-gh attestation verify nginr-v0.4.1-x86_64-unknown-linux-gnu.tar.gz --repo svviitzerland/nginr
+gh attestation verify nginr-v0.5.0-x86_64-unknown-linux-gnu.tar.gz --repo svviitzerland/nginr
 ```
