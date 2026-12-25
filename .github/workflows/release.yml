@@ -34,19 +34,28 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           persist-credentials: false
-      - run: rustup toolchain install stable --profile minimal --target ${{ matrix.target }} && rustup default stable
+      - run: rustup toolchain install stable --profile minimal --component llvm-tools --target ${{ matrix.target }} && rustup default stable
       - name: Check tag matches Cargo.toml
         shell: bash
         run: |
           v=$(grep -m1 '^version' Cargo.toml | cut -d'"' -f2)
           test "v$v" = "${GITHUB_REF_NAME}" || { echo "tag ${GITHUB_REF_NAME} does not match Cargo.toml version $v"; exit 1; }
-      - run: cargo build --release --locked --target ${{ matrix.target }}
+      - name: Build
+        shell: bash
+        run: |
+          mkdir out
+          if [ "$RUNNER_OS" = Linux ]; then
+            .github/scripts/build.sh ${{ matrix.target }} out/nginr
+          else
+            cargo build --release --locked --target ${{ matrix.target }}
+            cp target/${{ matrix.target }}/release/nginr out/
+          fi
       - name: Package
         shell: bash
         run: |
           name=nginr-${GITHUB_REF_NAME}-${{ matrix.target }}
           mkdir "$name"
-          cp target/${{ matrix.target }}/release/nginr README.md "$name"/
+          cp out/nginr README.md "$name"/
           tar czf "$name.tar.gz" "$name"
           shasum -a 256 "$name.tar.gz" > "$name.tar.gz.sha256"
       - name: Attest build provenance
@@ -80,7 +89,8 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           persist-credentials: false
-      - run: docker buildx build --target build-output --output type=local,dest=out .
+      - run: rustup toolchain install stable --profile minimal --component llvm-tools && rustup default stable
+      - run: mkdir -p out/${{ matrix.arch }} && .github/scripts/build.sh ${{ matrix.target }} out/${{ matrix.arch }}/nginr
       - name: Package
         run: |
           name=nginr-${GITHUB_REF_NAME}-${{ matrix.target }}
