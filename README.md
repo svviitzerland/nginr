@@ -62,7 +62,7 @@ When you have a domain, put an app behind it. That one line is a real HTTPS site
 nginr reverse-proxy --from example.com --to localhost:3000
 ```
 
-For more than one site, write an `Nginrfile` and start it with `nginr run`. Docker, systemd and other ways are in the [install guide](docs/install.md).
+For more than one site, write an `Nginrfile` and start it with `nginr run`. Docker, systemd and other ways are in the [install guide](docs/install.md). To let an AI write it, give it [llms.txt](https://svviitzerland.github.io/nginr/llms.txt).
 
 ## You have written this before
 

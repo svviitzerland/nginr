@@ -8,6 +8,7 @@ set -euo pipefail
 what=
 while IFS= read -r f; do
   case "$f" in
+    site/llms.txt) what=docs ;;
     site/* | .github/og.html) what="${what:-site}" ;;
     docs/*.md | assets/* | README.md | CHANGELOG.md | CONTRIBUTING.md | SECURITY.md) what=docs ;;
     *) what=code; break ;;

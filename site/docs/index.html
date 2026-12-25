@@ -16,6 +16,8 @@
 <meta property="og:image:alt" content="A castle with the nginr sign over its gate guards a small town. Fast as nginx. Easy as Caddy. Secure for web and AI.">
 <meta name="twitter:card" content="summary_large_image">
 <link rel="icon" href="../favicon.svg" type="image/svg+xml">
+<link rel="alternate" type="text/plain" href="../llms.txt" title="For AI">
+<link rel="alternate" type="text/markdown" href="./index.html.md" title="As Markdown">
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
 <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Onest:wght@400..800&amp;display=swap">
@@ -45,7 +47,7 @@
 <main id="main" class="wrap">
   <button class="btn plain doc-menu" type="button" aria-expanded="false">Sections</button>
   <div class="docs">
-    <aside class="side" aria-label="Docs"><h2>Start</h2><a href="#introduction">Introduction</a><a href="#install">Install</a><a href="#quick-start">Quick start</a><a href="../architecture/">Architecture</a><h2>Config</h2><a href="#nginrfile">The Nginrfile</a><a href="#addresses">Site addresses</a><a href="#matchers">Matchers and routing</a><h2>Serving</h2><a href="#static-files">Static files</a><a href="#compression">Compression</a><a href="#redirects">Redirects and rewrites</a><a href="#headers">Headers</a><h2>Proxy</h2><a href="#reverse-proxy">Reverse proxy</a><a href="#load-balancing">Load balancing</a><a href="#health-checks">Health checks</a><a href="#php">PHP</a><a href="#containers">Container labels</a><a href="#cache">Response cache</a><a href="#tcp">TCP proxy</a><h2>AI <sup class="flag ai">Experimental</sup></h2><a href="#ai">One address for AI</a><a href="#ai-names">Names and limits</a><h2>Security</h2><a href="#https">Automatic HTTPS</a><a href="#security">Security model</a><a href="#access">Access control and limits</a><a href="#waf">Firewall and bans</a><h2>Operate</h2><a href="#interface">Web interface <sup class="flag">Experimental</sup></a><a href="#site-command">Sites by command</a><a href="#placeholders">Placeholders</a><a href="#logging">Logging</a><a href="#global-options">Global options</a><a href="#admin">Admin API and metrics</a><a href="#zero-downtime">Zero downtime</a><h2>More</h2><a href="#plugins">Plugins <sup class="flag">Experimental</sup></a><a href="#migrate">Move to nginr</a><a href="#benchmarks">Benchmarks</a><a href="#cli">CLI reference</a></aside>
+    <aside class="side" aria-label="Docs"><h2>Start</h2><a href="#introduction">Introduction</a><a href="#install">Install</a><a href="#quick-start">Quick start</a><a href="#with-an-ai">Let an AI write it</a><a href="../architecture/">Architecture</a><h2>Config</h2><a href="#nginrfile">The Nginrfile</a><a href="#addresses">Site addresses</a><a href="#matchers">Matchers and routing</a><h2>Serving</h2><a href="#static-files">Static files</a><a href="#compression">Compression</a><a href="#redirects">Redirects and rewrites</a><a href="#headers">Headers</a><h2>Proxy</h2><a href="#reverse-proxy">Reverse proxy</a><a href="#load-balancing">Load balancing</a><a href="#health-checks">Health checks</a><a href="#php">PHP</a><a href="#containers">Container labels</a><a href="#cache">Response cache</a><a href="#tcp">TCP proxy</a><h2>AI <sup class="flag ai">Experimental</sup></h2><a href="#ai">One address for AI</a><a href="#ai-names">Names and limits</a><h2>Security</h2><a href="#https">Automatic HTTPS</a><a href="#security">Security model</a><a href="#access">Access control and limits</a><a href="#waf">Firewall and bans</a><h2>Operate</h2><a href="#interface">Web interface <sup class="flag">Experimental</sup></a><a href="#site-command">Sites by command</a><a href="#placeholders">Placeholders</a><a href="#logging">Logging</a><a href="#global-options">Global options</a><a href="#admin">Admin API and metrics</a><a href="#zero-downtime">Zero downtime</a><h2>More</h2><a href="#plugins">Plugins <sup class="flag">Experimental</sup></a><a href="#migrate">Move to nginr</a><a href="#benchmarks">Benchmarks</a><a href="#cli">CLI reference</a></aside>
     <article class="prose"><section id="introduction">
 <h1>nginr docs</h1>
 <p class="lead">nginr is a web server, reverse proxy and load balancer in Rust, and one address for your AI models. These docs are short on purpose. Each section shows the config you need and nothing more.</p>
@@ -100,6 +102,11 @@ sudo systemctl enable --now nginr
 sudo systemctl reload nginr    # after a change
 journalctl -u nginr            # the log</code></pre>
 <p>Certificates are kept in <code>/var/lib/nginr</code>. The files you serve have to be readable for everybody.</p>
+</section><section id="with-an-ai"><h2>Let an AI write it</h2>
+<p>There is a page made for AI assistants, with the rules, examples and links they need. Paste this into yours and say what you want.</p>
+<pre><code>Read https://svviitzerland.github.io/nginr/llms.txt
+and write an Nginrfile for app.example.com, my app runs on port 3000.</code></pre>
+<p>Check what you get with <code>nginr validate</code>, it finds every directive that does not exist. The whole docs are in <a href="../llms-full.txt">one file</a> too.</p>
 </section><section id="nginrfile"><h2>The Nginrfile</h2>
 <p>A config is a list of sites. Each site starts with one or more addresses and holds directives in braces.</p>
 <pre><code>{
@@ -733,6 +740,7 @@ tcp/:5432 {
       <a href="../docs/">Docs</a>
       <a href="../plugins/">Plugins</a>
       <a href="../docs/#benchmarks">Benchmarks</a>
+      <a href="../llms.txt">For AI assistants</a>
     </nav>
     <nav aria-label="Project">
       <h2>Project</h2>

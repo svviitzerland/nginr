@@ -1,0 +1,125 @@
+# nginr
+
+> nginr is a web server, reverse proxy and load balancer written in Rust, and one address for AI models. It is one binary for Linux and macOS, configured with a short file called `Nginrfile` that uses the syntax of the Caddyfile. HTTPS is automatic. License Apache 2.0.
+
+Say "engine rust". It is a project of its own, not a fork of nginx or Caddy. AI, the web interface and plugins are experimental, so how they are set up may still change.
+
+## Rules for writing an Nginrfile
+
+- A site is an address and a block in braces. The `{` stands on the same line as the address.
+- A site with a public name gets a certificate and a redirect from HTTP by itself. Write no TLS, port 80 or redirect lines for that. The name has to point at the server, and ports 80 and 443 have to be open.
+- `http://example.com` or `:8080` is plain HTTP. `localhost` and `*.test` use HTTPS with a local CA, unless `http://` stands in front.
+- `reverse_proxy` already handles WebSockets and sends `Host`, `X-Forwarded-For`, `X-Forwarded-Proto` and `X-Forwarded-Host`. Do not add them.
+- The address of an upstream has no path. Use `handle_path /api/*` to take a prefix off, or `rewrite`.
+- `file_server` needs `root * /some/folder` in the same site.
+- `handle` blocks exclude each other and the most specific one wins. Other directives run in a fixed order as in Caddy, not in the order they are written. `route` keeps the written order.
+- `rate_limit 20r/s` and `ban 10 in 1m for 1h` count for each visitor by address, not for the whole site.
+- Global options go into a block without an address at the top of the file. HTTP/3 is off until `servers { protocols h1 h2 h3 }` is there.
+- Secrets come from the environment as `{$NAME}`, or `{$NAME:default}`. Never write a real key into the file.
+- A directive that nginr does not know is an error, never skipped. From Caddy these are missing: `templates`, `map`, `intercept`, `handle_response`, `invoke`, `@m expression`, on demand TLS and client certificates.
+- Always check the result with `nginr validate --config Nginrfile`. Errors name the file and the line. Then `nginr reload` applies it without dropping a connection.
+
+## Install and run
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/svviitzerland/nginr/main/install.sh | sh
+nginr file-server --root . --browse                             # a folder on localhost:8080
+nginr reverse-proxy --from example.com --to localhost:3000      # one app with HTTPS
+nginr run --config Nginrfile                                    # everything in a file
+```
+
+With Docker the image is `nginrhq/nginr`, the config is `/etc/nginr/Nginrfile`, and `/data` has to be a volume because the certificates are there.
+
+## Examples that work as they are
+
+An app behind HTTPS:
+
+```nginr
+app.example.com {
+	reverse_proxy localhost:3000
+}
+```
+
+A single page app with an API:
+
+```nginr
+example.com {
+	encode
+	handle_path /api/* {
+		reverse_proxy localhost:9000
+	}
+	handle {
+		root * /srv/www
+		try_files {path} /index.html
+		file_server
+	}
+}
+```
+
+Several copies of an app, with a health check, limits, bans and the firewall:
+
+```nginr
+{
+	email you@example.com
+}
+
+example.com {
+	waf
+	rate_limit 100r/s
+	ban 10 in 1m for 1h
+	reverse_proxy app1:8080 app2:8080 {
+		lb_policy least_conn
+		lb_retries 2
+		health_uri /health
+	}
+}
+
+www.example.com {
+	redir https://example.com{uri} permanent
+}
+```
+
+One address for AI models:
+
+```nginr
+ai.example.com {
+	ai
+}
+```
+
+The keys for it are set by command and not in the file. The person has to do this, since the command asks for a secret.
+
+```sh
+nginr ai add anthropic       # or openai, openrouter, gemini, groq, mistral, deepseek, xai, together
+nginr ai add ollama          # needs no key, it is asked at localhost:11434
+nginr ai key web             # a key for one app
+nginr ai model smart anthropic/claude-opus-5-6 ollama/qwen3     # the second answers when the first is down
+```
+
+An app needs two variables. With the OpenAI SDK they are `OPENAI_BASE_URL=https://ai.example.com/v1` and `OPENAI_API_KEY=nginr-...`. With the Anthropic SDK they are `ANTHROPIC_BASE_URL=https://ai.example.com` and `ANTHROPIC_API_KEY=nginr-...`. A model is called `<provider>/<model>`, or by a name made with `nginr ai model`. Either SDK can chat with every model. `nginr ai list` shows which models there are.
+
+## Docs
+
+- [Everything in one file](https://svviitzerland.github.io/nginr/llms-full.txt): this page, the reference and the guides
+- [Reference](https://svviitzerland.github.io/nginr/docs/index.html.md): every directive, matcher, placeholder, global option and command
+- [Install](https://raw.githubusercontent.com/svviitzerland/nginr/main/docs/install.md): script, Docker, systemd and by hand
+- [Commands](https://raw.githubusercontent.com/svviitzerland/nginr/main/docs/commands.md): what each one does
+- [Features](https://raw.githubusercontent.com/svviitzerland/nginr/main/docs/features.md): what is built in
+- [AI](https://raw.githubusercontent.com/svviitzerland/nginr/main/docs/ai.md): providers, names for models, limits and what gets lost in translation
+- [Web interface](https://raw.githubusercontent.com/svviitzerland/nginr/main/docs/ui.md): the plugin `ui` and its users
+- [Plugins](https://raw.githubusercontent.com/svviitzerland/nginr/main/docs/plugins.md): installing them and writing one
+- [Security](https://raw.githubusercontent.com/svviitzerland/nginr/main/docs/security.md): what nginr protects against and what it does not
+
+## Move from another server
+
+- [nginx](https://raw.githubusercontent.com/svviitzerland/nginr/main/docs/migrate/nginx.md): `nginr adapt` converts a config
+- [Caddy](https://raw.githubusercontent.com/svviitzerland/nginr/main/docs/migrate/caddy.md): most Caddyfiles load as they are
+- [Traefik](https://raw.githubusercontent.com/svviitzerland/nginr/main/docs/migrate/traefik.md)
+- [Nginx Proxy Manager](https://raw.githubusercontent.com/svviitzerland/nginr/main/docs/migrate/nginx-proxy-manager.md)
+- [Apache](https://raw.githubusercontent.com/svviitzerland/nginr/main/docs/migrate/apache.md)
+- [HAProxy](https://raw.githubusercontent.com/svviitzerland/nginr/main/docs/migrate/haproxy.md)
+
+## Optional
+
+- [Benchmarks](https://raw.githubusercontent.com/svviitzerland/nginr/main/docs/benchmarks.md): the numbers against nginx and Caddy, and how they were measured
+- [Source](https://github.com/svviitzerland/nginr): code, releases and issues
