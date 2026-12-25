@@ -328,10 +328,10 @@ impl FileServer {
         !self.hide.is_empty()
             && p.ancestors()
                 .take_while(|a| *a != root)
-                .any(|a| self.hides(a))
+                .any(|a| self.hides(root, a))
     }
 
-    fn hides(&self, p: &Path) -> bool {
+    fn hides(&self, root: &Path, p: &Path) -> bool {
         let name = p
             .file_name()
             .map(|f| f.to_string_lossy().to_string())
@@ -339,6 +339,13 @@ impl FileServer {
         self.hide.iter().any(|h| {
             if h.contains('*') && !h.contains('/') {
                 crate::http::matcher::PathPattern::parse(h).matches(&name)
+            } else if h.contains('*') {
+                // from the root of the site, or a whole path of the file system
+                use crate::http::matcher::PathPattern;
+                let inside = p.strip_prefix(root).unwrap_or(p).to_string_lossy();
+                let h = h.trim_start_matches("./");
+                PathPattern::parse(h.trim_start_matches('/')).matches(&inside)
+                    || PathPattern::parse(h).matches(&p.to_string_lossy())
             } else if h.contains('/') {
                 p.to_string_lossy().contains(h.as_str())
             } else {

@@ -232,7 +232,7 @@ impl Redir {
             .ok_or_else(|| format!("{}: redir needs a target", n.loc()))?;
         let status = match n.args.get(1).map(String::as_str) {
             None | Some("temporary") => StatusCode::FOUND,
-            Some("permanent") => StatusCode::PERMANENT_REDIRECT,
+            Some("permanent") => StatusCode::MOVED_PERMANENTLY,
             Some("html") => StatusCode::OK,
             Some(s) => parse_status(s, n)?,
         };

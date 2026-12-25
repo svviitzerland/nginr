@@ -2,7 +2,7 @@
 //! mutually-exclusive `handle` groups and nginx's `location` selection algorithm.
 
 use super::handlers::limits::Access;
-use super::matcher::{MatcherSet, PathPattern};
+use super::matcher::{Cond, MatcherSet, PathPattern};
 use super::placeholder::Template;
 use super::{BoxFut, Ctx, Handler, HandlerResult, Next, Req, SharedHandler};
 use crate::config::build::BuildCtx;
@@ -51,8 +51,8 @@ pub const ORDER: &[&str] = &[
     // takes its own paths only, the rest goes on
     "ai",
     "ui",
-    "php_fastcgi",
     "reverse_proxy",
+    "php_fastcgi",
     "file_server",
 ];
 
@@ -130,28 +130,75 @@ pub fn take_matcher(n: &Node, b: &BuildCtx) -> Result<(Option<Arc<MatcherSet>>, 
     Ok((m, rest))
 }
 
-/// Directives that answer: the first of them that fits is the last one that runs. So one for
+/// The path a directive is for, when that is all its matcher asks about.
+fn only_path<'a>(n: &Node, b: &'a BuildCtx, inline: &'a mut Option<PathPattern>) -> Option<usize> {
+    if !first_arg_is_matcher(n) || n.args[0] == "*" {
+        return None;
+    }
+    let p = match n.args[0].strip_prefix('@') {
+        Some(name) => match b.matchers.get(name)?.conds.as_slice() {
+            [Cond::Path(ps)] if ps.len() == 1 => &ps[0],
+            _ => return None,
+        },
+        None => &*inline.insert(PathPattern::parse(&n.args[0])),
+    };
+    Some(p.specificity())
+}
+
+/// Of these only the first that fits counts, and of `root` and `vars` the last. So one for
 /// some paths comes before one for all, and the longer path before the shorter, wherever they
 /// are written. Otherwise `reverse_proxy app` hides a `reverse_proxy /api/* api` below it.
-fn answers_in_order(items: &mut [&Node]) {
-    const ANSWERS: &[&str] = &["respond", "redir", "abort", "error", "reverse_proxy"];
-    for name in ANSWERS {
-        let Some(from) = items.iter().position(|n| n.name == *name) else {
+fn first_that_fits(items: &mut [&Node], b: &BuildCtx) {
+    const NAMES: &[&str] = &[
+        "root",
+        "vars",
+        "redir",
+        "rewrite",
+        "handle",
+        "abort",
+        "error",
+        "respond",
+        "reverse_proxy",
+        "php_fastcgi",
+        "file_server",
+    ];
+    let is = |n: &Node, name: &str| n.name == name || (name == "handle" && n.name == "handle_path");
+    for name in NAMES {
+        let Some(from) = items.iter().position(|n| is(n, name)) else {
             continue;
         };
-        let len = items[from..].iter().take_while(|n| n.name == *name).count();
+        let len = items[from..].iter().take_while(|n| is(n, name)).count();
         let run = &mut items[from..from + len];
         run.sort_by_key(|n| !first_arg_is_matcher(n) || n.args[0] == "*");
         // the places of those with a path stay where they are among those with a name
-        let path = |n: &Node| {
-            (first_arg_is_matcher(n) && n.args[0].starts_with('/'))
-                .then(|| PathPattern::parse(&n.args[0]).specificity())
-        };
+        let path = |n: &Node| only_path(n, b, &mut None);
         let at: Vec<usize> = (0..len).filter(|i| path(run[*i]).is_some()).collect();
         let mut paths: Vec<&Node> = at.iter().map(|i| run[*i]).collect();
         paths.sort_by_key(|n| std::cmp::Reverse(path(n)));
         for (i, n) in at.into_iter().zip(paths) {
             run[i] = n;
+        }
+        if matches!(*name, "root" | "vars") {
+            run.reverse();
+        }
+    }
+}
+
+/// Several `rewrite` in a row: the first that fits is the only one, or its result would be
+/// rewritten again.
+struct FirstOf(Vec<Entry>);
+
+impl Handler for FirstOf {
+    fn handle<'a>(
+        &'a self,
+        req: Req,
+        ctx: &'a mut Ctx,
+        next: Next<'a>,
+    ) -> BoxFut<'a, HandlerResult> {
+        let fits = |e: &&Entry| e.matcher.as_ref().is_none_or(|m| m.matches(&req, ctx));
+        match self.0.iter().find(fits) {
+            Some(e) => e.handler.handle(req, ctx, next),
+            None => next.run(req, ctx),
         }
     }
 }
@@ -178,7 +225,7 @@ pub fn compile_block(nodes: &[Node], b: &mut BuildCtx, sorted: bool) -> Result<V
             }
         }
         items.sort_by_key(|n| order_of(n)); // stable: keeps relative order
-        answers_in_order(&mut items);
+        first_that_fits(&mut items, b);
     }
 
     let mut out = Vec::new();
@@ -254,6 +301,27 @@ pub fn compile_block(nodes: &[Node], b: &mut BuildCtx, sorted: bool) -> Result<V
                         }),
                     });
                     i += 1;
+                }
+                "rewrite" if items.get(i + 1).is_some_and(|n| n.name == "rewrite") => {
+                    let mut group = Vec::new();
+                    while i < items.len() && items[i].name == "rewrite" {
+                        let (matcher, rest) = take_matcher(items[i], b)?;
+                        let handler = crate::http::handlers::build(&rest, b)?;
+                        group.push(Entry { matcher, handler });
+                        i += 1;
+                    }
+                    out.push(Entry {
+                        matcher: None,
+                        handler: Arc::new(FirstOf(group)),
+                    });
+                    if last_rewrite.is_some_and(|l| l < i)
+                        && let Some(handler) = again.take()
+                    {
+                        out.push(Entry {
+                            matcher: None,
+                            handler,
+                        });
+                    }
                 }
                 _ => {
                     let (m, rest) = take_matcher(n, b)?;
@@ -335,7 +403,8 @@ pub fn strip_path_prefix(req: &mut Req, pre: &str) {
     super::set_path(req, &np, None);
 }
 
-/// Caddy `handle`: the first matching block (most specific path first) runs, the rest are skipped.
+/// Caddy `handle`: the first matching block runs, the rest are skipped. The blocks come in the
+/// order of [`first_that_fits`].
 pub struct HandleGroup {
     arms: Vec<(Option<Arc<MatcherSet>>, Subroute)>,
 }
@@ -377,10 +446,6 @@ impl HandleGroup {
                 },
             ));
         }
-        // Most specific first; arms without matcher last. Stable for equal specificity.
-        arms.sort_by_key(|(m, _)| {
-            std::cmp::Reverse(m.as_ref().map(|m| m.specificity() + 1).unwrap_or(0))
-        });
         Ok(HandleGroup { arms })
     }
 }

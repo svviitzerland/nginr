@@ -3,6 +3,7 @@
 //! Rules:
 //! * tokens are separated by whitespace; a newline ends a directive
 //! * `"double quoted"` strings support `\"` and `\\` escapes, `` `backtick` `` strings are raw
+//! * `<<END` starts a text of several lines, `END` ends it
 //! * `#` starts a comment when it begins a token
 //! * a trailing `\` joins the next line
 //! * `{$ENV}` / `{$ENV:default}` are expanded at lex time
@@ -46,6 +47,38 @@ pub struct LexError {
 fn ends_line(rest: &[char]) -> bool {
     let end = rest.iter().find(|c| **c == '\n' || !c.is_whitespace());
     end.is_none_or(|c| *c == '\n')
+}
+
+/// `<<END`, some lines, and `END` at the start of the last one. How far that one is set in is
+/// taken off the others. Returns the text, where it ends and how many lines that was.
+fn heredoc(s: &[char]) -> Option<(String, usize, usize)> {
+    let first = s.iter().position(|c| *c == '\n')?;
+    let head: String = s[..first].iter().collect();
+    let mark = head.trim_end().strip_prefix("<<")?;
+    let word = |c: char| c.is_ascii_alphanumeric() || c == '_' || c == '-';
+    if mark.is_empty() || !mark.chars().all(word) {
+        return None;
+    }
+    let mut lines: Vec<String> = Vec::new();
+    let mut at = first + 1;
+    loop {
+        let end = s[at..].iter().position(|c| *c == '\n');
+        let line: String = s[at..end.map_or(s.len(), |e| at + e)].iter().collect();
+        let text = line.trim_start();
+        let last = text.strip_prefix(mark);
+        if last.is_some_and(|r| !r.starts_with(word)) {
+            let set_in = line.chars().count() - text.chars().count();
+            let off = |l: &String| -> String {
+                let blank = l.chars().take_while(|c| c.is_whitespace()).count();
+                l.chars().skip(blank.min(set_in)).collect()
+            };
+            let text: Vec<String> = lines.iter().map(off).collect();
+            let end = at + set_in + mark.chars().count();
+            return Some((text.join("\n"), end, lines.len() + 1));
+        }
+        lines.push(line.trim_end_matches('\r').to_string());
+        at += end? + 1;
+    }
 }
 
 pub fn tokenize(src: &str, file: &str) -> Result<Vec<Token>, LexError> {
@@ -153,6 +186,18 @@ pub fn tokenize(src: &str, file: &str) -> Result<Vec<Token>, LexError> {
                     file: file.clone(),
                     at: from..i,
                 });
+            }
+            '<' if let Some((text, end, lines)) = heredoc(&chars[i..]) => {
+                i += end;
+                out.push(Token {
+                    kind: Kind::Word,
+                    text: expand_env(&text),
+                    quoted: true,
+                    line,
+                    file: file.clone(),
+                    at: from..i,
+                });
+                line += lines;
             }
             _ => {
                 let mut s = String::new();

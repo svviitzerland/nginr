@@ -38,6 +38,9 @@ enum Var {
     TimeUnix,
     TimeRfc3339,
     User,
+    ErrText,
+    /// Known when the config is read.
+    Fixed(String),
 }
 
 #[derive(Debug, Clone)]
@@ -168,6 +171,10 @@ fn parse_var(name: &str) -> Option<Var> {
         "request_id" | "uuid" => Var::RequestId,
         "upstream_hostport" | "http.reverse_proxy.upstream.hostport" => Var::UpstreamHostPort,
         "err.status_code" | "http.error.status_code" | "status" => Var::ErrStatus,
+        "err.status_text" | "http.error.status_text" => Var::ErrText,
+        "err.message" | "http.error.message" => Var::Named("err.message".into()),
+        "local.port" => Var::Port,
+        "system.hostname" => Var::Fixed(hostname()),
         "time.now.unix" => Var::TimeUnix,
         "time.now" | "time.now.rfc3339" => Var::TimeRfc3339,
         "user" | "http.auth.user.id" => Var::User,
@@ -194,7 +201,10 @@ fn parse_var(name: &str) -> Option<Var> {
             if let Some(l) = n.strip_prefix("uri.path.") {
                 return l.parse().ok().map(Var::PathSeg);
             }
-            if let Some(l) = n.strip_prefix("vars.") {
+            if let Some(e) = n.strip_prefix("env.") {
+                return Some(Var::Fixed(std::env::var(e).unwrap_or_default()));
+            }
+            if let Some(l) = n.strip_prefix("vars.").or(n.strip_prefix("http.vars.")) {
                 return Some(Var::Named(l.to_string()));
             }
             if n.starts_with("re.") || n.starts_with("http.regexp.") {
@@ -204,6 +214,14 @@ fn parse_var(name: &str) -> Option<Var> {
             return None;
         }
     })
+}
+
+fn hostname() -> String {
+    let mut b = [0u8; 256];
+    // SAFETY: the buffer is as long as we say, and its last byte stays zero.
+    unsafe { libc::gethostname(b.as_mut_ptr().cast(), b.len() - 1) };
+    let end = b.iter().position(|c| *c == 0).unwrap_or(0);
+    String::from_utf8_lossy(&b[..end]).into_owned()
 }
 
 fn render_var(v: &Var, req: &Req, ctx: &Ctx, out: &mut String) {
@@ -317,6 +335,11 @@ fn render_var(v: &Var, req: &Req, ctx: &Ctx, out: &mut String) {
                 let _ = write!(out, "{}", s.as_u16());
             }
         }
+        Var::ErrText => {
+            let text = ctx.error_status.and_then(|s| s.canonical_reason());
+            out.push_str(text.unwrap_or(""));
+        }
+        Var::Fixed(s) => out.push_str(s),
         Var::TimeUnix => {
             let t = std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)

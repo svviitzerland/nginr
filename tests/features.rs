@@ -1483,3 +1483,105 @@ async fn rules_from_a_caddyfile() {
     let r = reqwest::get(format!("http://127.0.0.1:{port}/"));
     assert_eq!(r.await.unwrap().status(), 403);
 }
+
+/// The order of a Caddyfile, and the ways to write one that people use.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_caddyfile_means_the_same() {
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path();
+    for (f, text) in [
+        ("site/f.txt", "site"),
+        ("site/dl/f.txt", "wrong"),
+        ("site/sub/x.txt", "hidden"),
+        ("dl/dl/f.txt", "dl"),
+        ("inc/a/x.conf", "header X-A a"),
+        ("inc/b/x.conf", "header X-B b"),
+        ("inc/b/.x.conf.swp", "nonsense {"),
+    ] {
+        std::fs::create_dir_all(d.join(f).parent().unwrap()).unwrap();
+        std::fs::write(d.join(f), text).unwrap();
+    }
+    let up = echo().await;
+    let (p, q, with) = (free_port(), free_port(), free_port());
+    let d = d.display();
+    let src = format!(
+        r#"(sn) {{
+	header X-S {{args[1]}}
+	@{{args[0]}} path {{args[2:]}}
+	{{block}}
+}}
+http://other.test:{p},
+http://site.test:{p} {{
+	import {d}/inc/*/?.conf
+	import sn some 1 /s1 /s2 {{
+		respond @some block
+	}}
+	{{$NGINR_T_LINES:header X-E e}}
+	{{$NGINR_T_NOTHING}}
+	root * {d}/site
+	root /dl/* {d}/dl
+	vars v general
+	vars /v* v longer
+	rewrite /r1 /r2
+	rewrite /r2 /r3
+	@one path /two/*
+	@both path /two/b/* /zzz/*
+	handle @one {{
+		respond one
+	}}
+	handle @both {{
+		respond both
+	}}
+	respond /r* {{path}}
+	respond /v* {{vars.v}}
+	respond /a%20b spaced
+	respond /text <<END
+		  <p>
+		END 203
+	@num path_regexp ^/num/(\d+)$
+	respond @num "{{re.1}} {{re.num.1}}"
+	redir /old /new permanent
+	error /err boom 403
+	handle_errors {{
+		respond "{{err.status_code}} {{err.status_text}} {{err.message}}"
+	}}
+	file_server {{
+		hide sub/*
+	}}
+}}
+http://site.test:{q} {{
+	php_fastcgi 127.0.0.1:1
+	reverse_proxy /app/* 127.0.0.1:{up}
+}}
+:{with} {{
+	@near remote_ip {{$NGINR_T_NETS:10.0.0.0/8 127.0.0.1/32}}
+	respond @near near
+}}
+"#
+    );
+    start("", &src).await;
+    let r = get(p, "/f.txt", "").await.to_lowercase();
+    for h in ["x-a: a", "x-b: b", "x-s: 1", "x-e: e"] {
+        assert!(r.contains(h), "{h}\n{r}");
+    }
+    for (path, want) in [
+        ("/f.txt", "\r\nsite"),
+        ("/dl/f.txt", "\r\ndl"),
+        ("/s2", "\r\nblock"),
+        ("/r1", "\r\n/r2"),
+        ("/two/b/c", "\r\none"),
+        ("/v", "\r\nlonger"),
+        ("/a%20b", "\r\nspaced"),
+        ("/text", "\r\n  <p>"),
+        ("/num/42", "\r\n42 42"),
+        ("/err", "\r\n403 Forbidden boom"),
+    ] {
+        let r = get(p, path, "").await;
+        assert!(r.ends_with(want), "{path}\n{r}");
+    }
+    assert!(get(p, "/text", "").await.contains(" 203 "));
+    assert!(get(p, "/old", "").await.contains(" 301 "));
+    assert!(!get(p, "/sub/x.txt", "").await.contains("hidden"));
+    assert!(get(with, "/", "").await.ends_with("near"));
+    assert!(get(q, "/app/x", "").await.contains(" 200 "));
+}

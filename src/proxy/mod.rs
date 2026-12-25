@@ -285,7 +285,8 @@ impl ReverseProxy {
         }
         // Upstream list; `weight=N` / `max_conns=N` modify the preceding upstream (nginx style).
         let mut ups: Vec<Upstream> = Vec::new();
-        for s in &specs {
+        // an environment variable may hold several
+        for s in specs.iter().flat_map(|s| s.split_whitespace()) {
             if let Some((k, v)) = s.split_once('=') {
                 let last = ups
                     .last_mut()

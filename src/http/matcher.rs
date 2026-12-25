@@ -19,6 +19,11 @@ pub enum PathPattern {
 
 impl PathPattern {
     pub fn parse(p: &str) -> PathPattern {
+        // requests are compared decoded, so `/a%20b` has to be too
+        let p = match p.starts_with('/') && p.contains('%') {
+            true => &*super::canonical_path(p),
+            false => p,
+        };
         if p == "*" || p == "/*" {
             return PathPattern::Any;
         }
@@ -336,7 +341,10 @@ fn keep(
     for n in names {
         for (i, m) in caps.iter().enumerate() {
             if let Some(m) = m {
-                ctx.vars.insert(format!("re.{n}.{i}"), text(m.as_str()));
+                let v = text(m.as_str());
+                // `{re.1}` is short for the last expression that fitted
+                ctx.vars.insert(format!("re.{i}"), v.clone());
+                ctx.vars.insert(format!("re.{n}.{i}"), v);
             }
         }
         for group in re.capture_names().flatten() {

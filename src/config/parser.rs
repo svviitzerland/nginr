@@ -65,8 +65,9 @@ impl Node {
             return Err(format!("{}: {} needs an address", self.loc(), self.name));
         }
         let mut out = Vec::new();
-        for a in &self.args {
-            match a.as_str() {
+        // an environment variable may hold several
+        for a in self.args.iter().flat_map(|a| a.split_whitespace()) {
+            match a {
                 "static" => {} // Caddy's word for a list that does not change
                 "private_ranges" => out.extend(Cidr::private_ranges()),
                 _ => out.extend(self.network(a)?),
@@ -220,7 +221,8 @@ impl<'a> Parser<'a> {
                     Kind::Word if a.is("{") => break,
                     Kind::Word => {
                         self.next();
-                        for part in a.text.split(',') {
+                        // an environment variable may hold several
+                        for part in a.text.split([',', ' ']) {
                             let part = part.trim();
                             if part.contains(['{', '}']) {
                                 return Err(perr(
@@ -233,6 +235,10 @@ impl<'a> Parser<'a> {
                             if !part.is_empty() {
                                 addresses.push(part.to_string());
                             }
+                        }
+                        // after a comma the list goes on with the next line
+                        if a.text.ends_with(',') {
+                            self.skip_newlines();
                         }
                     }
                     _ => break,
@@ -313,6 +319,15 @@ impl<'a> Parser<'a> {
             return Err(perr(&t, "unexpected '{'"));
         }
         let args = self.line_args();
+        // whole directives from an environment variable, or none
+        if !t.quoted && args.is_empty() && self.peek().kind == Kind::Newline {
+            if t.text.is_empty() {
+                return Ok(vec![]);
+            }
+            if t.text.contains(char::is_whitespace) && !t.text.starts_with('{') {
+                return self.nested(&t.text, &t.file);
+            }
+        }
         let block = if self.peek().is("{") {
             self.next();
             Some(self.block_body()?)
@@ -334,7 +349,9 @@ impl<'a> Parser<'a> {
                 .clone();
             if let Some(snip) = self.snippets.get(&target) {
                 let params = &args[1..];
-                return Ok(snip.iter().map(|n| substitute_args(n, params)).collect());
+                let block = block.as_deref().unwrap_or(&[]);
+                let nodes = snip.iter().flat_map(|n| substitute(n, params, block));
+                return Ok(nodes.collect());
             }
             // A file imported inside a block contributes its directives.
             if self.depth > 16 {
@@ -343,7 +360,7 @@ impl<'a> Parser<'a> {
             let mut nodes = Vec::new();
             let path = self.resolve(&target);
             let paths = glob_paths(&path);
-            if paths.is_empty() && !target.contains('*') {
+            if paths.is_empty() && !target.contains(['*', '?']) {
                 return Err(perr(
                     &t,
                     format!("import: no snippet or file named '{target}'"),
@@ -352,17 +369,7 @@ impl<'a> Parser<'a> {
             for p in paths {
                 let src = std::fs::read_to_string(&p)
                     .map_err(|e| perr(&t, format!("import {}: {e}", p.display())))?;
-                let toks = tokenize(&format!("{{\n{src}\n}}"), &p.display().to_string())?;
-                let mut sub = Parser {
-                    toks,
-                    pos: 0,
-                    snippets: self.snippets,
-                    base_dir: self.base_dir.clone(),
-                    depth: self.depth + 1,
-                };
-                sub.skip_newlines();
-                sub.next(); // the synthetic '{'
-                nodes.extend(sub.block_body()?);
+                nodes.extend(self.nested(&src, &p.display().to_string())?);
             }
             return Ok(nodes);
         }
@@ -373,6 +380,20 @@ impl<'a> Parser<'a> {
             line: t.line,
             file: t.file,
         }])
+    }
+
+    /// Directives from another text.
+    fn nested(&mut self, src: &str, file: &str) -> Result<Vec<Node>, ParseError> {
+        let mut sub = Parser {
+            toks: tokenize(&format!("{{\n{src}\n}}"), file)?,
+            pos: 0,
+            snippets: self.snippets,
+            base_dir: self.base_dir.clone(),
+            depth: self.depth + 1,
+        };
+        sub.skip_newlines();
+        sub.next(); // the synthetic '{'
+        sub.block_body()
     }
 
     fn resolve(&self, target: &str) -> PathBuf {
@@ -393,7 +414,7 @@ impl<'a> Parser<'a> {
         }
         let path = self.resolve(target);
         let paths = glob_paths(&path);
-        if paths.is_empty() && !target.contains('*') {
+        if paths.is_empty() && !target.contains(['*', '?']) {
             return Err(perr(
                 t,
                 format!("import: no snippet or file named '{target}'"),
@@ -418,37 +439,71 @@ impl<'a> Parser<'a> {
     }
 }
 
-/// Supports a single `*` in the final path component.
-pub fn glob_paths(path: &Path) -> Vec<PathBuf> {
-    let s = path.to_string_lossy();
-    if !s.contains('*') {
-        return if path.exists() {
-            vec![path.to_path_buf()]
-        } else {
-            vec![]
-        };
+/// `*` stands for any part of a name and `?` for one character of it.
+fn fits(pat: &[u8], name: &[u8]) -> bool {
+    match pat {
+        [] => name.is_empty(),
+        [b'*', rest @ ..] => (0..=name.len()).any(|i| fits(rest, &name[i..])),
+        [c, rest @ ..] => {
+            matches!(name, [n, more @ ..] if (c == n || *c == b'?') && fits(rest, more))
+        }
     }
-    let dir = path.parent().unwrap_or(Path::new("."));
-    let pat = path
-        .file_name()
-        .map(|f| f.to_string_lossy().to_string())
-        .unwrap_or_default();
-    let (pre, suf) = pat.split_once('*').unwrap_or((&pat, ""));
-    let mut out: Vec<PathBuf> = std::fs::read_dir(dir)
-        .into_iter()
-        .flatten()
-        .flatten()
-        .filter_map(|e| {
-            let name = e.file_name().to_string_lossy().to_string();
-            (name.starts_with(pre) && name.ends_with(suf) && name.len() >= pre.len() + suf.len())
-                .then(|| e.path())
-        })
-        .collect();
-    out.sort();
-    out
 }
 
-fn substitute_args(n: &Node, params: &[String]) -> Node {
+/// The files a path with `*` and `?` means, in directories too. Hidden ones, such as those an
+/// editor leaves behind, only if the name in the pattern begins with a dot.
+pub fn glob_paths(path: &Path) -> Vec<PathBuf> {
+    let mut found = vec![PathBuf::new()];
+    for part in path.components() {
+        let pat = part.as_os_str().to_string_lossy();
+        if !pat.contains(['*', '?']) {
+            for f in &mut found {
+                f.push(part);
+            }
+            continue;
+        }
+        found = found
+            .iter()
+            .flat_map(|dir| {
+                let dir = match dir.as_os_str().is_empty() {
+                    true => Path::new("."),
+                    false => dir,
+                };
+                std::fs::read_dir(dir).into_iter().flatten().flatten()
+            })
+            .filter(|e| {
+                let name = e.file_name();
+                let name = name.to_string_lossy();
+                name.starts_with('.') == pat.starts_with('.')
+                    && fits(pat.as_bytes(), name.as_bytes())
+            })
+            .map(|e| e.path())
+            .collect();
+    }
+    found.retain(|f| f.exists());
+    found.sort();
+    found
+}
+
+/// Which of the arguments `{args[1:]}` stands for.
+fn some_args<'a>(a: &str, params: &'a [String]) -> Option<&'a [String]> {
+    let (from, to) = a
+        .strip_prefix("{args[")?
+        .strip_suffix("]}")?
+        .split_once(':')?;
+    let at = |s: &str, or: usize| match s {
+        "" => Some(or),
+        s => s.parse().ok(),
+    };
+    let to = at(to, params.len())?.min(params.len());
+    Some(params.get(at(from, 0)?..to).unwrap_or(&[]))
+}
+
+/// A line of a snippet with the arguments of its `import`, and `{block}` with its block.
+fn substitute(n: &Node, params: &[String], block: &[Node]) -> Vec<Node> {
+    if n.name == "{block}" && n.args.is_empty() {
+        return block.to_vec();
+    }
     let sub = |s: &str| -> String {
         let mut out = s.to_string();
         if out.contains("{args") {
@@ -460,16 +515,22 @@ fn substitute_args(n: &Node, params: &[String]) -> Node {
         }
         out
     };
-    Node {
+    let args = n.args.iter().flat_map(|a| match some_args(a, params) {
+        Some(all) => all.to_vec(),
+        None => vec![sub(a)],
+    });
+    let inner = |b: &Vec<Node>| {
+        b.iter()
+            .flat_map(|c| substitute(c, params, block))
+            .collect()
+    };
+    vec![Node {
         name: sub(&n.name),
-        args: n.args.iter().map(|a| sub(a)).collect(),
-        block: n
-            .block
-            .as_ref()
-            .map(|b| b.iter().map(|c| substitute_args(c, params)).collect()),
+        args: args.collect(),
+        block: n.block.as_ref().map(inner),
         line: n.line,
         file: n.file.clone(),
-    }
+    }]
 }
 
 #[cfg(test)]
