@@ -38,3 +38,28 @@ HTTP/3, same file. Up to 20k requests per second nginr and nginx use about the s
 ![Requests answered, p99 latency, CPU and memory over HTTP/3](../assets/bench-h3.png)
 
 Once a server gets more requests than it can answer they queue up, which is why its latency climbs into seconds.
+
+## AI gateway
+
+The [AI gateway](ai.md) of nginr next to others that do the same job, each on the same 4 Graviton3 cores and each asking for a key where it can. The provider is a stand-in on another machine that answers at once, so what is left is the work of the gateway. 32 connections, prompts of 1 KB, median of three runs, with releases from December 2026.
+
+| Anthropic format | Requests per second | CPU per request | Memory |
+|---|---:|---:|---:|
+| **nginr** | **58.0k** | **0.06 ms** | **30 MB** |
+| agentgateway | 19.1k | 0.20 ms | 39 MB |
+| Bifrost | 5.3k | 0.72 ms | 780 MB |
+| LiteLLM, its Rust gateway | 1.7k | 1.21 ms | 4.5 GB |
+| Portkey | 0.9k | 1.27 ms | 201 MB |
+
+In the OpenAI format nginr answers 51.0k, agentgateway 18.1k, Bifrost 5.6k, Portkey 0.9k and LiteLLM in Python 0.2k.
+
+| 2,000 streams at once | Time to the first token, p99 | Memory |
+|---|---:|---:|
+| **nginr** | **2 ms** | **132 MB** |
+| agentgateway | 21 ms | 207 MB |
+| LiteLLM, its Rust gateway | 368 ms | 4.7 GB |
+| Bifrost | 2.6 s | 1.6 GB |
+
+With prompts of 400 KB nginr and agentgateway are level at 3k requests per second, where nginr needs 0.56 ms of CPU for each and agentgateway 0.98 ms.
+
+Some results need context. LiteLLM runs one process per core, as its docs advise, and that is most of its memory. Portkey ran once, as the single process it starts by itself, checks no key of its own and could not stream in our setup. A real model needs seconds for an answer, so with little traffic nobody notices the difference. It shows in how many requests one server can take, and in what that server costs.
