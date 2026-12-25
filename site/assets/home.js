@@ -537,6 +537,7 @@
   const race = $('[data-race]');
   const flip = to => {
     $$('[data-view]', race).forEach(v => { v.hidden = v.dataset.view !== to; });
+    race.classList.toggle('all', to === 'table');
     press($$('[data-show]', race), $(`[data-show="${to}"]`, race));
   };
   const showTest = (names, t, b) => {
@@ -579,7 +580,10 @@
     race.getBoundingClientRect();
     showTest(names, tests[0], $('[data-tests] button', race));
   };
-  $$('[data-side]', race).forEach(b => b.addEventListener('click', () => showSide(b.dataset.side)));
+  $$('[data-side]', race).forEach(b => b.addEventListener('click', () => {
+    race.classList.add('tried');
+    if (b.getAttribute('aria-pressed') === 'false') showSide(b.dataset.side);
+  }));
   $$('[data-show]', race).forEach(b => b.addEventListener('click', () => flip(b.dataset.show)));
   showSide('web');
   // the dots rest while nobody looks

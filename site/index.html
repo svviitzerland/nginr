@@ -188,23 +188,31 @@
     <h2><span>Fast for the web.</span> <span>Fast for AI.</span></h2>
     <p class="intro">Everybody gets the same computer and the same job. The dots move as fast as each one answers.</p>
     <div class="card race mt" data-race>
-      <div class="sides" role="group" aria-label="What to compare">
-        <button type="button" data-side="web" aria-pressed="true"><b>Web server</b><span>1.8x nginx</span></button>
-        <button type="button" data-side="ai" aria-pressed="false"><b>AI gateway</b><span>3x agentgateway</span></button>
+      <div class="sides" role="group" aria-label="Choose a race">
+        <button type="button" class="key web" data-side="web" aria-pressed="true"><span class="face">
+          <span><b>Web server</b><small>against nginx and Caddy</small></span>
+          <span class="go"><span><svg viewBox="0 0 24 24" width="16" height="16" aria-hidden="true"><path fill="currentColor" d="M6 3.5v17L20 12z"/></svg>Start this race</span><span><i></i>Racing now</span></span>
+        </span></button>
+        <button type="button" class="key ai" data-side="ai" aria-pressed="false"><span class="face">
+          <span><b>AI gateway</b><small>against other AI gateways</small></span>
+          <span class="go"><span><svg viewBox="0 0 24 24" width="16" height="16" aria-hidden="true"><path fill="currentColor" d="M6 3.5v17L20 12z"/></svg>Start this race</span><span><i></i>Racing now</span></span>
+        </span></button>
       </div>
-      <div class="race-top">
-        <div class="tabs" role="group" aria-label="Test" data-tests></div>
-        <div class="flip" role="group" aria-label="View">
-          <button type="button" data-show="chart" aria-pressed="true">Race</button><button type="button" data-show="table" aria-pressed="false">Numbers</button>
+      <div class="tabs" role="group" aria-label="Choose a test" data-tests></div>
+      <div class="arena">
+        <div class="race-head">
+          <div><h3 data-title></h3><p data-best></p></div>
+          <div class="flip" role="group" aria-label="View">
+            <button type="button" data-show="chart" aria-pressed="true">Race</button><button type="button" data-show="table" aria-pressed="false">All numbers</button>
+          </div>
         </div>
-      </div>
-      <div data-view="chart">
-        <div class="race-head"><h3 data-title></h3><p data-best></p></div>
-        <div class="lanes" data-lanes></div>
-        <p class="race-note" data-about></p>
-      </div>
-      <div data-view="table" class="scroll" hidden>
-        <table class="bench"><thead data-heads></thead><tbody data-rows></tbody></table>
+        <div data-view="chart">
+          <div class="lanes" data-lanes></div>
+          <p class="race-note" data-about></p>
+        </div>
+        <div data-view="table" class="scroll" hidden>
+          <table class="bench"><thead data-heads></thead><tbody data-rows></tbody></table>
+        </div>
       </div>
       <details class="how">
         <summary>How we tested</summary>
