@@ -592,6 +592,12 @@ nginr site remove app.example.com</code></pre>
 nginr upgrade    # new binary takes over the sockets
 nginr stop       # finish in flight requests, then exit</code></pre>
 <p>Signals work too: <code>HUP</code> reloads, <code>USR2</code> upgrades, <code>TERM</code> stops. A server that stops or hands over answers the requests that were on their way and tells each client to reconnect before it closes. In a container, replace the image instead of using <code>upgrade</code>. Use <code>nginr run --watch</code> during development to reload on save.</p>
+<p>After a <code>stop</code>, connections have the <code>grace_period</code> to finish, which is 10 seconds. After an <code>upgrade</code> the old process stays for as long as somebody still uses it, such as an open WebSocket or a long download, but no longer than <code>upgrade_grace_period</code>.</p>
+<pre><code>{
+    grace_period 30s
+    upgrade_grace_period 6h    # an hour if you do not say
+}</code></pre>
+<p>If the new process does not start, <code>nginr upgrade</code> says so and the old one goes on. With a systemd unit of your own, add <code>NotifyAccess=all</code> to its <code>[Service]</code> part, or systemd stops the new process together with the old one.</p>
 </section><section id="plugins"><h2>Plugins <sup class="flag">Experimental</sup></h2>
 <p>nginr has most things built in. What only some people need, like a login with Google, comes as a plugin.</p>
 <div class="note"><p>Plugins are new. Commands may still change, and a plugin may have to be installed again after an update. <a href="https://github.com/svviitzerland/nginr/issues">Tell us</a> how it works for you.</p></div>

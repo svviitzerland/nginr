@@ -769,6 +769,7 @@ async fn a_client_that_leaves_early_is_counted_and_logged() {
         let port = free_port();
         let dir = tempfile::tempdir().unwrap();
         let log = dir.path().join("access.log");
+        nginr::http::handlers::ban::lift(None);
         let site = format!(
             "\tban 2 in 1m for 1h\n\tlog {{\n\t\toutput file {}\n\t}}\n\treverse_proxy 127.0.0.1:{app}",
             log.display()

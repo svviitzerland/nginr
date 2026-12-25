@@ -31,7 +31,6 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant, SystemTime};
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
-use tokio_util::sync::CancellationToken;
 
 /// Largest request head the fast lane reads before letting the full pipeline judge it.
 const MAX_HEAD: usize = 32 * 1024;
@@ -408,11 +407,9 @@ impl ConnState {
 pub struct Guard<'a, F> {
     pub fut: Pin<&'a mut F>,
     pub st: &'a ConnState,
-    pub token: &'a CancellationToken,
-    /// Set when shutdown starts. The token only wakes the task: asking the token itself
-    /// takes a lock every worker shares, and this is asked on every poll.
-    pub stop: &'a AtomicBool,
-    pub grace: Duration,
+    /// Knows when shutdown starts. Its token only wakes the task: asking the token itself
+    /// takes a lock every worker shares, so every poll reads a plain flag.
+    server: &'a crate::server::Server,
     sleep: Option<Pin<Box<tokio::time::Sleep>>>,
     wait: Option<Pin<Box<tokio_util::sync::WaitForCancellationFuture<'a>>>>,
     draining: bool,
@@ -432,19 +429,11 @@ impl<F> Guard<'_, F> {
 }
 
 impl<'a, F> Guard<'a, F> {
-    pub fn new(
-        fut: Pin<&'a mut F>,
-        st: &'a ConnState,
-        token: &'a CancellationToken,
-        stop: &'a AtomicBool,
-        grace: Duration,
-    ) -> Self {
+    pub fn new(fut: Pin<&'a mut F>, st: &'a ConnState, server: &'a crate::server::Server) -> Self {
         Guard {
             fut,
             st,
-            token,
-            stop,
-            grace,
+            server,
             sleep: None,
             wait: None,
             draining: false,
@@ -462,19 +451,19 @@ impl<F: Future> Future for Guard<'_, F> {
         }
         if !me.draining {
             let cancelled = match &mut me.wait {
-                Some(_) => me.stop.load(Ordering::Relaxed),
+                Some(_) => me.server.is_stopping(),
                 None => {
-                    let mut w = Box::pin(me.token.cancelled());
+                    let mut w = Box::pin(me.server.shutdown_token().cancelled());
                     let ready = w.as_mut().poll(cx).is_ready();
                     me.wait = Some(w);
-                    ready || me.stop.load(Ordering::Relaxed)
+                    ready || me.server.is_stopping()
                 }
             };
             if cancelled {
                 // finish what is in flight, then let go
                 me.draining = true;
                 me.st.closing.store(true, Ordering::Relaxed);
-                me.drain_until = Some(Instant::now() + me.grace);
+                me.drain_until = Some(Instant::now() + me.server.grace());
                 if let Poll::Ready(o) = me.fut.as_mut().poll(cx) {
                     return Poll::Ready(Some(o));
                 }

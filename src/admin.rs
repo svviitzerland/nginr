@@ -234,11 +234,8 @@ async fn route(req: http::Request<Incoming>, server: Arc<Server>) -> Resp {
                 .as_ref()
                 .map(|p| p.display().to_string())
                 .unwrap_or_else(|| "admin".into());
-            match crate::config::build::load_str(&src, &file) {
-                Ok(rt) => match server.apply(rt).await {
-                    Ok(()) => json(StatusCode::OK, serde_json::json!({"status": "loaded"})),
-                    Err(e) => json(StatusCode::BAD_REQUEST, serde_json::json!({"error": e})),
-                },
+            match server.load(&src, &file).await {
+                Ok(()) => json(StatusCode::OK, serde_json::json!({"status": "loaded"})),
                 Err(e) => json(StatusCode::BAD_REQUEST, serde_json::json!({"error": e})),
             }
         }
@@ -252,10 +249,20 @@ async fn route(req: http::Request<Incoming>, server: Arc<Server>) -> Resp {
         }
         #[cfg(unix)]
         (Method::POST, "/upgrade") => match server.upgrade() {
-            Ok(pid) => json(
-                StatusCode::OK,
-                serde_json::json!({"status": "upgrading", "new_pid": pid}),
-            ),
+            Ok(pid) => match server.upgraded().await {
+                Some(false) => json(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    serde_json::json!({"error": "the new process did not start, the old one \
+                        goes on. The log tells why, and so does `nginr check`"}),
+                ),
+                done => json(
+                    StatusCode::OK,
+                    serde_json::json!({
+                        "status": if done.is_some() { "upgraded" } else { "upgrading" },
+                        "new_pid": pid,
+                    }),
+                ),
+            },
             Err(e) => json(
                 StatusCode::INTERNAL_SERVER_ERROR,
                 serde_json::json!({"error": e}),

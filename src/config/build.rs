@@ -37,6 +37,8 @@ pub struct GlobalOptions {
     pub https_port: u16,
     pub auto_https: AutoHttps,
     pub grace_period: Duration,
+    /// The same after `nginr upgrade`, where a new process serves already.
+    pub upgrade_grace_period: Duration,
     pub trusted_proxies: Vec<Cidr>,
     /// Balancers that start each connection with a PROXY header.
     pub proxy_protocol: Vec<Cidr>,
@@ -103,6 +105,7 @@ impl Default for GlobalOptions {
             https_port: 443,
             auto_https: AutoHttps::On,
             grace_period: Duration::from_secs(10),
+            upgrade_grace_period: Duration::from_secs(3600),
             trusted_proxies: vec![],
             proxy_protocol: vec![],
             docker: None,
@@ -168,6 +171,10 @@ fn parse_global(nodes: &[Node]) -> Result<GlobalOptions, String> {
             }
             "grace_period" | "shutdown_timeout" => {
                 g.grace_period =
+                    parse_duration(need()?).ok_or_else(|| format!("{}: bad duration", n.loc()))?
+            }
+            "upgrade_grace_period" => {
+                g.upgrade_grace_period =
                     parse_duration(need()?).ok_or_else(|| format!("{}: bad duration", n.loc()))?
             }
             "trusted_proxies" => g.trusted_proxies.extend(n.networks()?),

@@ -1,5 +1,6 @@
 use clap::{Parser, Subcommand};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 mod cli;
@@ -207,7 +208,11 @@ fn main() {
                 );
                 std::process::exit(2);
             };
-            match nginr::config::build::load_file(&path) {
+            let starting = &nginr::saved::STARTING;
+            starting.store(true, Ordering::Relaxed);
+            let rt = nginr::config::build::load_file(&path);
+            starting.store(false, Ordering::Relaxed);
+            match rt {
                 Ok(rt) => run(rt, Some(path), watch, log_format == "json"),
                 Err(e) => {
                     eprintln!("config error: {e}");
@@ -519,6 +524,9 @@ fn run(
         // access log lines still in memory reach their files before the process ends
         nginr::logging::drain(Duration::from_secs(5));
         tracing::info!("stopped");
+        #[cfg(unix)]
+        return server.exit_code();
+        #[cfg(not(unix))]
         0
     })
 }
