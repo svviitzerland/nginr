@@ -18,11 +18,19 @@ async fn start_in(dir: &Path, global: &str, src: &str) -> Arc<Server> {
         "{{\n\tadmin off\n\tstorage {}\n{global}}}\n{src}",
         dir.display()
     );
-    let rt = nginr::config::build::load_str(&src, "test")
-        .unwrap_or_else(|e| panic!("config: {e}\n{src}"));
-    let s = Server::new(rt, None);
-    s.start().await.unwrap();
-    s
+    let mut tries = 0;
+    loop {
+        let rt = nginr::config::build::load_str(&src, "test")
+            .unwrap_or_else(|e| panic!("config: {e}\n{src}"));
+        let s = Server::new(rt, None);
+        match s.start().await {
+            Ok(()) => return s,
+            // a process another test starts right now may hold the port for a moment
+            Err(e) if e.contains("in use") && tries < 20 => tries += 1,
+            Err(e) => panic!("{e}"),
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
 }
 
 /// A server in a process of its own, for what a process has only one of.
@@ -39,7 +47,7 @@ impl Child {
 }
 
 fn spawn(file: &Path) -> tokio::process::Child {
-    tokio::process::Command::new(env!("CARGO_BIN_EXE_nginr"))
+    tokio::process::Command::from(common::nginr())
         .args(["run", "--config"])
         .arg(file)
         .stdout(std::process::Stdio::null())
