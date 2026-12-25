@@ -2,6 +2,7 @@
 
 use crate::config::build::BuildCtx;
 use crate::config::parser::Node;
+use crate::geoip::{Countries, Geo, Place};
 use crate::http::matcher::MatcherSet;
 use crate::http::placeholder::Template;
 use crate::http::{BoxFut, Ctx, Handler, HandlerResult, Next, Req, error_response};
@@ -18,6 +19,7 @@ struct Rule {
     matcher: Option<Arc<MatcherSet>>,
     allow: bool,
     nets: IpSet,
+    countries: Countries,
     all: bool,
 }
 
@@ -27,6 +29,7 @@ struct Rule {
 /// it. A nested block adds its own rules to those around it, it never lifts them.
 pub struct Access {
     rules: Vec<Rule>,
+    by_country: bool,
 }
 
 impl Access {
@@ -35,12 +38,13 @@ impl Access {
         for (matcher, n) in nodes {
             let usage = || {
                 format!(
-                    "{}: {} needs an address, CIDR, 'all' or 'file <path>'",
+                    "{}: {} needs an address, CIDR, 'all', 'file <path>' or 'country <codes>'",
                     n.loc(),
                     n.name
                 )
             };
             let mut nets = Vec::new();
+            let mut countries = Countries::default();
             let mut all = false;
             let mut args = n.args.iter();
             if n.args.is_empty() {
@@ -50,24 +54,51 @@ impl Access {
                 match a.as_str() {
                     "all" => all = true,
                     "private_ranges" => nets.extend(Cidr::private_ranges()),
+                    // everything after it is a country
+                    "country" => {
+                        countries = Countries::parse(args.as_slice(), n)?;
+                        break;
+                    }
                     "file" => {
                         let p = args.next().ok_or_else(usage)?;
                         nets.extend(read_list(p).map_err(|e| format!("{}: {e}", n.loc()))?);
                     }
-                    _ => nets.push(
-                        Cidr::parse(a)
-                            .ok_or_else(|| format!("{}: invalid address '{a}'", n.loc()))?,
-                    ),
+                    _ => nets.extend(n.network(a)?),
                 }
             }
             rules.push(Rule {
                 matcher: matcher.clone(),
                 allow: n.name == "allow",
                 nets: IpSet::new(&nets),
+                countries,
                 all,
             });
         }
-        Ok(Access { rules })
+        let by_country = rules.iter().any(|r| r.countries.asks());
+        Ok(Access { rules, by_country })
+    }
+
+    /// Whether the rules let `ip` in. `asked` says if a rule's matcher fits.
+    pub fn admits(
+        &self,
+        ip: IpAddr,
+        geo: Option<&Geo>,
+        mut asked: impl FnMut(&MatcherSet) -> bool,
+    ) -> bool {
+        // looked up once, and only if a rule needs it
+        let mut place = None;
+        for r in &self.rules {
+            let hit = r.all
+                || r.nets.contains(ip)
+                || r.countries.asks() && {
+                    let at = || geo.map_or(Place::Nowhere, |g| g.place(ip));
+                    r.countries.contain(*place.get_or_insert_with(at))
+                };
+            if hit && r.matcher.as_deref().is_none_or(&mut asked) {
+                return r.allow;
+            }
+        }
+        true
     }
 }
 
@@ -96,15 +127,10 @@ impl Handler for Access {
         next: Next<'a>,
     ) -> BoxFut<'a, HandlerResult> {
         ctx.private = true;
-        for r in &self.rules {
-            if (r.all || r.nets.contains(ctx.client))
-                && r.matcher.as_ref().is_none_or(|m| m.matches(&req, ctx))
-            {
-                if !r.allow {
-                    return Box::pin(async { Ok(error_response(StatusCode::FORBIDDEN)) });
-                }
-                break;
-            }
+        let geo = self.by_country.then(|| ctx.geo.clone()).flatten();
+        let ip = ctx.client;
+        if !self.admits(ip, geo.as_deref(), |m| m.matches(&req, ctx)) {
+            return Box::pin(async { Ok(error_response(StatusCode::FORBIDDEN)) });
         }
         next.run(req, ctx)
     }

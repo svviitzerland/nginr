@@ -22,6 +22,7 @@ enum Var {
     Proto,
     RemoteHost,
     ClientIp,
+    Country,
     RemotePort,
     RemoteAddr,
     Header(HeaderName),
@@ -112,6 +113,13 @@ impl Template {
         self.parts.iter().all(|p| matches!(p, Part::Lit(_)))
     }
 
+    /// Whether this asks where the client is.
+    pub fn uses_country(&self) -> bool {
+        self.parts
+            .iter()
+            .any(|p| matches!(p, Part::Var(Var::Country)))
+    }
+
     /// Whether this names the logged in user, which only exists after `basic_auth`.
     pub fn uses_user(&self) -> bool {
         self.parts.iter().any(|p| matches!(p, Part::Var(Var::User)))
@@ -154,6 +162,7 @@ fn parse_var(name: &str) -> Option<Var> {
         "proto" => Var::Proto,
         "remote_host" | "remote.host" => Var::RemoteHost,
         "client_ip" => Var::ClientIp,
+        "country" | "geoip.country_code" => Var::Country,
         "remote_port" | "remote.port" => Var::RemotePort,
         "remote" | "remote_addr" => Var::RemoteAddr,
         "request_id" | "uuid" => Var::RequestId,
@@ -245,6 +254,11 @@ fn render_var(v: &Var, req: &Req, ctx: &Ctx, out: &mut String) {
         }
         Var::ClientIp => {
             let _ = write!(out, "{}", ctx.client);
+        }
+        Var::Country => {
+            if let crate::geoip::Place::Country(c) = ctx.place() {
+                out.extend(c.map(char::from));
+            }
         }
         Var::RemotePort => {
             let _ = write!(out, "{}", ctx.remote.port());

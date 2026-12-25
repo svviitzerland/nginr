@@ -3,8 +3,8 @@ use std::time::Duration;
 
 #[derive(Debug, Clone, Copy)]
 pub struct Cidr {
-    net: IpAddr,
-    bits: u8,
+    pub(crate) net: IpAddr,
+    pub(crate) bits: u8,
 }
 
 impl Cidr {

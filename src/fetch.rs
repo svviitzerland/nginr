@@ -1,7 +1,7 @@
 //! Small HTTP(S) requests nginr makes on its own behalf: DNS providers, block lists.
 
 use bytes::Bytes;
-use http::{Method, Request, StatusCode};
+use http::{HeaderMap, Method, Request, StatusCode};
 use http_body_util::{BodyExt, Limited};
 use std::time::Duration;
 
@@ -15,6 +15,17 @@ pub async fn fetch(
     body: impl Into<Bytes>,
     limit: Duration,
 ) -> Result<(StatusCode, Bytes), String> {
+    let r = fetch_all(method, url, headers, body, limit).await;
+    r.map(|(s, _, b)| (s, b))
+}
+
+pub async fn fetch_all(
+    method: Method,
+    url: &str,
+    headers: &[(&str, &str)],
+    body: impl Into<Bytes>,
+    limit: Duration,
+) -> Result<(StatusCode, HeaderMap, Bytes), String> {
     let mut b = Request::builder()
         .method(method)
         .uri(url)
@@ -33,12 +44,12 @@ pub async fn fetch(
                 Some(s) => format!("{e}: {s}"),
                 None => e.to_string(),
             })?;
-        let status = r.status();
-        let body = Limited::new(r.into_body(), MAX)
+        let (head, body) = r.into_parts();
+        let body = Limited::new(body, MAX)
             .collect()
             .await
             .map_err(|e| e.to_string())?;
-        Ok((status, body.to_bytes()))
+        Ok((head.status, head.headers, body.to_bytes()))
     };
     tokio::time::timeout(limit, run)
         .await

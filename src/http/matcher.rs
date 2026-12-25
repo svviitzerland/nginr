@@ -111,6 +111,8 @@ pub enum Cond {
     RemoteIp(Vec<Cidr>),
     /// The client, seen through trusted proxies.
     ClientIp(Vec<Cidr>),
+    /// Where the client is.
+    Country(crate::geoip::Countries),
     Protocol(String),
     Not(Box<MatcherSet>),
 }
@@ -246,6 +248,7 @@ fn parse_cond(name: &str, args: &[String], n: &Node) -> Result<Cond, String> {
                 Cond::RemoteIp(cs)
             }
         }
+        "country" => Cond::Country(crate::geoip::Countries::parse(args, n)?),
         "protocol" => {
             need(1)?;
             Cond::Protocol(args[0].to_ascii_lowercase())
@@ -258,7 +261,10 @@ fn parse_cond(name: &str, args: &[String], n: &Node) -> Result<Cond, String> {
             for c in n.children() {
                 inner.conds.push(parse_cond(&c.name, &c.args, c)?);
             }
-            Cond::Not(Box::new(inner))
+            match inner.conds.as_slice() {
+                [Cond::Country(c)] => Cond::Country(c.clone().others()),
+                _ => Cond::Not(Box::new(inner)),
+            }
         }
         other => return Err(format!("{}: unknown matcher '{other}'", n.loc())),
     })
@@ -370,6 +376,11 @@ fn cond_matches(c: &Cond, req: &Req, ctx: &mut Ctx) -> bool {
             ctx.private |= hit;
             hit
         }
+        Cond::Country(c) => {
+            // also when it does not match: the next client may be somewhere else
+            ctx.private = true;
+            c.contain(ctx.place())
+        }
         Cond::Protocol(p) => match p.as_str() {
             "https" => ctx.tls,
             "http" => !ctx.tls,
@@ -383,7 +394,17 @@ fn cond_matches(c: &Cond, req: &Req, ctx: &mut Ctx) -> bool {
                 .is_some_and(|v| v.starts_with("application/grpc")),
             _ => false,
         },
-        Cond::Not(inner) => !inner.matches(req, ctx),
+        Cond::Not(inner) => {
+            let country = |c: &Cond| matches!(c, Cond::Country(_));
+            // Who is nowhere is no reason for a `not` to match either. The other conditions
+            // still are.
+            if inner.conds.iter().any(country) && ctx.place() == crate::geoip::Place::Nowhere {
+                ctx.private = true;
+                let mut rest = inner.conds.iter().filter(|c| !country(c));
+                return !rest.all(|c| cond_matches(c, req, ctx));
+            }
+            !inner.matches(req, ctx)
+        }
     }
 }
 

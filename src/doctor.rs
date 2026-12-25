@@ -87,6 +87,26 @@ fn system(rt: &Runtime, out: &mut Vec<Finding>) {
             )),
         }
     }
+    if let Some(geo) = &g.geoip {
+        out.push(match (geo.built(), geo.downloads(), writable(&g.storage)) {
+            (Some(t), ..) => {
+                let now = std::time::UNIX_EPOCH.elapsed().map_or(0, |d| d.as_secs());
+                let days = now.saturating_sub(t) / DAY as u64;
+                match days {
+                    0..=60 => (Level::Ok, format!("the country database is {days} days old")),
+                    _ => (Level::Hint, format!("the country database is {days} days old. Addresses move, so get a newer one")),
+                }
+            }
+            (None, true, Err(e)) => (
+                Level::Hint,
+                format!("the country database can not be stored in {}: {e}. Each start downloads it again", g.storage.display()),
+            ),
+            (None, ..) => (
+                Level::Hint,
+                "the country database is downloaded when nginr starts. Until then no client is in any country".into(),
+            ),
+        });
+    }
     let mut ports: Vec<String> = rt
         .listeners
         .iter()

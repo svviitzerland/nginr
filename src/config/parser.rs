@@ -45,6 +45,20 @@ impl Node {
     pub fn size(&self) -> Result<u64, String> {
         self.first("size such as 10MB", crate::util::parse_size)
     }
+    /// One network, or those of a plugin.
+    pub fn network(&self, a: &str) -> Result<Vec<Cidr>, String> {
+        if let Some(c) = Cidr::parse(a) {
+            return Ok(vec![c]);
+        }
+        let word = a.starts_with(|c: char| c.is_ascii_lowercase()) && !a.contains([':', '.', '/']);
+        if !word {
+            return Err(format!("{}: bad address '{a}'", self.loc()));
+        }
+        let a = crate::plugins::lists::alias(a);
+        let nets = crate::plugins::lists::get(a).map_err(|e| format!("{}: {e}", self.loc()))?;
+        crate::plugins::lists::want(a);
+        Ok(nets)
+    }
     /// Networks, with `private_ranges` for all private ones.
     pub fn networks(&self) -> Result<Vec<Cidr>, String> {
         if self.args.is_empty() {
@@ -55,9 +69,7 @@ impl Node {
             match a.as_str() {
                 "static" => {} // Caddy's word for a list that does not change
                 "private_ranges" => out.extend(Cidr::private_ranges()),
-                _ => out.push(
-                    Cidr::parse(a).ok_or_else(|| format!("{}: bad address '{a}'", self.loc()))?,
-                ),
+                _ => out.extend(self.network(a)?),
             }
         }
         Ok(out)

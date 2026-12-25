@@ -1,0 +1,14 @@
+# Guides
+
+| | |
+|---|---|
+| [Install](install.md) | Script, Docker, systemd, by hand |
+| [Features](features.md) | Everything that is built in |
+| [Containers](containers.md) | Sites from container labels |
+| [Security](security.md) | What is on by default, and the firewall with its numbers |
+| [Plugins](plugins.md) | Login, DNS providers and lists of addresses |
+| [Commands](commands.md) | All of them on one page |
+| [Benchmarks](benchmarks.md) | Against nginx and Caddy |
+| [Moving to nginr](migrate/README.md) | From nginx, Caddy, Traefik and others |
+
+Every directive and option is in the [docs on the website](https://svviitzerland.github.io/nginr/docs/).

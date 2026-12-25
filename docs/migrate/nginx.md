@@ -67,6 +67,7 @@ The redirect, the certificate and its renewal, HTTP/2, the forwarded headers and
 | `auth_basic` | `basic_auth { alice <hash> }`, hash from `nginr hash-password` |
 | `auth_request /auth;` | `forward_auth auth:4180 { uri /auth }` |
 | `allow 10.0.0.0/8; deny all;` | `allow 10.0.0.0/8` and `deny all` |
+| `geoip2` module and a `map` over countries | `geoip` in the global options and `deny country RU` |
 | `proxy_cache` | `cache { ttl 10m }` |
 | `fastcgi_pass unix:/run/php/php-fpm.sock;` | `php_fastcgi unix//run/php/php-fpm.sock` |
 | `set_real_ip_from 10.0.0.0/8;` | `trusted_proxies 10.0.0.0/8` in the global options |

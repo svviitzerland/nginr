@@ -41,7 +41,9 @@ pub struct GlobalOptions {
     /// Balancers that start each connection with a PROXY header.
     pub proxy_protocol: Vec<Cidr>,
     pub docker: Option<crate::docker::Cfg>,
+    pub dynamic_dns: Option<crate::plugins::dyndns::Cfg>,
     pub crowdsec: Option<crate::crowdsec::Cfg>,
+    pub geoip: Option<Arc<crate::geoip::Geo>>,
     pub tracing: Option<crate::otlp::Cfg>,
     pub debug: bool,
     pub max_connections: usize,
@@ -104,7 +106,9 @@ impl Default for GlobalOptions {
             trusted_proxies: vec![],
             proxy_protocol: vec![],
             docker: None,
+            dynamic_dns: None,
             crowdsec: None,
+            geoip: None,
             tracing: None,
             debug: false,
             max_connections: 0,
@@ -168,6 +172,7 @@ fn parse_global(nodes: &[Node]) -> Result<GlobalOptions, String> {
             }
             "trusted_proxies" => g.trusted_proxies.extend(n.networks()?),
             "proxy_protocol" => g.proxy_protocol.extend(n.networks()?),
+            "dynamic_dns" => g.dynamic_dns = Some(crate::plugins::dyndns::Cfg::build(n)?),
             "docker" => g.docker = Some(crate::docker::Cfg::build(n)?),
             "crowdsec" => g.crowdsec = Some(crate::crowdsec::Cfg::build(n)?),
             "debug" => g.debug = true,
@@ -188,6 +193,7 @@ fn parse_global(nodes: &[Node]) -> Result<GlobalOptions, String> {
             "max_connections" => g.max_connections = n.number()?,
             "max_connections_per_ip" => g.max_connections_per_ip = n.number()?,
             "server_header" => g.server_header = a0 != Some("off"),
+            "geoip" => g.geoip = Some(Arc::new(crate::geoip::Geo::build(n)?)),
             "tracing" => g.tracing = Some(crate::otlp::Cfg::parse(n)?),
             "fast_lane" => g.fast_lane = a0 != Some("off"),
             "cpu_affinity" => g.cpu_affinity = a0 != Some("off"),
@@ -230,7 +236,28 @@ fn parse_global(nodes: &[Node]) -> Result<GlobalOptions, String> {
             o => return Err(format!("{}: unknown global option '{o}'", n.loc())),
         }
     }
+    if let Some(geo) = &g.geoip {
+        geo.load(&g.storage); // which may come after `geoip`
+    }
     Ok(g)
+}
+
+/// The first directive that asks where a client is.
+fn by_country(n: &Node) -> Option<&Node> {
+    let is = |a: &String| a == "country";
+    let matcher = n.name.starts_with('@') || n.name == "not";
+    let asks = match n.name.as_str() {
+        "allow" | "deny" => n.args.iter().any(is),
+        _ if matcher => n.args.iter().find(|a| *a != "not").is_some_and(is),
+        _ => false,
+    };
+    let names = |a: &String| crate::http::placeholder::Template::parse(a).uses_country();
+    if asks || n.args.iter().any(names) {
+        return Some(n);
+    }
+    let kids = n.children();
+    let kid = kids.iter().find(|c| matcher && c.name == "country");
+    kid.or_else(|| kids.iter().find_map(by_country))
 }
 
 type Task = Pin<Box<dyn Future<Output = ()> + Send>>;
@@ -610,6 +637,14 @@ pub fn build(mut doc: Document, source: String) -> Result<Runtime, String> {
         |g: &GlobalOptions| g.default_bind.unwrap_or(IpAddr::V6(Ipv6Addr::UNSPECIFIED));
 
     for site in &doc.sites {
+        if global.geoip.is_none()
+            && let Some(n) = site.directives.iter().find_map(by_country)
+        {
+            return Err(format!(
+                "{}: countries need a database. Put `geoip` into the global options at the top of the file, and nginr downloads one",
+                n.loc()
+            ));
+        }
         if site.addresses.is_empty() {
             return Err(format!(
                 "{}:{}: site block without an address",
@@ -632,7 +667,7 @@ pub fn build(mut doc: Document, source: String) -> Result<Runtime, String> {
                 ));
             }
             let sp = Arc::new(
-                StreamProxy::build(&site.directives)
+                StreamProxy::build(&site.directives, global.geoip.clone())
                     .map_err(|e| format!("{}:{}: {e}", site.file, site.line))?,
             );
             for a in &addrs {

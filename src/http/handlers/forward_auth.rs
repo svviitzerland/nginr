@@ -105,7 +105,7 @@ impl ForwardAuth {
 
 /// Remove a field in every spelling a backend may take for it: many read `Remote_User`
 /// and `Remote-User` as the same.
-fn remove_alike(h: &mut HeaderMap, name: &str) {
+pub(super) fn remove_alike(h: &mut HeaderMap, name: &str) {
     let gone: Vec<HeaderName> =
         h.keys()
             .filter(|k| {
