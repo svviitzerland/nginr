@@ -419,7 +419,7 @@ impl<'a> Parser<'a> {
 }
 
 /// Supports a single `*` in the final path component.
-fn glob_paths(path: &Path) -> Vec<PathBuf> {
+pub fn glob_paths(path: &Path) -> Vec<PathBuf> {
     let s = path.to_string_lossy();
     if !s.contains('*') {
         return if path.exists() {

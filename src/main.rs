@@ -252,6 +252,7 @@ fn main() {
                 eprintln!("no config file found");
                 std::process::exit(2);
             };
+            nginr::logging::CHECKING.store(true, Ordering::Relaxed);
             match nginr::config::build::load_file(&path) {
                 Ok(rt) => {
                     let sites: usize = rt.doc.sites.len();
@@ -468,7 +469,8 @@ fn adapt(nginx: &Path, out: Option<&Path>) -> i32 {
             return 1;
         }
     };
-    match nginr::nginx_import::convert(&src) {
+    let base = nginx.parent().filter(|d| !d.as_os_str().is_empty());
+    match nginr::nginx_import::convert_in(&src, Some(base.unwrap_or(Path::new(".")))) {
         Ok(c) => {
             for w in &c.warnings {
                 eprintln!("warning: {w}");

@@ -6,6 +6,7 @@
 //! `# TODO nginx:` comment plus a warning, so nothing is silently lost.
 
 use std::collections::{BTreeSet, HashMap};
+use std::path::Path;
 
 pub struct Converted {
     pub nginrfile: String,
@@ -325,6 +326,8 @@ struct Inh {
     hide: Vec<String>,
     connect: Option<String>, // proxy_connect_timeout
     read: Option<String>,    // proxy_read_timeout
+    /// The server runs PHP, so its scripts must never be sent as text.
+    scripts: bool,
 }
 
 struct Loc {
@@ -335,7 +338,6 @@ struct Loc {
 /// How regex captures (`$1`) are rendered.
 enum Caps {
     Vars,
-    Keep,
     Re(String),
 }
 
@@ -475,7 +477,6 @@ fn map_vars(ctx: &mut Ctx, s: &str, caps: &Caps) -> String {
         }
         out.push_str(&match caps {
             _ if !name.bytes().all(|c| c.is_ascii_digit()) => var(ctx, name),
-            Caps::Keep => format!("${name}"),
             Caps::Vars => format!("{{vars.{name}}}"),
             Caps::Re(m) => format!("{{re.{m}.{name}}}"),
         });
@@ -799,9 +800,9 @@ fn http_server(ctx: &mut Ctx, own: &[Dir], inherited: &[Dir]) -> Option<String> 
             if n == "_" || n.is_empty() {
                 continue;
             }
-            if n.starts_with('~') || n.contains('$') {
+            if n.starts_with('~') || n.contains('$') || n.ends_with(".*") {
                 ctx.warn(format!(
-                    "line {}: regex/variable server_name {n} not supported; skipped",
+                    "line {}: server_name {n} with a pattern or a variable is not supported; skipped",
                     d.line
                 ));
                 continue;
@@ -862,8 +863,30 @@ fn http_server(ctx: &mut Ctx, own: &[Dir], inherited: &[Dir]) -> Option<String> 
             names.first().map_or("(default)", String::as_str)
         ));
     }
-    let dirs = php_site(&dirs).unwrap_or_else(|| dirs.to_vec());
-    emit_block(ctx, &dirs, &Inh::default(), None, 1, &mut body);
+    let simple = php_site(&dirs);
+    let inh = Inh {
+        scripts: simple.as_deref().map_or(runs_scripts(&dirs), |d| {
+            runs_scripts(d)
+                && d.iter()
+                    .any(|d| d.name == "location" && runs_scripts(std::slice::from_ref(d)))
+        }),
+        ..Inh::default()
+    };
+    let dirs = simple.unwrap_or_else(|| dirs.to_vec());
+    if inh.scripts {
+        // nginx looks for a location again once it has found the index of a folder
+        let index = dirs.iter().find(|d| d.name == "index");
+        let all = script_indexes(index.map(|d| &d.args[..]));
+        if !all.is_empty() {
+            let all: Vec<_> = all.iter().map(|i| q(&format!("{{path}}{i}"))).collect();
+            body.push(ind(1, "@folder path */"));
+            body.push(ind(
+                1,
+                &format!("try_files @folder {} {{path}}", all.join(" ")),
+            ));
+        }
+    }
+    emit_block(ctx, &dirs, &inh, None, 1, &mut body);
     Some(site(&addresses(&listens, &names).join(", "), &body))
 }
 
@@ -881,7 +904,7 @@ fn php_site(dirs: &[Dir]) -> Option<Vec<Dir>> {
     let front =
         |d: &Dir| d.name == "try_files" && d.args.last().is_some_and(|a| a.contains("/index.php"));
     let php = dirs.iter().position(|d| {
-        d.name == "location" && d.args.last().is_some_and(|a| a.contains("\\.php")) && plain(d, &[])
+        d.name == "location" && d.args.last().is_some_and(|a| all_scripts(a)) && plain(d, &[])
     })?;
     let pass = dirs[php]
         .block
@@ -906,6 +929,29 @@ fn php_site(dirs: &[Dir]) -> Option<Vec<Dir>> {
     Some(out)
 }
 
+/// Whether the pattern of a location takes every `.php` file, wherever it is.
+fn all_scripts(re: &str) -> bool {
+    let re = re.trim_start_matches(['^', '(']);
+    let any = ["[^/]", ".+?", ".+", ".*?", ".*"];
+    let rest = any.iter().find_map(|a| re.strip_prefix(a)).unwrap_or(re);
+    rest.starts_with("\\.php")
+}
+
+/// The names to look for in a folder, if a script may be among them.
+fn script_indexes(index: Option<&[String]>) -> Vec<String> {
+    let all = index.unwrap_or(&[]).iter();
+    let all: Vec<_> = all.take_while(|i| !i.starts_with('/')).cloned().collect();
+    match all.iter().rposition(|i| i.ends_with(".php")) {
+        Some(last) => all[..=last].to_vec(),
+        None => vec![],
+    }
+}
+
+fn runs_scripts(dirs: &[Dir]) -> bool {
+    dirs.iter()
+        .any(|d| d.name == "fastcgi_pass" || runs_scripts(d.block.as_deref().unwrap_or(&[])))
+}
+
 fn site(addr: &str, body: &[String]) -> String {
     if body.is_empty() {
         format!("{addr} {{\n}}")
@@ -920,20 +966,23 @@ fn file_server_lines(inh: &Inh, n: usize) -> Vec<String> {
     } else {
         "file_server"
     };
-    match &inh.index {
-        Some(ix) if !(ix == &["index.html"] || ix == &["index.html", "index.htm"]) => vec![
-            ind(n, &format!("{fs} {{")),
-            ind(
-                n + 1,
-                &format!(
-                    "index {}",
-                    ix.iter().map(|s| q(s)).collect::<Vec<_>>().join(" ")
-                ),
-            ),
-            ind(n, "}"),
-        ],
-        _ => vec![ind(n, fs)],
+    let mut inner = Vec::new();
+    if let Some(ix) = &inh.index
+        && !(ix == &["index.html"] || ix == &["index.html", "index.htm"])
+    {
+        let ix: Vec<_> = ix.iter().map(|s| q(s)).collect();
+        inner.push(ind(n + 1, &format!("index {}", ix.join(" "))));
     }
+    if inh.scripts {
+        inner.push(ind(n + 1, "hide *.php"));
+    }
+    if inner.is_empty() {
+        return vec![ind(n, fs)];
+    }
+    let mut out = vec![ind(n, &format!("{fs} {{"))];
+    out.extend(inner);
+    out.push(ind(n, "}"));
+    out
 }
 
 /// Emit the directives of a server or location block at indent `n`.
@@ -973,6 +1022,8 @@ fn emit_block(
         ctx.server = inh.clone();
     }
     let (mut strong, mut tried, mut errs) = (false, false, false);
+    // something that kept people out could not be converted
+    let mut close = false;
     for d in dirs {
         let a = &d.args;
         let a0 = a.first().map(String::as_str).unwrap_or("");
@@ -1057,12 +1108,16 @@ fn emit_block(
                             d.line
                         ));
                     }
+                    if x == "$uri/" && inh.scripts {
+                        let all = script_indexes(inh.index.as_deref());
+                        args.extend(all.iter().map(|i| q(&format!("{{path}}/{i}"))));
+                    }
                     args.push(q(&map_vars(ctx, x, &Caps::Vars)));
                 }
                 out.push(ind(n, &format!("try_files {}", args.join(" "))));
                 tried = true;
             }
-            "rewrite" => emit_rewrite(ctx, d, n, out),
+            "rewrite" => emit_rewrite(ctx, d, loc.is_some(), n, out),
             "add_header" if a.len() >= 2 => {
                 let v = map_vars(ctx, &a[1], &Caps::Vars);
                 out.push(ind(n, &format!("header {} {}", q(&a[0]), q(&v))));
@@ -1109,9 +1164,21 @@ fn emit_block(
                 ));
                 out.push(ind(n, "# \tusername $2a$14$<bcrypt-hash>"));
                 out.push(ind(n, "# }"));
+                close = true;
             }
             "client_max_body_size" => {
-                if let Some(s) = size(a0) {
+                // the limit of the site is checked first, so it can not be below the others
+                let mut most = size(a0);
+                if loc.is_none() {
+                    for v in body_sizes(dirs) {
+                        let bytes = |s: &str| crate::util::parse_size(s).unwrap_or(0);
+                        most = match (most, size(&v)) {
+                            (Some(a), Some(b)) => Some(if bytes(&b) > bytes(&a) { b } else { a }),
+                            _ => None,
+                        };
+                    }
+                }
+                if let Some(s) = most {
                     out.push(ind(n, &format!("request_body {s}")));
                 }
             }
@@ -1210,12 +1277,28 @@ fn emit_block(
                 out.push(ind(n, &todo(d)));
                 strong = true;
             }
+            // the way to a script is `try_files`, from another location
+            "internal" if dirs.iter().any(|x| x.name == "fastcgi_pass") => {}
+            "internal" => close = true,
+            "auth_request" if a0 == "off" => {}
+            "auth_request" => {
+                out.push(ind(n, &ctx.unsupported(d)));
+                close = true;
+            }
             "include" => include_warn(ctx, d),
             other if IGNORED.contains(&other) => {
                 ctx.ignored.insert(other.to_string());
             }
             _ => out.push(ind(n, &ctx.unsupported(d))),
         }
+    }
+    if close {
+        ctx.warn(format!(
+            "line {}: nobody gets in here for now, see `deny all`",
+            dirs.first().map_or(0, |d| d.line)
+        ));
+        out.push(ind(n, "# remove this once the rule above works in nginr"));
+        out.push(ind(n, "deny all"));
     }
     let has_files = inh.root.is_some() || inh.autoindex;
     let handled = match loc {
@@ -1232,6 +1315,18 @@ fn emit_block(
     if has_files && !handled {
         out.extend(file_server_lines(&inh, n));
     }
+}
+
+/// What the locations in `dirs` say about the size of a body.
+fn body_sizes(dirs: &[Dir]) -> Vec<String> {
+    let mut out = Vec::new();
+    for d in dirs.iter().filter(|d| d.name == "location") {
+        let inner = d.block.as_deref().unwrap_or(&[]);
+        let own = inner.iter().filter(|x| x.name == "client_max_body_size");
+        out.extend(own.filter_map(|x| x.args.first().cloned()));
+        out.extend(body_sizes(inner));
+    }
+    out
 }
 
 /// `try_files $uri $uri/ @app`
@@ -1276,6 +1371,17 @@ fn emit_location(
     }
     if !["", "=", "^~", "~", "~*"].contains(&modi) {
         out.push(ind(n, &ctx.unsupported(d)));
+        return;
+    }
+    if modi.starts_with('~')
+        && let Err(e) = regex::Regex::new(path)
+    {
+        ctx.warn(format!(
+            "line {}: location {path} can not be converted ({}), left out. Files and folders that start with a dot are never sent by nginr",
+            d.line,
+            e.to_string().lines().last().unwrap_or("").trim_start_matches("error: ")
+        ));
+        out.push(ind(n, &todo(d)));
         return;
     }
     let head = if modi.is_empty() {
@@ -1364,16 +1470,12 @@ fn emit_proxy(
                 ));
             }
             _ => {
-                let pre = loc.map(|l| l.path.trim_end_matches('/')).unwrap_or("");
-                let tgt = uri.trim_end_matches('/');
-                if pre != tgt {
-                    if !pre.is_empty() {
-                        out.push(ind(n, &format!("uri strip_prefix {}", q(pre))));
-                    }
-                    if !tgt.is_empty() {
-                        out.push(ind(n, &format!("rewrite {}", q(&format!("{tgt}{{path}}")))));
-                    }
-                    ctx.warn(format!("line {}: proxy_pass URI {uri} converted to strip_prefix/rewrite (best effort, verify)", d.line));
+                // what the location matched is replaced by the path of the target
+                let pre = loc.map_or("/", |l| l.path.as_str());
+                if pre != uri {
+                    let re = format!("^{}", regex::escape(pre));
+                    let to = uri.replace('$', "$$");
+                    out.push(ind(n, &format!("uri path_regexp {} {}", q(&re), q(&to))));
                 }
             }
         }
@@ -1398,6 +1500,22 @@ fn emit_proxy(
                 q(&map_vars(ctx, v, &Caps::Vars))
             ));
         }
+    }
+    // nginx sends the name of the app unless told otherwise. That matters to one that is
+    // somewhere else and has several sites.
+    let name = crate::http::strip_port(host);
+    let far = socket.is_none()
+        && name.contains('.')
+        && name.parse::<std::net::IpAddr>().is_err()
+        && !ctx.http_ups.contains_key(host);
+    if far
+        && scheme.is_empty()
+        && !inh
+            .headers
+            .iter()
+            .any(|(k, _)| k.eq_ignore_ascii_case("host"))
+    {
+        sub.push(format!("header_up Host {}", q(host)));
     }
     sub.extend(
         inh.hide
@@ -1449,9 +1567,9 @@ fn return_line(ctx: &mut Ctx, d: &Dir) -> String {
     }
 }
 
-fn emit_rewrite(ctx: &mut Ctx, d: &Dir, n: usize, out: &mut Vec<String>) {
+fn emit_rewrite(ctx: &mut Ctx, d: &Dir, in_location: bool, n: usize, out: &mut Vec<String>) {
     let a = &d.args;
-    if a.len() < 2 {
+    if a.len() < 2 || regex::Regex::new(&a[0]).is_err() {
         out.push(ind(n, &ctx.unsupported(d)));
         return;
     }
@@ -1469,14 +1587,20 @@ fn emit_rewrite(ctx: &mut Ctx, d: &Dir, n: usize, out: &mut Vec<String>) {
         out.push(ind(n, &format!("@{name} path_regexp {}", q(re))));
         out.push(ind(n, &format!("redir @{name} {} {code}", q(&target))));
     } else {
-        if rep.contains('?') {
-            ctx.warn(format!(
-                "line {}: rewrite replacement with query string {rep} may need review",
-                d.line
-            ));
+        // all of the path is replaced, not only the part that fits
+        ctx.matchers += 1;
+        let name = format!("rewrite{}", ctx.matchers);
+        let mut target = map_vars(ctx, rep, &Caps::Re(name.clone()));
+        if rep.contains('?') && !a[1].ends_with('?') {
+            target.push_str("&{query}");
         }
-        let target = map_vars(ctx, rep, &Caps::Keep);
-        out.push(ind(n, &format!("uri path_regexp {} {}", q(re), q(&target))));
+        // then nginx looks for a location again, and `try_files` with one file does the same
+        let how = match in_location && flag != "break" {
+            true => "try_files",
+            false => "rewrite",
+        };
+        out.push(ind(n, &format!("@{name} path_regexp {}", q(re))));
+        out.push(ind(n, &format!("{how} @{name} {}", q(&target))));
     }
 }
 
@@ -1633,8 +1757,49 @@ fn other_directive(ctx: &mut Ctx, d: &Dir, scope: &str) {
 }
 
 pub fn convert(src: &str) -> Result<Converted, String> {
+    convert_in(src, None)
+}
+
+/// How deep files may include each other.
+const DEEP: usize = 10;
+
+/// Put the files that `include` names in its place. What can not be read stays an `include`
+/// and gets a warning.
+fn follow(dirs: Vec<Dir>, base: &Path, depth: usize) -> Result<Vec<Dir>, String> {
+    let mut out = Vec::new();
+    for mut d in dirs {
+        if let Some(b) = d.block.take() {
+            d.block = Some(follow(b, base, depth)?);
+        }
+        let name = d.args.first().map(String::as_str).unwrap_or("");
+        let skip = name.ends_with("mime.types") || name.contains("fastcgi");
+        if d.name != "include" || d.block.is_some() || skip || depth == DEEP {
+            out.push(d);
+            continue;
+        }
+        let files = crate::config::parser::glob_paths(&base.join(name));
+        if files.is_empty() && !name.contains('*') {
+            out.push(d);
+            continue;
+        }
+        for f in files {
+            let at = |e: String| format!("{}: {e}", f.display());
+            let src = std::fs::read_to_string(&f).map_err(|e| at(e.to_string()))?;
+            let inner = tokenize(&src).and_then(|t| parse(&t, &mut 0, false));
+            out.extend(follow(inner.map_err(at)?, base, depth + 1)?);
+        }
+    }
+    Ok(out)
+}
+
+/// Convert a configuration. Files it includes are looked for in `base`, the folder of the main
+/// file.
+pub fn convert_in(src: &str, base: Option<&Path>) -> Result<Converted, String> {
     let toks = tokenize(src)?;
-    let dirs = parse(&toks, &mut 0, false)?;
+    let mut dirs = parse(&toks, &mut 0, false)?;
+    if let Some(base) = base {
+        dirs = follow(dirs, base, 0)?;
+    }
     let mut ctx = Ctx::default();
     // Pass 1: upstreams and rate-limit zones (may be declared after their use).
     for d in &dirs {
@@ -1933,9 +2098,14 @@ mod tests {
             ),
             "{o}"
         );
-        assert!(o.contains("\turi path_regexp ^/a/(.*)$ /b/$1\n"), "{o}");
         assert!(
-            o.contains("\tredir @rewrite2 https://other.example/ 302"),
+            o.contains(
+                "\t@rewrite2 path_regexp ^/a/(.*)$\n\trewrite @rewrite2 /b/{re.rewrite2.1}\n"
+            ),
+            "{o}"
+        );
+        assert!(
+            o.contains("\tredir @rewrite3 https://other.example/ 302"),
             "{o}"
         );
     }
@@ -1991,6 +2161,35 @@ mod tests {
         let c =
             conv("server { root /app; location ~ \\.php$ { deny 1.2.3.4; fastcgi_pass p:9000; } }");
         assert!(c.nginrfile.contains("\t\tdeny 1.2.3.4"), "{}", c.nginrfile);
+    }
+
+    #[test]
+    fn files_that_are_included() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir(dir.path().join("sites")).unwrap();
+        let a = "server { listen 80; server_name a.test; include snip; }";
+        std::fs::write(dir.path().join("sites/a.conf"), a).unwrap();
+        std::fs::write(dir.path().join("snip"), "return 204;").unwrap();
+        let main = "http { include mime.types; include sites/*.conf; include none; }";
+        let c = convert_in(main, Some(dir.path())).unwrap();
+        assert!(c.nginrfile.contains("http://a.test {\n\trespond 204\n}"));
+        assert!(c.warnings.iter().any(|w| w.contains("include none")));
+    }
+
+    /// What can not be converted must not leave a door open that nginx kept shut.
+    #[test]
+    fn nothing_is_open_that_was_closed() {
+        let c = conv(
+            "server { root /a; location /a { internal; } location /b { auth_request /x; }
+               location /c { auth_basic x; auth_basic_user_file f; }
+               location ~ /(?!x) { deny all; } client_max_body_size 1m;
+               location /up { client_max_body_size 50m; } }",
+        );
+        let o = &c.nginrfile;
+        assert_eq!(o.matches("\t\tdeny all\n").count(), 3, "{o}");
+        assert!(o.contains("# TODO nginx: location ~"), "{o}");
+        assert!(!o.contains("\trequest_body 1MB"), "{o}");
+        crate::config::build::load_str(o, "t").unwrap();
     }
 
     #[test]
@@ -2082,7 +2281,7 @@ mod tests {
         for want in [
             "http://a.b {\n\tbind 127.0.0.1 ::1\n",
             "reverse_proxy unix:/run/a.sock weight=2",
-            "\t\trewrite /y{path}\n\t\treverse_proxy unix:/run/x.sock\n",
+            "\t\turi path_regexp ^/x/ /y/\n\t\treverse_proxy unix:/run/x.sock\n",
             ":81 {\n\tbind 10.0.0.1\n\treverse_proxy \"`\"\n",
         ] {
             assert!(o.contains(want), "missing {want} in {o}");
@@ -2107,7 +2306,7 @@ mod tests {
             "header_up X-Q {query.page}",
             "header_up X-C {cookie.sid}",
             "header_up -Accept-Encoding",
-            "\t\turi strip_prefix /x\n\t\trewrite /api{path}\n\t\treverse_proxy b",
+            "\t\turi path_regexp ^/x/ /api/\n\t\treverse_proxy b",
             "\t\tabort",
             "# basic_auth {   # realm Admin; users from /etc/nginx/.htpasswd",
             "\trate_limit 10r/s burst 20",

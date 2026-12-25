@@ -1336,3 +1336,117 @@ where
     );
     assert_eq!(all.matches("HTTP_HOST=").count(), 1);
 }
+
+/// A converted nginx config runs the same scripts as before, and never sends one as text.
+#[tokio::test(flavor = "multi_thread")]
+async fn php_from_an_nginx_config() {
+    let php = fpm(|p, _| {
+        let name = p.lines().find(|l| l.starts_with("SCRIPT_NAME="));
+        format!("X-A: b\r\n\r\nran {}", name.unwrap_or("?")).into_bytes()
+    })
+    .await;
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::create_dir(dir.path().join("sub")).unwrap();
+    for f in ["index.php", "other.php", "sub/index.php", "a.css"] {
+        std::fs::write(dir.path().join(f), "source").unwrap();
+    }
+    let any = "location / { try_files $uri $uri/ /index.php?$args; }
+               location ~ \\.php$ { add_header X-A 1; fastcgi_pass PHP; }";
+    let one = "location / { try_files $uri /index.php$is_args$args; }
+               location ~ ^/index\\.php(/|$) { fastcgi_pass PHP; internal; }";
+    let last = "location / { rewrite ^/(.+)$ /index.php last; }
+                location ~ \\.php$ { client_max_body_size 5m; fastcgi_pass PHP; }";
+    for (site, asks) in [
+        (
+            any,
+            vec![
+                ("/", "ran SCRIPT_NAME=/index.php"),
+                ("/none?a=b", "ran SCRIPT_NAME=/index.php"),
+                ("/other.php", "ran SCRIPT_NAME=/other.php"),
+                ("/sub/", "ran SCRIPT_NAME=/sub/index.php"),
+                ("/sub", "ran SCRIPT_NAME=/sub/index.php"),
+                ("/a.css", "source"),
+            ],
+        ),
+        (
+            one,
+            vec![
+                ("/", "ran SCRIPT_NAME=/index.php"),
+                ("/none", "ran SCRIPT_NAME=/index.php"),
+                ("/other.php", ""),
+                ("/a.css", "source"),
+            ],
+        ),
+        (last, vec![("/some/page", "ran SCRIPT_NAME=/index.php")]),
+    ] {
+        let port = free_port();
+        let conf = format!(
+            "server {{ listen {port}; root {}; index index.php index.html; {} }}",
+            dir.path().display(),
+            site.replace("PHP", &format!("127.0.0.1:{php}"))
+        );
+        let c = nginr::nginx_import::convert(&conf).unwrap();
+        start("", &c.nginrfile).await;
+        for (path, want) in asks {
+            let r = reqwest::get(format!("http://127.0.0.1:{port}{path}"))
+                .await
+                .unwrap();
+            let body = r.text().await.unwrap();
+            assert_eq!(body.trim(), want, "{path}\n{}", c.nginrfile);
+        }
+    }
+}
+
+/// What a Caddyfile says has to mean the same here.
+#[tokio::test(flavor = "multi_thread")]
+async fn rules_from_a_caddyfile() {
+    let port = free_port();
+    start(
+        "",
+        &format!(
+            ":{port} {{
+	@adm {{
+		path /adm/*
+		path /root/*
+		method GET
+		method POST
+	}}
+	@out not {{
+		path /out /adm/* /root/* /q /none /h
+	}}
+	@q query a=1 b=2
+	@h {{
+		path /h
+		header !X-Key
+	}}
+	respond ok 200
+	respond @adm adm 403
+	respond @out out 403
+	respond @q q
+	respond @h h
+}}
+"
+        ),
+    )
+    .await;
+    for (path, want) in [
+        ("/adm/x", "adm"),
+        ("/root/x", "adm"),
+        ("/else", "out"),
+        ("/out", "ok"),
+        ("/q?a=1&b=2", "q"),
+        ("/q?a=1", "ok"),
+        ("/h", "h"),
+    ] {
+        let r = reqwest::get(format!("http://127.0.0.1:{port}{path}"));
+        assert_eq!(r.await.unwrap().text().await.unwrap(), want, "{path}");
+    }
+    let port = free_port();
+    start(
+        "",
+        &format!(":{port} {{\n\tallow 10.0.0.0/8\n\trespond in\n}}\n"),
+    )
+    .await;
+    let r = reqwest::get(format!("http://127.0.0.1:{port}/"));
+    assert_eq!(r.await.unwrap().status(), 403);
+}

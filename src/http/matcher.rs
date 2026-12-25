@@ -143,15 +143,40 @@ impl MatcherSet {
             .sum()
     }
 
+    /// Several lines of one kind are alternatives, lines of different kinds all have to fit.
+    fn add(&mut self, c: Cond) {
+        for old in &mut self.conds {
+            match (old, &c) {
+                (Cond::Path(a), Cond::Path(b)) => return a.extend(b.iter().cloned()),
+                (Cond::Host(a), Cond::Host(b)) => return a.extend(b.iter().cloned()),
+                (Cond::Method(a), Cond::Method(b)) => return a.extend(b.iter().cloned()),
+                (Cond::Query(a), Cond::Query(b)) => return a.extend(b.iter().cloned()),
+                (Cond::RemoteIp(a), Cond::RemoteIp(b)) | (Cond::ClientIp(a), Cond::ClientIp(b)) => {
+                    return a.extend(b.iter().cloned());
+                }
+                (Cond::Header(n, a), Cond::Header(m, b))
+                    if n == m && !a.is_empty() && !b.is_empty() =>
+                {
+                    return a.extend(b.iter().cloned());
+                }
+                _ => {}
+            }
+        }
+        self.conds.push(c);
+    }
+
     /// Parse matcher conditions from `@name` definition lines.
     /// Either `@name <cond> <args...>` or `@name { <cond> <args> ... }`.
     pub fn from_def(n: &Node) -> Result<MatcherSet, String> {
         let mut set = MatcherSet::default();
         if !n.args.is_empty() {
-            set.conds.push(parse_cond(&n.args[0], &n.args[1..], n)?);
+            set.add(parse_cond(&n.args[0], &n.args[1..], n)?);
         }
-        for c in n.children() {
-            set.conds.push(parse_cond(&c.name, &c.args, c)?);
+        // the block of `@name not { ... }` is the one of `not`
+        if n.args.first().is_none_or(|a| a != "not") {
+            for c in n.children() {
+                set.add(parse_cond(&c.name, &c.args, c)?);
+            }
         }
         if set.conds.is_empty() {
             return Err(format!("{}: matcher {} has no conditions", n.loc(), n.name));
@@ -207,9 +232,15 @@ fn parse_cond(name: &str, args: &[String], n: &Node) -> Result<Cond, String> {
         }
         "header" => {
             need(1)?;
-            let h = HeaderName::from_bytes(args[0].as_bytes())
+            let absent = args[0].strip_prefix('!');
+            let h = HeaderName::from_bytes(absent.unwrap_or(&args[0]).as_bytes())
                 .map_err(|_| format!("{}: bad header name", n.loc()))?;
-            Cond::Header(h, args[1..].to_vec())
+            match absent {
+                Some(_) => Cond::Not(Box::new(MatcherSet {
+                    conds: vec![Cond::Header(h, vec![])],
+                })),
+                None => Cond::Header(h, args[1..].to_vec()),
+            }
         }
         "header_regexp" => {
             need(2)?;
@@ -256,10 +287,10 @@ fn parse_cond(name: &str, args: &[String], n: &Node) -> Result<Cond, String> {
         "not" => {
             let mut inner = MatcherSet::default();
             if !args.is_empty() {
-                inner.conds.push(parse_cond(&args[0], &args[1..], n)?);
+                inner.add(parse_cond(&args[0], &args[1..], n)?);
             }
             for c in n.children() {
-                inner.conds.push(parse_cond(&c.name, &c.args, c)?);
+                inner.add(parse_cond(&c.name, &c.args, c)?);
             }
             match inner.conds.as_slice() {
                 [Cond::Country(c)] => Cond::Country(c.clone().others()),
@@ -363,8 +394,12 @@ fn cond_matches(c: &Cond, req: &Req, ctx: &mut Ctx) -> bool {
         }
         Cond::Query(kvs) => {
             let q = req.uri().query().unwrap_or("");
+            let has = |k: &str, v: &str| {
+                super::placeholder::query_params(q, k).any(|val| glob_eq(v, &val))
+            };
+            // each name has to be there, with one of the values given for it
             kvs.iter()
-                .any(|(k, v)| super::placeholder::query_params(q, k).any(|val| glob_eq(v, &val)))
+                .all(|(k, _)| kvs.iter().any(|(n, v)| n == k && has(n, v)))
         }
         Cond::RemoteIp(cs) => {
             let hit = cs.iter().any(|c| c.contains(ctx.remote.ip()));

@@ -109,7 +109,7 @@ impl StreamProxy {
             dial_timeout,
             max_fails,
             fail_duration,
-            rules: Access::build(&rules)?,
+            rules: Access::build(&rules, !rules.iter().any(|(_, n)| n.name == "deny"))?,
             geo,
             idle_timeout,
             send_proxy,

@@ -95,7 +95,10 @@ fn first_arg_is_matcher(n: &Node) -> bool {
         return false;
     }
     // Directives whose single positional argument is itself a path.
+    let code = |a: &String| a.len() == 3 && a.starts_with('3') && a.parse::<u16>().is_ok();
     match n.name.as_str() {
+        // `redir /new 301`
+        "redir" if n.args.len() == 2 && code(&n.args[1]) => false,
         "redir" | "rewrite" | "try_files" | "root" => n.args.len() > 1,
         "location" => false,
         _ => true,
@@ -125,6 +128,32 @@ pub fn take_matcher(n: &Node, b: &BuildCtx) -> Result<(Option<Arc<MatcherSet>>, 
     Ok((m, rest))
 }
 
+/// Directives that answer: the first of them that fits is the last one that runs. So one for
+/// some paths comes before one for all, and the longer path before the shorter, wherever they
+/// are written. Otherwise `reverse_proxy app` hides a `reverse_proxy /api/* api` below it.
+fn answers_in_order(items: &mut [&Node]) {
+    const ANSWERS: &[&str] = &["respond", "redir", "abort", "error", "reverse_proxy"];
+    for name in ANSWERS {
+        let Some(from) = items.iter().position(|n| n.name == *name) else {
+            continue;
+        };
+        let len = items[from..].iter().take_while(|n| n.name == *name).count();
+        let run = &mut items[from..from + len];
+        run.sort_by_key(|n| !first_arg_is_matcher(n) || n.args[0] == "*");
+        // the places of those with a path stay where they are among those with a name
+        let path = |n: &Node| {
+            (first_arg_is_matcher(n) && n.args[0].starts_with('/'))
+                .then(|| PathPattern::parse(&n.args[0]).specificity())
+        };
+        let at: Vec<usize> = (0..len).filter(|i| path(run[*i]).is_some()).collect();
+        let mut paths: Vec<&Node> = at.iter().map(|i| run[*i]).collect();
+        paths.sort_by_key(|n| std::cmp::Reverse(path(n)));
+        for (i, n) in at.into_iter().zip(paths) {
+            run[i] = n;
+        }
+    }
+}
+
 /// Compile a block of directives. `sorted` applies the directive ORDER (site/handle blocks);
 /// `route` blocks keep the written order.
 pub fn compile_block(nodes: &[Node], b: &mut BuildCtx, sorted: bool) -> Result<Vec<Entry>, String> {
@@ -147,6 +176,7 @@ pub fn compile_block(nodes: &[Node], b: &mut BuildCtx, sorted: bool) -> Result<V
             }
         }
         items.sort_by_key(|n| order_of(n)); // stable: keeps relative order
+        answers_in_order(&mut items);
     }
 
     let mut out = Vec::new();
@@ -199,7 +229,10 @@ pub fn compile_block(nodes: &[Node], b: &mut BuildCtx, sorted: bool) -> Result<V
                         .map(|n| take_matcher(n, b))
                         .collect::<Result<Vec<_>, _>>()?;
                     let by_path = rules.iter().any(|(m, _)| m.is_some());
-                    let handler: SharedHandler = Arc::new(Access::build(&rules)?);
+                    let handler: SharedHandler = Arc::new(Access::build(
+                        &rules,
+                        !items.iter().any(|n| n.name == "deny"),
+                    )?);
                     if by_path && last_rewrite.is_some() {
                         again = Some(handler.clone());
                     }
@@ -376,13 +409,22 @@ enum LocKind {
 
 /// nginx `location` selection: exact `=` → longest prefix (`^~` stops) → first regex → longest prefix.
 pub struct LocationGroup {
-    locs: Vec<(LocKind, Subroute)>,
+    pick: Arc<Selector>,
+    blocks: Vec<Subroute>,
+}
+
+pub struct Selector {
+    locs: Vec<LocKind>,
     exact: HashMap<String, usize>,
 }
+
+/// How often a request may move from one `location` to another, as in nginx.
+const MOVES: usize = 10;
 
 impl LocationGroup {
     fn build(nodes: &[&Node], b: &mut BuildCtx) -> Result<LocationGroup, String> {
         let mut locs = Vec::new();
+        let mut blocks = Vec::new();
         let mut exact = HashMap::new();
         for n in nodes {
             let (kind, rest_args) = match n.args.as_slice() {
@@ -429,27 +471,33 @@ impl LocationGroup {
             if n.block.is_none() {
                 return Err(format!("{}: location needs a block", n.loc()));
             }
-            let entries = compile_block(n.children(), b, true)?;
+            let outer = std::mem::replace(&mut b.in_location, true);
+            let entries = compile_block(n.children(), b, true);
+            b.in_location = outer;
+            let entries = entries?;
             if let LocKind::Exact(p) = &kind {
                 exact.insert(p.clone(), locs.len());
             }
-            locs.push((
-                kind,
-                Subroute {
-                    entries,
-                    strip_prefix: None,
-                },
-            ));
+            locs.push(kind);
+            blocks.push(Subroute {
+                entries,
+                strip_prefix: None,
+            });
         }
-        Ok(LocationGroup { locs, exact })
+        Ok(LocationGroup {
+            pick: Arc::new(Selector { locs, exact }),
+            blocks,
+        })
     }
+}
 
-    fn select(&self, path: &str, ctx: &mut Ctx) -> Option<usize> {
+impl Selector {
+    pub fn select(&self, path: &str, ctx: &mut Ctx) -> Option<usize> {
         if let Some(&i) = self.exact.get(path) {
             return Some(i);
         }
         let mut best: Option<(usize, usize, bool)> = None; // (idx, len, stop)
-        for (i, (k, _)) in self.locs.iter().enumerate() {
+        for (i, k) in self.locs.iter().enumerate() {
             if let LocKind::Prefix {
                 path: p,
                 stop_regex,
@@ -463,7 +511,7 @@ impl LocationGroup {
         if let Some((i, _, true)) = best {
             return Some(i);
         }
-        for (i, (k, _)) in self.locs.iter().enumerate() {
+        for (i, k) in self.locs.iter().enumerate() {
             if let LocKind::Regex(re) = k
                 && let Some(caps) = re.captures(path)
             {
@@ -492,12 +540,31 @@ impl Handler for LocationGroup {
         next: Next<'a>,
     ) -> BoxFut<'a, HandlerResult> {
         Box::pin(async move {
-            // nginx selects on the decoded, normalised path
-            let path = super::canonical_path(req.uri().path()).into_owned();
-            match self.select(&path, ctx) {
-                Some(i) => self.locs[i].1.handle(req, ctx, next).await,
-                None => next.run(req, ctx).await,
+            // a location in another one: the outer one is asked when the path changes
+            let outer = ctx.location.is_none();
+            let mut req = req;
+            for _ in 0..MOVES {
+                // nginx selects on the decoded, normalised path
+                let path = super::canonical_path(req.uri().path()).into_owned();
+                let Some(i) = self.pick.select(&path, ctx) else {
+                    return next.run(req, ctx).await;
+                };
+                if !outer {
+                    return self.blocks[i].handle(req, ctx, next).await;
+                }
+                let root = ctx.root.clone();
+                ctx.location = Some((self.pick.clone(), i));
+                let r = self.blocks[i].handle(req, ctx, next).await;
+                ctx.location = None;
+                let Some(moved) = ctx.moved.take() else {
+                    return r;
+                };
+                req = *moved;
+                ctx.root = root;
             }
+            Ok(super::error_response(
+                http::StatusCode::INTERNAL_SERVER_ERROR,
+            ))
         })
     }
 }

@@ -63,6 +63,18 @@ impl Inner {
     }
 }
 
+/// The configuration is only looked at. A log made now would belong to whoever looks, root for
+/// example, and the server could not write to it later.
+pub static CHECKING: AtomicBool = AtomicBool::new(false);
+
+fn could_open(p: &Path) -> std::io::Result<()> {
+    match std::fs::OpenOptions::new().append(true).open(p) {
+        // it and its folder are made at the start
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        r => r.map(|_| ()),
+    }
+}
+
 pub struct AccessLog {
     inner: Arc<Inner>,
     format: Format,
@@ -416,6 +428,10 @@ impl AccessLog {
             ("stdout", _) => Box::new(std::io::stdout()),
             ("stderr", _) => Box::new(std::io::stderr()),
             ("discard", _) => Box::new(std::io::sink()),
+            ("file", Some(p)) if CHECKING.load(Ordering::Relaxed) => {
+                could_open(Path::new(p)).map_err(|e| format!("{}: log {p}: {e}", n.loc()))?;
+                Box::new(std::io::sink())
+            }
             ("file", Some(p)) => {
                 let f = LogFile::shared(Path::new(p), roll)
                     .map_err(|e| format!("{}: opening log {p}: {e}", n.loc()))?;
@@ -534,7 +550,15 @@ impl AccessLog {
                 out.push(b'\n');
             }
             Format::Common => {
+                // `25/Dec/2026:16:50:00 +0000`, what readers of these logs expect
                 let t = httpdate::fmt_http_date(std::time::SystemTime::now());
+                let t = format!(
+                    "{}/{}/{}:{} +0000",
+                    &t[5..7],
+                    &t[8..11],
+                    &t[12..16],
+                    &t[17..25]
+                );
                 let _ = write!(
                     out,
                     "{} - {} [{}] \"{} {} {}\" {} ",

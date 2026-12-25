@@ -28,12 +28,14 @@ struct Rule {
 /// admits only 10/8, `deny 10.0.0.5` + `allow 10.0.0.0/8` + `deny all` admits the rest of
 /// it. A nested block adds its own rules to those around it, it never lifts them.
 pub struct Access {
+    /// There is no `deny`, so the rules are meant for those they let in.
+    only: bool,
     rules: Vec<Rule>,
     by_country: bool,
 }
 
 impl Access {
-    pub fn build(nodes: &[(Option<Arc<MatcherSet>>, Node)]) -> Result<Access, String> {
+    pub fn build(nodes: &[(Option<Arc<MatcherSet>>, Node)], only: bool) -> Result<Access, String> {
         let mut rules = Vec::new();
         for (matcher, n) in nodes {
             let usage = || {
@@ -75,7 +77,11 @@ impl Access {
             });
         }
         let by_country = rules.iter().any(|r| r.countries.asks());
-        Ok(Access { rules, by_country })
+        Ok(Access {
+            rules,
+            only,
+            by_country,
+        })
     }
 
     /// Whether the rules let `ip` in. `asked` says if a rule's matcher fits.
@@ -85,6 +91,7 @@ impl Access {
         geo: Option<&Geo>,
         mut asked: impl FnMut(&MatcherSet) -> bool,
     ) -> bool {
+        let mut meant = false;
         // looked up once, and only if a rule needs it
         let mut place = None;
         for r in &self.rules {
@@ -94,11 +101,14 @@ impl Access {
                     let at = || geo.map_or(Place::Nowhere, |g| g.place(ip));
                     r.countries.contain(*place.get_or_insert_with(at))
                 };
-            if hit && r.matcher.as_deref().is_none_or(&mut asked) {
-                return r.allow;
+            if (hit || self.only) && r.matcher.as_deref().is_none_or(&mut asked) {
+                if hit {
+                    return r.allow;
+                }
+                meant = true;
             }
         }
-        true
+        !meant
     }
 }
 

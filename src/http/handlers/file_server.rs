@@ -252,7 +252,7 @@ impl FileServer {
                 }
                 "index" => fs.index = c.args.clone(),
                 "browse" => fs.browse = true,
-                "hide" => fs.hide = c.args.clone(),
+                "hide" => fs.hide.extend(c.args.iter().cloned()),
                 "pass_thru" => {
                     fs.pass_thru = true;
                     fs.pass_dirs = match c.args.first().map(String::as_str) {
@@ -337,8 +337,8 @@ impl FileServer {
             .map(|f| f.to_string_lossy().to_string())
             .unwrap_or_default();
         self.hide.iter().any(|h| {
-            if let Some(suf) = h.strip_prefix('*') {
-                name.ends_with(suf)
+            if h.contains('*') && !h.contains('/') {
+                crate::http::matcher::PathPattern::parse(h).matches(&name)
             } else if h.contains('/') {
                 p.to_string_lossy().contains(h.as_str())
             } else {

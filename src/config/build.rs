@@ -278,6 +278,8 @@ pub struct BuildCtx {
     pub global: GlobalOptions,
     pub matchers: HashMap<String, Arc<MatcherSet>>,
     pub tasks: Vec<Task>,
+    /// Inside of a `location`.
+    pub in_location: bool,
     /// The addresses of the site being built.
     pub site: String,
     /// What keeps state in this site: how many there are of a kind, and by their place in
@@ -297,6 +299,7 @@ impl BuildCtx {
             global,
             matchers: HashMap::new(),
             tasks: vec![],
+            in_location: false,
             site: String::new(),
             state: HashMap::new(),
             names: Default::default(),

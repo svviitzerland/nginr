@@ -88,6 +88,10 @@ pub struct Ctx {
     /// The answer depends on who asks: a `cache` around the handler that said so must not
     /// keep it.
     pub private: bool,
+    /// The `location` the request is in.
+    pub location: Option<(std::sync::Arc<route::Selector>, usize)>,
+    /// The request, on its way to another `location`.
+    pub moved: Option<Box<Req>>,
     /// Where to look up countries.
     pub geo: Option<std::sync::Arc<crate::geoip::Geo>>,
 }
@@ -109,6 +113,8 @@ impl Ctx {
             cache_status: None,
             user: None,
             private: false,
+            location: None,
+            moved: None,
             geo: None,
         }
     }
