@@ -12,7 +12,7 @@
   <a href="https://svviitzerland.github.io/nginr/">Website</a> ·
   <a href="https://svviitzerland.github.io/nginr/docs/">Docs</a> ·
   <a href="#try-it-in-a-minute">Try it</a> ·
-  <a href="#same-traffic-half-the-cpu">Benchmarks</a> ·
+  <a href="#same-traffic-far-less-cpu">Benchmarks</a> ·
   <a href="#side-by-side">Comparison</a> ·
   <a href="docs/README.md">Guides</a>
 </p>
@@ -92,7 +92,7 @@ nginr reverse-proxy --from example.com --to localhost:3000
 
 That one line is a real HTTPS site. For more than one, write an `Nginrfile` and start it with `nginr run`. Docker, systemd and the rest are in the [install guide](docs/install.md).
 
-## Same traffic, half the CPU
+## Same traffic, far less CPU
 
 Easy usually costs speed. So we gave three identical machines with a single CPU the same traffic at the same moment, and kept turning it up.
 
@@ -135,7 +135,7 @@ How we measured, and what to keep in mind, is in the [benchmarks](docs/benchmark
 
 ## Safe on the first day
 
-Most servers are not broken into through something clever. Somebody left `.git` readable, or a rule for `/admin` that `//admin` walks around. In nginr both are closed before you write a line of config.
+Break-ins are often not clever. Somebody left `.git` readable, or a rule for `/admin` that `//admin` walks around. In nginr both are closed before you write a line of config.
 
 And when the bots come, there are two more words.
 
