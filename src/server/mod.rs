@@ -603,13 +603,12 @@ impl Server {
                 }
                 let bare = h1 && hyper::body::Body::is_end_stream(req.body());
                 let open = seen.open();
-                let seen = seen.clone();
                 async move {
                     let mut r = handler::handle(req, rt, key, remote, local, tls).await;
                     if h1
                         && matches!(&r, Ok(r) if r.status() == hyper::StatusCode::SWITCHING_PROTOCOLS)
                     {
-                        seen.is_tunnel();
+                        open.is_tunnel();
                     }
                     if h1
                         && me.stopping.load(Ordering::Relaxed)

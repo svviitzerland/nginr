@@ -92,8 +92,8 @@ pub struct Ctx {
     pub location: Option<(std::sync::Arc<route::Selector>, usize)>,
     /// The request, on its way to another `location`.
     pub moved: Option<Box<Req>>,
-    /// What the answer has from `header` directives already.
-    pub decided: handlers::headers::Decided,
+    /// What the answer has from `header` directives already, see [`handlers::headers::Names`].
+    pub decided: u64,
     /// Where to look up countries.
     pub geo: Option<std::sync::Arc<crate::geoip::Geo>>,
 }
@@ -117,7 +117,7 @@ impl Ctx {
             private: false,
             location: None,
             moved: None,
-            decided: Default::default(),
+            decided: 0,
             geo: None,
         }
     }
@@ -325,9 +325,18 @@ pub fn request_host(req: &Req) -> String {
     let raw = req.headers().get(http::header::HOST);
     let raw = raw.and_then(|h| h.to_str().ok());
     let raw = raw.or_else(|| req.uri().authority().map(|a| a.as_str()));
-    let host = strip_port(raw.unwrap_or_default());
-    // `example.com.` is the same name written in full
+    whole_name(strip_port(raw.unwrap_or_default()))
+}
+
+/// `example.com.` is the same name written in full.
+fn whole_name(host: &str) -> String {
     host.strip_suffix('.').unwrap_or(host).to_ascii_lowercase()
+}
+
+/// The name in a `Host` field, if it is a valid one.
+pub fn host_name(field: &str) -> Option<String> {
+    let host = strip_port(field);
+    valid_host(host.as_bytes()).then(|| whole_name(host))
 }
 
 /// Whether a host name (without port) is one a client may send. It ends up in file paths,
@@ -361,19 +370,6 @@ pub fn same_host(a: &[u8], b: &[u8]) -> bool {
         std::str::from_utf8(h).map_or(h, |h| strip_port(h).as_bytes())
     }
     bare(a).eq_ignore_ascii_case(bare(b))
-}
-
-/// The same for a request: at most one Host field, and a valid one.
-pub fn host_ok<B>(req: &http::Request<B>) -> bool {
-    let mut fields = req.headers().get_all(http::header::HOST).iter();
-    let raw = match fields.next() {
-        Some(h) => match h.to_str() {
-            Ok(h) => h,
-            Err(_) => return false,
-        },
-        None => req.uri().authority().map_or("", |a| a.as_str()),
-    };
-    fields.next().is_none() && valid_host(strip_port(raw).as_bytes())
 }
 
 /// Whether one line of `If-Match` or, with `weak`, of `If-None-Match` names this entity

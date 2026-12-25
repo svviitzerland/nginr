@@ -51,10 +51,6 @@ impl Quiet {
         }
     }
 
-    pub fn is_tunnel(&self) {
-        self.tunnel.store(true, Relaxed);
-    }
-
     /// How many requests there were, once all of them are answered. None while one is not.
     pub fn between(&self) -> Option<usize> {
         let busy = self.tunnel.load(Relaxed) || self.open.load(Relaxed) > 0;
@@ -93,6 +89,10 @@ impl Quiet {
 pub struct Open(Arc<Quiet>);
 
 impl Open {
+    pub fn is_tunnel(&self) {
+        self.0.tunnel.store(true, Relaxed);
+    }
+
     pub fn watch(self, r: Resp) -> Resp {
         // hyper asks a body for data only when the client has room for it
         self.0.stuck.fetch_add(1, Relaxed);

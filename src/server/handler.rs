@@ -43,29 +43,14 @@ where
     if req.version() >= http::Version::HTTP_2 {
         join_cookies(req.headers_mut());
     }
-    let unclear = unclear(&mut req);
-    // HTTP/2 and HTTP/3 carry the host in the address, as HTTP/1.1 may. That is the one that
-    // counts (RFC 9112 section 3.2.2), and whatever looks for the field, PHP and matchers for
-    // example, should not have to know where it came from.
-    if unclear.is_none()
-        && let Some(a) = req.uri().authority()
-        && let Ok(v) = HeaderValue::from_str(a.as_str())
-    {
-        req.headers_mut().insert(header::HOST, v);
-    }
-    let wrong = match unclear {
-        Some(s) => Some(s),
-        None if !crate::http::host_ok(&req) || crate::http::hidden_dots(req.uri().path()) => {
-            Some(StatusCode::BAD_REQUEST)
+    let host = match host_of(&mut req) {
+        Ok(h) if !crate::http::hidden_dots(req.uri().path()) => h,
+        r => {
+            let r = crate::http::error_response(r.err().unwrap_or(StatusCode::BAD_REQUEST));
+            metrics_observe(&r, &Ctx::new(remote, local, tls, "/".parse().unwrap()));
+            return Ok(r);
         }
-        None => None,
     };
-    if let Some(s) = wrong {
-        let r = crate::http::error_response(s);
-        metrics_observe(&r, &Ctx::new(remote, local, tls, "/".parse().unwrap()));
-        return Ok(r);
-    }
-    let host = crate::http::request_host(&req);
     let Some(ListenerKind::Http(router)) = listener(&rt, &key, local, tls).map(|l| &l.kind) else {
         let mut r = crate::http::error_response(StatusCode::MISDIRECTED_REQUEST);
         if req.version() < http::Version::HTTP_2 {
@@ -156,7 +141,7 @@ where
                 parent: None,
             };
             // another answer, with fields of its own
-            ctx.decided = Default::default();
+            ctx.decided = 0;
             let mut er = n.run(ereq, &mut ctx).await?;
             // keep the original status unless the error route chose one explicitly
             if er.status() == StatusCode::OK || er.extensions().get::<ErrorMarker>().is_some() {
@@ -242,41 +227,59 @@ where
     Ok(resp)
 }
 
-/// What two readers could take for different requests, RFC 9112 sections 3.2 and 6.1 and
-/// RFC 9113 section 8.3.1.
-fn unclear<B>(req: &mut http::Request<B>) -> Option<StatusCode> {
-    let bad = Some(StatusCode::BAD_REQUEST);
-    let hosts = req.headers().get_all(header::HOST).iter().count();
-    if hosts > 1 || hosts == 0 && req.version() == http::Version::HTTP_11 {
+/// The host a request is for. An error for what two readers could take for different
+/// requests, RFC 9112 sections 3.2 and 6.1 and RFC 9113 section 8.3.1.
+fn host_of(req: &mut crate::http::Req) -> Result<String, StatusCode> {
+    let bad = Err(StatusCode::BAD_REQUEST);
+    let h1 = req.version() < http::Version::HTTP_2;
+    if h1 {
+        // a coding under the chunks would be lost on the way
+        let mut te = req.headers().get_all(header::TRANSFER_ENCODING).iter();
+        if te.any(|v| !v.as_bytes().trim_ascii().eq_ignore_ascii_case(b"chunked")) {
+            return Err(StatusCode::NOT_IMPLEMENTED);
+        }
+    }
+    let mut hosts = req.headers().get_all(header::HOST).iter();
+    let host = hosts.next();
+    if hosts.next().is_some() || host.is_none() && req.version() == http::Version::HTTP_11 {
         return bad;
     }
-    if req.version() >= http::Version::HTTP_2 {
-        let host = req.headers().get(header::HOST);
-        if let (Some(h), Some(a)) = (host, req.uri().authority())
-            && !crate::http::same_host(h.as_bytes(), a.as_str().as_bytes())
+    let Some(address) = req.uri().authority() else {
+        // as nearly every HTTP/1 request comes
+        return match host.map_or(Ok(""), |h| h.to_str()) {
+            Ok(h) => crate::http::host_name(h).ok_or(StatusCode::BAD_REQUEST),
+            Err(_) => bad,
+        };
+    };
+    if h1 {
+        // `GET x`, which is neither a path nor a URL
+        if req.uri().scheme().is_none() && req.method() != http::Method::CONNECT {
+            return bad;
+        }
+    } else {
+        if host.is_some_and(|h| !crate::http::same_host(h.as_bytes(), address.as_str().as_bytes()))
         {
             return bad;
         }
         let mut all = req.headers().get_all(header::CONTENT_LENGTH).iter();
-        if let Some(first) = all.next().cloned() {
-            if all.any(|l| l != first) {
-                return bad;
-            }
-            req.headers_mut().insert(header::CONTENT_LENGTH, first);
+        if let Some(first) = all.next()
+            && all.any(|l| l != first)
+        {
+            return bad;
         }
-        return None;
     }
-    // `GET x`, which is neither a path nor a URL
-    let u = req.uri();
-    if u.scheme().is_none() && u.authority().is_some() && req.method() != http::Method::CONNECT {
-        return bad;
+    // HTTP/2 and HTTP/3 carry the host in the address, as HTTP/1.1 may. That is the one that
+    // counts (RFC 9112 section 3.2.2), and whatever looks for the field, PHP and matchers for
+    // example, should not have to know where it came from.
+    let name = crate::http::host_name(address.as_str()).ok_or(StatusCode::BAD_REQUEST)?;
+    let field = HeaderValue::from_str(address.as_str());
+    if let Some(l) = req.headers().get(header::CONTENT_LENGTH).filter(|_| !h1) {
+        let l = l.clone();
+        req.headers_mut().insert(header::CONTENT_LENGTH, l);
     }
-    // a coding under the chunks would be lost on the way
-    let mut te = req.headers().get_all(header::TRANSFER_ENCODING).iter();
-    if te.any(|v| !v.as_bytes().trim_ascii().eq_ignore_ascii_case(b"chunked")) {
-        return Some(StatusCode::NOT_IMPLEMENTED);
-    }
-    None
+    req.headers_mut()
+        .insert(header::HOST, field.map_err(|_| StatusCode::BAD_REQUEST)?);
+    Ok(name)
 }
 
 /// HTTP/2 clients may send one Cookie field per pair. Everything behind this point, HTTP/1

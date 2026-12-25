@@ -291,6 +291,7 @@ pub struct BuildCtx {
     pub zones: HashMap<String, Arc<crate::http::handlers::cache::Store>>,
     pub saved: crate::saved::Saved,
     pub ai: Vec<Arc<crate::ai::Ai>>,
+    pub names_set: crate::http::handlers::headers::Names,
 }
 
 impl BuildCtx {
@@ -306,6 +307,7 @@ impl BuildCtx {
             zones: HashMap::new(),
             saved: Default::default(),
             ai: vec![],
+            names_set: Default::default(),
         }
     }
     /// Start with a site: who it is, and all its directives.

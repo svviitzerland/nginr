@@ -9,7 +9,6 @@ use crate::config::parser::Node;
 use crate::http::placeholder::Template;
 use crate::http::{BoxFut, Ctx, Handler, HandlerResult, Next, Req};
 use http::{HeaderMap, HeaderName, HeaderValue};
-use std::sync::Arc;
 
 #[derive(Debug, Clone)]
 pub enum Op {
@@ -102,24 +101,19 @@ pub fn apply(ops: &[Op], h: &mut HeaderMap, req: &Req, ctx: &Ctx) {
     }
 }
 
-/// The response fields that `header` directives further in have set. Mostly there is one such
-/// directive, and that should cost nothing.
+/// The names that `header` directives set, each with a bit of its own. So a request can
+/// carry along at no cost which of them its answer has already. Those after the 64th have
+/// none, and there the outer directive counts.
 #[derive(Default)]
-pub struct Decided {
-    first: Option<Arc<[HeaderName]>>,
-    more: Vec<Arc<[HeaderName]>>,
-}
+pub struct Names(Vec<HeaderName>);
 
-impl Decided {
-    fn has(&self, k: &HeaderName) -> bool {
-        self.first.iter().chain(&self.more).any(|s| s.contains(k))
-    }
-    fn add(&mut self, set: &Arc<[HeaderName]>) {
-        match self.first {
-            _ if set.is_empty() => {}
-            None => self.first = Some(set.clone()),
-            Some(_) => self.more.push(set.clone()),
-        }
+impl Names {
+    fn bit(&mut self, k: &HeaderName) -> u64 {
+        let at = self.0.iter().position(|n| n == k).unwrap_or_else(|| {
+            self.0.push(k.clone());
+            self.0.len() - 1
+        });
+        1u64.checked_shl(at as u32).unwrap_or(0)
     }
 }
 
@@ -129,14 +123,15 @@ pub struct NoServerHeader;
 
 pub struct Header {
     ops: Vec<Op>,
-    /// The fields it sets.
-    sets: Arc<[HeaderName]>,
+    /// The bit of each operation that sets a field, and all of them together.
+    bits: Vec<u64>,
+    sets: u64,
     request: bool,
     dynamic: bool,
 }
 
 impl Header {
-    pub fn build(n: &Node, request: bool) -> Result<Header, String> {
+    pub fn build(n: &Node, request: bool, names: &mut Names) -> Result<Header, String> {
         let mut ops = Vec::new();
         if let Some(field) = n.args.first() {
             ops.push(parse_op(field, &n.args[1..], n)?);
@@ -151,13 +146,15 @@ impl Header {
             Op::Set(_, t) | Op::Add(_, t) | Op::Default(_, t) => !t.is_static(),
             _ => false,
         });
-        let set = |o: &Op| match o {
+        let mut set = |o: &Op| match o {
             // our own `Alt-Svc` is the innermost, and there to be changed
-            Op::Set(k, _) if k != http::header::ALT_SVC => Some(k.clone()),
-            _ => None,
+            Op::Set(k, _) if k != http::header::ALT_SVC => names.bit(k),
+            _ => 0,
         };
+        let bits: Vec<u64> = ops.iter().map(&mut set).collect();
         Ok(Header {
-            sets: ops.iter().filter_map(set).collect(),
+            sets: bits.iter().fold(0, |a, b| a | b),
+            bits,
             ops,
             request,
             dynamic,
@@ -229,14 +226,15 @@ impl Handler for Header {
                 http::Request::new(crate::http::empty_body())
             };
             let mut resp = next.run(req, ctx).await?;
-            if self.sets.iter().any(|k| ctx.decided.has(k)) {
-                let open = |o: &&Op| !matches!(o, Op::Set(k, _) if ctx.decided.has(k));
-                let ops: Vec<Op> = self.ops.iter().filter(open).cloned().collect();
-                apply(&ops, resp.headers_mut(), &snapshot, ctx);
-            } else {
+            if self.sets & ctx.decided == 0 {
                 apply(&self.ops, resp.headers_mut(), &snapshot, ctx);
+            } else {
+                let all = self.ops.iter().zip(&self.bits);
+                let open = all.filter(|(_, b)| *b & ctx.decided == 0);
+                let ops: Vec<Op> = open.map(|(o, _)| o.clone()).collect();
+                apply(&ops, resp.headers_mut(), &snapshot, ctx);
             }
-            ctx.decided.add(&self.sets);
+            ctx.decided |= self.sets;
             if self
                 .ops
                 .iter()
