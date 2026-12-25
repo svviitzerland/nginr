@@ -841,3 +841,26 @@ async fn a_client_that_waits_for_the_answer_before_it_sends() {
     let status = tokio::time::timeout(Duration::from_secs(5), talk).await;
     assert_eq!(status.expect("an answer in time"), 200);
 }
+
+/// Clients that ask before they send a body hear that they may.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_upload_that_asks_first() {
+    let up = echo().await;
+    let port = free_port();
+    let _s = start(port, &format!("\treverse_proxy 127.0.0.1:{up}")).await;
+    let (mut c, _ep) = connect(port).await;
+    let r = http::Request::post(format!("https://localhost:{port}/"))
+        .header("expect", "100-continue")
+        .header("content-length", "5")
+        .body(())
+        .unwrap();
+    let talk = async {
+        let mut s = c.send_request(r).await.unwrap();
+        assert_eq!(s.recv_response().await.unwrap().status(), 100);
+        s.send_data(Bytes::from_static(b"hello")).await.unwrap();
+        s.finish().await.unwrap();
+        s.recv_response().await.unwrap().status()
+    };
+    let status = tokio::time::timeout(Duration::from_secs(5), talk).await;
+    assert_eq!(status.expect("an answer in time"), 200);
+}

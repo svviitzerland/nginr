@@ -17,6 +17,8 @@ use std::time::Duration;
 pub struct Quiet {
     /// HTTP/1.1 has limits of its own.
     h1: AtomicBool,
+    /// The last HTTP/1.1 request came with a body.
+    body: AtomicBool,
     /// The connection is a tunnel now.
     tunnel: AtomicBool,
     /// Requests so far.
@@ -33,6 +35,7 @@ impl Quiet {
     pub fn new() -> Arc<Quiet> {
         Arc::new(Quiet {
             h1: AtomicBool::new(false),
+            body: AtomicBool::new(false),
             tunnel: AtomicBool::new(false),
             count: AtomicUsize::new(0),
             open: AtomicUsize::new(0),
@@ -41,8 +44,14 @@ impl Quiet {
         })
     }
 
-    pub fn is_h1(&self) {
+    pub fn is_h1(&self, body: bool) {
         self.h1.store(true, Relaxed);
+        self.body.store(body, Relaxed);
+    }
+
+    /// Whether some of a request may still be on its way when its answer is out.
+    pub fn had_body(&self) -> bool {
+        self.body.load(Relaxed) && !self.tunnel.load(Relaxed)
     }
 
     fn touch(&self) {

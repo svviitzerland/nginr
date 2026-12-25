@@ -257,6 +257,8 @@ struct Stream {
     body_tx: Option<mpsc::UnboundedSender<Part>>,
     /// Cost of the pieces that the handler has not taken yet.
     waiting: usize,
+    /// The client waits for a word before it sends the body, and has not had any.
+    expects: bool,
     /// A request waiting for its body, or for what tells that it has none.
     held: Option<Box<Held>>,
     hold: Vec<u8>,
@@ -278,6 +280,7 @@ impl Stream {
             left: None,
             body_tx: None,
             waiting: 0,
+            expects: false,
             held: None,
             hold: Vec::new(),
             since: now,
@@ -319,6 +322,8 @@ pub struct Msg {
 }
 
 enum Act {
+    /// A handler wants the body.
+    Continue,
     Write(Bytes),
     /// The last piece, which is often the whole response.
     Last(Bytes),
@@ -731,10 +736,13 @@ impl Conn {
             rx: (!end).then_some(rx),
             wire: self.wire(id),
             left: if end { Some(0) } else { r.length },
+            expects: false,
         };
-        let req = r
+        let mut req = r
             .build(http::Version::HTTP_3, body)
             .ok_or(Bad(MESSAGE_ERROR))?;
+        s.expects = !end && super::expects(req.headers());
+        req.body_mut().expects = s.expects;
         s.body_tx = (!end).then_some(tx);
         s.fin = end;
         s.left = r.length;
@@ -748,6 +756,7 @@ impl Conn {
         // GET without a length may still have a body. A POST without one may be a call that
         // goes both ways, where the client waits for us.
         let wait = !end
+            && !s.expects
             && match r.length {
                 Some(l) => l <= HOLD_BODY,
                 None => matches!(r.method, b"GET" | b"HEAD"),
@@ -792,7 +801,20 @@ impl Conn {
         let Some(s) = self.streams.get_mut(&id) else {
             return;
         };
+        if matches!(m.act, Act::Continue) {
+            if std::mem::take(&mut s.expects) {
+                let mut b = Back::begin();
+                qpack::put_status(&mut b, 100);
+                s.out.push_back(framed(b).into());
+                self.pump(q, now, id);
+            }
+            return;
+        }
+        if !matches!(m.act, Act::Consumed(_)) {
+            s.expects = false;
+        }
         match m.act {
+            Act::Continue => {}
             Act::Write(b) | Act::Last(b) => {
                 s.out_end = last;
                 if s.out.is_empty() {
@@ -1186,6 +1208,7 @@ struct ChanBody {
     rx: Option<mpsc::UnboundedReceiver<Part>>,
     wire: Wire,
     left: Option<u64>,
+    expects: bool,
 }
 
 impl Body for ChanBody {
@@ -1198,7 +1221,12 @@ impl Body for ChanBody {
         let Some(rx) = &mut self.rx else {
             return Poll::Ready(None);
         };
-        let part = std::task::ready!(rx.poll_recv(cx));
+        let Poll::Ready(part) = rx.poll_recv(cx) else {
+            if std::mem::take(&mut self.expects) {
+                self.wire.send(Act::Continue);
+            }
+            return Poll::Pending;
+        };
         if let Some(Part::Data(b)) = part {
             self.wire.send(Act::Consumed(b.len() + PIECE_COST));
             if let Some(l) = &mut self.left {

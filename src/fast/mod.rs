@@ -1250,6 +1250,31 @@ impl<S> Write<'_, S> {
     }
 }
 
+/// Whether a client waits for a word before it sends the body.
+fn expects(h: &http::HeaderMap) -> bool {
+    h.get(http::header::EXPECT)
+        .is_some_and(|v| v.as_bytes().eq_ignore_ascii_case(b"100-continue"))
+}
+
+/// After an answer that came before the whole request did, read on for a while. Closing with
+/// bytes unread makes the system throw away what the client has not read yet, the answer.
+const UNREAD: Duration = Duration::from_secs(30);
+/// The same for a client that sends nothing more and does not close either.
+const UNREAD_IDLE: Duration = Duration::from_secs(5);
+
+async fn read_out<S: FastIo>(io: &mut S) {
+    use tokio::time::{Instant, timeout_at};
+    let mut buf = vec![0; 16 * 1024];
+    let end = Instant::now() + UNREAD;
+    loop {
+        let until = end.min(Instant::now() + UNREAD_IDLE);
+        let r = timeout_at(until, tokio::io::AsyncReadExt::read(io, &mut buf)).await;
+        if !matches!(r, Ok(Ok(1..))) || Instant::now() >= end {
+            return;
+        }
+    }
+}
+
 /// Close the write side. A TLS close has a record to send, so it gets the same limit as
 /// any other write: a client that stopped reading cannot hold the connection here.
 pub async fn finish<S: FastIo>(io: &mut S, w: Wr<'_>) {
@@ -1452,6 +1477,7 @@ async fn burst<S: FastIo>(
                     wbuf.clear();
                 }
                 let close = job.close;
+                let with_body = job.body > 0;
                 let started = job.started;
                 let mut seen = crate::proxy::fast::Seen::default();
                 // The proxy's state machine is several times the size of everything else
@@ -1486,6 +1512,9 @@ async fn burst<S: FastIo>(
                     Ok(true) if !close => {}
                     Ok(_) => {
                         finish(io, w).await;
+                        if with_body {
+                            read_out(io).await;
+                        }
                         return Some(Outcome::Closed);
                     }
                     // the client is gone or stopped reading: nothing more to send it
@@ -1525,6 +1554,8 @@ pub struct Rewind<S> {
     /// Requests that were answered when `turn` was set.
     seen: usize,
     turn_sleep: Option<Pin<Box<tokio::time::Sleep>>>,
+    /// Our side is closed, and until when the rest is read, see [`UNREAD`].
+    closed: Option<tokio::time::Instant>,
 }
 
 /// What an HTTP/1.1 connection of the full pipeline waits for while no request runs. hyper
@@ -1556,6 +1587,7 @@ impl<S> Rewind<S> {
             turn: Turn::Head(Some(Instant::now())),
             seen: 0,
             turn_sleep: None,
+            closed: None,
         }
     }
 
@@ -1643,7 +1675,32 @@ impl<S: AsyncRead + Unpin> AsyncRead for Rewind<S> {
     }
 }
 
-impl<S: AsyncWrite + Unpin> AsyncWrite for Rewind<S> {
+impl<S: AsyncRead + Unpin> Rewind<S> {
+    /// [`read_out`] for the full pipeline.
+    fn poll_out(&mut self, cx: &mut Context<'_>, end: tokio::time::Instant) -> Poll<()> {
+        use tokio::time::{Instant, sleep_until};
+        let mut buf = [MaybeUninit::uninit(); 8 * 1024];
+        let mut read = self.turn_sleep.is_none();
+        loop {
+            let mut b = tokio::io::ReadBuf::uninit(&mut buf);
+            match Pin::new(&mut self.io).poll_read(cx, &mut b) {
+                Poll::Ready(Ok(())) if !b.filled().is_empty() => read = true,
+                Poll::Ready(_) => return Poll::Ready(()),
+                Poll::Pending => break,
+            }
+        }
+        let due = end.min(Instant::now() + UNREAD_IDLE);
+        let s = self
+            .turn_sleep
+            .get_or_insert_with(|| Box::pin(sleep_until(due)));
+        if read {
+            s.as_mut().reset(due);
+        }
+        s.as_mut().poll(cx)
+    }
+}
+
+impl<S: AsyncRead + AsyncWrite + Unpin> AsyncWrite for Rewind<S> {
     fn poll_write(
         mut self: Pin<&mut Self>,
         cx: &mut Context<'_>,
@@ -1657,8 +1714,19 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for Rewind<S> {
         self.bound(cx, r)
     }
     fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        let r = Pin::new(&mut self.io).poll_shutdown(cx);
-        self.bound(cx, r)
+        let end = match self.closed {
+            Some(end) => end,
+            None => {
+                let r = Pin::new(&mut self.io).poll_shutdown(cx);
+                std::task::ready!(self.bound(cx, r))?;
+                if !self.quiet.had_body() {
+                    return Poll::Ready(Ok(()));
+                }
+                self.turn_sleep = None;
+                *self.closed.insert(tokio::time::Instant::now() + UNREAD)
+            }
+        };
+        self.poll_out(cx, end).map(Ok)
     }
     fn poll_write_vectored(
         mut self: Pin<&mut Self>,

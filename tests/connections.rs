@@ -790,3 +790,188 @@ async fn a_tls_app_that_is_asked_by_another_name() {
     let r = raw(port, &plain("/", "Content-Type: application/grpc\r\n")).await;
     assert!(r.contains("inner inner.test HTTP/2"), "{r}");
 }
+
+/// A site without a name shows the certificate it was given, whatever name is asked for.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_certificate_for_a_site_without_a_name() {
+    nginr::init_crypto();
+    let dir = tempfile::tempdir().unwrap();
+    let own = cert(dir.path(), "own");
+    let port = free_port();
+    let _s = start(
+        &format!("\thttp_port {}\n\thttps_port {port}\n", free_port()),
+        &format!(
+            "https://inner.test:{port} {{\n\ttls internal\n\trespond b\n}}\nhttps://:{port} {{\n\ttls {0}/own.crt {0}/own.key\n\trespond a\n}}\n",
+            dir.path().display()
+        ),
+    )
+    .await;
+    assert!(shown(port).await == own);
+}
+
+/// Many apps end TLS without a word. An answer without a length is complete then, and one
+/// that promised more is not.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_tls_app_that_hangs_up_without_a_word() {
+    nginr::init_crypto();
+    let c = rcgen::generate_simple_self_signed(["localhost".to_string()]).unwrap();
+    let key = rustls::pki_types::PrivateKeyDer::try_from(c.signing_key.serialize_der()).unwrap();
+    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+    let cfg = rustls::ServerConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_no_client_auth()
+        .with_single_cert(vec![c.cert.der().clone()], key)
+        .unwrap();
+    let tls = tokio_rustls::TlsAcceptor::from(Arc::new(cfg));
+    let up = app(move |_, s| {
+        let tls = tls.clone();
+        async move {
+            let mut s = tls.accept(s).await.unwrap();
+            let mut b = [0; 4096];
+            let n = s.read(&mut b).await.unwrap();
+            let ask = String::from_utf8_lossy(&b[..n]).into_owned();
+            let more = match ask.split(' ').nth(1).unwrap() {
+                "/open" => "\r\nall of it",
+                "/length" => "Content-Length: 99\r\n\r\npart",
+                _ => "Transfer-Encoding: chunked\r\n\r\n4\r\npart\r\n",
+            };
+            let all = format!("HTTP/1.1 200 OK\r\nConnection: close\r\n{more}");
+            s.write_all(all.as_bytes()).await.unwrap();
+            s.flush().await.unwrap();
+        }
+    })
+    .await;
+    let port = free_port();
+    let _s = start(
+        "",
+        &format!(":{port} {{\n\treverse_proxy https://localhost:{up} {{\n\t\ttransport http {{\n\t\t\ttls_insecure_skip_verify\n\t\t}}\n\t}}\n}}\n"),
+    )
+    .await;
+    let c = reqwest::Client::builder().no_proxy().build().unwrap();
+    for (path, whole) in [("open", true), ("length", false), ("chunks", false)] {
+        let r = c.get(format!("http://127.0.0.1:{port}/{path}")).send();
+        let text = match r.await {
+            Ok(r) => r.text().await,
+            Err(e) => Err(e),
+        };
+        assert_eq!(text.is_ok(), whole, "{path}: {text:?}");
+        assert!(!whole || text.unwrap() == "all of it");
+    }
+}
+
+/// The answer to an upload that is refused reaches a client that sends all of it first.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_refusal_is_not_lost_behind_the_upload() {
+    let up = app(|_, mut s| async move {
+        head(&mut s).await;
+        let no = "HTTP/1.1 413 Too Large\r\nContent-Length: 3\r\nConnection: close\r\n\r\nbig";
+        s.write_all(no.as_bytes()).await.unwrap();
+        s.shutdown().await.unwrap();
+        // nginr is the one to be tested
+        let _ = tokio::io::copy(&mut s, &mut tokio::io::sink()).await;
+    })
+    .await;
+    let (fast, full, own) = (free_port(), free_port(), free_port());
+    let _s = start(
+        "",
+        &format!(
+            ":{fast} {{\n\treverse_proxy 127.0.0.1:{up}\n}}\n:{full} {{\n{FULL}\treverse_proxy 127.0.0.1:{up}\n}}\n:{own} {{\n\trequest_body {{\n\t\tmax_size 1KB\n\t}}\n\treverse_proxy 127.0.0.1:{up}\n}}\n"
+        ),
+    )
+    .await;
+    let body = vec![b'x'; 3_000_000];
+    for port in [fast, full, own] {
+        for i in 0..5 {
+            let mut s = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+            let ask = format!(
+                "POST / HTTP/1.1\r\nHost: a\r\nContent-Length: {}\r\n\r\n",
+                body.len()
+            );
+            s.write_all(ask.as_bytes()).await.unwrap();
+            for part in body.chunks(100_000) {
+                let r = s.write_all(part).await;
+                assert!(r.is_ok(), "{port} of {fast} {full} {own}, {i}: {r:?}");
+                sleep(Duration::from_millis(1)).await;
+            }
+            let h = in_time(head(&mut s)).await;
+            assert!(h.starts_with("HTTP/1.1 413"), "{i}: {h}");
+        }
+    }
+}
+
+/// Clients that ask before they send a body hear that they may, over HTTP/2 as well.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_http2_upload_that_asks_first() {
+    let up = app(|_, mut s| async move {
+        head(&mut s).await;
+        let mut b = [0; 5];
+        s.read_exact(&mut b).await.unwrap();
+        s.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
+            .await
+            .unwrap();
+    })
+    .await;
+    let port = free_port();
+    let _s = start(
+        &format!("\thttp_port {}\n\thttps_port {port}\n", free_port()),
+        &format!("https://localhost:{port} {{\n\ttls internal\n\thandle /no {{\n\t\trespond 403\n\t}}\n\treverse_proxy 127.0.0.1:{up}\n}}\n"),
+    )
+    .await;
+    let mut cfg = nginr::proxy::transport::tls_client_config(true);
+    cfg.alpn_protocols = vec![b"h2".to_vec()];
+    let tcp = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+    let name = rustls::pki_types::ServerName::try_from("localhost").unwrap();
+    let tls = tokio_rustls::TlsConnector::from(Arc::new(cfg));
+    let (mut c, conn) = h2::client::handshake(tls.connect(name, tcp).await.unwrap())
+        .await
+        .unwrap();
+    tokio::spawn(conn);
+    for (path, length, told) in [("", true, true), ("", false, true), ("no", true, false)] {
+        let mut r = http::Request::post(format!("https://localhost:{port}/{path}"))
+            .header("expect", "100-continue");
+        if length {
+            r = r.header("content-length", "5");
+        }
+        c = c.ready().await.unwrap();
+        let (mut answer, mut body) = c.send_request(r.body(()).unwrap(), false).unwrap();
+        if told {
+            let first = std::future::poll_fn(|cx| answer.poll_informational(cx));
+            assert_eq!(in_time(first).await.unwrap().unwrap().status(), 100);
+            body.send_data("hello".into(), true).unwrap();
+        }
+        let answer = in_time(answer).await.unwrap();
+        assert_eq!(answer.status(), if told { 200 } else { 403 });
+        assert!(answer.headers().contains_key("content-length"));
+    }
+}
+
+/// Trailers are for whoever is at the other end.
+#[tokio::test(flavor = "multi_thread")]
+async fn trailers_pass_in_both_directions() {
+    let up = app(|_, mut s| async move {
+        let mut got = Vec::new();
+        while !got.ends_with(b"\r\n\r\n") || !got.windows(5).any(|w| w == b"\r\n0\r\n") {
+            got.push(s.read_u8().await.unwrap());
+        }
+        let there = String::from_utf8(got).unwrap().to_lowercase();
+        let there = there.contains("x-sum: 7");
+        let r = format!("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nTrailer: X-End\r\nX-There: {there}\r\n\r\n2\r\nok\r\n0\r\nX-End: 8\r\n\r\n");
+        s.write_all(r.as_bytes()).await.unwrap();
+    })
+    .await;
+    for lane in ["", FULL] {
+        let port = free_port();
+        let _s = start(
+            "",
+            &format!(":{port} {{\n{lane}\treverse_proxy 127.0.0.1:{up}\n}}\n"),
+        )
+        .await;
+        let r = raw(port, "POST / HTTP/1.1\r\nHost: a\r\nTE: trailers\r\nConnection: close, TE\r\nTransfer-Encoding: chunked\r\nTrailer: X-Sum\r\n\r\n2\r\nhi\r\n0\r\nX-Sum: 7\r\n\r\n").await;
+        let r = r.to_lowercase();
+        assert!(
+            r.contains("x-there: true") && r.contains("trailer: x-end") && r.contains("x-end: 8"),
+            "{r}"
+        );
+    }
+}

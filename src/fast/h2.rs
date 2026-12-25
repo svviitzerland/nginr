@@ -102,6 +102,8 @@ struct Stream {
     recv_max: i64,
     recv_unacked: u32,
     remote_closed: bool,
+    /// The client waits for a word before it sends the body, and has not had any.
+    expects: bool,
     shared: Option<Arc<Queue>>,
     /// A request waiting for the rest of its body before it runs.
     held: Option<Box<Held>>,
@@ -144,6 +146,7 @@ impl Stream {
             recv_max: DEFAULT_WINDOW,
             recv_unacked: 0,
             remote_closed: true,
+            expects: false,
             shared: None,
             held: None,
             hold: Vec::new(),
@@ -157,12 +160,34 @@ impl Stream {
 
 /// Messages from response tasks to their connection.
 enum Ev {
-    Head { id: u32, block: Vec<u8>, end: bool },
-    Data { id: u32, data: Bytes, end: bool },
-    Trailers { id: u32, block: Vec<u8> },
-    End { id: u32 },
-    Reset { id: u32 },
-    Consumed { id: u32, n: u32 },
+    /// A handler wants the body.
+    Continue {
+        id: u32,
+    },
+    Head {
+        id: u32,
+        block: Vec<u8>,
+        end: bool,
+    },
+    Data {
+        id: u32,
+        data: Bytes,
+        end: bool,
+    },
+    Trailers {
+        id: u32,
+        block: Vec<u8>,
+    },
+    End {
+        id: u32,
+    },
+    Reset {
+        id: u32,
+    },
+    Consumed {
+        id: u32,
+        n: u32,
+    },
 }
 
 fn frame_head(out: &mut Vec<u8>, len: usize, ty: u8, flags: u8, id: u32) {
@@ -860,8 +885,9 @@ impl<'a> Conn<'a> {
             ev: self.ev_tx.clone(),
             id,
             parts: self.parts.clone(),
+            expects: false,
         };
-        let Some(req) = r.build(http::Version::HTTP_2, body) else {
+        let Some(mut req) = r.build(http::Version::HTTP_2, body) else {
             self.rst(id, PROTOCOL_ERROR);
             return;
         };
@@ -869,12 +895,14 @@ impl<'a> Conn<'a> {
         s.body_tx = body_tx;
         s.body_left = r.length;
         s.remote_closed = end_stream;
+        s.expects = !end_stream && super::expects(req.headers());
+        req.body_mut().expects = s.expects;
         let held = Held {
             req,
             rt,
             head_only: r.head_only(),
         };
-        if !end_stream && r.length.is_some_and(|l| l <= HOLD_BODY) {
+        if !end_stream && !s.expects && r.length.is_some_and(|l| l <= HOLD_BODY) {
             s.held = Some(Box::new(held));
             s.body_at = Some(self.now);
             self.held_n += 1;
@@ -906,8 +934,18 @@ impl<'a> Conn<'a> {
 
     fn on_event(&mut self, ev: Ev) {
         match ev {
+            Ev::Continue { id } => {
+                if let Some(s) = self.streams.get_mut(&id)
+                    && std::mem::take(&mut s.expects)
+                {
+                    let mut block = Vec::new();
+                    hpack::put_status(&mut block, 100);
+                    self.write_headers(id, &block, false);
+                }
+            }
             Ev::Head { id, block, end } => {
-                if self.streams.contains_key(&id) {
+                if let Some(s) = self.streams.get_mut(&id) {
+                    s.expects = false;
                     self.write_headers(id, &block, end);
                     if end {
                         self.finish(id);
@@ -1068,6 +1106,7 @@ struct ChanBody {
     ev: mpsc::UnboundedSender<Ev>,
     id: u32,
     parts: Arc<AtomicUsize>,
+    expects: bool,
 }
 
 impl Drop for ChanBody {
@@ -1113,7 +1152,12 @@ impl http_body::Body for ChanBody {
                 self.rx = None;
                 Poll::Ready(Some(Err("request stream was reset".into())))
             }
-            Poll::Pending => Poll::Pending,
+            Poll::Pending => {
+                if std::mem::take(&mut self.expects) {
+                    let _ = self.ev.send(Ev::Continue { id: self.id });
+                }
+                Poll::Pending
+            }
         }
     }
     fn is_end_stream(&self) -> bool {
@@ -1234,9 +1278,14 @@ async fn respond(
     if !has_date {
         hpack::put_named(&mut block, hpack::DATE, &super::date_bytes());
     }
-    let end = head_only
-        || matches!(parts.status.as_u16(), 204 | 304)
-        || http_body::Body::is_end_stream(&body);
+    let bodiless = head_only || matches!(parts.status.as_u16(), 204 | 304);
+    if !bodiless
+        && !parts.headers.contains_key(http::header::CONTENT_LENGTH)
+        && let Some(n) = http_body::Body::size_hint(&body).exact()
+    {
+        hpack::put_field(&mut block, "content-length", n.to_string().as_bytes());
+    }
+    let end = bodiless || http_body::Body::is_end_stream(&body);
     if ev.send(Ev::Head { id, block, end }).is_err() || end {
         return;
     }

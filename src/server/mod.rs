@@ -540,7 +540,9 @@ impl Server {
                 }
             };
         let h2 = s.get_ref().1.alpn_protocol() == Some(b"h2");
-        if fast && h2 {
+        // This one also has all that the full pipeline needs. hyper would not tell a client
+        // that waits for `100 Continue` to go on.
+        if h2 && rt.global.fast_lane {
             let st = crate::fast::ConnState::new(rt.global.read_header_timeout);
             let pace = crate::fast::Pace::default();
             let cx = crate::fast::ConnCx {
@@ -598,10 +600,10 @@ impl Server {
                 }
                 let me = me.clone();
                 let h1 = req.version() < hyper::Version::HTTP_2;
-                if h1 {
-                    seen.is_h1();
-                }
                 let bare = h1 && hyper::body::Body::is_end_stream(req.body());
+                if h1 {
+                    seen.is_h1(!bare);
+                }
                 let open = seen.open();
                 async move {
                     let mut r = handler::handle(req, rt, key, remote, local, tls).await;
