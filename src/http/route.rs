@@ -50,6 +50,7 @@ pub const ORDER: &[&str] = &[
     "status",
     // takes its own paths only, the rest goes on
     "ai",
+    "ui",
     "php_fastcgi",
     "reverse_proxy",
     "file_server",

@@ -71,6 +71,70 @@ pub enum Ai {
     },
 }
 
+#[derive(Subcommand)]
+pub enum Site {
+    /// Put an app on the internet: `nginr site add app.example.com localhost:3000`
+    ///
+    /// The certificate comes by itself. Several apps share the work.
+    Add {
+        site: String,
+        /// Where the app is
+        #[arg(required = true)]
+        to: Vec<String>,
+        /// Send visitors to a URL instead: `nginr site add old.com https://new.com --redirect`
+        #[arg(long)]
+        redirect: bool,
+        /// Look for attacks in requests
+        #[arg(long)]
+        waf: bool,
+        /// Only let these addresses or networks in
+        #[arg(long, value_delimiter = ',')]
+        allow: Vec<String>,
+        /// How much one visitor may ask for, such as 20r/s
+        #[arg(long)]
+        rate: Option<String>,
+        #[arg(long, default_value = ADDRESS)]
+        address: String,
+    },
+    /// Remove a site that was added by a command
+    Remove {
+        site: String,
+        #[arg(long, default_value = ADDRESS)]
+        address: String,
+    },
+    /// Show all sites
+    List {
+        #[arg(long, default_value = ADDRESS)]
+        address: String,
+    },
+}
+
+#[derive(Subcommand)]
+pub enum Ui {
+    /// Set the password of somebody, who is added if not there yet
+    Password {
+        /// Their name
+        #[arg(default_value = "admin")]
+        name: String,
+        /// They may look and change nothing
+        #[arg(long)]
+        look: bool,
+        #[arg(long, default_value = ADDRESS)]
+        address: String,
+    },
+    /// Show who may use the web interface
+    List {
+        #[arg(long, default_value = ADDRESS)]
+        address: String,
+    },
+    /// Take somebody out, which ends what they have open
+    Remove {
+        name: String,
+        #[arg(long, default_value = ADDRESS)]
+        address: String,
+    },
+}
+
 /// Minimal blocking HTTP/1.1 client for the admin API (keeps the CLI dependency-free).
 pub fn admin(address: &str, method: &str, path: &str, body: &str) -> Result<String, String> {
     let addr = if address.starts_with("localhost:") {
@@ -408,6 +472,107 @@ fn show(address: &str) -> Result<(), String> {
             true => println!("  none needed, the site is `public`"),
             false => println!("  none, make one with `nginr ai key web`"),
         }
+    }
+    Ok(())
+}
+
+fn done(r: Result<(), String>) -> i32 {
+    match r {
+        Ok(()) => 0,
+        Err(e) => {
+            eprintln!("✗ {e}");
+            1
+        }
+    }
+}
+
+pub fn site(c: Site) -> i32 {
+    done(match c {
+        Site::Add {
+            site,
+            to,
+            redirect,
+            waf,
+            allow,
+            rate,
+            address,
+        } => {
+            let kind = if redirect { "redirect" } else { "proxy" };
+            let body = json!({"address": site, "kind": kind, "to": to, "firewall": waf,
+                "allow": allow, "rate": rate});
+            ask(&address, "POST", "/sites", body)
+                .map(|v| println!("✓ {}", v["url"].as_str().unwrap_or("")))
+        }
+        Site::Remove { site, address } => {
+            let path = format!("/sites?name={}", encoded(&site));
+            ask(&address, "DELETE", &path, Value::Null).map(|_| println!("✓ {site} is removed"))
+        }
+        Site::List { address } => ask(&address, "GET", "/sites", Value::Null).map(|v| {
+            for s in v["sites"].as_array().into_iter().flatten() {
+                let to = match s["kind"].as_str() {
+                    Some("ai") => "ai".into(),
+                    _ => list(&s["to"]).join(", "),
+                };
+                let off = if s["off"] == true { "  (off)" } else { "" };
+                println!("  {:<32} {to}{off}", s["url"].as_str().unwrap_or(""));
+            }
+            for s in v["others"].as_array().into_iter().flatten() {
+                let from = match s["from"] == "docker" {
+                    true => "(container)",
+                    false => "(Nginrfile)",
+                };
+                println!("  {:<32} {from}", s["url"].as_str().unwrap_or(""));
+            }
+        }),
+    })
+}
+
+pub fn ui(c: Ui) -> i32 {
+    done(match c {
+        Ui::Password {
+            name,
+            look,
+            address,
+        } => password(&address, &name, look),
+        Ui::List { address } => ask(&address, "GET", "/ui/people", Value::Null).map(|v| {
+            for p in v["people"].as_array().into_iter().flatten() {
+                let look = if p["look"] == true { "  may look" } else { "" };
+                println!("  {}{look}", p["name"].as_str().unwrap_or(""));
+            }
+        }),
+        Ui::Remove { name, address } => {
+            let path = format!("/ui/people?name={}", encoded(&name));
+            ask(&address, "DELETE", &path, Value::Null).map(|_| println!("✓ {name} is out"))
+        }
+    })
+}
+
+fn password(address: &str, name: &str, look: bool) -> Result<(), String> {
+    let mut p = hidden("New password (stays hidden, empty for a random one)")?;
+    let made = p.is_empty();
+    if made {
+        // 24 letters out of 32 random bytes
+        p = nginr::ai::keys::create()?
+            .0
+            .chars()
+            .skip(6)
+            .take(24)
+            .collect();
+    } else if std::io::stdin().is_terminal() && hidden("Again")? != p {
+        return Err("these were not the same, nothing has changed".into());
+    }
+    let look = look.then_some(true);
+    let v = json!({"name": name, "password": p, "look": look});
+    let r = ask(address, "POST", "/ui/people", v)?;
+    println!("✓ the password of {name} is set");
+    if made {
+        println!("\n    {p}\n");
+    }
+    match list(&r["urls"]).as_slice() {
+        [] => println!(
+            "! No site has `ui` yet. After `nginr add ui` write it into one in the Nginrfile and reload:\n\n    admin.example.com {{\n    \tui\n    }}"
+        ),
+        all => println!("  {}", all.join("\n  ")),
     }
     Ok(())
 }

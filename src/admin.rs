@@ -15,15 +15,23 @@ use tokio_util::sync::CancellationToken;
 static RUNNING: LazyLock<Mutex<Option<(String, CancellationToken)>>> =
     LazyLock::new(|| Mutex::new(None));
 
-/// The server that `status` in a site shows.
-static SERVER: LazyLock<Mutex<std::sync::Weak<Server>>> = LazyLock::new(Default::default);
+type Control = tokio::runtime::Handle;
+
+/// The server that `status` and `ui` in a site show, and the threads that change it.
+static SERVER: Mutex<Option<(std::sync::Weak<Server>, Control)>> = Mutex::new(None);
 
 pub fn serve_status(s: &Arc<Server>) {
-    *SERVER.lock() = Arc::downgrade(s);
+    *SERVER.lock() = Some((Arc::downgrade(s), Control::current()));
+}
+
+pub fn server() -> Option<(Arc<Server>, Control)> {
+    let s = SERVER.lock();
+    let (s, control) = s.as_ref()?;
+    Some((s.upgrade()?, control.clone()))
 }
 
 pub fn status() -> Option<String> {
-    let s = SERVER.lock().upgrade()?;
+    let (s, _) = server()?;
     Some(status_page(&s))
 }
 
@@ -174,7 +182,10 @@ fn allowed(req: &http::Request<Incoming>) -> bool {
             .split_once("://")
             .is_some_and(|(_, o)| o.eq_ignore_ascii_case(host)),
     };
-    local && origin_ok
+    // Something in front that sends visitors here opens it to all of them, whatever name it
+    // was given for this machine. nginr itself always says for whom it asks.
+    let direct = !req.headers().contains_key("x-forwarded-for");
+    local && origin_ok && direct
 }
 
 async fn route(req: http::Request<Incoming>, server: Arc<Server>) -> Resp {
@@ -193,7 +204,8 @@ async fn route(req: http::Request<Incoming>, server: Arc<Server>) -> Resp {
                 "server": "nginr", "version": env!("CARGO_PKG_VERSION"),
                 "endpoints": ["GET /config", "GET /config.json", "POST /load", "POST /reload", "POST /stop", "POST /upgrade",
                               "GET /metrics", "GET /upstreams", "GET /certificates", "DELETE /cache", "GET /bans", "DELETE /bans?ip=<address>", "GET /status", "GET /health",
-                              "GET /ai", "POST and DELETE /ai/providers, /ai/keys, /ai/models", "POST /ai/check?name=<provider>"]
+                              "GET /ai", "POST and DELETE /ai/providers, /ai/keys, /ai/models", "POST /ai/check?name=<provider>",
+                              "GET, POST and DELETE /sites", "GET, POST and DELETE /ui/people"]
             }),
         ),
         (Method::GET, "/health") => text(StatusCode::OK, "ok\n", "text/plain"),
@@ -290,7 +302,12 @@ async fn route(req: http::Request<Incoming>, server: Arc<Server>) -> Resp {
             status_page(&server),
             "text/html; charset=utf-8",
         ),
-        (method, path) if path == "/ai" || path.starts_with("/ai/") => {
+        (method, path)
+            if path == "/ai"
+                || path.starts_with("/ai/")
+                || path == "/sites"
+                || path == "/ui/people" =>
+        {
             let q = req.uri().query().unwrap_or("").to_string();
             let name = crate::http::placeholder::query_param(&q, "name");
             let body = http_body_util::Limited::new(req.into_body(), 1 << 20);
@@ -301,8 +318,13 @@ async fn route(req: http::Request<Incoming>, server: Arc<Server>) -> Resp {
                 );
             };
             let body = body.to_bytes();
-            let r = crate::ai::manage::route(&server, &method, path, name.as_deref(), &body);
-            match r.await {
+            let r = match (method.as_str(), path) {
+                (_, "/ui/people") => {
+                    crate::ui::people(&server, &method, name.as_deref(), &body).await
+                }
+                _ => crate::manage::route(&server, &method, path, name.as_deref(), &body).await,
+            };
+            match r {
                 Some(Ok(v)) => json(StatusCode::OK, v),
                 Some(Err(e)) => json(StatusCode::BAD_REQUEST, serde_json::json!({"error": e})),
                 None => json(

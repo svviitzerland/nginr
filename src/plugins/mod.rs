@@ -18,6 +18,9 @@
 //! | `addresses` | `trusted_proxies`, `allow`, `deny` and others that take networks |
 //! | `request` | `plugin <plugin>` in a site |
 //!
+//! One more kind has no functions, only files in sections named `page:<file>`. Those of the
+//! plugin `ui` are the web interface. nginr hands them to a browser and runs nothing of it.
+//!
 //! A plugin only computes. It has no files, no network, no environment and no clock. What it
 //! can do is ask nginr for a request to one of the hosts it names in its own description,
 //! over HTTPS. It gets no more memory, time and requests than set below.
@@ -46,6 +49,9 @@ use wasmi::{
 const API: u32 = 1;
 /// For everybody on this machine. Only root can write there, so not nginr itself.
 const SYSTEM: &str = "/usr/local/lib/nginr/plugins";
+
+/// What the sections with files are called.
+const PAGE: &str = "page:";
 
 const MAX_FILE: u64 = 8 << 20;
 const MEMORY: usize = 32 << 20;
@@ -124,7 +130,6 @@ impl About {
         };
         let plain = |s: &String| !s.chars().any(char::is_control) && s.len() <= 200;
         if !good_name(&self.name)
-            || self.hosts.is_empty()
             || !self.hosts.iter().all(host)
             || !plain(&self.about)
             || !plain(&self.version)
@@ -193,6 +198,14 @@ impl Plugin {
                 i.module(),
                 i.name()
             ));
+        }
+        let pages = module.custom_sections().any(|s| s.name().starts_with(PAGE));
+        // one that only has pages runs nothing, so it reaches nobody
+        if about.hosts.is_empty() != pages {
+            return Err("its description is not valid".into());
+        }
+        if pages && module.exports().next().is_some() {
+            return Err("it has pages, and code that nothing would run".into());
         }
         Ok(Plugin {
             about,
@@ -527,7 +540,27 @@ pub fn need(name: &str, f: &str) -> Result<Plugin, String> {
     Ok(p)
 }
 
+type Files = Vec<(String, Vec<u8>)>;
+
+/// The version and the files of a plugin that has pages.
+pub fn pages(name: &str) -> Result<(String, Files), String> {
+    let p = find(name)?.ok_or_else(|| {
+        format!("the web interface is a plugin of its own. `nginr add {name}` installs it")
+    })?;
+    let all = p.module.custom_sections().filter_map(|s| {
+        let n = s.name().strip_prefix(PAGE)?;
+        Some((n.to_string(), s.data().to_vec()))
+    });
+    Ok((p.about.version.clone(), all.collect()))
+}
+
 impl Plugin {
+    fn has_pages(&self) -> bool {
+        self.module
+            .custom_sections()
+            .any(|s| s.name().starts_with(PAGE))
+    }
+
     /// Where in a config it can be used.
     pub fn places(&self) -> Vec<String> {
         let u = self.about.usage();
@@ -545,7 +578,11 @@ impl Plugin {
             ("request", format!("`plugin {u}` in a site")),
         ];
         let used = all.into_iter().filter(|(f, _)| self.has(f));
-        used.map(|(_, how)| how).collect()
+        let mut used: Vec<String> = used.map(|(_, how)| how).collect();
+        if self.has_pages() {
+            used.push(format!("`{name}` in a site"));
+        }
+        used
     }
 }
 

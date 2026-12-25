@@ -1,0 +1,98 @@
+# Web interface (experimental)
+
+> This is new and may still change. [Tell us](https://github.com/svviitzerland/nginr/issues) how it works for you.
+
+Sites, AI providers, keys and bans in your browser, with a light and a dark look. It is a plugin. Without it there is no page and no login on your server.
+
+```sh
+sudo nginr add ui
+```
+
+```
+admin.example.com {
+	ui
+}
+```
+
+```sh
+sudo systemctl reload nginr
+nginr ui password
+```
+
+`nginr ui password` sets the password of the user `admin`, or makes one if you leave it empty. Until then nobody can sign in. If you forget it, set a new one the same way.
+
+## Users
+
+Add more on the page Users, or in a terminal.
+
+```sh
+nginr ui password bob --look
+nginr ui list
+nginr ui remove bob
+```
+
+There are two kinds. One may change everything. The other may only look, which is good for somebody who wants to see the traffic. The log of nginr says who changed what.
+
+In a container install it with `docker run --rm -v nginr:/data nginrhq/nginr add ui`, and set the password with `docker exec -it nginr nginr ui password`.
+
+## Without a public address
+
+The safest interface is one that nobody else can reach. Put it on the server itself and go there through SSH.
+
+```
+http://localhost:8080 {
+	bind 127.0.0.1
+	ui
+}
+```
+
+```sh
+ssh -L 8080:localhost:8080 you@your-server
+```
+
+Then open `http://localhost:8080`. With a public address you can still say who may come at all, or put a login with Google in front.
+
+```
+admin.example.com {
+	allow 203.0.113.7
+	ui
+}
+```
+
+## What it can do
+
+| Page | |
+|---|---|
+| Overview | Traffic, apps that do not answer, requests and errors by site |
+| Sites | Add, change, turn off and remove sites, with a login, a firewall, a limit and allowed networks |
+| AI | [Providers, names for models, and keys](ai.md) with their limits |
+| Safety | What was kept out, bans, certificates and plugins |
+| Users | Who may come in, what they may do, and your password |
+
+Plugins are only shown, with the sites that use them and the servers they can reach. Adding and removing them stays with `sudo nginr add` on the server, and their settings stay in the Nginrfile. A stolen login can not put new code on your server.
+
+Sites you add here are kept by nginr in its data directory and not in the Nginrfile. Those in the Nginrfile are shown but only changed there. If both have the same address, the Nginrfile counts.
+
+The same works in a terminal, also without the plugin.
+
+```sh
+nginr site add app.example.com localhost:3000
+nginr site list
+nginr site remove app.example.com
+```
+
+## What keeps it safe
+
+- It works only with HTTPS, or on the machine itself.
+- The first password is set on the server. There is no default one, and no page where the first visitor could choose it.
+- What somebody may do is checked by nginr for every request, not only by the page.
+- After five wrong passwords an address has to wait 15 minutes.
+- You are signed out after two hours without use, after a day in any case, and when nginr restarts.
+- Another website that is open in your browser can not use your login.
+- It can do what its forms do and no more. It can not read or change the Nginrfile, see files or run commands.
+- A key of a provider goes in once, encrypted on the way and on disk. It is in no address, no log and no answer, and nobody can read it again. With another address for the provider the key is needed again, so it can not be sent to somebody else.
+- It loads nothing from other servers.
+
+Whoever may change everything can send any site to any app that this server reaches, so give that only to people you trust with the server.
+
+There is no second factor (yet). If you need that, use the SSH way above or the [login plugin](plugins.md) in front of it.

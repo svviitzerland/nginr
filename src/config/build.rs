@@ -644,6 +644,8 @@ pub fn build(mut doc: Document, source: String) -> Result<Runtime, String> {
     }
     let mut b = BuildCtx::new(global.clone());
     b.saved = crate::saved::Saved::load(&global.storage)?;
+    let more = crate::sites::blocks(&b.saved.sites, &doc.sites, global.admin.as_deref());
+    doc.sites.extend(more);
     let mut listeners: BTreeMap<SocketAddr, ListenerCfg> = BTreeMap::new();
     let mut certs = CertPlan::default();
     let mut redirect_hosts: Vec<(String, u16)> = Vec::new();

@@ -4,32 +4,11 @@
 
 use super::keys::{self, good_name};
 use super::provider::{self, Provider, Said};
-use crate::saved::{self, Saved};
+use crate::saved::{self, Saved, change};
 use crate::server::Server;
 use serde::Deserialize;
 use serde_json::{Value, json};
-use std::path::Path;
 use std::sync::Arc;
-
-/// One change at a time.
-static TURN: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
-
-pub async fn change<T>(
-    server: &Arc<Server>,
-    f: impl FnOnce(&mut Saved, &Path) -> Result<T, String>,
-) -> Result<T, String> {
-    let _turn = TURN.lock().await;
-    let storage = server.current.load().global.storage.clone();
-    let old = Saved::load(&storage)?;
-    let mut new = old.clone();
-    let out = f(&mut new, &storage)?;
-    new.store(&storage)?;
-    if let Err(e) = server.rebuild().await {
-        old.store(&storage)?;
-        return Err(e);
-    }
-    Ok(out)
-}
 
 /// Everything there is, without a single secret.
 pub fn show(server: &Server) -> Value {
@@ -69,22 +48,27 @@ pub fn show(server: &Server) -> Value {
 }
 
 /// Where clients find it.
-fn sites(rt: &crate::config::build::Runtime) -> Vec<String> {
+pub fn sites(rt: &crate::config::build::Runtime) -> Vec<String> {
     use crate::config::parser::Node;
     fn has(n: &Node) -> bool {
         n.name == "ai" || n.children().iter().any(has)
     }
     let with = rt.doc.sites.iter().filter(|s| s.directives.iter().any(has));
-    let all = with.flat_map(|s| &s.addresses);
-    all.map(|a| match a.as_str() {
+    with.flat_map(|s| &s.addresses)
+        .map(|a| url(rt, a))
+        .collect()
+}
+
+/// The address of a site as a browser takes it.
+pub fn url(rt: &crate::config::build::Runtime, a: &str) -> String {
+    match a {
         a if a.contains("://") => a.to_string(),
         a if a.starts_with(':') => format!("http://localhost{a}"),
         a => match crate::config::build::parse_address(a) {
             Ok(p) if p.port == Some(rt.global.http_port) => format!("http://{a}"),
             _ => format!("https://{a}"),
         },
-    })
-    .collect()
+    }
 }
 
 fn read<T: serde::de::DeserializeOwned>(body: &[u8]) -> Result<T, String> {
@@ -105,6 +89,9 @@ struct NewProvider {
     format: Vec<String>,
     #[serde(default)]
     key: String,
+    /// It is there already and goes on with the key it has.
+    #[serde(default)]
+    keep: bool,
 }
 
 /// Add a provider or replace it. A key it refuses is not saved. One that can not be checked
@@ -114,15 +101,33 @@ pub async fn add_provider(server: &Arc<Server>, body: &[u8]) -> Result<Value, St
     good_name(&n.name)?;
     let known = provider::names().find(|(k, _)| Some(*k) == n.kind.as_deref());
     let key = n.key.trim().to_string();
-    if key.is_empty() && n.urls.is_empty() && known.is_some_and(|(_, needs)| needs) {
+    let storage = server.current.load().global.storage.clone();
+    let old = match n.keep && key.is_empty() {
+        true => {
+            let mut all = Saved::load(&storage)?.providers.into_iter();
+            all.find(|p| p.name == n.name && p.has_key())
+        }
+        false => None,
+    };
+    if old.is_none() && key.is_empty() && n.urls.is_empty() && known.is_some_and(|(_, needs)| needs)
+    {
         return Err(format!("{} needs a key", n.name));
     }
-    let storage = server.current.load().global.storage.clone();
     let mut p = saved::Provider::new(&n.name, n.kind, n.urls, n.format);
     // whether all but the key is right, before the secret is made
     Provider::saved(&p, &storage)?;
     if !key.is_empty() {
         p.seal(&storage, &key)?;
+    } else if let Some(old) = &old {
+        // what is shown is `…/v1`, and what was typed may have been without it
+        let (now, before) = (live_at(&p, &storage)?, live_at(old, &storage)?);
+        if now == before {
+            p.urls = old.urls.clone();
+        }
+        p.keep_key(old);
+        // whoever changes the address must have the key, or it could be sent anywhere
+        p.open(&storage)
+            .map_err(|_| "with another address the key is needed again".to_string())?;
     }
     let live = Provider::saved(&p, &storage)?;
     let said = live.check().await;
@@ -146,6 +151,11 @@ pub async fn add_provider(server: &Arc<Server>, body: &[u8]) -> Result<Value, St
         out["note"] = "its key goes there without encryption, use https if you can".into();
     }
     Ok(out)
+}
+
+fn live_at(p: &saved::Provider, storage: &std::path::Path) -> Result<Vec<String>, String> {
+    let p = Provider::saved(p, storage)?;
+    Ok(p.places.iter().map(|p| p.base.to_string()).collect())
 }
 
 /// Plain HTTP to somewhere that is not this machine or a private network.
@@ -211,11 +221,17 @@ struct NewKey {
     models: Vec<String>,
     #[serde(default)]
     limits: Vec<String>,
+    /// It is there already: only what it may do changes.
+    #[serde(default)]
+    change: bool,
 }
 
 /// Make a key for a client. This is the only time it can be seen.
 pub async fn add_key(server: &Arc<Server>, body: &[u8]) -> Result<Value, String> {
     let n: NewKey = read(body)?;
+    if n.change {
+        return change_key(server, n).await;
+    }
     let taken = |name: &str| {
         let rt = server.current.load();
         rt.ai.iter().any(|a| a.keys.all().any(|k| *k.name == *name))
@@ -247,6 +263,17 @@ pub async fn add_key(server: &Arc<Server>, body: &[u8]) -> Result<Value, String>
     .await?;
     let rt = server.current.load();
     Ok(json!({"key": key, "sites": sites(&rt), "public": rt.ai.iter().any(|a| a.public)}))
+}
+
+async fn change_key(server: &Arc<Server>, n: NewKey) -> Result<Value, String> {
+    change(server, |s, _| {
+        let k = s.keys.iter_mut().find(|k| k.name == n.name);
+        let k = k.ok_or_else(|| format!("there is no key {} that can be changed here", n.name))?;
+        (k.models, k.limits) = (n.models, n.limits);
+        keys::Keys::default().add_saved(k)
+    })
+    .await?;
+    Ok(json!({"status": "saved"}))
 }
 
 pub async fn remove_key(server: &Arc<Server>, name: &str) -> Result<Value, String> {

@@ -107,6 +107,12 @@ enum Cmd {
     /// Providers, models and keys of `ai` in a running server (experimental)
     #[command(subcommand)]
     Ai(cli::Ai),
+    /// Sites in a running server, without the Nginrfile (experimental)
+    #[command(subcommand)]
+    Site(cli::Site),
+    /// The web interface, a plugin: `nginr add ui` (experimental)
+    #[command(subcommand)]
+    Ui(cli::Ui),
     /// Convert an nginx config into an Nginrfile
     Adapt {
         /// Path to nginx.conf (or a sites-enabled file)
@@ -359,6 +365,8 @@ fn main() {
             }
         }
         Cmd::Ai(c) => cli::ai(c),
+        Cmd::Site(c) => cli::site(c),
+        Cmd::Ui(c) => cli::ui(c),
         Cmd::Adapt { nginx, out } => adapt(&nginx, out.as_deref()),
         Cmd::Add { plugins } => plugin_work(async {
             let mut code = 0;

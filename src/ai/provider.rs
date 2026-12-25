@@ -351,10 +351,15 @@ impl Provider {
 
     pub fn show(&self) -> serde_json::Value {
         let urls: Vec<_> = self.places.iter().map(|p| &p.base).collect();
+        let format = [("openai", self.openai), ("anthropic", self.anthropic)];
+        let format: Vec<_> = format.iter().filter(|f| f.1).map(|f| f.0).collect();
         serde_json::json!({
             "name": *self.name, "kind": self.kind.map(|k| k.name), "urls": urls,
             "key": self.key.is_some(), "hint": self.hint, "trouble": self.trouble,
             "from": super::from(self.saved),
+            // whether it is where this kind always is
+            "usual": self.kind.is_some_and(|k| urls.len() == 1 && *urls[0] == *k.base),
+            "format": format,
         })
     }
 }
