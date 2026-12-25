@@ -4,6 +4,7 @@
 //! refused where it would not.
 
 use super::sse::Event;
+use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use bytes::Bytes;
 use serde_json::{Map, Value, json};
 
@@ -237,7 +238,7 @@ fn image(b: &Value) -> Value {
 }
 
 /// A Messages request as a Chat Completions request.
-pub fn messages_to_chat(r: &Value, openai: bool) -> Res<Value> {
+pub fn messages_to_chat(r: &Value, openai: bool, gemini: bool) -> Res<Value> {
     let mut messages: Vec<Value> = Vec::new();
     let system = joined(&r["system"]);
     if !system.is_empty() {
@@ -254,13 +255,20 @@ pub fn messages_to_chat(r: &Value, openai: bool) -> Res<Value> {
             match text(&b["type"]) {
                 "text" => parts.push(json!({"type": "text", "text": b["text"]})),
                 "image" => parts.push(image(b)),
-                "tool_use" => calls.push(json!({
-                    "id": b["id"], "type": "function",
-                    "function": {"name": b["name"], "arguments": b["input"].to_string()},
-                })),
+                "tool_use" => {
+                    let (id, signature) = unsign(text(&b["id"]));
+                    let mut call = json!({
+                        "id": id, "type": "function",
+                        "function": {"name": b["name"], "arguments": b["input"].to_string()},
+                    });
+                    if let Some(s) = signature.filter(|_| gemini) {
+                        call["extra_content"] = json!({"google": {"thought_signature": s}});
+                    }
+                    calls.push(call);
+                }
                 "tool_result" => {
                     messages.push(json!({
-                        "role": "tool", "tool_call_id": b["tool_use_id"],
+                        "role": "tool", "tool_call_id": unsign(text(&b["tool_use_id"])).0,
                         "content": joined(&b["content"]),
                     }));
                     // a tool can only answer with text, so pictures follow as a message
@@ -350,6 +358,33 @@ pub fn messages_to_chat(r: &Value, openai: bool) -> Res<Value> {
 }
 
 // ---- answers ----
+
+/// Gemini wants a signature back with each tool call, which the Messages API has no place
+/// for. The client returns the id of a call as it is, so the signature travels in there.
+const SIGNED: &str = "_sig_";
+
+fn signed(call: &Value) -> String {
+    let id = text(&call["id"]);
+    match text(&call["extra_content"]["google"]["thought_signature"]) {
+        "" => id.into(),
+        s => format!("{id}{SIGNED}{}", URL_SAFE_NO_PAD.encode(s)),
+    }
+}
+
+/// The id as the provider gave it, and the signature if there is one.
+fn unsign(id: &str) -> (&str, Option<String>) {
+    let found = id.split_once(SIGNED).and_then(|(id, s)| {
+        let s = String::from_utf8(URL_SAFE_NO_PAD.decode(s).ok()?).ok()?;
+        Some((id, Some(s)))
+    });
+    found.unwrap_or((id, None))
+}
+
+/// Some providers say `stop` also when they want a tool to be called, and a client that
+/// goes by the reason would not call it.
+fn called(stop: &'static str) -> &'static str {
+    if stop == "end_turn" { "tool_use" } else { stop }
+}
 
 fn finish(stop: &str) -> &'static str {
     match stop {
@@ -446,16 +481,23 @@ pub fn chat_to_message(r: &Value) -> Value {
     if !said.is_empty() {
         content.push(json!({"type": "text", "text": said}));
     }
+    let mut stop = stop(text(&c["finish_reason"]));
+    let no = text(&c["message"]["refusal"]);
+    if !no.is_empty() {
+        content.push(json!({"type": "text", "text": no}));
+        stop = "refusal";
+    }
     for t in list(&c["message"]["tool_calls"]) {
         let f = &t["function"];
         content.push(json!({
-            "type": "tool_use", "id": t["id"], "name": f["name"],
+            "type": "tool_use", "id": signed(t), "name": f["name"],
             "input": input(text(&f["arguments"])),
         }));
+        stop = called(stop);
     }
     json!({
         "id": r["id"], "type": "message", "role": "assistant", "model": r["model"],
-        "content": content, "stop_reason": stop(text(&c["finish_reason"])),
+        "content": content, "stop_reason": stop,
         "stop_sequence": null, "usage": usage_to_message(&r["usage"]),
     })
 }
@@ -576,6 +618,8 @@ pub struct ToMessages {
     /// The pieces of parallel calls can be mixed, and here one has to end before the next.
     later: Vec<(u64, String, String, String)>,
     started: bool,
+    tools: bool,
+    refused: bool,
     /// The block that is open: None, text, or the tool call with this index.
     open: Option<Option<u64>>,
     /// The id of that call.
@@ -611,6 +655,7 @@ impl ToMessages {
     }
 
     fn tool(&mut self, i: u64, id: &str, name: &str, out: &mut Vec<Bytes>) {
+        self.tools = true;
         self.block(
             Some(i),
             json!({"type": "tool_use", "id": id, "name": name, "input": {}}),
@@ -639,8 +684,12 @@ impl ToMessages {
             self.usage = usage_to_message(&v["usage"]);
         }
         let c = &v["choices"][0];
-        let said = text(&c["delta"]["content"]);
-        if !said.is_empty() {
+        let no = text(&c["delta"]["refusal"]);
+        self.refused |= !no.is_empty();
+        for said in [text(&c["delta"]["content"]), no] {
+            if said.is_empty() {
+                continue;
+            }
             if self.open != Some(None) {
                 self.block(None, json!({"type": "text", "text": ""}), out);
             }
@@ -656,7 +705,7 @@ impl ToMessages {
             // some servers give every call the index 0, others repeat the id with each piece
             let id = text(&t["id"]);
             let args = text(&f["arguments"]);
-            let same = |i2: u64, id2: &str| i2 == i && (id.is_empty() || id == id2);
+            let same = |i2: u64, id2: &str| i2 == i && (id.is_empty() || id == unsign(id2).0);
             let ours = matches!(self.open, Some(Some(o)) if same(o, &self.call));
             if !ours {
                 if let Some(l) = self.later.iter_mut().rev().find(|l| same(l.0, &l.1)) {
@@ -665,11 +714,11 @@ impl ToMessages {
                 }
                 let name = text(&f["name"]).to_string();
                 if let Some(Some(_)) = self.open {
-                    self.later.push((i, id.into(), name, args.into()));
+                    self.later.push((i, signed(t), name, args.into()));
                     continue;
                 }
-                self.call = id.into();
-                self.tool(i, id, &name, out);
+                self.call = signed(t);
+                self.tool(i, &signed(t), &name, out);
             }
             if !args.is_empty() {
                 self.args(args, out);
@@ -696,6 +745,11 @@ impl ToMessages {
             }
         }
         self.close(out);
+        let stop = match (self.refused, self.tools) {
+            (true, _) => "refusal",
+            (_, true) => called(stop),
+            _ => stop,
+        };
         let mut u = std::mem::take(&mut self.usage);
         if u.is_null() {
             u = json!({"output_tokens": 0});
@@ -721,6 +775,61 @@ pub fn read(e: &Event) -> Option<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn what_a_client_goes_by_when_an_answer_ends() {
+        let call = json!({"index": 0, "id": "x", "function": {"name": "f", "arguments": "{}"},
+            "extra_content": {"google": {"thought_signature": "a+b/c=="}}});
+        let whole = |m: Value| {
+            chat_to_message(&json!({"choices": [{"finish_reason": "stop", "message": m}]}))
+        };
+        let streamed = |d: Value| {
+            let (mut m, mut out) = (ToMessages::default(), Vec::new());
+            m.event(
+                &json!({"choices": [{"finish_reason": "stop", "delta": d}]}),
+                &mut out,
+            );
+            assert!(m.end(&mut out));
+            String::from_utf8(out.concat()).unwrap()
+        };
+        let v = whole(json!({"tool_calls": [call]}));
+        assert_eq!(v["stop_reason"], "tool_use");
+        let id = v["content"][0]["id"].as_str().unwrap();
+        let all = |b: u8| b.is_ascii_alphanumeric() || b == b'_' || b == b'-';
+        assert!(id.bytes().all(all), "{id}");
+        let s = streamed(json!({"tool_calls": [call]}));
+        assert!(
+            s.contains("\"stop_reason\":\"tool_use\"") && s.contains(id),
+            "{s}"
+        );
+
+        // Gemini gets the signature back, others only their id
+        let ask = json!({"messages": [
+            {"role": "assistant", "content": [{"type": "tool_use", "id": id, "name": "f", "input": {}}]},
+            {"role": "user", "content": [{"type": "tool_result", "tool_use_id": id, "content": "1"}]},
+        ]});
+        for gemini in [true, false] {
+            let r = messages_to_chat(&ask, false, gemini).unwrap();
+            let c = &r["messages"][0]["tool_calls"][0];
+            let s = &c["extra_content"]["google"]["thought_signature"];
+            assert_eq!(s.as_str(), gemini.then_some("a+b/c=="));
+            assert_eq!(
+                (&c["id"], &r["messages"][1]["tool_call_id"]),
+                (&json!("x"), &json!("x"))
+            );
+        }
+
+        let v = whole(json!({"content": null, "refusal": "no"}));
+        assert_eq!(
+            (&v["stop_reason"], &v["content"][0]["text"]),
+            (&json!("refusal"), &json!("no"))
+        );
+        let s = streamed(json!({"refusal": "no"}));
+        assert!(
+            s.contains("\"text\":\"no\"") && s.contains("\"stop_reason\":\"refusal\""),
+            "{s}"
+        );
+    }
 
     #[test]
     fn mixed_pieces_of_parallel_calls() {
@@ -811,7 +920,7 @@ mod tests {
         let s = m.to_string();
         assert!(s.find("\"b\":{}").unwrap() < s.find("\"a\":{}").unwrap());
         // and back again it says the same
-        let back = messages_to_chat(&m, false).unwrap();
+        let back = messages_to_chat(&m, false, false).unwrap();
         for k in ["stream", "tool_choice", "parallel_tool_calls", "tools"] {
             assert_eq!(back[k], r[k], "{k}");
         }

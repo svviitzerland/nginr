@@ -833,7 +833,7 @@ impl Ask<'_> {
         let v = self.fields.value(model).map_err(|e| bad(e.to_string()))?;
         let v = match to {
             Api::Messages => convert::chat_to_messages(&v),
-            _ => convert::messages_to_chat(&v, t.provider.is("openai")),
+            _ => convert::messages_to_chat(&v, t.provider.is("openai"), t.provider.is("gemini")),
         };
         Ok([v.map_err(bad)?.to_string().into()].into())
     }
@@ -1014,11 +1014,17 @@ async fn refused(head: http::response::Parts, body: Incoming, openrouter: bool) 
                 .clamp(Duration::from_secs(1), LONGEST_REST);
             Trouble::Next(f, rest, "the provider answered 429".into())
         }
-        503 | 529 => next(
-            StatusCode::SERVICE_UNAVAILABLE,
-            "The model has too much to do, try again later.",
-            after.unwrap_or(REST).min(LONGEST_REST),
-        ),
+        503 | 529 => {
+            let f = Fail {
+                retry: after,
+                ..Fail::new(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "The model has too much to do, try again later.",
+                )
+            };
+            let rest = after.unwrap_or(REST).min(LONGEST_REST);
+            Trouble::Next(f, rest, format!("the provider answered {s}"))
+        }
         400..500 if s != 408 => {
             let read = crate::http::read_body(body.map_err(Into::into).boxed_unsync(), 1 << 20);
             let b = read.await.ok().flatten().unwrap_or_default();
