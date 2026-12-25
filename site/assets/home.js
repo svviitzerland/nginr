@@ -534,54 +534,56 @@
     const r = u === 'k' ? a / b : b / a;
     return Math.abs(r - 1) < 0.05 ? 'level' : `${r >= 10 ? Math.round(r) : r < 1.2 ? r.toFixed(2) : r.toFixed(1)}x${u === 'k' ? '' : ' less'}`;
   };
-  $$('[data-race]').forEach(race => {
-    const { names, tests } = RACES[race.dataset.race];
-    const rows = names.map((n, i) => {
-      const r = document.createElement('div');
-      r.className = 'lane' + (i ? '' : ' me');
-      r.innerHTML = `<b>${n}</b><div class="track"><div class="beam"><i></i></div></div><span></span>`;
-      $('[data-lanes]', race).append(r);
-      return r;
+  const race = $('[data-race]');
+  const flip = to => {
+    $$('[data-view]', race).forEach(v => { v.hidden = v.dataset.view !== to; });
+    press($$('[data-show]', race), $(`[data-show="${to}"]`, race));
+  };
+  const showTest = (names, t, b) => {
+    const [title, all, unit, about] = t;
+    const speed = unit === 'k';
+    const top = Math.max(...all);
+    press($$('[data-tests] button', race), b);
+    $('[data-title]', race).textContent = title;
+    $('[data-best]', race).textContent = speed ? 'Answers a second, longer is better' : 'Shorter is better';
+    $('[data-about]', race).textContent = about;
+    $$('.lane', race).forEach((r, i) => {
+      const v = all[i];
+      r.style.setProperty('--w', v / top);
+      r.style.setProperty('--t', `${(0.55 * top / v).toFixed(2)}s`);
+      r.classList.toggle('still', !speed);
+      const s = $('span', r);
+      s.textContent = num(v, unit);
+      if (i) return;
+      const e = document.createElement('em');
+      const x = ahead(t);
+      e.textContent = `${x}${x === 'level' ? ' with' : speed ? '' : ' than'} ${names[1]}`;
+      s.append(e);
     });
-    const flip = to => {
-      $$('[data-view]', race).forEach(v => { v.hidden = v.dataset.view !== to; });
-      press($$('[data-show]', race), $(`[data-show="${to}"]`, race));
-    };
-    const show = (t, b) => {
-      const [title, all, unit, about] = t;
-      const speed = unit === 'k';
-      const top = Math.max(...all);
-      press($$('[data-tests] button', race), b);
-      $('[data-title]', race).textContent = title;
-      $('[data-best]', race).textContent = speed ? 'Answers a second, longer is better' : 'Shorter is better';
-      $('[data-about]', race).textContent = about;
-      rows.forEach((r, i) => {
-        const v = all[i];
-        r.style.setProperty('--w', v / top);
-        r.style.setProperty('--t', `${(0.55 * top / v).toFixed(2)}s`);
-        r.classList.toggle('still', !speed);
-        const s = $('span', r);
-        s.textContent = num(v, unit);
-        if (i) return;
-        const e = document.createElement('em');
-        const x = ahead(t);
-        e.textContent = `${x}${x === 'level' ? ' with' : speed ? '' : ' than'} ${names[1]}`;
-        s.prepend(e);
-      });
-    };
-    tests.filter(t => t[4]).forEach((t, i) => {
+  };
+  const showSide = side => {
+    const { names, tests } = RACES[side];
+    race.classList.toggle('of-ai', side === 'ai');
+    press($$('[data-side]', race), $(`[data-side="${side}"]`, race));
+    $('[data-lanes]', race).innerHTML = names.map((n, i) => `<div class="lane${i ? '' : ' me'}" style="--w:0"><b>${n}</b><div class="track"><div class="beam"><i></i></div></div><span></span></div>`).join('');
+    $('[data-heads]', race).innerHTML = `<tr><th>Test</th>${names.map((n, i) => `<th${i ? '' : ' class="me"'}>${n}</th>`).join('')}<th>vs ${names[1]}</th></tr>`;
+    $('[data-rows]', race).innerHTML = tests.map(t => `<tr><td>${t[0]}</td>${t[1].map((v, i) => `<td${i ? '' : ' class="me"'}>${num(v, t[2])}</td>`).join('')}<td class="x">${ahead(t)}</td></tr>`).join('');
+    $('[data-tests]', race).replaceChildren(...tests.filter(t => t[4]).map(t => {
       const b = document.createElement('button');
       b.type = 'button';
       b.textContent = t[4];
-      b.addEventListener('click', () => { flip('chart'); show(t, b); });
-      $('[data-tests]', race).append(b);
-      if (!i) show(t, b);
-    });
-    $('[data-rows]', race).innerHTML = tests.map(t => `<tr><td>${t[0]}</td>${t[1].map((v, i) => `<td${i ? '' : ' class="me"'}>${num(v, t[2])}</td>`).join('')}</tr>`).join('');
-    $$('[data-show]', race).forEach(b => b.addEventListener('click', () => flip(b.dataset.show)));
-    // the dots rest while nobody looks
-    new IntersectionObserver(es => race.classList.toggle('run', es[es.length - 1].isIntersecting)).observe(race);
-  });
+      b.addEventListener('click', () => { flip('chart'); showTest(names, t, b); });
+      return b;
+    }));
+    // the beams grow from nothing
+    race.getBoundingClientRect();
+    showTest(names, tests[0], $('[data-tests] button', race));
+  };
+  $$('[data-side]', race).forEach(b => b.addEventListener('click', () => showSide(b.dataset.side)));
+  $$('[data-show]', race).forEach(b => b.addEventListener('click', () => flip(b.dataset.show)));
+  showSide('web');
+  // the dots rest while nobody looks
+  new IntersectionObserver(es => race.classList.toggle('run', es[es.length - 1].isIntersecting)).observe(race);
 
   /* ---------- config builder ---------- */
   $$('[data-glyph]').forEach(e => window.Iso.glyph(e, e.dataset.glyph));
