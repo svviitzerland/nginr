@@ -151,6 +151,24 @@ nginr compresses a file once and reuses the result, while nginx and Caddy compre
 
 How we measured, and what to keep in mind, is in the [benchmarks](docs/benchmarks.md).
 
+## For your AI too (experimental)
+
+One address for Claude, GPT, Gemini and the model on your own machine. An app made for OpenAI can use Claude and the other way round. If one is down, the next one answers.
+
+```nginr
+ai.example.com {
+	ai
+}
+```
+
+```sh
+nginr ai add anthropic      # asks for your key and keeps it encrypted
+nginr ai add ollama
+nginr ai key web            # a key for your app
+```
+
+The real keys stay on the server, and each app gets its own with a limit if you want one. [How it works](docs/ai.md)
+
 ## Safe on the first day
 
 Break-ins are often not clever. Somebody left `.git` readable, or a rule for `/admin` that `//admin` walks around. In nginr both are closed before you write a line of config.

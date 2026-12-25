@@ -160,6 +160,7 @@ impl Server {
         let rt = self.current.load_full();
         prepare_tls(&rt)?;
         crate::http::handlers::ban::restore(&rt.global.storage);
+        crate::ai::keys::restore(&rt.global.storage);
         crate::admin::serve_status(self);
         self.sync_listeners(&rt, || {})?;
         #[cfg(unix)]
@@ -170,6 +171,7 @@ impl Server {
             loop {
                 tokio::time::sleep(Duration::from_secs(10)).await;
                 crate::http::handlers::ban::save();
+                crate::ai::keys::save();
             }
         });
         crate::docker::start(self, rt.global.docker.as_ref());
@@ -776,6 +778,7 @@ impl Server {
             tracing::warn!("grace period elapsed; closing remaining connections");
         }
         crate::http::handlers::ban::save();
+        crate::ai::keys::save();
         if let Some(c) = &self.current.load_full().global.tracing {
             crate::otlp::flush(c).await;
         }

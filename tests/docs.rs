@@ -26,6 +26,10 @@ fn blocks(text: &str) -> Vec<String> {
 #[test]
 fn configs_in_the_docs_load() {
     nginr::init_crypto();
+    for k in ["ANTHROPIC_API_KEY", "OPENAI_API_KEY"] {
+        // SAFETY: the other tests of this file read no variables.
+        unsafe { std::env::set_var(k, "x") };
+    }
     let root = Path::new(env!("CARGO_MANIFEST_DIR"));
     let mut files = vec![root.join("README.md")];
     for dir in ["docs", "docs/migrate"] {

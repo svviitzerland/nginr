@@ -4,6 +4,7 @@
 |---|---|
 | [Install](install.md) | Script, Docker, systemd, by hand |
 | [Features](features.md) | Everything that is built in |
+| [AI](ai.md) | One address for Claude, GPT, Ollama and others, experimental |
 | [Containers](containers.md) | Sites from container labels |
 | [Security](security.md) | What is on by default, and the firewall with its numbers |
 | [Plugins](plugins.md) | Login, DNS providers and lists of addresses |

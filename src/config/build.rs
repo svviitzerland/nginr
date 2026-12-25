@@ -280,6 +280,8 @@ pub struct BuildCtx {
     names: std::collections::HashSet<String>,
     /// The caches of this configuration by zone.
     pub zones: HashMap<String, Arc<crate::http::handlers::cache::Store>>,
+    pub saved: crate::saved::Saved,
+    pub ai: Vec<Arc<crate::ai::Ai>>,
 }
 
 impl BuildCtx {
@@ -292,6 +294,8 @@ impl BuildCtx {
             state: HashMap::new(),
             names: Default::default(),
             zones: HashMap::new(),
+            saved: Default::default(),
+            ai: vec![],
         }
     }
     /// Start with a site: who it is, and all its directives.
@@ -498,6 +502,7 @@ pub struct Runtime {
     pub source: String,
     /// The state of the containers this was built with.
     pub containers: u64,
+    pub ai: Vec<Arc<crate::ai::Ai>>,
     pub doc: Document,
 }
 
@@ -638,6 +643,7 @@ pub fn build(mut doc: Document, source: String) -> Result<Runtime, String> {
         doc.sites.extend(found);
     }
     let mut b = BuildCtx::new(global.clone());
+    b.saved = crate::saved::Saved::load(&global.storage)?;
     let mut listeners: BTreeMap<SocketAddr, ListenerCfg> = BTreeMap::new();
     let mut certs = CertPlan::default();
     let mut redirect_hosts: Vec<(String, u16)> = Vec::new();
@@ -948,6 +954,7 @@ pub fn build(mut doc: Document, source: String) -> Result<Runtime, String> {
         tasks: Mutex::new(std::mem::take(&mut b.tasks)),
         source,
         containers,
+        ai: b.ai,
         doc,
     })
 }

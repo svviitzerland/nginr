@@ -237,6 +237,15 @@ fn targets(sites: &[crate::config::parser::SiteBlock]) -> Vec<(String, bool)> {
         let mut all = Vec::new();
         walk(&s.directives, &mut all);
         for n in all {
+            if n.name == "provider" {
+                // Upstream has no paths
+                for u in n.args.iter().filter_map(|a| a.parse::<http::Uri>().ok()) {
+                    if let (Some(s), Some(a)) = (u.scheme_str(), u.authority()) {
+                        found.push((format!("{s}://{a}"), false));
+                    }
+                }
+                continue;
+            }
             if !matches!(n.name.as_str(), "reverse_proxy" | "proxy") {
                 continue;
             }

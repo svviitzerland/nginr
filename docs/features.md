@@ -26,6 +26,7 @@ What nginr has built in. How to configure each part is in the [docs](https://svv
 * Web application firewall, automatic bans and block lists from CrowdSec
 * `challenge`, a small puzzle for browsers that keeps scrapers out
 * `forward_auth` for Authelia, Authentik, oauth2-proxy and others
+* Experimental [AI gateway](ai.md) for Claude, GPT, Gemini, Ollama and others, with keys, limits and a second model when the first is down
 * Experimental [plugins](plugins.md), such as login with Google or Keycloak and the addresses of Cloudflare
 * Basic auth, allow and deny lists for addresses and countries, rate limiting and request size limits
 

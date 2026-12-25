@@ -1,0 +1,413 @@
+//! Commands that change a running server: `nginr ai …`. They talk to its admin API, so what
+//! they change is there at once, and the server is the one who writes the files.
+
+use clap::Subcommand;
+use serde_json::{Value, json};
+use std::io::{IsTerminal, Read, Write};
+use std::time::Duration;
+
+const ADDRESS: &str = "localhost:2019";
+
+#[derive(Subcommand)]
+pub enum Ai {
+    /// Add a provider: `nginr ai add anthropic`. It asks for the key and keeps it encrypted
+    ///
+    /// The ones nginr knows are anthropic, openai, openrouter, gemini, groq, mistral, deepseek,
+    /// xai, together and ollama. Others need an address: `nginr ai add gpu http://10.0.0.5:8000`
+    Add {
+        provider: String,
+        /// Its address, if it is not the usual one. Several share the work
+        urls: Vec<String>,
+        /// Call it something else, for a second account at the same provider
+        #[arg(long)]
+        name: Option<String>,
+        /// What a server of your own speaks: openai, anthropic or both
+        #[arg(long, value_delimiter = ',')]
+        format: Vec<String>,
+        /// Admin API of the server
+        #[arg(long, default_value = ADDRESS)]
+        address: String,
+    },
+    /// Remove a provider
+    Remove {
+        provider: String,
+        #[arg(long, default_value = ADDRESS)]
+        address: String,
+    },
+    /// Make a key for an app: `nginr ai key web --limit 1M/day`
+    Key {
+        /// What the key is for, shown in logs and metrics
+        name: String,
+        /// The only models it may use, such as `smart` or `openai/*`
+        #[arg(long, value_delimiter = ',')]
+        models: Vec<String>,
+        /// Tokens such as 1M/day, or requests such as 60r/m
+        #[arg(long, value_delimiter = ',')]
+        limit: Vec<String>,
+        /// The app can not use it any more
+        #[arg(long, conflicts_with_all = ["models", "limit", "offline"])]
+        remove: bool,
+        /// Only print a key and its line for the Nginrfile, without a server
+        #[arg(long, conflicts_with_all = ["models", "limit"])]
+        offline: bool,
+        #[arg(long, default_value = ADDRESS)]
+        address: String,
+    },
+    /// Name a model, with others that take over: `nginr ai model smart anthropic/… openai/…`
+    Model {
+        name: String,
+        /// <provider>/<model>, tried in this order
+        #[arg(required_unless_present = "remove")]
+        targets: Vec<String>,
+        #[arg(long, conflicts_with = "targets")]
+        remove: bool,
+        #[arg(long, default_value = ADDRESS)]
+        address: String,
+    },
+    /// Show providers, models and keys, and whether the providers answer
+    List {
+        #[arg(long, default_value = ADDRESS)]
+        address: String,
+    },
+}
+
+/// Minimal blocking HTTP/1.1 client for the admin API (keeps the CLI dependency-free).
+pub fn admin(address: &str, method: &str, path: &str, body: &str) -> Result<String, String> {
+    let addr = if address.starts_with("localhost:") {
+        address.replacen("localhost", "127.0.0.1", 1)
+    } else {
+        address.to_string()
+    };
+    let mut s = std::net::TcpStream::connect(&addr)
+        .map_err(|e| format!("cannot reach admin API at {address}: {e} (is nginr running?)"))?;
+    let _ = s.set_read_timeout(Some(Duration::from_secs(60)));
+    let req = format!(
+        "{method} {path} HTTP/1.1\r\nHost: localhost\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    );
+    s.write_all(req.as_bytes()).map_err(|e| e.to_string())?;
+    let mut resp = String::new();
+    let _ = s.read_to_string(&mut resp);
+    let (head, payload) = resp.split_once("\r\n\r\n").unwrap_or((&resp, ""));
+    let text = payload.trim().to_string();
+    match head.starts_with("HTTP/1.1 2") {
+        true => Ok(text),
+        false => Err(text),
+    }
+}
+
+/// The same with JSON in both directions, and errors as they are meant to be read.
+pub fn ask(address: &str, method: &str, path: &str, body: Value) -> Result<Value, String> {
+    let body = if body.is_null() {
+        String::new()
+    } else {
+        body.to_string()
+    };
+    let r = admin(address, method, path, &body);
+    let r = r.map_err(|e| match serde_json::from_str::<Value>(&e) {
+        Ok(v) if v["error"] == "not found" => {
+            "the running nginr is older than this command. Restart it first".into()
+        }
+        Ok(v) => v["error"].as_str().unwrap_or(&e).to_string(),
+        Err(_) if e.is_empty() => "nginr did not answer".into(),
+        Err(_) => e,
+    })?;
+    serde_json::from_str(&r).map_err(|e| e.to_string())
+}
+
+/// Ask for something that nobody should see. From a pipe it is the first line.
+pub fn hidden(what: &str) -> Result<String, String> {
+    let input = std::io::stdin();
+    let mut s = String::new();
+    if !input.is_terminal() {
+        input.read_line(&mut s).map_err(|e| e.to_string())?;
+        return Ok(s.trim().to_string());
+    }
+    eprint!("{what}: ");
+    let _ = std::io::stderr().flush();
+    let _quiet = Quiet::new();
+    input.read_line(&mut s).map_err(|e| e.to_string())?;
+    eprintln!();
+    Ok(s.trim().to_string())
+}
+
+/// The terminal does not show what is typed for as long as this lives.
+struct Quiet {
+    #[cfg(unix)]
+    old: Option<libc::termios>,
+}
+
+impl Quiet {
+    #[cfg(unix)]
+    fn new() -> Quiet {
+        // SAFETY: termios is plain data, and it is only used if tcgetattr has filled it.
+        let old = unsafe {
+            let mut t: libc::termios = std::mem::zeroed();
+            (libc::tcgetattr(0, &mut t) == 0).then_some(t)
+        };
+        if let Some(mut t) = old {
+            t.c_lflag &= !libc::ECHO;
+            // SAFETY: `t` came from tcgetattr on the same terminal.
+            unsafe { libc::tcsetattr(0, libc::TCSAFLUSH, &t) };
+        }
+        Quiet { old }
+    }
+    #[cfg(not(unix))]
+    fn new() -> Quiet {
+        Quiet {}
+    }
+}
+
+impl Drop for Quiet {
+    fn drop(&mut self) {
+        #[cfg(unix)]
+        if let Some(t) = &self.old {
+            // SAFETY: puts back what tcgetattr said.
+            unsafe { libc::tcsetattr(0, libc::TCSAFLUSH, t) };
+        }
+    }
+}
+
+pub fn encoded(name: &str) -> String {
+    percent_encoding::utf8_percent_encode(name, percent_encoding::NON_ALPHANUMERIC).to_string()
+}
+
+fn list(v: &Value) -> Vec<&str> {
+    let all = v.as_array().into_iter().flatten();
+    all.filter_map(Value::as_str).collect()
+}
+
+pub fn ai(c: Ai) -> i32 {
+    let r = match c {
+        Ai::Add {
+            provider,
+            urls,
+            name,
+            format,
+            address,
+        } => add(&address, provider, urls, name, format),
+        Ai::Remove { provider, address } => {
+            let path = format!("/ai/providers?name={}", encoded(&provider));
+            ask(&address, "DELETE", &path, Value::Null).map(|_| println!("✓ {provider} is removed"))
+        }
+        Ai::Key {
+            name,
+            remove: true,
+            address,
+            ..
+        } => {
+            let path = format!("/ai/keys?name={}", encoded(&name));
+            ask(&address, "DELETE", &path, Value::Null)
+                .map(|_| println!("✓ {name} is removed, the key does not work any more"))
+        }
+        Ai::Key {
+            name,
+            offline: true,
+            ..
+        } => nginr::ai::keys::create().map(|(key, hash)| {
+            println!("For the app, shown only now:\n\n    {key}\n");
+            println!("For the ai block of the Nginrfile:\n\n    key {name} {hash}");
+        }),
+        Ai::Key {
+            name,
+            models,
+            limit,
+            address,
+            ..
+        } => key(&address, name, models, limit),
+        Ai::Model {
+            name,
+            remove: true,
+            address,
+            ..
+        } => {
+            let path = format!("/ai/models?name={}", encoded(&name));
+            ask(&address, "DELETE", &path, Value::Null).map(|_| println!("✓ {name} is removed"))
+        }
+        Ai::Model {
+            name,
+            targets,
+            address,
+            ..
+        } => {
+            let body = json!({"name": name, "targets": targets});
+            ask(&address, "POST", "/ai/models", body)
+                .map(|_| println!("✓ {name} is {}", targets.join(", then ")))
+        }
+        Ai::List { address } => show(&address),
+    };
+    match r {
+        Ok(()) => 0,
+        Err(e) => {
+            eprintln!("✗ {e}");
+            1
+        }
+    }
+}
+
+fn add(
+    address: &str,
+    provider: String,
+    urls: Vec<String>,
+    name: Option<String>,
+    format: Vec<String>,
+) -> Result<(), String> {
+    // also tells whether there is a server before somebody looks for his key
+    let have = ask(address, "GET", "/ai", Value::Null)?;
+    let known = have["known"].as_array().into_iter().flatten();
+    let known = known.into_iter().find(|k| k["name"] == *provider);
+    if known.is_none() && urls.is_empty() {
+        let all = have["known"].as_array().into_iter().flatten();
+        let all: Vec<_> = all.filter_map(|k| k["name"].as_str()).collect();
+        return Err(format!(
+            "nginr does not know {provider}. It knows {}. For another one add its address, such as `nginr ai add {provider} http://10.0.0.5:8000`",
+            all.join(", ")
+        ));
+    }
+    let name = name.unwrap_or_else(|| provider.clone());
+    let key = match known {
+        Some(k) if k["needs_key"] == true => hidden(&format!("Key of {name} (stays hidden)"))?,
+        Some(_) if urls.is_empty() => String::new(),
+        _ => hidden(&format!("Key of {name} (stays hidden, empty for none)"))?,
+    };
+    let body = json!({
+        "name": name, "kind": known.map(|k| &k["name"]), "urls": urls, "format": format, "key": key,
+    });
+    let r = ask(address, "POST", "/ai/providers", body)?;
+    let models = list(&r["models"]);
+    match r["why"].as_str() {
+        None => println!("✓ {name} works, with {} models", models.len()),
+        Some(why) => println!("! {name} is saved, but it could not be checked: {why}"),
+    }
+    if let Some(n) = r["note"].as_str() {
+        println!("! {n}");
+    }
+    if let Some(m) = models.first() {
+        println!("  Use them as {name}/<model>, such as {name}/{m}");
+    }
+    if list(&r["sites"]).is_empty() {
+        println!("! No site has `ai` yet. Write it into one in the Nginrfile and reload:");
+        println!("\n    ai.example.com {{\n    \tai\n    }}");
+    } else if have["keys"].as_array().is_none_or(Vec::is_empty) && have["public"] != true {
+        println!("\nNow make a key for your app with `nginr ai key web`");
+    }
+    Ok(())
+}
+
+fn key(address: &str, name: String, models: Vec<String>, limit: Vec<String>) -> Result<(), String> {
+    let body = json!({"name": name, "models": models, "limits": limit});
+    let r = ask(address, "POST", "/ai/keys", body)?;
+    let key = r["key"].as_str().unwrap_or("");
+    println!("Key for {name}, shown only now:\n\n    {key}\n");
+    if r["public"] == true {
+        println!("! A site has `public`, there it works without a key too\n");
+    }
+    let sites = list(&r["sites"]);
+    let site = sites.first().copied().unwrap_or("https://ai.example.com");
+    println!("An app that uses OpenAI:\n");
+    println!("    OPENAI_BASE_URL={site}/v1\n    OPENAI_API_KEY={key}\n");
+    println!("An app that uses Anthropic, such as Claude Code:\n");
+    println!("    ANTHROPIC_BASE_URL={site}\n    ANTHROPIC_API_KEY={key}");
+    if sites.is_empty() {
+        println!("\n! No site has `ai` yet, write it into one in the Nginrfile and reload");
+    }
+    Ok(())
+}
+
+fn short(n: u64) -> String {
+    match n {
+        1_000_000.. => format!("{:.1}M", n as f64 / 1e6),
+        10_000.. => format!("{}k", n / 1000),
+        _ => n.to_string(),
+    }
+}
+
+fn show(address: &str) -> Result<(), String> {
+    let v = ask(address, "GET", "/ai", Value::Null)?;
+    let all = |k: &str| v[k].as_array().cloned().unwrap_or_default();
+    let here = |x: &Value| match x["from"] == "config" {
+        true => "  (Nginrfile)",
+        false => "",
+    };
+    match list(&v["sites"]).as_slice() {
+        [] => println!("No site has `ai` yet, write it into one in the Nginrfile"),
+        s => println!("Address    {}", s.join(", ")),
+    }
+    println!("\nProviders");
+    let providers = all("providers");
+    // each may take seconds, so all at once
+    let checks: Vec<_> = std::thread::scope(|s| {
+        let runs: Vec<_> = providers
+            .iter()
+            .map(|p| {
+                let path = format!(
+                    "/ai/check?name={}",
+                    encoded(p["name"].as_str().unwrap_or(""))
+                );
+                s.spawn(move || ask(address, "POST", &path, Value::Null))
+            })
+            .collect();
+        runs.into_iter()
+            .map(|r| r.join().unwrap_or(Err("the check failed".into())))
+            .collect()
+    });
+    for (p, c) in providers.iter().zip(checks) {
+        let (sign, text) = match c {
+            Ok(c) if c["works"] == true => ("✓", format!("{} models", list(&c["models"]).len())),
+            Ok(c) if c["works"] == false => ("✗", c["why"].as_str().unwrap_or("").to_string()),
+            Ok(c) => ("!", c["why"].as_str().unwrap_or("").to_string()),
+            Err(e) => ("!", e),
+        };
+        let hint = match p["hint"].as_str() {
+            Some(h) if !h.is_empty() => format!("key …{h}"),
+            _ if p["key"] == true => "key".into(),
+            _ => String::new(),
+        };
+        let name = p["name"].as_str().unwrap_or("");
+        println!("  {sign} {name:<14} {hint:<10} {text}{}", here(p));
+    }
+    if providers.is_empty() {
+        println!("  none, add one with `nginr ai add anthropic`");
+    }
+    if !all("models").is_empty() {
+        println!("\nModels");
+    }
+    for m in all("models") {
+        let sign = if m["trouble"].is_null() { "✓" } else { "!" };
+        let name = m["name"].as_str().unwrap_or("");
+        let to = list(&m["targets"]).join(", then ");
+        println!("  {sign} {name:<14} {to}{}", here(&m));
+    }
+    println!("\nKeys");
+    let keys = all("keys");
+    for k in &keys {
+        let hint = match k["hint"].as_str() {
+            Some(h) if !h.is_empty() => format!("…{h}"),
+            _ => String::new(),
+        };
+        let limits = k["limits"].as_array().into_iter().flatten();
+        let limits: Vec<_> = limits
+            .map(|l| {
+                let used = short(l["used"].as_u64().unwrap_or(0));
+                format!("{used} of {}", l["limit"].as_str().unwrap_or(""))
+            })
+            .collect();
+        let limits = match limits.is_empty() {
+            true => "no limit".to_string(),
+            false => limits.join(", "),
+        };
+        let models = match list(&k["models"]).as_slice() {
+            [] => "all models".to_string(),
+            m => m.join(", "),
+        };
+        let name = k["name"].as_str().unwrap_or("");
+        println!("    {name:<14} {hint:<10} {limits}, {models}{}", here(k));
+    }
+    if keys.is_empty() {
+        match v["public"] == true {
+            true => println!("  none needed, the site is `public`"),
+            false => println!("  none, make one with `nginr ai key web`"),
+        }
+    }
+    Ok(())
+}

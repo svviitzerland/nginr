@@ -50,6 +50,7 @@ const KNOWN: &[&str] = &[
     "respond",
     "metrics",
     "status",
+    "ai",
     "php_fastcgi",
     "reverse_proxy",
     "file_server",
@@ -95,6 +96,11 @@ pub fn build(n: &Node, b: &mut BuildCtx) -> Result<SharedHandler, String> {
         "file_server" => Arc::new(file_server::FileServer::build(n)?),
         "reverse_proxy" => Arc::new(crate::proxy::ReverseProxy::build(n, b)?),
         "forward_auth" => Arc::new(forward_auth::ForwardAuth::build(n, b)?),
+        "ai" => {
+            let ai = Arc::new(crate::ai::Ai::build(n, &b.global.storage, &b.saved)?);
+            b.ai.push(ai.clone());
+            ai
+        }
         "plugin" => Arc::new(plugin::PluginH::build(n, b)?),
         "challenge" => Arc::new(challenge::Challenge::build(n, b)?),
         "php_fastcgi" => Arc::new(crate::proxy::fastcgi::PhpFastCgi::build(

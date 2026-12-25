@@ -5,6 +5,7 @@
 //! and run it with [`server::Server`], or implement [`http::Handler`] for custom logic.
 
 pub mod admin;
+pub mod ai;
 pub mod config;
 pub mod crowdsec;
 pub mod docker;
@@ -20,6 +21,7 @@ pub mod nginx_import;
 pub mod otlp;
 pub mod plugins;
 pub mod proxy;
+pub mod saved;
 pub mod server;
 pub mod tls;
 pub mod util;
