@@ -753,7 +753,11 @@ pub fn build(mut doc: Document, source: String) -> Result<Runtime, String> {
         for a in &addrs {
             let host = a.host.clone();
             let has_host = !host.is_empty() && host != "*";
-            let mode = if let Some(t) = &tls_dir {
+            let mode = if a.scheme.is_none() && a.port == Some(global.http_port) && addrs.len() > 1
+            {
+                // `:80, :443 { tls cert key }`
+                TlsMode::None
+            } else if let Some(t) = &tls_dir {
                 t.mode.clone()
             } else if a.scheme.as_deref() == Some("http")
                 || global.auto_https == AutoHttps::Off

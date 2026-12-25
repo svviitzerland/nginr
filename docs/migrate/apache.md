@@ -45,7 +45,7 @@ example.com, www.example.com {
 }
 ```
 
-If PHP runs inside Apache (`mod_php`), install PHP-FPM first, for example with `apt install php-fpm`. nginr has to be allowed to use its socket: add its user to the `www-data` group.
+If PHP runs inside Apache (`mod_php`), install PHP-FPM first, for example with `apt install php-fpm`. nginr has to be allowed to use its socket: add `SupplementaryGroups=www-data` to [its service](../install.md#start-with-the-machine).
 
 ## Side by side
 

@@ -102,11 +102,16 @@ impl Rate {
         let room = (pace as f64 * size) as u64;
         let mut full = u64::MAX;
         for (slots, h) in &self.rows {
-            let add = |t: u64| Some(t.max(now).saturating_add(pace));
-            let was =
-                self.slot(slots, h, key)
-                    .fetch_update(Ordering::Relaxed, Ordering::Relaxed, add);
-            full = full.min(was.unwrap_or(0).max(now).saturating_add(pace));
+            let slot = self.slot(slots, h, key);
+            let mut was = slot.load(Ordering::Relaxed);
+            let then = loop {
+                let then = was.max(now).saturating_add(pace);
+                match slot.compare_exchange_weak(was, then, Ordering::Relaxed, Ordering::Relaxed) {
+                    Ok(_) => break then,
+                    Err(other) => was = other,
+                }
+            };
+            full = full.min(then);
         }
         let over = (full - now).saturating_sub(room);
         if over == 0 {

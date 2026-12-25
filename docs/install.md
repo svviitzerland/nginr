@@ -39,6 +39,15 @@ sudo systemctl enable --now nginr
 
 `sudo systemctl reload nginr` loads a changed config and `journalctl -u nginr` shows the log.
 
+The service runs as a user of its own with few rights. To let it use the socket of PHP-FPM, or read certificates that only a group may read, run `sudo systemctl edit nginr` and name the group.
+
+```ini
+[Service]
+SupplementaryGroups=www-data
+```
+
+Then `sudo systemctl restart nginr`.
+
 ## By hand
 
 Download a binary from [Releases](https://github.com/svviitzerland/nginr/releases), check where it was built and put it on your `PATH`.
