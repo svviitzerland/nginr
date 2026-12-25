@@ -1,97 +1,38 @@
 <!DOCTYPE html>
-<!-- The picture that links to the site show. To render it again, open it in Chrome at
-     1200 x 630 and save a screenshot as site/assets/og.png. -->
+<!-- The picture that links to the site show, with the machine from the top of the home page.
+     To render it again, open it in Chrome at 1200 x 630, let it run for a few seconds and save
+     a screenshot as site/assets/og.png. -->
 <meta charset="utf-8">
 <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Onest:wght@400..800&amp;display=swap">
 <link rel="stylesheet" href="../site/assets/style.css">
-<link rel="stylesheet" href="../site/assets/home.css">
 <style>
-body { margin: 0; width: 1200px; height: 630px; overflow: hidden; position: relative; background: #14110f radial-gradient(760px 520px at 850px 320px, #4a2210, #14110f 78%); }
-svg.scene { position: absolute; inset: 0; width: 1200px; height: 630px; }
-.brand { position: absolute; left: 64px; top: 52px; display: flex; align-items: center; gap: 16px; font: 750 42px/1 var(--sans); letter-spacing: -0.03em; }
-h1 { position: absolute; left: 64px; top: 404px; margin: 0; font: 750 52px/1.08 var(--sans); letter-spacing: -0.035em; color: var(--ink); }
+body { margin: 0; width: 1200px; height: 630px; overflow: hidden; position: relative; background: #14110f radial-gradient(800px 500px at 760px 380px, #40200f, #14110f 78%); }
+.stage { position: absolute; inset: 0; }
+.brand { position: absolute; left: 64px; top: 48px; display: flex; align-items: center; gap: 16px; font: 750 42px/1 var(--sans); letter-spacing: -0.03em; }
 .brand img { width: 48px; height: 53px; }
-.halo { fill: var(--rust); opacity: 0.3; }
-.cable { fill: #ff7a3d; opacity: 0.55; }
-* { animation: none !important; transition: none !important; }
+h1 { position: absolute; left: 64px; top: 126px; margin: 0; font: 750 42px/1.1 var(--sans); letter-spacing: -0.035em; color: var(--ink); }
 h1 b { font-weight: inherit; color: var(--rust-deep); } h1 i { font-style: normal; color: var(--ice); }
+.tag3 { font-size: 16px; font-weight: 600; padding: 4px 11px; }
 </style>
-<svg class="scene" viewBox="-775 -318 1200 630"></svg>
+<div class="stage"><canvas></canvas></div>
 <div class="brand"><img src="../site/assets/logo.svg" width="48" height="53" alt="">nginr</div>
 <h1>Fast as nginx.<br>Easy as Caddy.<br>Secure for <b>web</b> and <i>AI</i>.</h1>
-<script src="../site/assets/iso.js"></script>
+<script src="../site/assets/machine.js"></script>
 <script>
-const svg = document.querySelector('.scene');
-const s = window.Iso(svg, 25);
-const Y = 2.6;
-// the castle from the security part of the home page
-// ground, moat and the road over it
-s.block(-10.4, -4.4, -0.7, 21.4, 13.4, 0.7, 'ground');
-s.face(null, 'water', [[-3.2, -4.4, 0], [-1.5, -4.4, 0], [-1.5, 9, 0], [-3.2, 9, 0]]);
-s.face(null, 'street', [[-7.4, 1.6, 0], [7, 1.6, 0], [7, 3.6, 0], [-7.4, 3.6, 0]]);
-s.block(-3.4, 1.4, 0, 2.1, 2.4, 0.12, 'wood');
-
-// the site it guards, a small town
-const town = s.group('town');
-const house = (x, y, w, d, h) => {
-  s.block(x, y, 0, w, d, h, 'warm', town);
-  for (let z = 0.35; z < h - 0.4; z += 0.75) for (let b = y + 0.25; b < y + d - 0.3; b += 0.62) s.face(town, 'pane', [[x, b, z + 0.42], [x, b + 0.36, z + 0.42], [x, b + 0.36, z], [x, b, z]]);
-};
-house(8, -2.6, 1.9, 1.9, 1.8);
-house(7.6, 0.8, 2.6, 3.2, 3.2);
-house(6.4, -1.4, 1.2, 1.5, 1.1);
-house(6.9, 5.2, 2, 2, 1.7);
-
-// the wall. Each stone knows where it is, so a hit can run through them.
-const stones = [];
-const masonry = (to, x, y0, y1, z0, z1) => {
-  const H = 0.5;
-  for (let r = 0, z = z0; z < z1 - 0.05; r++, z += H) {
-    for (let a = y0 - (r % 2 ? 0.55 : 0); a < y1 - 0.02; a += 1.1) {
-      const l = Math.max(a, y0);
-      const e = Math.min(a + 1.1, y1);
-      if (e - l < 0.05) continue;
-      const t = Math.min(z + H, z1);
-      const f = s.face(to, `stone s${Math.floor(Math.random() * 4)}`, [[x, l, t], [x, e, t], [x, e, z], [x, l, z]]);
-      stones.push([f, (l + e) / 2, (z + t) / 2]);
-    }
-  }
-};
-const teeth = (to, x, w, y0, y1, z) => { for (let a = y0; a < y1 - 0.3; a += 1) s.block(x, a, z, w, 0.58, 0.5, 'rock', to); };
-const wallPart = (to, x, w, y0, y1, h) => { s.block(x, y0, 0, w, y1 - y0, h, 'rock', to); masonry(to, x, y0, y1, 0, h); teeth(to, x, 0.45, y0, y1, h); };
-const far = s.group();
-const inside = s.group();
-const near = s.group('near');
-wallPart(far, 0, 1.2, -4.2, -1, 2.6);
-wallPart(far, -0.4, 2, -1, 1.2, 4);
-// the gate between the towers
-s.face(near, 'dark', [[0.6, 1.2, 2.5], [0.6, 4, 2.5], [0.6, 4, 0], [0.6, 1.2, 0]]);
-const bars = s.group('bars');
-near.append(bars);
-for (let a = 1.42; a < 4; a += 0.4) s.face(bars, 'bar', [[0.2, a, 2.5], [0.2, a + 0.13, 2.5], [0.2, a + 0.13, 0.05], [0.2, a, 0.05]]);
-for (let z = 0.5; z < 2.5; z += 0.7) s.face(bars, 'bar', [[0.2, 1.2, z + 0.12], [0.2, 4, z + 0.12], [0.2, 4, z], [0.2, 1.2, z]]);
-s.block(0, 1.2, 2.5, 1.2, 2.8, 1.3, 'rock', near);
-masonry(near, 0, 1.2, 4, 2.5, 3.8);
-teeth(near, 0, 0.45, 1.3, 4, 3.8);
-s.sign(near, -0.02, 2, 2.62, 1.15, '../site/assets/logo-sign.svg');
-wallPart(near, -0.4, 2, 4, 6.2, 4);
-wallPart(near, 0, 1.2, 6.2, 8.8, 2.6);
-// flags on the towers
-[[far, 0.4], [near, 5.4]].forEach(([to, y]) => {
-  s.block(0.6, y, 4, 0.12, 0.12, 2, 'wood', to);
-  s.face(to, 'flag3', [[0.6, y + 0.1, 6], [0.6, y + 1.7, 5.65], [0.6, y + 0.1, 5.2]]);
-});
-// everybody is home and the gate is open
-town.classList.add('awake');
-bars.classList.add('up');
-const parcel = (x, tone, to) => {
-  const g = s.group('parcel');
-  s.face(g, 'cable', [[x - 1.8, Y - 0.08, 0.13], [x, Y - 0.08, 0.13], [x, Y + 0.08, 0.13], [x - 1.8, Y + 0.08, 0.13]]);
-  s.face(g, 'halo', [...Array(24)].map((_, i) => [x + Math.cos(i * Math.PI / 12) * 0.85, Y + Math.sin(i * Math.PI / 12) * 0.85, 0.13]));
-  s.block(x - 0.42, Y - 0.42, 0.13, 0.84, 0.84, 0.84, tone, g);
-};
-parcel(-2.3, 'lit');
-parcel(-5, 'lit');
-s.laptop(-9.6, 1.3);
-svg.setAttribute('viewBox', '-826 -335 1200 630');
+// the same angle as on the home page, moved down to leave room for the words
+const m = window.Machine(document.querySelector('.stage'), { yaw: -0.76, pitch: 0.58, at: [0.6, 0.9, 0], span: 53, put: [0.638, 0.584], tall: 0.5 }, { ai: true });
+m.names = ['Claude', 'GPT', 'Your own model'];
+// the same labels too
+const { CLIENT_X, APPS, MODELS, LANES } = m.at;
+const tag = (id, p, text, side, ai) => { const t = m.tag(id, p, text, { side }); if (ai) t.e.classList.add('ai'); };
+tag('clients', [CLIENT_X, -9.2, 0], 'visitors', 'up');
+tag('askers', [CLIENT_X, 7, 0], 'apps that use AI', 'down', true);
+tag('kernel', [-10.7, LANES[0] - 1.6, 2.9], 'front door', 'up');
+tag('w', [-1, LANES[0] - 1.6, 0.4], 'workers', 'up');
+tag('conf', [-2.6, 9.4, 0], 'your settings', 'down');
+APPS.forEach((y, i) => tag('app' + i, [16.8, y, 0.4], `app ${i + 1}`, 'right'));
+['Claude', 'GPT'].forEach((name, i) => tag('model' + i, [16.6, MODELS[i], 0.4], name, 'right', true));
+// there is no room to the right of the last one, so its name goes below
+tag('model2', [16.6, MODELS[2] - 3.2, -4.2], 'your own model', 'down', true);
+m.set({ ambient: true });
 </script>
