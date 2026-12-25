@@ -11,10 +11,10 @@
 <p align="center">
   <a href="https://svviitzerland.github.io/nginr/">Website</a> ·
   <a href="https://svviitzerland.github.io/nginr/docs/">Docs</a> ·
-  <a href="#try-it">Try it</a> ·
-  <a href="#why-nginr">Why nginr</a> ·
-  <a href="#find-your-way">Guides</a> ·
-  <a href="docs/benchmarks.md">Benchmarks</a>
+  <a href="#try-it-in-a-minute">Try it</a> ·
+  <a href="#same-traffic-half-the-cpu">Benchmarks</a> ·
+  <a href="#side-by-side">Comparison</a> ·
+  <a href="docs/README.md">Guides</a>
 </p>
 
 <p align="center">
@@ -34,61 +34,11 @@ It takes the best ideas in web serving and puts them in one small binary.
 * **Easy, from Caddy:** HTTPS is automatic. The config is a few readable lines. Errors tell you the file and line.
 * **Secure, inspired by Pingora:** Cloudflare moved off nginx to a Rust proxy to get memory safety at the edge. nginr makes the same choice of language, with its own code and safe defaults on top.
 
-## Try it
+## You have written this before
 
-```sh
-curl -fsSL https://raw.githubusercontent.com/svviitzerland/nginr/main/install.sh | sh
-```
-
-Put an app behind HTTPS with one command.
-
-```sh
-nginr reverse-proxy --from example.com --to localhost:3000
-```
-
-Or write an `Nginrfile` and start it with `nginr run`.
-
-```nginr
-example.com {
-	encode
-	root * /srv/www
-	file_server
-}
-
-api.example.com {
-	rate_limit 100r/s
-	reverse_proxy app1:8080 app2:8080
-}
-```
-
-Both sites get certificates from Let's Encrypt, renew them on time, redirect HTTP to HTTPS and speak HTTP/2.
-
-Docker, systemd and other ways are in the [install guide](docs/install.md).
-
-## Why nginr
-
-You should not have to choose between fast, easy and secure.
-
-### The same site, twice
-
-An app with HTTPS, compression and WebSockets. In nginr that is all of it.
-
-```nginr
-app.example.com {
-	encode
-	reverse_proxy localhost:3000
-}
-```
-
-<details>
-<summary>In nginx it is this, and a tool like Certbot for the certificate</summary>
+One app behind HTTPS, in nginx.
 
 ```nginx
-map $http_upgrade $connection_upgrade {
-    default upgrade;
-    ''      close;
-}
-
 server {
     listen 80;
     server_name app.example.com;
@@ -103,14 +53,11 @@ server {
     ssl_certificate     /etc/letsencrypt/live/app.example.com/fullchain.pem;
     ssl_certificate_key /etc/letsencrypt/live/app.example.com/privkey.pem;
 
-    gzip on;
-    gzip_types text/css application/javascript application/json image/svg+xml;
-
     location / {
         proxy_pass http://localhost:3000;
         proxy_http_version 1.1;
         proxy_set_header Upgrade $http_upgrade;
-        proxy_set_header Connection $connection_upgrade;
+        proxy_set_header Connection "upgrade";
         proxy_set_header Host $host;
         proxy_set_header X-Forwarded-For $remote_addr;
         proxy_set_header X-Forwarded-Proto $scheme;
@@ -118,11 +65,93 @@ server {
 }
 ```
 
-Already have one of these? `nginr adapt` converts it.
+Then you set up Certbot, and hope the renewal still works in three months.
+
+Here is the same app in nginr.
+
+```nginr
+app.example.com {
+	reverse_proxy localhost:3000
+}
+```
+
+The certificate, its renewal, the redirect, HTTP/2, WebSockets and the forwarded headers are all still there. You just stop writing them.
+
+## Try it in a minute
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/svviitzerland/nginr/main/install.sh | sh
+nginr file-server --root . --browse
+```
+
+Open `localhost:8080` and nginr is serving your folder. When you have a domain, put an app behind it.
+
+```sh
+nginr reverse-proxy --from example.com --to localhost:3000
+```
+
+That one line is a real HTTPS site. For more than one, write an `Nginrfile` and start it with `nginr run`. Docker, systemd and the rest are in the [install guide](docs/install.md).
+
+## Same traffic, half the CPU
+
+Easy usually costs speed. So we gave three identical machines with a single CPU the same traffic at the same moment, and kept turning it up.
+
+**At 100,000 requests per second, nginx uses 90% of its CPU. nginr uses 51%.** Caddy stopped keeping up at 17,000 and nginx at 116,000. nginr still answered 199,000.
+
+![Requests answered, p99 latency, CPU and memory over HTTP](assets/bench-static.png)
+
+With HTTPS it is the same story. nginx stopped keeping up at 82,000 and nginr still answered 138,000.
+
+![Requests answered, p99 latency, CPU and memory over HTTPS](assets/bench-tls.png)
+
+You can use that headroom for a smaller server, or for the day your site is on the front page.
+
+<details>
+<summary><b>All the numbers against nginx and Caddy</b></summary>
+
+<br>
+
+Requests per second unless noted, on a 4 vCPU AWS Graviton3 server.
+
+| Test | **nginr** | nginx 1.31 | Caddy 2 | vs nginx |
+|---|---:|---:|---:|---:|
+| Static file, 1 KB | **732k** | 399k | 60k | 1.8x |
+| Static file with access log | **610k** | 380k | 42k | 1.6x |
+| Static file, 10k connections | **536k** | 321k | 51k | 1.7x |
+| HTTPS, HTTP/1.1 | **529k** | 294k | 63k | 1.8x |
+| HTTPS, HTTP/2 | **1.30M** | 461k | 30k | 2.8x |
+| New TLS connections | **18.4k** | 9.4k | 7.5k | 2.0x |
+| Reverse proxy | **309k** | 245k | 32k | 1.3x |
+| gzip JSON | **702k** | 48k | 30k | 15x |
+| Memory, idle | **27 MB** | 134 MB | 48 MB | 5x less |
+| Memory, HTTPS load | **43 MB** | 153 MB | 100 MB | 3.6x less |
+| Memory, 10k connections | **61 MB** | 141 MB | 513 MB | 2.3x less |
+
+nginr compresses a file once and reuses the result, while nginx and Caddy compress on every request. That is the whole gzip gap.
 
 </details>
 
-### Side by side
+How we measured, and what to keep in mind, is in the [benchmarks](docs/benchmarks.md).
+
+## Safe on the first day
+
+Most servers are not broken into through something clever. Somebody left `.git` readable, or a rule for `/admin` that `//admin` walks around. In nginr both are closed before you write a line of config.
+
+And when the bots come, there are two more words.
+
+```nginr
+app.example.com {
+	waf
+	ban 10 in 1m for 1h
+	reverse_proxy localhost:3000
+}
+```
+
+`waf` stops SQL injection, XSS and other common attacks. `ban` locks out clients that keep failing. No filter catches everything, so we [publish what ours misses](docs/security.md#the-firewall) too.
+
+## Side by side
+
+You should not have to choose between fast, easy and secure.
 
 | | nginx | Caddy | Pingora | **nginr** |
 |---|:---:|:---:|:---:|:---:|
@@ -141,43 +170,22 @@ Already have one of these? `nginr adapt` converts it.
 | Reload without restarting workers | | ✅ | | ✅ |
 | Converts your nginx.conf | | | | ✅ |
 
-### How fast
+The rest of what is built in, from PHP to load balancing to HTTP/3, is on the [features](docs/features.md) page.
 
-Requests per second on the same 4 vCPU server.
+## Keep the server you have, for now
 
-| Test | **nginr** | nginx | Caddy |
-|---|---:|---:|---:|
-| Static file | **732k** | 399k | 60k |
-| HTTPS, HTTP/2 | **1.30M** | 461k | 30k |
-| Reverse proxy | **309k** | 245k | 32k |
-| Memory, 10k connections | **61 MB** | 141 MB | 513 MB |
+You do not have to decide today. nginr runs next to your current server on another port, you compare the answers, and you switch when you are sure. To go back, start the old one again. [This is how](docs/migrate/README.md#switching-without-downtime).
 
-All tests, how they were run and what to keep in mind are in the [benchmarks](docs/benchmarks.md).
+* **From nginx**, `nginr adapt` converts your config. [Guide](docs/migrate/nginx.md)
+* **From Caddy**, your `Caddyfile` mostly runs as it is. [Guide](docs/migrate/caddy.md)
+* **From Traefik**, you keep container labels and need fewer of them. [Guide](docs/migrate/traefik.md)
+* **From somewhere else**, there are guides for [Nginx Proxy Manager](docs/migrate/nginx-proxy-manager.md), [Apache](docs/migrate/apache.md) and [HAProxy](docs/migrate/haproxy.md)
 
-## Find your way
+nginr is young, so every guide also lists what it can not do yet. If something you need is on that list, [tell us](https://github.com/svviitzerland/nginr/issues). That decides what we build next.
 
-| I want to | Go to |
-|---|---|
-| See everything it can do | [Features](docs/features.md) |
-| Look up a directive | [Docs](https://svviitzerland.github.io/nginr/docs/) |
-| Run it in Docker or as a service | [Install](docs/install.md) |
-| Give each container its own site | [Containers](docs/containers.md) |
-| Block attacks and bots | [Security](docs/security.md) |
-| Add a login or a DNS provider | [Plugins](docs/plugins.md) |
-| See all commands | [Commands](docs/commands.md) |
+## Go deeper
 
-## Moving from another server
-
-| From | Guide |
-|---|---|
-| nginx | `nginr adapt` converts your config. [Guide](docs/migrate/nginx.md) |
-| Caddy | Your `Caddyfile` mostly runs as it is. [Guide](docs/migrate/caddy.md) |
-| Traefik | Container labels, with fewer of them. [Guide](docs/migrate/traefik.md) |
-| Nginx Proxy Manager | Three lines per proxy host. [Guide](docs/migrate/nginx-proxy-manager.md) |
-| Apache | [Guide](docs/migrate/apache.md) |
-| HAProxy | [Guide](docs/migrate/haproxy.md) |
-
-[Start here](docs/migrate/README.md) for a switch without downtime. Every guide also says what nginr can not do yet.
+[Install](docs/install.md) · [Features](docs/features.md) · [Containers](docs/containers.md) · [Security](docs/security.md) · [Plugins](docs/plugins.md) · [Commands](docs/commands.md) · [Every directive](https://svviitzerland.github.io/nginr/docs/)
 
 ## Credits
 
