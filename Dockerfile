@@ -7,7 +7,7 @@ FROM rust:1-alpine AS build
 ARG TARGETARCH
 RUN apk add --no-cache musl-dev gcc g++ make cmake perl linux-headers
 WORKDIR /src
-COPY Cargo.toml Cargo.lock ./
+COPY Cargo.toml Cargo.lock build.rs ./
 COPY src src
 RUN --mount=type=cache,target=/usr/local/cargo/registry \
     --mount=type=cache,target=/src/target \
