@@ -1064,19 +1064,22 @@ async fn log_files_roll() {
         let all = all.map(|f| f.unwrap().file_name().into_string().unwrap());
         all.filter(|f| f.starts_with(&start)).count()
     };
-    until("the logs", async || files(0) == 3).await;
-    // on a slow machine the first old ones are gone already, so there have to be new ones
-    until("an old one", async || {
-        for _ in 0..12 {
-            raw(
-                port + 2,
-                "GET /some/page HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n",
-            )
-            .await;
-        }
-        files(2) > 1
-    })
-    .await;
+    // Lines are written in batches and a batch is never split, so few cores roll less
+    // often. And after a second its first old ones are gone. New lines get there in the end.
+    for (n, enough) in [(0, 3), (2, 2)] {
+        until("the logs", async || {
+            for _ in 0..12 {
+                raw(
+                    port + n,
+                    "GET /some/page HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n",
+                )
+                .await;
+            }
+            files(n) >= enough
+        })
+        .await;
+    }
+    assert_eq!(files(0), 3);
     assert_eq!(files(1), 1);
     // the time of the old ones passes, and the next line looks for them
     sleep(Duration::from_millis(1100)).await;
