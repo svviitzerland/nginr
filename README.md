@@ -201,23 +201,18 @@ nginr is young, so every guide also lists what it can not do yet. If something y
 
 ## Go deeper
 
-**[Features](docs/features.md)**<br>
-Everything that is built in. Static files, PHP, load balancing, caching, HTTP/3, metrics and more.
-
-**[Containers](docs/containers.md)**<br>
-Put a label on a container and it gets its own site with a certificate. Stop it and the site is gone.
-
-**[Security](docs/security.md)**<br>
-What is protected from the start, how the firewall works and how much it catches.
-
-**[Plugins](docs/plugins.md)**<br>
-Add what only some people need, like login with Google or certificates through your DNS provider. Experimental.
-
-**[Commands](docs/commands.md)**<br>
-Check a config, reload it or swap the binary, all without dropping a connection.
-
-**[Every directive](https://svviitzerland.github.io/nginr/docs/)**<br>
-The full reference, with a short example for each part.
+<table>
+  <tr>
+    <td width="33%" valign="top"><b><a href="docs/features.md">Features</a></b><br>Static files, PHP, load balancing, caching, HTTP/3 and more, all built in.</td>
+    <td width="33%" valign="top"><b><a href="docs/containers.md">Containers</a></b><br>Put a label on a container and it gets its own site with a certificate.</td>
+    <td width="33%" valign="top"><b><a href="docs/security.md">Security</a></b><br>What is protected from the start, and how much the firewall catches.</td>
+  </tr>
+  <tr>
+    <td width="33%" valign="top"><b><a href="docs/plugins.md">Plugins</a></b> <sup>experimental</sup><br>Login with Google, certificates through your DNS provider and more.</td>
+    <td width="33%" valign="top"><b><a href="docs/commands.md">Commands</a></b><br>Check a config, reload it or swap the binary without dropping a connection.</td>
+    <td width="33%" valign="top"><b><a href="https://svviitzerland.github.io/nginr/docs/">Every directive</a></b><br>The full reference, with a short example for each part.</td>
+  </tr>
+</table>
 
 ## Credits
 
