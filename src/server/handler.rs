@@ -48,6 +48,14 @@ where
         metrics_observe(&r, &Ctx::new(remote, local, tls, "/".parse().unwrap()));
         return Ok(r);
     }
+    // HTTP/2 and HTTP/3 carry the host in the address. Whatever looks for the field, PHP and
+    // matchers for example, should not have to know that.
+    if !req.headers().contains_key(header::HOST)
+        && let Some(a) = req.uri().authority()
+        && let Ok(v) = HeaderValue::from_str(a.as_str())
+    {
+        req.headers_mut().insert(header::HOST, v);
+    }
     let host = crate::http::request_host(&req);
     let Some(ListenerKind::Http(router)) = listener(&rt, &key, local, tls).map(|l| &l.kind) else {
         let mut r = crate::http::error_response(StatusCode::MISDIRECTED_REQUEST);

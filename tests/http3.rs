@@ -806,3 +806,21 @@ async fn a_client_that_leaves_early_is_counted_and_logged() {
         assert!(text.matches("401").count() >= 2, "HTTP/3: {h3}\n{text}");
     }
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_matcher_finds_the_host() {
+    let port = free_port();
+    let body = "\t@h header Host localhost:*\n\trespond @h seen\n\trespond \"not seen\"";
+    let _s = start(port, body).await;
+    let (mut c, _ep) = connect(port).await;
+    let (_, b) = ask(
+        &mut c,
+        "GET",
+        format!("https://localhost:{port}/"),
+        &[],
+        &[],
+    )
+    .await
+    .unwrap();
+    assert_eq!(b, b"seen");
+}

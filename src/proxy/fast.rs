@@ -22,7 +22,7 @@ use tokio::net::TcpStream;
 pub(crate) mod relay;
 
 const MAX_RESP_HEAD: usize = 64 * 1024;
-const MAX_RESP_HEADERS: usize = 100;
+const MAX_RESP_HEADERS: usize = 256;
 const RELAY_CHUNK: usize = 64 * 1024;
 
 /// The request being proxied, reduced to what the relay needs.

@@ -465,13 +465,14 @@ pub fn encode_path(path: &str) -> String {
 
 /// Replace the path (keeping the query) of a request URI.
 pub fn set_path(req: &mut Req, new_path: &str, new_query: Option<&str>) {
-    let q = match new_query {
-        Some(q) => Some(q.to_string()),
-        None => req.uri().query().map(|q| q.to_string()),
-    };
-    let pq = match q {
-        Some(q) if !q.is_empty() => format!("{new_path}?{q}"),
-        _ => new_path.to_string(),
+    let pq = match new_query {
+        Some("") => new_path.to_string(),
+        Some(q) => format!("{new_path}?{q}"),
+        // as it came, also a `?` with nothing after it
+        None => match req.uri().query() {
+            Some(q) => format!("{new_path}?{q}"),
+            None => new_path.to_string(),
+        },
     };
     let mut parts = req.uri().clone().into_parts();
     let p = pq.parse().or_else(|_| {

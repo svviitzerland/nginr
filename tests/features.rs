@@ -1284,3 +1284,55 @@ async fn directories_can_be_left_to_the_app() {
         assert!(ask(port, "GET", path, "").await.ends_with("app"), "{path}");
     }
 }
+
+/// Browsers name the host in the address over HTTP/2 and HTTP/3, not in a field.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_host_of_http2_reaches_php_and_matchers() {
+    let php = fpm(|p, _| format!("X-A: b\r\n\r\n{p}").into_bytes()).await;
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("index.php"), "x").unwrap();
+    let (plain, tls) = (free_port(), free_port());
+    let site = format!(
+        "\t@h header Host localhost:*\n\theader @h X-Seen yes\n\troot * {}\n\tphp_fastcgi 127.0.0.1:{php}\n",
+        dir.path().display()
+    );
+    start(
+        &format!("\thttp_port {}\n\thttps_port {tls}\n\tservers {{\n\t\tprotocols h1 h2 h2c\n\t}}\n", free_port()),
+        &format!("http://localhost:{plain} {{\n{site}}}\nhttps://localhost:{tls} {{\n\ttls internal\n{site}}}\n"),
+    )
+    .await;
+    let mut cfg = nginr::proxy::transport::tls_client_config(true);
+    cfg.alpn_protocols = vec![b"h2".to_vec()];
+    let tcp = TcpStream::connect(("127.0.0.1", tls)).await.unwrap();
+    let name = rustls::pki_types::ServerName::try_from("localhost").unwrap();
+    let tcp = tokio_rustls::TlsConnector::from(Arc::new(cfg))
+        .connect(name, tcp)
+        .await
+        .unwrap();
+    php_host(tcp, format!("https://localhost:{tls}")).await;
+    let tcp = TcpStream::connect(("127.0.0.1", plain)).await.unwrap();
+    php_host(tcp, format!("http://localhost:{plain}")).await;
+}
+
+async fn php_host<S>(io: S, base: String)
+where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
+{
+    let (mut c, conn) = h2::client::handshake(io).await.unwrap();
+    tokio::spawn(conn);
+    let r = http::Request::get(format!("{base}/a?")).body(()).unwrap();
+    let r = c.send_request(r, true).unwrap().0.await.unwrap();
+    assert!(r.headers().contains_key("x-seen"), "{base}");
+    let mut body = r.into_body();
+    let mut all = Vec::new();
+    while let Some(b) = body.data().await {
+        all.extend(b.unwrap());
+    }
+    let all = String::from_utf8(all).unwrap();
+    let host = base.split_once("//").unwrap().1;
+    assert!(
+        all.contains(&format!("HTTP_HOST={host}\n")),
+        "{base}: {all}"
+    );
+    assert_eq!(all.matches("HTTP_HOST=").count(), 1);
+}
