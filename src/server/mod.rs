@@ -265,7 +265,9 @@ impl Server {
             let names = rt.certs.internal.clone();
             let tok = token.clone();
             tokio::spawn(async move {
-                let mut tick = tokio::time::interval(Duration::from_secs(6 * 3600));
+                // often, and by the clock on the wall: it may be wrong at the start of a
+                // machine, and then so are the certificates
+                let mut tick = tokio::time::interval(Duration::from_secs(60));
                 loop {
                     tokio::select! {
                         _ = tok.cancelled() => return,
@@ -298,14 +300,12 @@ impl Server {
         let n = workers::count();
         for (addr, l) in &rt.listeners {
             if !ls.contains_key(addr) {
-                let same = |a: &&SocketAddr| a.port() == addr.port();
-                let shared = rt.listeners.keys().filter(same).count() > 1;
                 // Steering saves CPU time, but while a burst of packets comes in, the worker
                 // on the same CPU waits. For a file it pays off. A proxied request is spread
                 // over several CPUs anyway, and is answered sooner without. A reload that
                 // turns one into the other keeps what the socket was opened with.
                 let steer = !matches!(&l.kind, ListenerKind::Http(r) if r.only_proxies());
-                match listener::bind_group(*addr, n, shared, steer) {
+                match listener::bind_group(*addr, n, steer) {
                     Ok(l) => fresh.push((*addr, l, steer)),
                     Err(e) => return Err(e.to_string()),
                 }

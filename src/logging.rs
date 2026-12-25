@@ -204,6 +204,8 @@ struct LogFile {
     swept: Option<Instant>,
     /// The path leads elsewhere and could not be opened again: what is there is not ours.
     lost: bool,
+    /// The last lines could not be written.
+    failing: bool,
 }
 
 static FILES: Mutex<Vec<(PathBuf, std::sync::Weak<Mutex<LogFile>>)>> = Mutex::new(Vec::new());
@@ -244,6 +246,7 @@ impl LogFile {
             looked: Instant::now(),
             swept: None,
             lost: false,
+            failing: false,
         }));
         files.push((path, Arc::downgrade(&f)));
         Ok(FileSink { file: f, roll })
@@ -355,6 +358,7 @@ impl LogFile {
         }
         if let Some(roll) = roll
             && !self.lost
+            && !self.failing
             && self.size > 0
             && self.size + lines.len() as u64 > roll.size
             && let Err(e) = self.turn_over(roll)
@@ -363,8 +367,20 @@ impl LogFile {
             // not again for every batch
             self.size = 0;
         }
-        self.size += lines.len() as u64;
-        self.file.write_all(lines)
+        let r = self.file.write_all(lines);
+        match &r {
+            Ok(()) => {
+                self.size += lines.len() as u64;
+                if std::mem::take(&mut self.failing) {
+                    tracing::info!("{} takes lines again", self.path.display());
+                }
+            }
+            Err(e) if !std::mem::replace(&mut self.failing, true) => {
+                tracing::error!("lines for {} are lost: {e}", self.path.display());
+            }
+            Err(_) => {}
+        }
+        r
     }
 }
 

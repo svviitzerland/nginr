@@ -34,6 +34,17 @@ fn existing(file: &Path) -> Result<Option<Vec<u8>>, String> {
     }
 }
 
+fn expired(pem: &[u8]) -> bool {
+    use rustls::pki_types::{CertificateDer, pem::PemObject};
+    let Ok(der) = CertificateDer::from_pem_slice(pem) else {
+        return false;
+    };
+    let now = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH);
+    let now = now.map_or(0, |d| d.as_secs() as i64);
+    x509_parser::parse_x509_certificate(&der)
+        .is_ok_and(|(_, c)| c.validity().not_after.timestamp() < now)
+}
+
 static CA: LazyLock<Mutex<Option<Ca>>> = LazyLock::new(|| Mutex::new(None));
 static ON_DEMAND: LazyLock<Mutex<Vec<String>>> = LazyLock::new(|| Mutex::new(Vec::new()));
 
@@ -52,7 +63,11 @@ pub fn init(storage: &Path) -> Result<PathBuf, String> {
             cert_pem: String::from_utf8_lossy(&c).into_owned(),
             key_pem: String::from_utf8_lossy(&k).into_owned(),
         };
-        let Err(e) = old.issuer() else {
+        let usable = old.issuer().map(|_| ()).and_then(|()| match expired(&c) {
+            true => Err("it has expired".into()),
+            false => Ok(()),
+        });
+        let Err(e) = usable else {
             *ca = Some(old);
             return Ok(crt);
         };

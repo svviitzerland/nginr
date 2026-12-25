@@ -50,13 +50,12 @@ pub fn close_unused() {
 
 /// One listening socket per worker. On Linux each is its own SO_REUSEPORT socket so the
 /// kernel balances connections across workers (nginx `listen ... reuseport`). Elsewhere the
-/// workers share one socket. `shared`: the config listens on this port on another address
-/// too, which Linux allows only if both sockets say so. `steer`: give a connection to the
-/// worker on the CPU its packets arrive on.
+/// workers share one socket. One worker does the same, because a later config may listen on
+/// this port on another address too, which Linux allows only if both sockets say so. `steer`:
+/// give a connection to the worker on the CPU its packets arrive on.
 pub fn bind_group(
     addr: SocketAddr,
     n: usize,
-    shared: bool,
     steer: bool,
 ) -> std::io::Result<Vec<std::net::TcpListener>> {
     let mut out = Vec::with_capacity(n);
@@ -73,7 +72,7 @@ pub fn bind_group(
         }
         tracing::info!(%addr, count = out.len(), "inherited listener(s) from parent process");
     }
-    let reuseport = cfg!(target_os = "linux") && (n > 1 || shared);
+    let reuseport = cfg!(target_os = "linux");
     if out.is_empty() {
         out.push(bind_one(addr, reuseport)?);
     }
@@ -174,8 +173,21 @@ fn steer_by_cpu(first: &std::net::TcpListener, n: usize) {
     }
 }
 
+/// Whether `addr` is every address and the machine has only the old ones. The kernel says so
+/// when the socket is made, with `ipv6.disable=1`, or when it is bound.
+pub fn without_ipv6(addr: SocketAddr, e: &std::io::Error) -> bool {
+    addr.is_ipv6()
+        && addr.ip().is_unspecified()
+        && (e.kind() == std::io::ErrorKind::AddrNotAvailable
+            || e.raw_os_error() == Some(libc::EAFNOSUPPORT))
+}
+
 fn bind_one(addr: SocketAddr, reuseport: bool) -> std::io::Result<std::net::TcpListener> {
-    let sock = Socket::new(Domain::for_address(addr), Type::STREAM, Some(Protocol::TCP))?;
+    let v4 = SocketAddr::new(std::net::Ipv4Addr::UNSPECIFIED.into(), addr.port());
+    let sock = match Socket::new(Domain::for_address(addr), Type::STREAM, Some(Protocol::TCP)) {
+        Err(e) if without_ipv6(addr, &e) => return bind_one(v4, reuseport),
+        s => s?,
+    };
     sock.set_reuse_address(true)?;
     #[cfg(all(unix, not(target_os = "solaris"), not(target_os = "illumos")))]
     if reuseport {
@@ -189,17 +201,7 @@ fn bind_one(addr: SocketAddr, reuseport: bool) -> std::io::Result<std::net::TcpL
     sock.set_nonblocking(true)?;
     match sock.bind(&addr.into()) {
         Ok(()) => {}
-        Err(e)
-            if addr.is_ipv6()
-                && addr.ip().is_unspecified()
-                && e.kind() == std::io::ErrorKind::AddrNotAvailable =>
-        {
-            // host without IPv6: fall back to 0.0.0.0
-            return bind_one(
-                SocketAddr::new(std::net::Ipv4Addr::UNSPECIFIED.into(), addr.port()),
-                reuseport,
-            );
-        }
+        Err(e) if without_ipv6(addr, &e) => return bind_one(v4, reuseport),
         Err(e) => {
             let hint = if e.kind() == std::io::ErrorKind::PermissionDenied && addr.port() < 1024 {
                 " (ports below 1024 need root or CAP_NET_BIND_SERVICE; on Linux: sudo setcap cap_net_bind_service=+ep $(which nginr))"

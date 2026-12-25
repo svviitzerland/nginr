@@ -82,7 +82,11 @@ pub fn restore(storage: &Path) {
             return;
         }
     };
-    let (now, wall) = (now_ms(), wall());
+    // The clock may be wrong for a moment after a start. It is at least as late as when the
+    // file was written, or a ban of an hour would become one of years.
+    let written = std::fs::metadata(&file).and_then(|m| m.modified()).ok();
+    let written = written.and_then(|t| t.duration_since(UNIX_EPOCH).ok());
+    let (now, wall) = (now_ms(), wall().max(written.map_or(0, |d| d.as_secs())));
     let mut n = 0;
     for (ip, until) in old.into_iter().filter(|(_, u)| *u > wall) {
         let key = client_key(ip);

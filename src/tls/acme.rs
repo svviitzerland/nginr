@@ -125,6 +125,9 @@ pub fn stored(cfg: &AcmeCfg, domain: &str) -> Option<(Arc<CertifiedKey>, Stored)
 }
 
 async fn account(cfg: &AcmeCfg) -> Result<Account, String> {
+    // orders that begin together must not each make an account
+    static ONE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+    let _one = ONE.lock().await;
     let path = ca_dir(cfg).join("account.json");
     if let Ok(s) = std::fs::read_to_string(&path)
         && let Ok(creds) = serde_json::from_str::<AccountCredentials>(&s)
@@ -302,7 +305,8 @@ async fn issue(
         let ready = async { ch.set_ready().await.map_err(|e| format!("set_ready: {e}")) };
         within(ANSWER, "challenge", ready).await?;
     }
-    let policy = RetryPolicy::default();
+    // a CA that is busy may take minutes
+    let policy = RetryPolicy::new().backoff(1.2).timeout(ORDER);
     let ready = async { order.poll_ready(&policy).await.map_err(|e| e.to_string()) };
     let status = within(ORDER, "order", ready).await?;
     if status != OrderStatus::Ready {
@@ -446,10 +450,30 @@ async fn order(
     }
 }
 
+/// How many certificates are ordered at once. A name that leads nowhere can take minutes, and
+/// the others should not have to wait for it.
+const AT_ONCE: usize = 8;
+
+/// Sleep until `next` by the clock on the wall. It can be wrong when a machine starts and
+/// jump by years once it is set, which a plain sleep does not notice.
+async fn sleep_until(next: i64) {
+    loop {
+        let left = next - now();
+        if !(1..=6 * 3600).contains(&left) {
+            return;
+        }
+        tokio::time::sleep(Duration::from_secs(left.min(60) as u64)).await;
+    }
+}
+
 /// Keep `domains` covered: obtain missing certs, renew those near expiry. Runs until cancelled.
 pub async fn manage(cfg: AcmeCfg, domains: Vec<String>) {
     let cfg = Arc::new(cfg);
+    // names under one TXT record would undo each other's answer
+    let turns = if cfg.dns.is_empty() { AT_ONCE } else { 1 };
+    let turns = Arc::new(tokio::sync::Semaphore::new(turns));
     loop {
+        let mut orders = Vec::new();
         let mut next = now() + 6 * 3600;
         for d in &domains {
             let stored = load_cached(&cfg, d);
@@ -483,14 +507,18 @@ pub async fn manage(cfg: AcmeCfg, domains: Vec<String>) {
             }
             let id = stored.as_ref().filter(|_| known).and_then(|c| c.id().ok());
             let (cfg, d) = (cfg.clone(), d.clone());
-            let _ = tokio::spawn(async move {
+            let turns = turns.clone();
+            orders.push(tokio::spawn(async move {
                 let _done = Done(d.clone());
+                let _turn = turns.acquire().await;
                 order(cfg, d, id).await;
-            })
-            .await;
+            }));
         }
-        let wait = (next - now()).clamp(5, 6 * 3600) as u64;
-        tokio::time::sleep(Duration::from_secs(wait)).await;
+        for o in orders {
+            let _ = o.await;
+        }
+        tokio::time::sleep(Duration::from_secs(5)).await;
+        sleep_until(next).await;
     }
 }
 
