@@ -288,10 +288,11 @@ impl Server {
                 let shared = rt.listeners.keys().filter(same).count() > 1;
                 // Steering saves CPU time, but while a burst of packets comes in, the worker
                 // on the same CPU waits. For a file it pays off. A proxied request is spread
-                // over several CPUs anyway, and is answered sooner without.
+                // over several CPUs anyway, and is answered sooner without. A reload that
+                // turns one into the other keeps what the socket was opened with.
                 let steer = !matches!(&l.kind, ListenerKind::Http(r) if r.only_proxies());
                 match listener::bind_group(*addr, n, shared, steer) {
-                    Ok(l) => fresh.push((*addr, l)),
+                    Ok(l) => fresh.push((*addr, l, steer)),
                     Err(e) => return Err(e.to_string()),
                 }
             }
@@ -335,7 +336,7 @@ impl Server {
                 tracing::info!(addr = %a, "stopped listening");
             }
         }
-        for (addr, group) in fresh {
+        for (addr, group, steer) in fresh {
             let cancel = CancellationToken::new();
             #[cfg(unix)]
             let fds = group.iter().map(std::os::fd::AsRawFd::as_raw_fd).collect();
@@ -352,7 +353,7 @@ impl Server {
                 let cancel = cancel.clone();
                 h.spawn(async move {
                     match tokio::net::TcpListener::from_std(l) {
-                        Ok(l) => me.accept_loop(addr, l, i, cancel).await,
+                        Ok(l) => me.accept_loop(addr, l, i, steer, cancel).await,
                         Err(e) => tracing::error!(%addr, "registering listener: {e}"),
                     }
                 });
@@ -366,9 +367,10 @@ impl Server {
         addr: SocketAddr,
         l: tokio::net::TcpListener,
         worker: usize,
+        steer: bool,
         cancel: CancellationToken,
     ) {
-        let mut steered = cfg!(target_os = "linux") && workers::pinned();
+        let mut steered = cfg!(target_os = "linux") && steer && workers::pinned();
         // registered once: doing it per connection would take the tokens' shared locks
         // on every accept
         let closed = cancel.cancelled();

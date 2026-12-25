@@ -187,11 +187,12 @@ fn pool_put(host: &Arc<str>, mut c: UpConn, max_idle: usize) {
         let host = host.clone();
         w.spawn(async move {
             BALANCE.set(BALANCE.get() - 1);
-            // a socket is registered with the event loop of one worker
+            // a socket and a timer are registered with the event loop of one worker
             if let Ok(s) = c.stream.into_std()
                 && let Ok(stream) = TcpStream::from_std(s)
             {
-                pool_put(&host, UpConn { stream, ..c }, max_idle);
+                let pace = Pace::default();
+                pool_put(&host, UpConn { stream, pace, ..c }, max_idle);
             }
         });
         return;
