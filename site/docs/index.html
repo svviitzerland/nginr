@@ -657,6 +657,7 @@ tcp/:5432 {
 	}
 }</code></pre>
 </section><section id="benchmarks"><h2>Benchmarks</h2>
+<h3>Web server</h3>
 <p>All three servers ran on the same cloud machine with four cores, tuned the way their own guides suggest. A second machine made the load and ran the app behind the proxy. Every number is the median of three runs of 10 seconds, after a warmup. Memory counts pages that nginx workers share only once. Requests a second unless noted. The versions, the machine and how to repeat it are in the <a href="https://github.com/svviitzerland/nginr/blob/main/docs/benchmarks.md">full report</a>.</p>
 <div class="tscroll"><table><tr><th>Test</th><th>nginr</th><th>nginx</th><th>Caddy</th></tr>
 <tr><td>Static file 1 KB, 256 connections</td><td><b>714k</b></td><td>398k</td><td>56k</td></tr>
@@ -684,6 +685,18 @@ tcp/:5432 {
 <tr><td>Reverse proxy, 128 connections, 10 streams</td><td><b>271k</b></td><td>235k</td><td>17k</td></tr>
 </table></div>
 <p>With 100 KB and 1 MB files nginr and nginx both fill the network. The slowest 1% of the answers arrive sooner from nginr: 89 ms against 150 ms, and 181 ms against 288 ms.</p>
+<h3>AI gateway</h3>
+<p>Each gateway ran alone on the same four cores. A second machine sent the requests and played the AI model, which answers at once, so what is left is the work of the gateway. Requests and answers are in the format of Anthropic, with prompts of 1 KB unless noted.</p>
+<div class="tscroll"><table><tr><th>Test</th><th>nginr</th><th>agentgateway</th><th>Bifrost</th><th>LiteLLM</th></tr>
+<tr><td>32 connections</td><td><b>58.0k</b></td><td>19.1k</td><td>5.3k</td><td>1.7k</td></tr>
+<tr><td>256 connections</td><td><b>66.5k</b></td><td>19.2k</td><td>5.1k</td><td>1.7k</td></tr>
+<tr><td>Prompts of 400 KB</td><td>3.0k</td><td>3.1k</td><td>0.7k</td><td>1.0k</td></tr>
+<tr><td>CPU for one request</td><td><b>0.06 ms</b></td><td>0.20 ms</td><td>0.72 ms</td><td>1.21 ms</td></tr>
+<tr><td>First token with 2,000 streams, p99</td><td><b>2 ms</b></td><td>21 ms</td><td>2.6 s</td><td>368 ms</td></tr>
+<tr><td>Memory</td><td><b>30 MB</b></td><td>39 MB</td><td>780 MB</td><td>4.5 GB</td></tr>
+<tr><td>Memory with prompts of 400 KB</td><td><b>118 MB</b></td><td>125 MB</td><td>1.1 GB</td><td>4.7 GB</td></tr>
+</table></div>
+<p>LiteLLM is its Rust gateway, with one process for each core as its guide advises. That is most of its memory. A real model needs seconds for an answer, so with little traffic nobody notices the difference. It shows in how much one server can take.</p>
 <h3>Reading the numbers</h3>
 <ul>
 <li>The 1 MB test is limited by the network link for all three.</li>

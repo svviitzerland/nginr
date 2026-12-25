@@ -497,65 +497,95 @@
   });
 
   /* ---------- benchmarks ---------- */
-  // name, title, nginr, nginx, Caddy, words for the numbers, what it means, tab name (or none)
-  const TESTS = [
-    ['Static file, 1 KB', 714, 398, 56, 'k', 'Handing out one small file, again and again.', 'Small files'],
-    ['Static file with access log', 610, 382, 41, 'k'],
-    ['Static file, 10,000 connections', 552, 316, 48, 'k', 'The same file with 10,000 visitors connected at the same time.', '10,000 visitors'],
-    ['HTTPS, HTTP/1.1', 528, 295, 61, 'k'],
-    ['HTTPS, HTTP/2', 1270, 459, 29, 'k', 'The way most browsers connect today. nginr filled the network of the machine before it ran out of power, so its real limit is higher.', 'HTTP/2'],
-    ['HTTPS, HTTP/3', 741, 430, 32, 'k', 'The newest way to connect, switched on in all three.', 'HTTP/3'],
-    ['New TLS connections', 18, 9.3, 7.5, 'k', 'Everybody comes for the first time and needs a fresh encrypted connection.', 'New visitors'],
-    ['Reverse proxy', 280, 244, 31, 'k', 'Passing requests on to an app and the answers back. The closest race of all.', 'To an app'],
-    ['Reverse proxy, HTTP/3', 271, 235, 17, 'k'],
-    ['gzip JSON', 693, 47, 29, 'k', 'Not a fair fight, and good to know. nginr compresses a file once and keeps the result. The other two do it again for every visitor.', 'Compression'],
-    ['Memory, idle', 42, 115, 45, 'MB'],
-    ['Memory, HTTPS load', 46, 123, 68, 'MB'],
-    ['Memory, 10,000 connections', 66, 120, 507, 'MB', 'What the whole server needs while it serves 10,000 visitors.', 'Memory'],
-    ['Memory, HTTP/3 load', 79, 190, 142, 'MB'],
-  ];
-  const num = (v, u) => (u === 'MB' ? `${v} MB` : v >= 1000 ? `${(v / 1000).toFixed(2)}M` : v < 20 ? `${v.toFixed(1)}k` : `${v}k`);
-  const times = t => { const r = t[4] === 'MB' ? t[2] / t[1] : t[1] / t[2]; return `${r >= 10 ? Math.round(r) : r < 1.2 ? r.toFixed(2) : r.toFixed(1)}x${t[4] === 'MB' ? ' less' : ''}`; };
+  // title, one number for each server, their unit, what it means and the name of its tab. Without a tab it is only in the table.
+  const RACES = {
+    web: { names: ['nginr', 'nginx', 'Caddy'], tests: [
+      ['Static file, 1 KB', [714, 398, 56], 'k', 'Handing out one small file, again and again.', 'Small files'],
+      ['Static file with access log', [610, 382, 41], 'k'],
+      ['Static file, 10,000 connections', [552, 316, 48], 'k', 'The same file with 10,000 visitors connected at the same time.', '10,000 visitors'],
+      ['HTTPS, HTTP/1.1', [528, 295, 61], 'k'],
+      ['HTTPS, HTTP/2', [1270, 459, 29], 'k', 'The way most browsers connect today. nginr filled the network of the machine before it ran out of power, so its real limit is higher.', 'HTTP/2'],
+      ['HTTPS, HTTP/3', [741, 430, 32], 'k', 'The newest way to connect, switched on in all three.', 'HTTP/3'],
+      ['New TLS connections', [18, 9.3, 7.5], 'k', 'Everybody comes for the first time and needs a fresh encrypted connection.', 'New visitors'],
+      ['Reverse proxy', [280, 244, 31], 'k', 'Passing requests on to an app and the answers back. The closest race of all.', 'To an app'],
+      ['Reverse proxy, HTTP/3', [271, 235, 17], 'k'],
+      ['gzip JSON', [693, 47, 29], 'k', 'Not a fair fight, and good to know. nginr compresses a file once and keeps the result. The other two do it again for every visitor.', 'Compression'],
+      ['Memory, idle', [42, 115, 45], 'MB'],
+      ['Memory, HTTPS load', [46, 123, 68], 'MB'],
+      ['Memory, 10,000 connections', [66, 120, 507], 'MB', 'What the whole server needs while it serves 10,000 visitors.', 'Memory'],
+      ['Memory, HTTP/3 load', [79, 190, 142], 'MB'],
+    ] },
+    ai: { names: ['nginr', 'agentgateway', 'Bifrost', 'LiteLLM'], tests: [
+      ['Short questions', [58, 19.1, 5.3, 1.7], 'k', 'Apps ask one short question after the other. The model answers at once, so all you see is the work of the gateway.', 'Questions'],
+      ['Short questions, 256 at once', [66.5, 19.2, 5.1, 1.7], 'k', 'The same with 256 apps that ask at the same moment.', '256 at once'],
+      ['Wait for the first word, 2,000 chats', [2.1, 21, 2623, 368], 'ms', 'How much a gateway adds until the first word is there. One chat in a hundred waits even longer.', '2,000 chats'],
+      ['Long questions, 400 KB each', [3, 3.1, 0.67, 1], 'k', 'A whole book in every question. The two are level here, and nginr needs a little over half the CPU for it.', 'Long questions'],
+      ['Memory', [30, 39, 780, 4500], 'MB', 'What each gateway needs while it answers short questions.', 'Memory'],
+      ['Memory, long questions', [118, 125, 1110, 4730], 'MB'],
+      ['CPU for one question', [0.06, 0.2, 0.72, 1.21], 'ms', 'How long the processor is busy with one question. What it does not need is left for your site.', 'CPU'],
+    ] },
+  };
+  const num = (v, u) => {
+    if (u === 'MB') return v >= 1000 ? `${(v / 1000).toFixed(1)} GB` : `${v} MB`;
+    if (u === 'ms') return v >= 1000 ? `${(v / 1000).toFixed(1)} s` : `${v} ms`;
+    return v >= 1000 ? `${(v / 1000).toFixed(2)}M` : v < 1 ? `${v * 1000}` : v < 20 ? `${v.toFixed(1)}k` : `${v}k`;
+  };
+  const ahead = ([, [a, b], u]) => {
+    const r = u === 'k' ? a / b : b / a;
+    return Math.abs(r - 1) < 0.05 ? 'level' : `${r >= 10 ? Math.round(r) : r < 1.2 ? r.toFixed(2) : r.toFixed(1)}x${u === 'k' ? '' : ' less'}`;
+  };
   const race = $('[data-race]');
-  const lanes = $('[data-lanes]');
-  const rows = ['nginr', 'nginx', 'Caddy'].map((n, i) => {
-    const r = document.createElement('div');
-    r.className = 'lane' + (i ? '' : ' me');
-    r.innerHTML = `<b>${n}</b><div class="track"><div class="beam"><i></i></div></div><span></span>`;
-    lanes.append(r);
-    return r;
-  });
-  const showTest = (t, b) => {
-    press($$('[data-tests] button'), b);
-    const mem = t[4] === 'MB';
-    const top = Math.max(t[1], t[2], t[3]);
-    $('[data-title]').textContent = mem ? t[0] : t[0] + (t[0].startsWith('New') ? ' a second' : ', requests a second');
-    $('[data-best]').textContent = mem ? 'Shorter is better' : 'Longer is better';
-    $('[data-about]').textContent = t[5];
-    rows.forEach((r, i) => {
-      const v = t[i + 1];
+  const flip = to => {
+    $$('[data-view]', race).forEach(v => { v.hidden = v.dataset.view !== to; });
+    race.classList.toggle('all', to === 'table');
+    press($$('[data-show]', race), $(`[data-show="${to}"]`, race));
+  };
+  const showTest = (names, t, b) => {
+    const [title, all, unit, about] = t;
+    const speed = unit === 'k';
+    const top = Math.max(...all);
+    press($$('[data-tests] button', race), b);
+    $('[data-title]', race).textContent = title;
+    $('[data-best]', race).textContent = speed ? 'Answers a second, longer is better' : 'Shorter is better';
+    $('[data-about]', race).textContent = about;
+    $$('.lane', race).forEach((r, i) => {
+      const v = all[i];
       r.style.setProperty('--w', v / top);
       r.style.setProperty('--t', `${(0.55 * top / v).toFixed(2)}s`);
-      r.classList.toggle('still', mem);
+      r.classList.toggle('still', !speed);
       const s = $('span', r);
-      s.textContent = num(v, t[4]);
-      if (!i) { const e = document.createElement('em'); e.textContent = `${times(t)}${mem ? ' than' : ''} nginx`; s.append(e); }
+      s.textContent = num(v, unit);
+      if (i) return;
+      const e = document.createElement('em');
+      const x = ahead(t);
+      e.textContent = `${x}${x === 'level' ? ' with' : speed ? '' : ' than'} ${names[1]}`;
+      s.append(e);
     });
   };
-  TESTS.filter(t => t[6]).forEach((t, i) => {
-    const b = document.createElement('button');
-    b.type = 'button';
-    b.textContent = t[6];
-    b.addEventListener('click', () => { flip('chart'); showTest(t, b); });
-    $('[data-tests]').append(b);
-    if (!i) showTest(t, b);
-  });
-  $('[data-rows]').innerHTML = TESTS.map(t => `<tr><td>${t[0]}</td><td class="me">${num(t[1], t[4])}</td><td>${num(t[2], t[4])}</td><td class="cad">${num(t[3], t[4])}</td><td class="x">${times(t)}</td></tr>`).join('');
-  function flip(to) {
-    $$('[data-view]', race).forEach(v => { v.hidden = v.dataset.view !== to; });
-    press($$('[data-show]', race), $(`[data-show="${to}"]`, race));
-  }
+  const showSide = side => {
+    const { names, tests } = RACES[side];
+    race.classList.toggle('of-ai', side === 'ai');
+    press($$('[data-side]', race), $(`[data-side="${side}"]`, race));
+    $('[data-lanes]', race).innerHTML = names.map((n, i) => `<div class="lane${i ? '' : ' me'}" style="--w:0"><b>${n}</b><div class="track"><div class="beam"><i></i></div></div><span></span></div>`).join('');
+    $('[data-heads]', race).innerHTML = `<tr><th>Test</th>${names.map((n, i) => `<th${i ? '' : ' class="me"'}>${n}</th>`).join('')}<th>vs ${names[1]}</th></tr>`;
+    $('[data-rows]', race).innerHTML = tests.map(t => `<tr><td>${t[0]}</td>${t[1].map((v, i) => `<td${i ? '' : ' class="me"'}>${num(v, t[2])}</td>`).join('')}<td class="x">${ahead(t)}</td></tr>`).join('');
+    $('[data-tests]', race).replaceChildren(...tests.filter(t => t[4]).map(t => {
+      const b = document.createElement('button');
+      b.type = 'button';
+      b.textContent = t[4];
+      b.addEventListener('click', () => { flip('chart'); showTest(names, t, b); });
+      return b;
+    }));
+    // the beams grow from nothing
+    race.getBoundingClientRect();
+    showTest(names, tests[0], $('[data-tests] button', race));
+  };
+  $$('[data-side]', race).forEach(b => b.addEventListener('click', () => {
+    race.classList.add('tried');
+    if (b.getAttribute('aria-pressed') === 'false') showSide(b.dataset.side);
+  }));
   $$('[data-show]', race).forEach(b => b.addEventListener('click', () => flip(b.dataset.show)));
+  showSide('web');
   // the dots rest while nobody looks
   new IntersectionObserver(es => race.classList.toggle('run', es[es.length - 1].isIntersecting)).observe(race);
 
