@@ -1,0 +1,138 @@
+//! Tells when an HTTP/2 connection that hyper serves has nothing left to live for. hyper
+//! itself only asks whether the client still answers pings, so a client that opens downloads
+//! and never reads them, or asks for nothing at all, would stay for as long as it likes.
+
+use crate::http::{Body, BoxError, Resp};
+use crate::proxy::watch::now_ms;
+use bytes::Bytes;
+use http_body::{Frame, SizeHint};
+use http_body_util::BodyExt;
+use std::pin::Pin;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::Relaxed};
+use std::task::{Context, Poll};
+use std::time::Duration;
+
+pub struct Quiet {
+    /// HTTP/1.1 has limits of its own.
+    h1: AtomicBool,
+    /// Requests whose answer is not complete.
+    open: AtomicUsize,
+    /// Answers with something to send that the client gives no room for.
+    stuck: AtomicUsize,
+    /// When something last happened.
+    moved: AtomicU64,
+}
+
+impl Quiet {
+    pub fn new() -> Arc<Quiet> {
+        Arc::new(Quiet {
+            h1: AtomicBool::new(false),
+            open: AtomicUsize::new(0),
+            stuck: AtomicUsize::new(0),
+            moved: AtomicU64::new(now_ms()),
+        })
+    }
+
+    pub fn is_h1(&self) {
+        self.h1.store(true, Relaxed);
+    }
+
+    /// A request came in.
+    pub fn open(self: &Arc<Self>) -> Open {
+        self.open.fetch_add(1, Relaxed);
+        self.moved.store(now_ms(), Relaxed);
+        Open(self.clone())
+    }
+
+    /// Returns once nothing has happened for `limit` and the client is the reason.
+    pub async fn wait(&self, limit: impl Fn() -> Duration) {
+        loop {
+            let ms = limit().as_millis() as u64;
+            let since = now_ms().saturating_sub(self.moved.load(Relaxed));
+            let ours = self.open.load(Relaxed) > 0 && self.stuck.load(Relaxed) == 0;
+            if self.h1.load(Relaxed) {
+                return std::future::pending().await;
+            }
+            if !ours && since >= ms {
+                return;
+            }
+            // an answer that waits for its app may get stuck only later
+            let left = if ours { ms } else { ms - since };
+            tokio::time::sleep(Duration::from_millis(left.clamp(10, 10_000))).await;
+        }
+    }
+}
+
+/// One request, until its answer is complete or given up.
+pub struct Open(Arc<Quiet>);
+
+impl Open {
+    pub fn watch(self, r: Resp) -> Resp {
+        // hyper asks a body for data only when the client has room for it
+        self.0.stuck.fetch_add(1, Relaxed);
+        r.map(|body| {
+            let b = Watched {
+                body,
+                open: self,
+                stuck: true,
+            };
+            b.boxed_unsync()
+        })
+    }
+}
+
+impl Drop for Open {
+    fn drop(&mut self) {
+        self.0.open.fetch_sub(1, Relaxed);
+        self.0.moved.store(now_ms(), Relaxed);
+    }
+}
+
+struct Watched {
+    body: Body,
+    open: Open,
+    stuck: bool,
+}
+
+impl Watched {
+    fn turn(&mut self, stuck: bool) {
+        if self.stuck != stuck {
+            self.stuck = stuck;
+            match stuck {
+                true => self.open.0.stuck.fetch_add(1, Relaxed),
+                false => self.open.0.stuck.fetch_sub(1, Relaxed),
+            };
+        }
+    }
+}
+
+impl http_body::Body for Watched {
+    type Data = Bytes;
+    type Error = BoxError;
+
+    fn poll_frame(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<Option<Result<Frame<Bytes>, BoxError>>> {
+        let r = Pin::new(&mut self.body).poll_frame(cx);
+        self.open.0.moved.store(now_ms(), Relaxed);
+        // with data in hand it is the client's turn, without it is the app's
+        self.turn(r.is_ready());
+        r
+    }
+
+    fn is_end_stream(&self) -> bool {
+        self.body.is_end_stream()
+    }
+
+    fn size_hint(&self) -> SizeHint {
+        self.body.size_hint()
+    }
+}
+
+impl Drop for Watched {
+    fn drop(&mut self) {
+        self.turn(false);
+    }
+}

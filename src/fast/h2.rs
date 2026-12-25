@@ -1457,20 +1457,20 @@ pub async fn serve<S: FastIo>(io: &mut S, cx: ConnCx<'_>, local: SocketAddr) {
         }
         // Idle connections and stalled downloads time out. A request running on the full
         // pipeline may legitimately take long, so it holds the deadline off.
-        if c.bridged == 0 {
+        if c.streams.values().any(|s| !s.out.is_empty()) {
+            // a response is waiting for the client to open its window: that wait is the
+            // client's, and it is bounded. Pings do not make it longer.
+            if progressed || stall.is_none() {
+                stall = Some(Instant::now() + rt.global.idle_timeout);
+            }
+            cx.st.set(stall.unwrap());
+        } else if c.bridged == 0 {
             stall = None;
             // the clock was read while answering, unless a write had to wait since
             if w.pace.take_waited() {
                 c.now = Instant::now();
             }
             cx.st.set(c.now + rt.global.idle_timeout);
-        } else if c.streams.values().any(|s| !s.out.is_empty()) {
-            // a bridged response is waiting for the client to open its window: that
-            // wait is the client's, and it is bounded
-            if progressed || stall.is_none() {
-                stall = Some(Instant::now() + rt.global.idle_timeout);
-            }
-            cx.st.set(stall.unwrap());
         } else {
             stall = None;
             cx.st.park();

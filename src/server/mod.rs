@@ -13,6 +13,7 @@ pub mod listener;
 mod padding;
 pub mod proxy_protocol;
 pub mod quic;
+mod quiet;
 pub mod workers;
 
 use crate::config::build::{ListenerKind, Runtime};
@@ -579,6 +580,8 @@ impl Server {
         // finish on the generation they started with.
         let me = self.clone();
         let slot = Arc::new(slot);
+        let quiet = quiet::Quiet::new();
+        let seen = quiet.clone();
         let service =
             hyper::service::service_fn(move |mut req: hyper::Request<hyper::body::Incoming>| {
                 let rt = me.local_runtime();
@@ -587,9 +590,16 @@ impl Server {
                     req.extensions_mut().insert(slot.clone());
                 }
                 let me = me.clone();
+                let h1 = req.version() < hyper::Version::HTTP_2;
+                let open = (!h1).then(|| seen.open());
+                if h1 {
+                    seen.is_h1();
+                }
                 async move {
-                    let h1 = req.version() < hyper::Version::HTTP_2;
                     let mut r = handler::handle(req, rt, key, remote, local, tls).await;
+                    if let Some(o) = open {
+                        return r.map(|r| o.watch(r));
+                    }
                     if h1
                         && me.stopping.load(Ordering::Relaxed)
                         && let Ok(r) = &mut r
@@ -605,7 +615,17 @@ impl Server {
             });
         let io = TokioIo::new(crate::fast::Rewind::new(pre, stream, self.clone()));
         if tls || rt.global.h2c {
-            self.serve_http(&http_builder(&rt), io, service).await;
+            let builder = http_builder(&rt);
+            drop(rt);
+            let http = self.serve_http(&builder, io, service);
+            let limit = || {
+                let g = &self.current.load().global;
+                g.idle_timeout.max(g.read_header_timeout)
+            };
+            tokio::select! {
+                _ = http => {}
+                _ = quiet.wait(limit) => {}
+            }
             return;
         }
         // plain HTTP/1.x: no protocol sniffing
