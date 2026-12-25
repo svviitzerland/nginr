@@ -11,7 +11,7 @@
 <p align="center">
   <a href="https://svviitzerland.github.io/nginr/">Website</a> ·
   <a href="https://svviitzerland.github.io/nginr/docs/">Docs</a> ·
-  <a href="#try-it-in-a-minute">Try it</a> ·
+  <a href="#install">Install</a> ·
   <a href="#same-traffic-far-less-cpu">Benchmarks</a> ·
   <a href="#side-by-side">Comparison</a> ·
   <a href="docs/README.md">Guides</a>
@@ -33,6 +33,28 @@ It takes the best ideas in web serving and puts them in one small binary.
 * **Fast, from nginx:** the worker model. One worker per CPU core, each with its own sockets, caches and upstream pool. Nothing on the request path is shared between cores.
 * **Easy, from Caddy:** HTTPS is automatic. The config is a few readable lines. Errors tell you the file and line.
 * **Secure, inspired by Pingora:** Cloudflare moved off nginx to a Rust proxy to get memory safety at the edge. nginr makes the same choice of language, with its own code and safe defaults on top.
+
+## Install
+
+Linux and macOS, x86_64 and ARM64.
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/svviitzerland/nginr/main/install.sh | sh
+```
+
+Try it right away. This serves the folder you are in on `localhost:8080`.
+
+```sh
+nginr file-server --root . --browse
+```
+
+When you have a domain, put an app behind it. That one line is a real HTTPS site.
+
+```sh
+nginr reverse-proxy --from example.com --to localhost:3000
+```
+
+For more than one site, write an `Nginrfile` and start it with `nginr run`. Docker, systemd and other ways are in the [install guide](docs/install.md).
 
 ## You have written this before
 
@@ -76,21 +98,6 @@ app.example.com {
 ```
 
 The certificate, its renewal, the redirect, HTTP/2, WebSockets and the forwarded headers are all still there. You just stop writing them.
-
-## Try it in a minute
-
-```sh
-curl -fsSL https://raw.githubusercontent.com/svviitzerland/nginr/main/install.sh | sh
-nginr file-server --root . --browse
-```
-
-Open `localhost:8080` and nginr is serving your folder. When you have a domain, put an app behind it.
-
-```sh
-nginr reverse-proxy --from example.com --to localhost:3000
-```
-
-That one line is a real HTTPS site. For more than one, write an `Nginrfile` and start it with `nginr run`. Docker, systemd and the rest are in the [install guide](docs/install.md).
 
 ## Same traffic, far less CPU
 
@@ -170,8 +177,6 @@ You should not have to choose between fast, easy and secure.
 | Reload without restarting workers | | ✅ | | ✅ |
 | Converts your nginx.conf | | | | ✅ |
 
-The rest of what is built in, from PHP to load balancing to HTTP/3, is on the [features](docs/features.md) page.
-
 ## Keep the server you have, for now
 
 You do not have to decide today. nginr runs next to your current server on another port, you compare the answers, and you switch when you are sure. To go back, start the old one again. [This is how](docs/migrate/README.md#switching-without-downtime).
@@ -185,7 +190,23 @@ nginr is young, so every guide also lists what it can not do yet. If something y
 
 ## Go deeper
 
-[Install](docs/install.md) · [Features](docs/features.md) · [Containers](docs/containers.md) · [Security](docs/security.md) · [Plugins](docs/plugins.md) · [Commands](docs/commands.md) · [Every directive](https://svviitzerland.github.io/nginr/docs/)
+**[Features](docs/features.md)**<br>
+Everything that is built in. Static files, PHP, load balancing, caching, HTTP/3, metrics and more.
+
+**[Containers](docs/containers.md)**<br>
+Put a label on a container and it gets its own site with a certificate. Stop it and the site is gone.
+
+**[Security](docs/security.md)**<br>
+What is protected from the start, how the firewall works and how much it catches.
+
+**[Plugins](docs/plugins.md)**<br>
+Add what only some people need, like login with Google or certificates through your DNS provider. Experimental.
+
+**[Commands](docs/commands.md)**<br>
+Check a config, reload it or swap the binary, all without dropping a connection.
+
+**[Every directive](https://svviitzerland.github.io/nginr/docs/)**<br>
+The full reference, with a short example for each part.
 
 ## Credits
 
