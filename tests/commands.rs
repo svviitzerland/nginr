@@ -1,0 +1,297 @@
+//! The commands of the program and the admin API, as somebody uses them.
+
+use std::io::{Read, Write};
+use std::net::TcpStream;
+use std::path::Path;
+use std::process::{Child, Stdio};
+use std::time::{Duration, Instant};
+
+mod common;
+use common::{Start, free_port};
+
+/// Ends with the test.
+struct Running(Child);
+
+impl Drop for Running {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+fn start(args: &[&str], home: &Path) -> Running {
+    let mut c = common::nginr();
+    c.args(args).env("NGINR_DATA", home).stdin(Stdio::null());
+    Running(c.stdout(Stdio::null()).stderr(Stdio::null()).start())
+}
+
+/// The exit code and all that was printed.
+fn run(args: &[&str], stdin: &str, home: &Path) -> (i32, String, String) {
+    let mut c = common::nginr();
+    c.args(args).env("NGINR_DATA", home).stdin(Stdio::piped());
+    let mut c = c.stdout(Stdio::piped()).stderr(Stdio::piped()).start();
+    let _ = c.stdin.take().unwrap().write_all(stdin.as_bytes());
+    let o = c.wait_with_output().unwrap();
+    let text = |b: &[u8]| String::from_utf8_lossy(b).into_owned();
+    (
+        o.status.code().unwrap_or(-1),
+        text(&o.stdout),
+        text(&o.stderr),
+    )
+}
+
+fn ask(port: u16, method: &str, path: &str, more: &str, body: &str) -> Option<(u16, String)> {
+    let mut s = TcpStream::connect(("127.0.0.1", port)).ok()?;
+    s.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+    let r = format!(
+        "{method} {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\nContent-Length: {}\r\n{more}\r\n{body}",
+        body.len()
+    );
+    s.write_all(r.as_bytes()).ok()?;
+    let mut out = Vec::new();
+    let _ = s.read_to_end(&mut out);
+    let out = String::from_utf8_lossy(&out).into_owned();
+    Some((out.get(9..12)?.parse().ok()?, out))
+}
+
+fn get(port: u16, path: &str) -> (u16, String) {
+    let t = Instant::now();
+    loop {
+        if let Some(r) = ask(port, "GET", path, "", "") {
+            return r;
+        }
+        assert!(t.elapsed() < Duration::from_secs(10), "nobody on {port}");
+        std::thread::sleep(Duration::from_millis(30));
+    }
+}
+
+#[test]
+fn files_and_a_proxy_without_a_config() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("my files");
+    std::fs::create_dir(&root).unwrap();
+    std::fs::write(root.join("a.txt"), "hello").unwrap();
+    let root = root.to_str().unwrap();
+    let (files, hidden, proxy) = (free_port(), free_port(), free_port());
+    let at = |p: u16| format!(":{p}");
+    let _a = start(
+        &[
+            "file-server",
+            "--root",
+            root,
+            "--listen",
+            &at(files),
+            "--browse",
+        ],
+        dir.path(),
+    );
+    let _b = start(
+        &["file-server", "--root", root, "--listen", &at(hidden)],
+        dir.path(),
+    );
+    assert!(get(files, "/a.txt").1.ends_with("hello"));
+    assert!(get(files, "/").1.contains("a.txt"));
+    assert_eq!(get(hidden, "/").0, 404);
+    let to = format!("localhost:{files}");
+    let _c = start(
+        &[
+            "reverse-proxy",
+            "--from",
+            &at(proxy),
+            "--to",
+            &to,
+            "--change-host-header",
+            "--access-log",
+        ],
+        dir.path(),
+    );
+    assert!(get(proxy, "/a.txt").1.ends_with("hello"));
+}
+
+#[test]
+fn a_password() {
+    let dir = tempfile::tempdir().unwrap();
+    for (args, stdin) in [
+        (
+            &["hash-password", "--cost", "4", "--plaintext", "se cret"][..],
+            "",
+        ),
+        (&["hash-password", "--cost", "4"][..], "se cret\n"),
+        (&["hash-password", "--cost", "4"][..], "se cret\r\n"),
+    ] {
+        let (code, out, _) = run(args, stdin, dir.path());
+        assert_eq!(code, 0);
+        assert!(bcrypt::verify("se cret", out.trim()).unwrap(), "{out}");
+    }
+    // a hash of nothing lets everybody in who knows the name
+    for stdin in ["", "\n"] {
+        let (code, out, _) = run(&["hash-password", "--cost", "4"], stdin, dir.path());
+        assert!(code != 0 && out.is_empty(), "{out}");
+    }
+}
+
+#[test]
+fn a_config_is_formatted() {
+    let dir = tempfile::tempdir().unwrap();
+    let f = dir.path().join("Nginrfile");
+    let path = f.to_str().unwrap();
+    let ugly = "# hi\nhttp://a.test {\nrespond /x \"a  {b\" 201 # why\n   @m {\npath /a\n}\n}\n";
+    let nice =
+        "# hi\nhttp://a.test {\n\trespond /x \"a  {b\" 201 # why\n\t@m {\n\t\tpath /a\n\t}\n}\n";
+    std::fs::write(&f, ugly).unwrap();
+    assert_eq!(run(&["fmt", path], "", dir.path()).1, nice);
+    assert_eq!(std::fs::read_to_string(&f).unwrap(), ugly);
+    assert_eq!(run(&["fmt", "--overwrite", path], "", dir.path()).0, 0);
+    assert_eq!(std::fs::read_to_string(&f).unwrap(), nice);
+    // one that is not right stays as it is
+    std::fs::write(&f, "http://a.test {\n").unwrap();
+    assert_ne!(run(&["fmt", "--overwrite", path], "", dir.path()).0, 0);
+    assert_eq!(std::fs::read_to_string(&f).unwrap(), "http://a.test {\n");
+}
+
+#[test]
+fn a_config_of_nginx_becomes_ours() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("page.txt"), "from a file").unwrap();
+    let port = free_port();
+    let conf = dir.path().join("nginx.conf");
+    std::fs::write(
+        &conf,
+        format!(
+            "events {{}}\nhttp {{\n server {{\n  listen {port};\n  server_name localhost;\n  root {};\n  location /old {{ return 301 /new; }}\n  location = /hi {{ return 200 \"hello\"; }}\n }}\n}}\n",
+            dir.path().display()
+        ),
+    )
+    .unwrap();
+    let conf = conf.to_str().unwrap();
+    let ours = dir.path().join("Nginrfile");
+    let ours = ours.to_str().unwrap();
+    let (code, text, _) = run(&["adapt", "--nginx", conf], "", dir.path());
+    assert_eq!(code, 0);
+    assert_eq!(
+        run(&["adapt", "--nginx", conf, "--out", ours], "", dir.path()).0,
+        0
+    );
+    assert_eq!(std::fs::read_to_string(ours).unwrap().trim(), text.trim());
+    assert_eq!(run(&["validate", "--config", ours], "", dir.path()).0, 0);
+    // without the admin API, whose port may be taken
+    std::fs::write(ours, format!("{{\n\tadmin off\n}}\n{text}")).unwrap();
+    let _n = start(&["run", "--config", ours], dir.path());
+    assert!(get(port, "/page.txt").1.ends_with("from a file"));
+    assert!(get(port, "/hi").1.ends_with("hello"));
+    let (code, r) = get(port, "/old/x");
+    assert!(
+        code == 301 && r.to_lowercase().contains("location: "),
+        "{r}"
+    );
+    assert_ne!(run(&["adapt", "--nginx", "/none"], "", dir.path()).0, 0);
+}
+
+#[test]
+fn a_doctor_finds_what_is_wrong() {
+    let dir = tempfile::tempdir().unwrap();
+    let f = dir.path().join("Nginrfile");
+    let path = f.to_str().unwrap();
+    let app = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let up = app.local_addr().unwrap().port();
+    let check = |to: u16| {
+        let src = format!(
+            "{{\n\tadmin off\n\tstorage {}\n}}\nhttp://localhost:{} {{\n\treverse_proxy 127.0.0.1:{to}\n}}\n",
+            dir.path().display(),
+            free_port()
+        );
+        std::fs::write(&f, src).unwrap();
+        run(&["doctor", "--config", path], "", dir.path())
+    };
+    let (code, out, err) = check(up);
+    assert_eq!(code, 0, "{out}{err}");
+    let dead = free_port();
+    let (code, out, err) = check(dead);
+    assert!(
+        code != 0 && format!("{out}{err}").contains(&dead.to_string()),
+        "{code} {out}{err}"
+    );
+}
+
+#[test]
+fn what_the_admin_api_answers() {
+    let dir = tempfile::tempdir().unwrap();
+    let f = dir.path().join("Nginrfile");
+    let (site, admin, dead) = (free_port(), free_port(), free_port());
+    let conf = |text: &str| {
+        format!(
+            "{{\n\tadmin localhost:{admin}\n\tstorage {}\n}}\nhttp://localhost:{site} {{\n\thandle /app {{\n\t\treverse_proxy 127.0.0.1:{dead}\n\t}}\n\thandle /kept {{\n\t\tcache {{\n\t\t\tttl 1h\n\t\t}}\n\t\trespond {{uuid}}\n\t}}\n\trespond {text}\n}}\n",
+            dir.path().display()
+        )
+    };
+    std::fs::write(&f, conf("one")).unwrap();
+    let address = format!("localhost:{admin}");
+    let path = f.to_str().unwrap();
+    assert_ne!(run(&["health", "--address", &address], "", dir.path()).0, 0);
+    let mut n = start(&["run", "--config", path], dir.path());
+    assert!(get(site, "/").1.ends_with("one"));
+    assert_eq!(get(admin, "/health").0, 200);
+    assert_eq!(run(&["health", "--address", &address], "", dir.path()).0, 0);
+    assert_eq!(get(site, "/app").0, 502);
+    let (code, r) = get(admin, "/upstreams");
+    assert!(code == 200 && r.contains(&dead.to_string()), "{r}");
+    assert!(
+        get(admin, "/reverse_proxy/upstreams")
+            .1
+            .contains(&dead.to_string())
+    );
+    let (code, r) = get(admin, "/metrics");
+    assert!(
+        code == 200 && r.contains("nginr_") && r.contains("# TYPE"),
+        "{r}"
+    );
+    assert!(get(admin, "/status").1.contains("<!DOCTYPE html>"));
+    for path in ["/certificates", "/bans", "/config.json"] {
+        let (code, r) = get(admin, path);
+        let body = r.split_once("\r\n\r\n").unwrap().1;
+        assert!(code == 200, "{path}: {r}");
+        serde_json::from_str::<serde_json::Value>(body).expect(path);
+    }
+    assert_eq!(get(admin, "/none").0, 404);
+    // a new config, one that is wrong, and one from a file
+    let post = |path: &str, body: &str| ask(admin, "POST", path, "", body).unwrap();
+    assert_eq!(post("/load", &conf("two")).0, 200);
+    assert!(get(site, "/").1.ends_with("two"));
+    let (code, r) = post("/load", "http://a.test {\n\tnonsense\n}\n");
+    assert!(code == 400 && r.contains("nonsense"), "{r}");
+    assert!(get(site, "/").1.ends_with("two"));
+    std::fs::write(&f, conf("three")).unwrap();
+    assert_eq!(post("/reload", "").0, 200);
+    assert!(get(site, "/").1.ends_with("three"));
+    assert!(get(admin, "/config").1.contains("three"));
+    // the same page until somebody empties the cache
+    let page = || {
+        get(site, "/kept")
+            .1
+            .split_once("\r\n\r\n")
+            .unwrap()
+            .1
+            .to_string()
+    };
+    let first = page();
+    assert_eq!(page(), first);
+    assert_eq!(post("/cache/purge", "").0, 200);
+    let second = page();
+    assert_ne!(second, first);
+    assert_eq!(ask(admin, "DELETE", "/cache", "", "").unwrap().0, 200);
+    assert_ne!(page(), second);
+    // a page in a browser has no business here
+    for more in [
+        "Origin: http://evil.test\r\n",
+        "X-Forwarded-For: 1.2.3.4\r\n",
+    ] {
+        assert_eq!(ask(admin, "POST", "/stop", more, "").unwrap().0, 403);
+    }
+    assert_eq!(get(admin, "/health").0, 200);
+    assert_eq!(run(&["stop", "--address", &address], "", dir.path()).0, 0);
+    let t = Instant::now();
+    while n.0.try_wait().unwrap().is_none() {
+        assert!(t.elapsed() < Duration::from_secs(10), "it does not stop");
+        std::thread::sleep(Duration::from_millis(30));
+    }
+}

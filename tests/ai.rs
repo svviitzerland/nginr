@@ -1079,3 +1079,163 @@ async fn a_limit_that_running_requests_hold_is_soon_free() {
         second.1
     );
 }
+
+/// Tools, pictures and the reasons for an end, for clients of one language and models of
+/// the other.
+#[tokio::test(flavor = "multi_thread")]
+async fn tools_and_pictures_in_the_other_language() {
+    let claude = Fake::new(|_, b| {
+        if b["stream"] == true {
+            return stream(
+                "data: {\"type\":\"message_start\",\"message\":{\"id\":\"m\",\"model\":\"c\",\"usage\":{\"input_tokens\":3,\"output_tokens\":1}}}\n\n\
+                 data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"redacted_thinking\",\"data\":\"zz\"}}\n\n\
+                 data: {\"type\":\"content_block_stop\",\"index\":0}\n\n\
+                 data: {\"type\":\"content_block_start\",\"index\":1,\"content_block\":{\"type\":\"tool_use\",\"id\":\"t1\",\"name\":\"f\",\"input\":{}}}\n\n\
+                 data: {\"type\":\"content_block_delta\",\"index\":1,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"{\\\"a\\\":\"}}\n\n~\
+                 data: {\"type\":\"content_block_delta\",\"index\":1,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"1}\"}}\n\n\
+                 data: {\"type\":\"content_block_stop\",\"index\":1}\n\n\
+                 data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"tool_use\"},\"usage\":{\"output_tokens\":4}}\n\n\
+                 data: {\"type\":\"message_stop\"}\n\n",
+            );
+        }
+        let mut m = message("ok");
+        // the test says which end it wants
+        if let Some(why) = b["metadata"]["user_id"].as_str() {
+            m["stop_reason"] = why.into();
+        }
+        m["content"] = json!([
+            {"type": "thinking", "thinking": "hm", "signature": "s"},
+            {"type": "text", "text": "ok"},
+            {"type": "tool_use", "id": "t1", "name": "f", "input": {"a": 1}},
+        ]);
+        whole("200 OK", "", m)
+    })
+    .await;
+    let gpt = Fake::new(|_, b| {
+        let why = b["messages"][0]["content"].as_str().unwrap_or("tool_calls");
+        let mut c = chat("ok");
+        c["choices"][0]["finish_reason"] = why.into();
+        if why == "tool_calls" {
+            c["choices"][0]["message"]["tool_calls"] = json!([
+                {"id": "t1", "type": "function", "function": {"name": "f", "arguments": "{\"a\":1}"}},
+            ]);
+        }
+        whole("200 OK", "", c)
+    })
+    .await;
+    let n = nginr(&format!(
+        "public\nprovider claude http://127.0.0.1:{} {{\nkey k1\nformat anthropic\n}}\nprovider gpt http://127.0.0.1:{}\nmodel claude claude/c\nmodel gpt gpt/g",
+        claude.port, gpt.port
+    ))
+    .await;
+    let form = json!({"type": "object", "properties": {"a": {"type": "integer"}}});
+    let mut r = json!({
+        "model": "claude", "reasoning_effort": "minimal",
+        "messages": [
+            {"role": "developer", "content": "Be brief"},
+            {"role": "user", "content": [
+                {"type": "text", "text": "look"},
+                {"type": "image_url", "image_url": {"url": "data:image/png;base64,AAAA"}},
+            ]},
+            {"role": "assistant", "tool_calls": [
+                {"id": "t0", "type": "function", "function": {"name": "f", "arguments": "{\"a\":0}"}}]},
+            {"role": "tool", "tool_call_id": "t0", "content": "zero"},
+        ],
+        "tools": [{"type": "function", "function": {"name": "f", "parameters": form}}],
+        "tool_choice": {"type": "function", "function": {"name": "f"}},
+        "response_format": {"type": "json_schema", "json_schema": {"name": "x", "schema": form}},
+    });
+    let (s, v) = n.ask(CHAT, "", r.clone()).await;
+    assert_eq!(s, 200, "{v}");
+    let m = &v["choices"][0]["message"];
+    assert_eq!(m["content"], "ok");
+    assert_eq!(m["tool_calls"][0]["id"], "t1");
+    assert_eq!(m["tool_calls"][0]["function"]["arguments"], "{\"a\":1}");
+    let (_, b) = claude.last();
+    assert_eq!(b["system"][0]["text"], "Be brief");
+    let source = json!({"type": "base64", "media_type": "image/png", "data": "AAAA"});
+    assert_eq!(b["messages"][0]["content"][1]["source"], source);
+    assert_eq!(b["messages"][1]["content"][0]["input"], json!({"a": 0}));
+    assert_eq!(b["messages"][2]["content"][0]["type"], "tool_result");
+    assert_eq!(b["tools"][0]["input_schema"], form);
+    assert_eq!(b["tool_choice"], json!({"type": "tool", "name": "f"}));
+    assert_eq!(b["output_config"]["effort"], "low");
+    assert_eq!(b["output_config"]["format"]["schema"], form);
+    r["response_format"] = json!({"type": "json_object"});
+    n.ask(CHAT, "", r.clone()).await;
+    let system = claude.last().1["system"].to_string();
+    assert!(system.contains("JSON"), "{system}");
+    for (theirs, ours) in [
+        ("tool_use", "tool_calls"),
+        ("max_tokens", "length"),
+        ("model_context_window_exceeded", "length"),
+        ("schema_enforcement_failed", "length"),
+        ("refusal", "content_filter"),
+    ] {
+        r["user"] = theirs.into();
+        let (_, v) = n.ask(CHAT, "", r.clone()).await;
+        assert_eq!(v["choices"][0]["finish_reason"], ours, "{theirs}: {v}");
+    }
+    r["stream"] = true.into();
+    let (_, _, b) = n.send("POST", CHAT, &[], &r.to_string()).await;
+    let ev = events(&b);
+    let calls = || {
+        ev.iter()
+            .filter_map(|e| e["choices"][0]["delta"]["tool_calls"].get(0))
+    };
+    let args: String = calls()
+        .filter_map(|c| c["function"]["arguments"].as_str())
+        .collect();
+    assert_eq!(
+        (calls().next().unwrap()["id"].as_str(), &*args),
+        (Some("t1"), "{\"a\":1}")
+    );
+    assert!(
+        b.contains("\"finish_reason\":\"tool_calls\"") && !b.contains("zz"),
+        "{b}"
+    );
+
+    // and the other way
+    let r = json!({
+        "model": "gpt", "max_tokens": 9,
+        "messages": [
+            {"role": "user", "content": [
+                {"type": "image", "source": source},
+                {"type": "text", "text": "look"},
+            ]},
+            {"role": "assistant", "content": [
+                {"type": "redacted_thinking", "data": "zz"},
+                {"type": "tool_use", "id": "t0", "name": "f", "input": {"a": 0}}]},
+            {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "t0", "content": "zero"}]},
+        ],
+        "tools": [{"name": "f", "input_schema": form}],
+        "tool_choice": {"type": "tool", "name": "f"},
+    });
+    let (s, v) = n.ask(MESSAGES, "", r).await;
+    assert_eq!((s, &v["stop_reason"]), (200, &json!("tool_use")), "{v}");
+    let call = v["content"].as_array().unwrap().last().unwrap();
+    assert_eq!(
+        (&call["name"], &call["input"]),
+        (&json!("f"), &json!({"a": 1}))
+    );
+    let (_, b) = gpt.last();
+    let picture = &b["messages"][0]["content"][0]["image_url"]["url"];
+    assert_eq!(picture, "data:image/png;base64,AAAA");
+    assert_eq!(
+        b["messages"][1]["tool_calls"][0]["function"]["arguments"],
+        "{\"a\":0}"
+    );
+    assert_eq!(b["messages"][2]["role"], "tool");
+    assert_eq!(b["tool_choice"]["function"]["name"], "f");
+    assert!(!b.to_string().contains("zz"), "{b}");
+    for (theirs, ours) in [
+        ("stop", "end_turn"),
+        ("length", "max_tokens"),
+        ("function_call", "tool_use"),
+        ("content_filter", "refusal"),
+    ] {
+        let r = json!({"model": "gpt", "max_tokens": 9, "messages": [{"role": "user", "content": theirs}]});
+        let (_, v) = n.ask(MESSAGES, "", r).await;
+        assert_eq!(v["stop_reason"], ours, "{theirs}: {v}");
+    }
+}
