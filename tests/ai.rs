@@ -8,7 +8,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 
 mod common;
-use common::free_port;
+use common::{Start, free_port};
 
 /// A provider that answers with what `f` makes of the head and the body.
 struct Fake {
@@ -721,8 +721,7 @@ impl Real {
             .args(["run", "--config"])
             .arg(dir.join("Nginrfile"))
             .stdout(std::fs::File::create(dir.join("log")).unwrap())
-            .spawn()
-            .unwrap()
+            .start()
     }
     async fn up(&self) {
         for _ in 0..200 {
@@ -750,7 +749,7 @@ impl Real {
         c.stderr(std::process::Stdio::piped());
         let input = input.to_string();
         tokio::task::spawn_blocking(move || {
-            let mut p = c.spawn().unwrap();
+            let mut p = c.start();
             let _ = writeln!(p.stdin.take().unwrap(), "{input}");
             let o = p.wait_with_output().unwrap();
             let all = [o.stdout, o.stderr].concat();
@@ -924,8 +923,7 @@ async fn what_was_used_survives_a_restart_and_keys_stay_hidden() {
             .arg(&file)
             .env("AI_TEST_KEY", "sk-hidden-one")
             .stdout(std::process::Stdio::null())
-            .spawn()
-            .unwrap();
+            .start();
         for _ in 0..100 {
             if TcpStream::connect(("127.0.0.1", port)).await.is_ok() {
                 break;

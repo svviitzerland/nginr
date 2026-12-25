@@ -1,6 +1,7 @@
 //! Plugins: what they can do, what they can not, and how they get here.
 
 mod common;
+use common::Start;
 
 use nginr::plugins::Plugin;
 use serde_json::{Value, json};
@@ -284,8 +285,7 @@ fn serve(dir: tempfile::TempDir, port: u16, conf: &str) -> Running {
     let c = common::nginr()
         .args(["run", "--config", p.to_str().unwrap()])
         .env("NGINR_DATA", dir.path())
-        .spawn()
-        .unwrap();
+        .start();
     let r = Running(c, dir);
     wait("nginr", || {
         std::net::TcpStream::connect(("127.0.0.1", port)).is_ok()

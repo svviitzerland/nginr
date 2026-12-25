@@ -6,7 +6,7 @@ use serde_json::{Value, json};
 use std::time::Duration;
 
 mod common;
-use common::free_port;
+use common::{Start, free_port};
 
 const PASSWORD: &str = "correct horse battery";
 
@@ -81,8 +81,7 @@ impl Real {
             .env("NGINR_DATA", dir.join("data"))
             .env("NGINR_PLUGINS", dir.join("none"))
             .stdout(std::fs::File::create(dir.join("log")).unwrap())
-            .spawn()
-            .unwrap()
+            .start()
     }
     async fn up(&self) {
         for _ in 0..200 {
@@ -109,7 +108,7 @@ impl Real {
         c.stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
-        let mut p = c.spawn().unwrap();
+        let mut p = c.start();
         let _ = writeln!(p.stdin.take().unwrap(), "{input}");
         let o = p.wait_with_output().unwrap();
         let all = [o.stdout, o.stderr].concat();
