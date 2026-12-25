@@ -272,6 +272,9 @@ impl LogFile {
         use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt, fchown};
         let old = self.file.metadata()?;
         let mode = old.mode() & 0o777;
+        if let Some(d) = self.path.parent().filter(|d| !d.exists()) {
+            let _ = std::fs::create_dir_all(d);
+        }
         let made = std::fs::OpenOptions::new()
             .create_new(true)
             .append(true)

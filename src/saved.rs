@@ -16,9 +16,13 @@ use base64::engine::general_purpose::STANDARD;
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 const FILE: &str = "saved.json";
 const SECRET: &str = "secret.key";
+
+/// Set while the server starts. A broken file is no reason not to start at all.
+pub static STARTING: AtomicBool = AtomicBool::new(false);
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct Saved {
@@ -185,7 +189,21 @@ impl Saved {
         use std::io::ErrorKind::{NotFound, PermissionDenied};
         let p = storage.join(FILE);
         match std::fs::read(&p) {
-            Ok(b) => serde_json::from_slice(&b).map_err(|e| format!("{}: {e}", p.display())),
+            Ok(b) => match serde_json::from_slice(&b) {
+                Err(e) if STARTING.load(Ordering::Relaxed) => {
+                    // every other site can still be served
+                    let to = storage.join(format!("{FILE}.broken"));
+                    std::fs::rename(&p, &to).map_err(|e| format!("{}: {e}", p.display()))?;
+                    tracing::error!(
+                        "{} can not be read ({e}). Going on without the sites, providers and keys \
+                         that were added by command. The file is kept as {}",
+                        p.display(),
+                        to.display()
+                    );
+                    Ok(Saved::default())
+                }
+                r => r.map_err(|e| format!("{}: {e}", p.display())),
+            },
             Err(e) if e.kind() == NotFound => Ok(Saved::default()),
             Err(e) if e.kind() == PermissionDenied => {
                 tracing::error!("{}: {e}", p.display());
@@ -224,9 +242,12 @@ pub async fn change<T>(
 }
 
 fn secret(storage: &Path, create: bool) -> Result<LessSafeKey, String> {
+    use std::io::ErrorKind::NotFound;
     let own = std::env::var_os("NGINR_SECRET_FILE").map(PathBuf::from);
     let file = own.clone().unwrap_or_else(|| storage.join(SECRET));
-    let text = if create && own.is_none() {
+    // one that is there stays, even if it is not what it should be: it may open what is saved
+    let none = || std::fs::metadata(&file).map_or_else(|e| e.kind() == NotFound, |m| m.len() == 0);
+    let text = if create && own.is_none() && none() {
         let (s, kept) = crate::tls::internal::secret(&file);
         kept?;
         s
@@ -333,5 +354,30 @@ mod tests {
         assert!(std::fs::read_to_string(&p).unwrap().contains("later"));
         std::fs::write(&p, "{").unwrap();
         assert!(Saved::load(dir.path()).is_err());
+        STARTING.store(true, Ordering::Relaxed);
+        let s = Saved::load(dir.path());
+        STARTING.store(false, Ordering::Relaxed);
+        assert!(s.unwrap().sites.is_empty() && !p.exists());
+        let kept = dir.path().join("saved.json.broken");
+        assert_eq!(std::fs::read_to_string(kept).unwrap(), "{");
+    }
+
+    #[test]
+    fn a_secret_that_is_there_is_never_replaced() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join(SECRET);
+        for broken in [
+            "short",
+            "\u{fffd} not a secret of ours, but long enough to be one",
+        ] {
+            std::fs::write(&p, broken).unwrap();
+            let _ = secret(dir.path(), true);
+            assert_eq!(std::fs::read_to_string(&p).unwrap(), broken);
+        }
+        std::fs::remove_file(&p).unwrap();
+        // something that can not be read
+        std::fs::create_dir(&p).unwrap();
+        assert!(secret(dir.path(), true).is_err());
+        assert!(crate::tls::internal::secret(&p).1.is_err());
     }
 }
