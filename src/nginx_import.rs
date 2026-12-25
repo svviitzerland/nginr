@@ -801,13 +801,18 @@ fn nested(d: &Dir, f: &dyn Fn(&Dir) -> bool) -> Option<usize> {
 
 fn http_server(ctx: &mut Ctx, own: &[Dir], inherited: &[Dir]) -> Option<String> {
     // nginx drops the outer list where an inner one begins, nginr applies both
-    let rules = |d: &Dir| matches!(d.name.as_str(), "allow" | "deny");
-    if own.iter().chain(inherited).any(rules)
-        && let Some(l) = own.iter().find_map(|d| nested(d, &rules))
-    {
-        ctx.warn(format!(
-            "line {l}: this location has its own allow and deny list. nginx uses it instead of the outer list, nginr applies both"
-        ));
+    for (names, what) in [
+        (&["allow", "deny"][..], "allow and deny list"),
+        (&["limit_req"][..], "limit_req"),
+    ] {
+        let rules = |d: &Dir| names.contains(&d.name.as_str());
+        if own.iter().chain(inherited).any(rules)
+            && let Some(l) = own.iter().find_map(|d| nested(d, &rules))
+        {
+            ctx.warn(format!(
+                "line {l}: this location has its own {what}. nginx uses it instead of the outer one, nginr applies both"
+            ));
+        }
     }
     ctx.servers_seen += 1;
     let me = ctx.http_seen;
@@ -2464,6 +2469,11 @@ mod tests {
         let c =
             conv("server { listen 80; deny all; location /a { location /a/b { allow all; } } }");
         assert!(c.warnings.iter().any(|w| w.contains("applies both")));
+        let c = conv(
+            "limit_req_zone $binary_remote_addr zone=a:1m rate=1r/s;
+            server { listen 80; limit_req zone=a; location /b { limit_req zone=a burst=9; } }",
+        );
+        assert!(c.warnings.iter().any(|w| w.contains("own limit_req")));
     }
 
     #[test]
