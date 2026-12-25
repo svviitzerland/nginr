@@ -10,6 +10,16 @@ use std::time::Duration;
 mod common;
 use common::free_port;
 
+/// Copied by a process of its own. A file that this one has open for writing is passed on to
+/// whatever another test starts at that moment, and Linux does not run it until that is over.
+fn install(bin: &std::path::Path) {
+    let cp = Command::new("cp")
+        .arg(env!("CARGO_BIN_EXE_nginr"))
+        .arg(bin)
+        .status();
+    assert!(cp.unwrap().success());
+}
+
 /// Leaves no server behind when a test fails: whoever has the admin API is told to stop.
 struct Stop(String);
 
@@ -126,7 +136,7 @@ fn tunnel_through(upgrades: usize) {
     )
     .unwrap();
     let bin = d.path().join("nginr");
-    std::fs::copy(env!("CARGO_BIN_EXE_nginr"), &bin).unwrap();
+    install(&bin);
     let address = format!("localhost:{admin}");
     let _stop = Stop(address.clone());
     let ctl = |cmd: &str| {
@@ -166,7 +176,7 @@ fn tunnel_through(upgrades: usize) {
     assert!(!out.status.success(), "{out:?}");
     std::fs::write(&conf, good).unwrap();
     std::fs::remove_file(&bin).unwrap();
-    std::fs::copy(env!("CARGO_BIN_EXE_nginr"), &bin).unwrap();
+    install(&bin);
     for _ in 0..upgrades {
         wait(true);
         let out = ctl("upgrade");
