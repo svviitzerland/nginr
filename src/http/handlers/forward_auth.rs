@@ -141,7 +141,8 @@ impl Handler for ForwardAuth {
             ctx.upstream = upstream;
             let (head, body) = answer.into_parts();
             // read to the end, so that the connection can be used again
-            let _ = crate::http::read_body(body, 64 * 1024).await;
+            let rest = crate::http::read_body(body, 64 * 1024);
+            let _ = tokio::time::timeout(std::time::Duration::from_secs(1), rest).await;
             // what the client sent under these names is never passed on
             for (_, to) in &self.copy {
                 remove_alike(req.headers_mut(), to.as_str());

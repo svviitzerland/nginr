@@ -35,6 +35,7 @@ pub mod stats;
 
 use crate::config::parser::Node;
 use crate::http::{BoxFut, Ctx, Handler, HandlerResult, Next, Req, Resp, full_body, pieces_body};
+use crate::proxy::watch::{at, now_ms};
 use bytes::Bytes;
 use http::{HeaderValue, Method, StatusCode, header};
 use http_body_util::{BodyExt, StreamBody};
@@ -46,7 +47,8 @@ use serde_json::value::RawValue;
 use serde_json::{Value, json};
 use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
-use std::time::Duration;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant};
 
 /// How many places one request tries at most.
 const TRIES: usize = 8;
@@ -55,6 +57,10 @@ const REST: Duration = Duration::from_secs(10);
 /// After our key was refused. Somebody has to do something about it.
 const REFUSED: Duration = Duration::from_secs(60);
 const LONGEST_REST: Duration = Duration::from_secs(300);
+/// How many times its limit a stream may take to begin while the provider says it is alive.
+const PATIENCE: u32 = 5;
+/// A connection that was idle can be closed just as it is used again. That shows at once.
+const STALE: Duration = Duration::from_secs(1);
 /// How long a stream may be silent once it runs.
 const SILENCE: Duration = Duration::from_secs(300);
 /// The largest answer that is not a stream.
@@ -695,10 +701,24 @@ impl Ai {
             } else {
                 self.timeout.1
             };
-            let attempt = attempt(&ask, t, place, to, &mut bill);
-            let r = match tokio::time::timeout(limit, attempt).await {
-                Ok(r) => r,
-                Err(_) => {
+            let alive = AtomicU64::new(now_ms());
+            let r = {
+                let mut attempt = std::pin::pin!(attempt(&ask, t, place, to, &mut bill, &alive));
+                let end = Instant::now() + limit * PATIENCE;
+                loop {
+                    let seen = alive.load(Ordering::Relaxed);
+                    let due = end.min(at(seen) + limit);
+                    match tokio::time::timeout_at(due.into(), attempt.as_mut()).await {
+                        Ok(r) => break Some(r),
+                        // a model that waits or thinks sends comments
+                        Err(_) if Instant::now() < end && alive.load(Ordering::Relaxed) > seen => {}
+                        Err(_) => break None,
+                    }
+                }
+            };
+            let r = match r {
+                Some(r) => r,
+                None => {
                     if !bill.free {
                         bill.lost += ask.guess;
                     }
@@ -839,55 +859,64 @@ async fn attempt(
     place: usize,
     to: Api,
     bill: &mut Bill,
+    alive: &AtomicU64,
 ) -> Result<(Busy, Begun), Trouble> {
     let p = &t.provider;
     let body = ask.body(t, to).map_err(Trouble::Client)?;
-    let mut b = http::Request::post(format!("{}{}", p.places[place].base, to.path()))
-        .header(header::CONTENT_TYPE, "application/json")
-        .header(
-            header::ACCEPT,
-            if ask.stream {
-                "text/event-stream"
-            } else {
-                "application/json"
-            },
-        )
-        .header(header::USER_AGENT, "nginr");
-    b = p.sign(b, to.is_anthropic());
-    if to.is_anthropic() {
-        let same = ask.api == to;
-        let v = ask.version.clone().filter(|_| same);
-        b = b.header(
-            "anthropic-version",
-            v.unwrap_or(HeaderValue::from_static(VERSION)),
-        );
-        if let Some(v) = ask.beta.clone().filter(|_| same) {
-            b = b.header("anthropic-beta", v);
+    let make = |body: VecDeque<Bytes>| {
+        let b = http::Request::post(format!("{}{}", p.places[place].base, to.path()))
+            .header(header::CONTENT_TYPE, "application/json")
+            .header(
+                header::ACCEPT,
+                if ask.stream {
+                    "text/event-stream"
+                } else {
+                    "application/json"
+                },
+            )
+            .header(header::USER_AGENT, "nginr");
+        let mut b = p.sign(b, to.is_anthropic());
+        if to.is_anthropic() {
+            let same = ask.api == to;
+            let v = ask.version.clone().filter(|_| same);
+            b = b.header(
+                "anthropic-version",
+                v.unwrap_or(HeaderValue::from_static(VERSION)),
+            );
+            if let Some(v) = ask.beta.clone().filter(|_| same) {
+                b = b.header("anthropic-beta", v);
+            }
         }
-    }
+        b.body(pieces_body(body))
+    };
     let nobody = |why: String| {
         let f = Fail::new(StatusCode::BAD_GATEWAY, "The model can not be reached.");
         Trouble::Next(f, REST, why)
     };
-    let req = b
-        .body(pieces_body(body))
-        .map_err(|e| nobody(e.to_string()))?;
+    let req = make(body.clone()).map_err(|e| nobody(e.to_string()))?;
     let busy = Busy::new(p, place);
     bill.sent = true;
-    let r = crate::proxy::transport::client(&Default::default())
-        .request(req)
-        .await
-        .map_err(|e| match std::error::Error::source(&e) {
-            Some(s) => nobody(format!("{e}: {s}")),
-            None => nobody(e.to_string()),
-        })?;
+    let client = crate::proxy::transport::client(&Default::default());
+    let t0 = Instant::now();
+    let mut r = client.request(req).await;
+    if let Err(e) = &r
+        && t0.elapsed() < STALE
+        && hung_up(e)
+        && let Ok(again) = make(body)
+    {
+        r = client.request(again).await;
+    }
+    let r = r.map_err(|e| match std::error::Error::source(&e) {
+        Some(s) => nobody(format!("{e}: {s}")),
+        None => nobody(e.to_string()),
+    })?;
     let (head, body) = r.into_parts();
     if !head.status.is_success() {
         if head.status == StatusCode::NOT_FOUND && t.model.contains('*') {
             // the client made this name up, that is no reason to leave the others waiting
             return Err(Trouble::Client(no_model()));
         }
-        return Err(refused(head, body).await);
+        return Err(refused(head, body, p.is("openrouter")).await);
     }
     let kind = head.headers.get(header::CONTENT_TYPE);
     let is_stream = kind.is_some_and(|k| k.as_bytes().starts_with(b"text/event-stream"));
@@ -902,6 +931,14 @@ async fn attempt(
             Ok(v @ Value::Object(_)) => v,
             _ => return Err(nobody("the answer is not JSON".into())),
         };
+        if !v["error"].is_null() {
+            // OpenRouter puts the status in there when its own provider failed
+            let kind = v["error"]["code"].as_u64().unwrap_or(0);
+            if matches!(kind, 400 | 413 | 422) {
+                return Err(said_no(StatusCode::BAD_REQUEST, &v));
+            }
+            return Err(nobody(format!("the answer is an error ({kind})")));
+        }
         bill.usage.read(&v);
         if ask.api != Api::Embeddings {
             bill.usage.guess = guess(whole.len());
@@ -924,6 +961,7 @@ async fn attempt(
             (Api::Messages, Api::Chat) => Form::ToMessages(Default::default()),
             _ => Form::Same {
                 hide: to == Api::Chat && !count,
+                ended: false,
             },
         },
         ready: VecDeque::new(),
@@ -934,12 +972,12 @@ async fn attempt(
     });
     // Until the first event nothing has reached the client, and another target can still
     // take over. Some providers say only here that they are overloaded.
-    f.begin().await.map_err(nobody)?;
+    f.begin(alive).await.map_err(nobody)?;
     Ok((busy, Begun::Stream(f)))
 }
 
 /// What an answer that is not a 2xx means.
-async fn refused(head: http::response::Parts, body: Incoming) -> Trouble {
+async fn refused(head: http::response::Parts, body: Incoming, openrouter: bool) -> Trouble {
     let status = head.status;
     let s = status.as_u16();
     let after = head.headers.get(header::RETRY_AFTER);
@@ -953,6 +991,13 @@ async fn refused(head: http::response::Parts, body: Incoming) -> Trouble {
         )
     };
     match s {
+        // OpenRouter also says this to a prompt it does not like. That is one client's, and
+        // the others can go on.
+        403 if openrouter => next(
+            StatusCode::BAD_GATEWAY,
+            "The model can not be used for this.",
+            Duration::ZERO,
+        ),
         // what a provider says here can have parts of our key in it
         401..=404 => next(
             StatusCode::BAD_GATEWAY,
@@ -980,20 +1025,86 @@ async fn refused(head: http::response::Parts, body: Incoming) -> Trouble {
             let v: Value = serde_json::from_slice(&b).unwrap_or_default();
             // Gemini puts it into a list
             let v = if v.is_array() { &v[0] } else { &v };
-            let e = &v["error"];
-            let said = e["message"]
-                .as_str()
-                .or(e.as_str())
-                .or(v["message"].as_str());
-            let said = said.unwrap_or("The provider did not accept the request.");
-            Trouble::Client(Fail {
-                more: json!({"param": e["param"], "code": e["code"]}),
-                ..Fail::new(status, said.chars().take(4000).collect::<String>())
-            })
+            let said = v["error"]["message"].as_str().or(v["error"].as_str());
+            if said.is_some_and(is_about_us) {
+                return next(
+                    StatusCode::BAD_GATEWAY,
+                    "The model can not be used at the moment.",
+                    REFUSED,
+                );
+            }
+            said_no(status, v)
         }
         // a 3xx too: our key goes nowhere but where the config says
         _ => next(StatusCode::BAD_GATEWAY, "The model failed to answer.", REST),
     }
+}
+
+/// The provider did not like the request, and the client hears why.
+fn said_no(status: StatusCode, v: &Value) -> Trouble {
+    let e = &v["error"];
+    let said = e["message"]
+        .as_str()
+        .or(e.as_str())
+        .or(v["message"].as_str());
+    let said = said.unwrap_or("The provider did not accept the request.");
+    Trouble::Client(Fail {
+        more: json!({"param": e["param"], "code": e["code"]}),
+        ..Fail::new(status, said.chars().take(4000).collect::<String>())
+    })
+}
+
+/// Gemini and xAI answer 400 to a key that is wrong, and Anthropic when the account is empty.
+/// Only at the beginning: further on it may repeat what the client wrote.
+fn is_about_us(said: &str) -> bool {
+    let said = said.trim_start().to_ascii_lowercase();
+    let all = [
+        "api key",
+        "incorrect api key",
+        "invalid api key",
+        "your credit balance",
+    ];
+    all.iter().any(|a| said.starts_with(a))
+}
+
+/// Whether the connection ended before a byte of an answer.
+fn hung_up(e: &hyper_util::client::legacy::Error) -> bool {
+    let mut e: Option<&(dyn std::error::Error + 'static)> = std::error::Error::source(e);
+    while let Some(s) = e {
+        if let Some(h) = s.downcast_ref::<hyper::Error>()
+            && h.is_incomplete_message()
+        {
+            return true;
+        }
+        if let Some(i) = s.downcast_ref::<std::io::Error>() {
+            use std::io::ErrorKind::{BrokenPipe, ConnectionReset};
+            return matches!(i.kind(), ConnectionReset | BrokenPipe);
+        }
+        e = s.source();
+    }
+    false
+}
+
+/// Whether an event is the last one of an answer or tells how it ended. Without reading it
+/// as JSON: this is asked of every event.
+fn is_end(e: &sse::Event) -> bool {
+    let names = [
+        "message_stop",
+        "response.completed",
+        "response.incomplete",
+        "response.failed",
+    ];
+    if e.data == "[DONE]" || names.contains(&e.name.as_str()) {
+        return true;
+    }
+    let value = |key: &str| {
+        let at = e.data.find(key)? + key.len();
+        Some(e.data[at..].trim_start_matches([' ', ':']))
+    };
+    let kind = value("\"type\"").unwrap_or("");
+    let kind = kind.strip_prefix('"').and_then(|k| k.split('"').next());
+    kind.is_some_and(|k| names.contains(&k))
+        || value("\"finish_reason\"").is_some_and(|v| v.starts_with('"'))
 }
 
 /// What a request took, as the provider counts it.
@@ -1083,8 +1194,10 @@ impl Drop for Bill {
 
 enum Form {
     /// Passed on as it comes. `hide`: but not the usage, which the client did not ask for.
+    /// `ended`: the provider has said that this is all.
     Same {
         hide: bool,
+        ended: bool,
     },
     ToChat(convert::ToChat),
     ToMessages(convert::ToMessages),
@@ -1106,12 +1219,13 @@ struct Flow {
 
 impl Flow {
     /// Read until the first event. An error if that is one.
-    async fn begin(&mut self) -> Result<(), String> {
+    async fn begin(&mut self, alive: &AtomicU64) -> Result<(), String> {
         while self.ready.iter().all(|b| b.starts_with(b":")) {
             if self.over {
                 return Err("the stream ended before it began".into());
             }
             self.more(true).await?;
+            alive.store(now_ms(), Ordering::Relaxed);
         }
         Ok(())
     }
@@ -1167,7 +1281,8 @@ impl Flow {
         self.usage.read(&v);
         let mut out = Vec::new();
         match &mut self.form {
-            Form::Same { hide } => {
+            Form::Same { hide, ended } => {
+                *ended |= is_end(&e);
                 let only_usage =
                     v["usage"].is_object() && v["choices"].as_array().is_some_and(Vec::is_empty);
                 if !(*hide && only_usage) {
@@ -1189,7 +1304,7 @@ impl Flow {
     fn end(&mut self) -> Result<(), String> {
         let mut out = Vec::new();
         let done = match &mut self.form {
-            Form::Same { .. } => true,
+            Form::Same { ended, .. } => *ended,
             Form::ToChat(c) => c.is_done(),
             Form::ToMessages(c) => c.end(&mut out) || c.is_done(),
         };

@@ -156,6 +156,7 @@ pub struct Plugin {
     pub about: About,
     engine: Engine,
     module: Module,
+    waiting: Arc<tokio::sync::Semaphore>,
 }
 
 /// A plugin with memory of its own.
@@ -173,6 +174,7 @@ struct State {
     /// Without one it can not ask for anything.
     rt: Option<tokio::runtime::Handle>,
     left: u32,
+    waiting: Arc<tokio::sync::Semaphore>,
     until: Instant,
 }
 
@@ -208,6 +210,7 @@ impl Plugin {
             return Err("it has pages, and code that nothing would run".into());
         }
         Ok(Plugin {
+            waiting: Arc::new(tokio::sync::Semaphore::new(WAITING)),
             about,
             engine,
             module,
@@ -263,6 +266,7 @@ impl Plugin {
             base,
             rt,
             left: REQUESTS,
+            waiting: self.waiting.clone(),
             until: Instant::now() + CALL,
         };
         let mut store = Store::new(&self.engine, state);
@@ -355,6 +359,9 @@ pub struct Pool {
 
 /// How many run at once, each with a thread.
 const AT_ONCE: usize = 64;
+/// How many of those may wait for another server. The rest is for those who need none: with
+/// a login server that hangs, whoever is logged in still gets in.
+const WAITING: usize = 32;
 const KEEP: usize = 16;
 /// Starts afresh after that, in case it never frees memory.
 const CALLS: u32 = 10_000;
@@ -488,6 +495,7 @@ fn send(s: &State, r: &Value) -> Result<(u16, String), String> {
     };
     let body = r["body"].as_str().unwrap_or("").to_string();
     let limit = REQUEST.min(s.until.saturating_duration_since(Instant::now()));
+    let _turn = (s.waiting.try_acquire()).map_err(|_| "too many are waiting already")?;
     let rt = s.rt.as_ref().ok_or("it can not ask for anything here")?;
     let (status, b) = rt.block_on(fetch(method, &to, &headers, body, limit))?;
     Ok((status.as_u16(), String::from_utf8_lossy(&b).into_owned()))

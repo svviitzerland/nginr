@@ -528,10 +528,12 @@ impl ToChat {
                     "input_json_delta" if self.calls > 0 => json!({"tool_calls": [{
                         "index": self.calls - 1, "function": {"arguments": d["partial_json"]},
                     }]}),
-                    _ => return,
+                    // it thinks. The client gets a sign of life at least.
+                    _ => return out.push(Bytes::from_static(b": ping\n\n")),
                 };
                 out.push(line(&self.chunk(delta, Value::Null)));
             }
+            "ping" => out.push(Bytes::from_static(b": ping\n\n")),
             "message_delta" => {
                 self.add(&v["usage"]);
                 if let Some(s) = v["delta"]["stop_reason"].as_str() {
@@ -625,6 +627,10 @@ impl ToMessages {
                 self.block(None, json!({"type": "text", "text": ""}), out);
             }
             self.delta(json!({"type": "text_delta", "text": said}), out);
+        }
+        let thinks = |k: &str| !text(&c["delta"][k]).is_empty();
+        if thinks("reasoning") || thinks("reasoning_content") {
+            out.push(event(&json!({"type": "ping"})));
         }
         for t in list(&c["delta"]["tool_calls"]) {
             let i = num(&t["index"]);
@@ -795,6 +801,7 @@ mod tests {
             assert!(r.push(&b));
         }
         std::iter::from_fn(|| r.next())
+            .filter(|e| !e.data.is_empty())
             .map(|e| read(&e).unwrap_or(e.data.into()))
             .collect()
     }

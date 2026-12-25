@@ -218,8 +218,10 @@ impl Key {
     /// Those that run at the same time count with what they may need.
     pub fn enter(&self, tokens: u64) -> Result<(), Duration> {
         for (i, l) in self.limits.iter().enumerate() {
+            let mut spent = true;
             let ok = l.count.with(|s| {
                 if s.used + s.open >= l.max {
+                    spent = s.used >= l.max;
                     return false;
                 }
                 match l.requests {
@@ -236,6 +238,8 @@ impl Key {
                     });
                 }
                 let left = l.count.secs - now() % l.count.secs;
+                // those that run now have it, and may give most of it back
+                let left = if spent { left } else { left.min(RUNNING) };
                 return Err(Duration::from_secs(left));
             }
         }
@@ -252,6 +256,9 @@ impl Key {
         }
     }
 }
+
+/// When to ask again if only requests that still run are in the way, in seconds.
+const RUNNING: u64 = 5;
 
 /// Of a key, a provider or a model.
 pub fn good_name(name: &str) -> Result<(), String> {
