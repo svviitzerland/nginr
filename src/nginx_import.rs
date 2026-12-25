@@ -292,12 +292,47 @@ struct Ctx {
     zones: HashMap<String, String>,
     matchers: usize,
     servers_seen: usize,
+    http_seen: usize,
+    ports: HashMap<String, Port>,
     /// `location @name` blocks of the server at hand.
     named: HashMap<String, Vec<Dir>>,
     /// What the server at hand hands down to its locations.
     server: Inh,
     /// A plain listener speaks HTTP/2.
     h2c: bool,
+}
+
+/// Who answers on a port when no name fits. Servers go by their number.
+#[derive(Default)]
+struct Port {
+    first: usize,
+    /// The one with `default_server`.
+    default: Option<usize>,
+    /// A server without a name answers to all of them already.
+    nameless: bool,
+}
+
+/// Note the ports of server number `n`.
+fn collect_ports(ports: &mut HashMap<String, Port>, n: usize, own: &[Dir]) {
+    let named = own
+        .iter()
+        .filter(|d| d.name == "server_name")
+        .flat_map(|d| &d.args)
+        .any(|a| a != "_" && !a.is_empty());
+    for d in own.iter().filter(|d| d.name == "listen") {
+        // warnings come when the server is converted
+        let Some(l) = parse_listen(&mut Ctx::default(), d) else {
+            continue;
+        };
+        let p = ports.entry(l.port).or_insert_with(|| Port {
+            first: n,
+            ..Port::default()
+        });
+        p.nameless |= !named;
+        if d.args.iter().any(|a| a == "default_server") {
+            p.default = Some(n);
+        }
+    }
 }
 
 impl Ctx {
@@ -515,6 +550,8 @@ fn secs(s: &str) -> Option<u64> {
         'h' => 3600,
         'm' => 60,
         's' => 1,
+        'M' => 30 * 86400,
+        'y' => 365 * 86400,
         _ => 0,
     };
     let num = if mul == 0 { s } else { &s[..s.len() - 1] };
@@ -773,6 +810,8 @@ fn http_server(ctx: &mut Ctx, own: &[Dir], inherited: &[Dir]) -> Option<String> 
         ));
     }
     ctx.servers_seen += 1;
+    let me = ctx.http_seen;
+    ctx.http_seen += 1;
     let mut dirs: Vec<Dir> = inherited
         .iter()
         .filter(|i| !own.iter().any(|d| d.name == i.name))
@@ -798,6 +837,7 @@ fn http_server(ctx: &mut Ctx, own: &[Dir], inherited: &[Dir]) -> Option<String> 
     let h2_on = |d: &Dir| d.name == "http2" && d.args.first().is_some_and(|a| a == "on");
     ctx.h2c |= dirs.iter().any(h2_on) && listens.iter().all(|l| !l.ssl);
     let mut names = Vec::new();
+    let mut patterns = None;
     for d in dirs.iter().filter(|d| d.name == "server_name") {
         for n in &d.args {
             if n == "_" || n.is_empty() {
@@ -808,6 +848,7 @@ fn http_server(ctx: &mut Ctx, own: &[Dir], inherited: &[Dir]) -> Option<String> 
                     "line {}: server_name {n} with a pattern or a variable is not supported; skipped",
                     d.line
                 ));
+                patterns = Some(d.line);
                 continue;
             }
             match n.strip_prefix('.') {
@@ -819,6 +860,25 @@ fn http_server(ctx: &mut Ctx, own: &[Dir], inherited: &[Dir]) -> Option<String> 
                     push_unique(&mut names, n.clone())
                 }
                 None => ctx.warn(format!("server_name {n:?} is not a host name, left out")),
+            }
+        }
+    }
+    let first = |l: &Listen| {
+        let p = ctx.ports.get(&l.port);
+        p.is_none_or(|p| p.default.unwrap_or(p.first) == me)
+    };
+    // without its names it would answer to every other name too
+    if let Some(line) = patterns.filter(|_| names.is_empty() && !listens.iter().any(first)) {
+        ctx.warn(format!(
+            "line {line}: this server has only names that can not be converted, so it is left out"
+        ));
+        return None;
+    }
+    let mut all_names: Vec<String> = Vec::new();
+    if !names.is_empty() && !listens.iter().any(|l| l.ssl) {
+        for l in &listens {
+            if (ctx.ports.get(&l.port)).is_some_and(|p| p.default == Some(me) && !p.nameless) {
+                push_unique(&mut all_names, format!("http://:{}", l.port));
             }
         }
     }
@@ -890,7 +950,9 @@ fn http_server(ctx: &mut Ctx, own: &[Dir], inherited: &[Dir]) -> Option<String> 
         }
     }
     emit_block(ctx, &dirs, &inh, None, 1, &mut body);
-    Some(site(&addresses(&listens, &names).join(", "), &body))
+    let mut all = addresses(&listens, &names);
+    all.extend(all_names);
+    Some(site(&all.join(", "), &body))
 }
 
 /// The usual PHP setup, `location /` with a `try_files` that ends in index.php and
@@ -1136,19 +1198,36 @@ fn emit_block(
                 let same = |x: &&Dir| {
                     x.name == d.name && x.args.first().is_some_and(|b| b.eq_ignore_ascii_case(a0))
                 };
+                let expires =
+                    |x: &Dir| x.name == "expires" && x.args.first().is_none_or(|a| a != "off");
+                let twice = a0.eq_ignore_ascii_case("cache-control") && dirs.iter().any(expires);
                 let more = match dirs.iter().filter(same).count() {
-                    1 => "",
+                    1 if !twice => "",
                     _ => "+",
                 };
                 let field = format!("{more}{}", a[0]);
                 out.push(ind(n, &format!("header {} {}", q(&field), q(&v))));
             }
             "expires" if a0 == "off" => {}
-            "expires" if a0 == "max" => out.push(ind(n, "header Cache-Control max-age=315360000")),
-            "expires" => match secs(a0) {
-                Some(s) => out.push(ind(n, &format!("header Cache-Control \"max-age={s}\""))),
-                None => out.push(ind(n, &ctx.unsupported(d))),
-            },
+            "expires" => {
+                let age = match a0 {
+                    "max" => Some(315360000),
+                    _ => secs(a0),
+                };
+                // nginx sends both, `expires` and an `add_header Cache-Control`
+                let more = dirs.iter().any(|x| {
+                    let field = x.args.first().map_or("", String::as_str);
+                    x.name == "add_header" && field.eq_ignore_ascii_case("cache-control")
+                });
+                let more = if more { "+" } else { "" };
+                match age {
+                    Some(s) => out.push(ind(
+                        n,
+                        &format!("header {more}Cache-Control \"max-age={s}\""),
+                    )),
+                    None => out.push(ind(n, &ctx.unsupported(d))),
+                }
+            }
             "gzip" => {
                 if a0 == "on" {
                     out.push(ind(n, "encode gzip zstd"));
@@ -1845,6 +1924,20 @@ pub fn convert_in(src: &str, base: Option<&Path>) -> Result<Converted, String> {
             _ => {}
         }
     }
+    let mut n = 0;
+    for d in &dirs {
+        let all: Vec<&Dir> = match d.name.as_str() {
+            "server" => vec![d],
+            "http" => (d.block.iter().flatten())
+                .filter(|x| x.name == "server")
+                .collect(),
+            _ => vec![],
+        };
+        for s in all {
+            collect_ports(&mut ctx.ports, n, s.block.as_deref().unwrap_or(&[]));
+            n += 1;
+        }
+    }
     // Pass 2: sites, in source order.
     let mut sites = Vec::new();
     for d in &dirs {
@@ -2108,6 +2201,32 @@ mod tests {
         )
         .nginrfile;
         assert!(o.contains("php_fastcgi live:9000"), "{o}");
+    }
+
+    #[test]
+    fn who_answers_to_other_names() {
+        let c = conv(
+            r"server { listen 81; server_name a.test; return 200 a; }
+              server { listen 81 default_server; server_name b.test; return 200 b; }
+              server { listen 81; server_name ~^r\d+$; return 200 r; }
+              server { listen 82; server_name ~^r\d+$; return 200 only; }",
+        );
+        let o = &c.nginrfile;
+        assert!(o.contains("http://b.test:81, http://:81 {"), "{o}");
+        assert!(o.contains("http://a.test:81 {"), "{o}");
+        assert!(!o.contains("\"r\""), "{o}");
+        assert!(o.contains(":82 {"), "{o}");
+    }
+
+    #[test]
+    fn expires_next_to_cache_control() {
+        let c = conv("server { listen 81; expires 1y; add_header Cache-Control public; }");
+        let o = &c.nginrfile;
+        assert!(
+            o.contains("header +Cache-Control \"max-age=31536000\""),
+            "{o}"
+        );
+        assert!(o.contains("header +Cache-Control public"), "{o}");
     }
 
     #[test]
