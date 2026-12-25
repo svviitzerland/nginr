@@ -50,11 +50,13 @@ pub fn close_unused() {
 /// One listening socket per worker. On Linux each is its own SO_REUSEPORT socket so the
 /// kernel balances connections across workers (nginx `listen ... reuseport`). Elsewhere the
 /// workers share one socket. `shared`: the config listens on this port on another address
-/// too, which Linux allows only if both sockets say so.
+/// too, which Linux allows only if both sockets say so. `steer`: give a connection to the
+/// worker on the CPU its packets arrive on.
 pub fn bind_group(
     addr: SocketAddr,
     n: usize,
     shared: bool,
+    steer: bool,
 ) -> std::io::Result<Vec<std::net::TcpListener>> {
     let mut out = Vec::with_capacity(n);
     #[cfg(unix)]
@@ -84,8 +86,14 @@ pub fn bind_group(
     }
     #[cfg(target_os = "linux")]
     if STEERABLE && reuseport && out.len() == n && super::workers::pinned() {
-        steer_by_cpu(&out[0], n);
+        match steer {
+            true => steer_by_cpu(&out[0], n),
+            // the sockets of a parent process may have it
+            false => unsteer(&out[0]),
+        }
     }
+    #[cfg(not(target_os = "linux"))]
+    let _ = steer;
     Ok(out)
 }
 

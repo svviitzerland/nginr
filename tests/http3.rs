@@ -509,3 +509,235 @@ async fn a_client_that_takes_nothing_is_not_read_ahead_for() {
     let ours = before.saturating_sub(system);
     assert!(ours < 25 << 20, "{ours} bytes for a client that reads none");
 }
+
+/// An app whose answer depends on the path, byte for byte. It counts its connections.
+async fn odd_app() -> (u16, Arc<std::sync::atomic::AtomicUsize>) {
+    let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = l.local_addr().unwrap().port();
+    let count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let seen = count.clone();
+    tokio::spawn(async move {
+        while let Ok((mut s, _)) = l.accept().await {
+            seen.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            tokio::spawn(async move {
+                let mut b = Vec::new();
+                loop {
+                    let Some(end) = b.windows(4).position(|w| w == b"\r\n\r\n") else {
+                        match s.read_buf(&mut b).await {
+                            Ok(n) if n > 0 => continue,
+                            _ => return,
+                        }
+                    };
+                    let req = String::from_utf8(b.drain(..end + 4).collect()).unwrap();
+                    let path = req.split(' ').nth(1).unwrap();
+                    let big = "0123456789".repeat(40_000);
+                    // each part goes out on its own
+                    let (parts, close): (Vec<String>, bool) = match path {
+                        "/len" => (vec!["HTTP/1.1 200 OK\r\nContent-Length: 5\r\nX-One: A\r\nx-one: b\r\nServer: app\r\n\r\nhello".into()], false),
+                        "/late" => (vec!["HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\n".into(), "he".into(), "llo".into()], false),
+                        "/big" => (vec![format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{big}", big.len())], false),
+                        "/chunks" => (vec!["HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n3\r\nhel\r\n2;x=y\r\nlo\r\n0\r\n\r\n".into()], false),
+                        "/slow-chunks" => (vec!["HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n3\r\nh".into(), "el\r".into(), "\n2\r\nlo\r\n0\r\n".into(), "\r\n".into()], false),
+                        "/trailers" => (vec!["HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nTrailer: X-Sum\r\n\r\n2\r\nhi\r\n0\r\nX-Sum: 42\r\nConnection: x\r\nContent-Length: 7\r\n\r\n".into()], false),
+                        "/close" => (vec!["HTTP/1.1 200 OK\r\n\r\n".into(), "until ".into(), "the end".into()], true),
+                        "/early" => (vec!["HTTP/1.1 103 Early Hints\r\nLink: </a>\r\n\r\nHTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok".into()], false),
+                        "/empty" => (vec!["HTTP/1.1 204 No Content\r\n\r\n".into()], false),
+                        "/same" => (vec!["HTTP/1.1 304 Not Modified\r\nETag: \"x\"\r\nContent-Length: 9\r\n\r\n".into()], false),
+                        "/named" => (vec!["HTTP/1.1 418 Hm\r\nConnection: X-Hop, close\r\nX-Hop: 1\r\nKeep-Alive: timeout=5\r\nX-Kept: 1\r\nContent-Length: 0\r\n\r\n".into()], true),
+                        "/two-lengths" => (vec!["HTTP/1.1 200 OK\r\nContent-Length: 2\r\nContent-Length: 3\r\n\r\nabc".into()], true),
+                        "/nonsense" => (vec!["what is this\r\n\r\n".into()], true),
+                        "/gone" => (vec![], true),
+                        "/cut" => (vec!["HTTP/1.1 200 OK\r\nContent-Length: 50\r\n\r\n".into(), "only this".into()], true),
+                        "/cut-chunks" => (vec!["HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n9\r\nab".into()], true),
+                        "/bad-chunks" => (vec!["HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n2\r\nab\r\nzz\r\n".into()], true),
+                        _ => (vec![format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{req}", req.len())], false),
+                    };
+                    for p in parts {
+                        if s.write_all(p.as_bytes()).await.is_err() {
+                            return;
+                        }
+                        if p.len() < 200 {
+                            tokio::time::sleep(Duration::from_millis(15)).await;
+                        }
+                    }
+                    if close {
+                        return;
+                    }
+                }
+            });
+        }
+    });
+    (port, count)
+}
+
+/// The short way to an upstream must not be told apart from the full pipeline.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_shortcut_to_an_app_answers_like_the_full_pipeline() {
+    let (app, _) = odd_app().await;
+    let (fast, full) = (free_port(), free_port());
+    let proxy = format!("\treverse_proxy 127.0.0.1:{app}");
+    start(fast, &proxy).await;
+    // `vars` is nothing the short way knows
+    start(full, &format!("\tvars a b\n{proxy}")).await;
+    let ((mut a, _q), (mut b, _r)) = (connect(fast).await, connect(full).await);
+    let h2 = reqwest::Client::builder()
+        .danger_accept_invalid_certs(true)
+        .no_proxy()
+        .build()
+        .unwrap();
+    let paths = "len late big chunks slow-chunks trailers close early empty same named \
+                 two-lengths nonsense gone cut cut-chunks bad-chunks other?a=b";
+    let fields = [
+        ("cookie", "a=1"),
+        ("cookie", "b=2"),
+        ("x-forwarded-for", "6.6.6.6"),
+        ("x-forwarded-proto", "gopher"),
+        ("accept", "*/*"),
+        ("te", "trailers"),
+    ];
+    let known = |h: &http::HeaderMap, port: u16| {
+        let mut l: Vec<_> = h
+            .iter()
+            // an error over HTTP/2 says that it is empty on one way only
+            .filter(|(n, v)| *n != "date" && !(*n == "content-length" && *v == "0"))
+            .map(|(n, v)| format!("{n}: {}", v.to_str().unwrap()).replace(&port.to_string(), "P"))
+            .collect();
+        assert!(h.contains_key("date"));
+        l.sort();
+        l
+    };
+    // the app may be told the same things in another order
+    let body = |b: &[u8], port: u16| {
+        let s = String::from_utf8_lossy(b).replace(&port.to_string(), "P");
+        let mut l: Vec<_> = s.to_ascii_lowercase().lines().map(String::from).collect();
+        if s.starts_with("GET /") {
+            l.sort();
+        }
+        l
+    };
+    for p in paths.split_whitespace() {
+        for method in ["GET", "HEAD"] {
+            // a HEAD has no body, and this app sends one anyway
+            if method == "HEAD" && p != "same" && p != "empty" {
+                continue;
+            }
+            let mut got = Vec::new();
+            for (c, port) in [(&mut a, fast), (&mut b, full)] {
+                let url = format!("https://localhost:{port}/{p}");
+                let r = ask(c, method, url, &fields, &[]).await;
+                got.push(r.map_or(None, |(r, b)| {
+                    Some((r.status(), known(r.headers(), port), body(&b, port)))
+                }));
+            }
+            assert_eq!(got[0], got[1], "HTTP/3 {method} {p}");
+            assert_eq!(
+                got[0].is_none(),
+                p.contains("cut") || p.contains("bad"),
+                "{p}"
+            );
+
+            let mut got = Vec::new();
+            for port in [fast, full] {
+                let mut r = h2.request(
+                    method.parse().unwrap(),
+                    format!("https://localhost:{port}/{p}"),
+                );
+                for (n, v) in fields {
+                    r = r.header(n, v);
+                }
+                let r = r.send().await.unwrap();
+                assert_eq!(r.version(), http::Version::HTTP_2);
+                let head = (r.status(), known(r.headers(), port));
+                got.push(r.bytes().await.ok().map(|b| (head, body(&b, port))));
+            }
+            assert_eq!(got[0], got[1], "HTTP/2 {method} {p}");
+            let broken = p.contains("cut") || p.contains("bad");
+            assert_eq!(got[0].is_none(), broken, "HTTP/2 {p}");
+        }
+    }
+    // what the app was told
+    let u = format!("https://localhost:{fast}/x?y=%20z");
+    let (_, b) = ask(&mut a, "GET", u, &fields, &[]).await.unwrap();
+    let b = String::from_utf8(b).unwrap().to_lowercase();
+    assert!(b.starts_with("get /x?y=%20z http/1.1\r\n"), "{b}");
+    assert_eq!(
+        b.matches("host: ").count(),
+        2,
+        "Host and X-Forwarded-Host\n{b}"
+    );
+    assert!(b.contains("cookie: a=1; b=2\r\n"), "{b}");
+    assert!(b.contains("x-forwarded-for: 127.0.0.1\r\n"), "{b}");
+    assert!(b.contains("x-forwarded-proto: https\r\n"), "{b}");
+    assert!(!b.contains("6.6.6.6") && !b.contains("gopher"), "{b}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_shortcut_carries_trailers_reuses_connections_and_lets_go() {
+    let (app, _) = odd_app().await;
+    let port = free_port();
+    start(port, &format!("\treverse_proxy 127.0.0.1:{app}")).await;
+    let (mut c, _q) = connect(port).await;
+    let r = http::Request::get(format!("https://localhost:{port}/trailers"));
+    let mut s = c.send_request(r.body(()).unwrap()).await.unwrap();
+    s.finish().await.unwrap();
+    s.recv_response().await.unwrap();
+    while s.recv_data().await.unwrap().is_some() {}
+    let t = s.recv_trailers().await.unwrap().unwrap();
+    assert_eq!((t["x-sum"].as_bytes(), t.len()), (&b"42"[..], 1), "{t:?}");
+
+    // one worker has this client, and it asks for one thing at a time
+    let (app, count) = odd_app().await;
+    let port = free_port();
+    start(port, &format!("\treverse_proxy 127.0.0.1:{app}")).await;
+    let h2 = reqwest::Client::builder()
+        .danger_accept_invalid_certs(true)
+        .no_proxy()
+        .build()
+        .unwrap();
+    for p in ["len", "chunks", "late", "slow-chunks", "trailers", "early"].repeat(5) {
+        let r = h2.get(format!("https://localhost:{port}/{p}")).send().await;
+        let r = r.unwrap();
+        assert_eq!(
+            (r.status().as_u16(), r.version()),
+            (200, http::Version::HTTP_2)
+        );
+        r.bytes().await.unwrap();
+    }
+    assert_eq!(count.load(std::sync::atomic::Ordering::SeqCst), 1);
+
+    // an app that is not there, and one that is, behind the same site
+    let (port, dead) = (free_port(), free_port());
+    start(
+        port,
+        &format!("\treverse_proxy 127.0.0.1:{dead} 127.0.0.1:{app} {{\n\t\tlb_policy first\n\t\tlb_retries 1\n\t}}"),
+    )
+    .await;
+    let (mut c, _q) = connect(port).await;
+    let u = format!("https://localhost:{port}/len");
+    let (r, b) = ask(&mut c, "GET", u, &[], &[]).await.unwrap();
+    assert_eq!((r.status().as_u16(), &b[..]), (200, &b"hello"[..]));
+    let port = free_port();
+    start(port, &format!("\treverse_proxy 127.0.0.1:{dead}")).await;
+    let (mut c, _q) = connect(port).await;
+    let u = format!("https://localhost:{port}/");
+    let (r, _) = ask(&mut c, "GET", u, &[], &[]).await.unwrap();
+    assert_eq!(r.status(), 502);
+
+    // an app that never answers must not keep a client's request alive after it left
+    let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let (app, port) = (l.local_addr().unwrap().port(), free_port());
+    start(port, &format!("\treverse_proxy 127.0.0.1:{app}")).await;
+    let (mut c, q) = connect(port).await;
+    let r = http::Request::get(format!("https://localhost:{port}/"));
+    let mut s = c.send_request(r.body(()).unwrap()).await.unwrap();
+    s.finish().await.unwrap();
+    let (mut up, _) = l.accept().await.unwrap();
+    let mut buf = Vec::new();
+    while !buf.ends_with(b"\r\n\r\n") {
+        assert!(up.read_buf(&mut buf).await.unwrap() > 0);
+    }
+    drop((s, c));
+    q.close(0u32.into(), b"");
+    let end = tokio::time::timeout(Duration::from_secs(5), up.read_buf(&mut buf)).await;
+    assert!(matches!(end, Ok(Ok(0)) | Ok(Err(_))), "{end:?}");
+}

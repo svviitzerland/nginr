@@ -8,7 +8,7 @@
 
 use super::upstream::Upstream;
 use super::{ReverseProxy, status_matches};
-use crate::fast::{FastIo, Head, push_date, push_error, write_all};
+use crate::fast::{FastIo, Head, Pace, push_date, push_error, write_all};
 use bytes::{Buf, BytesMut};
 use http::StatusCode;
 use std::cell::RefCell;
@@ -18,6 +18,8 @@ use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
+
+pub(crate) mod relay;
 
 const MAX_RESP_HEAD: usize = 64 * 1024;
 const MAX_RESP_HEADERS: usize = 100;
@@ -49,6 +51,13 @@ pub struct Seen {
     pub upstream: Option<usize>,
 }
 
+/// The upstreams that a request did not get an answer from.
+#[derive(Default)]
+struct Tried {
+    now: Vec<usize>,
+    count: usize,
+}
+
 /// Interim (1xx) responses forwarded for one request.
 const MAX_INTERIM: usize = 8;
 
@@ -71,6 +80,12 @@ struct UpConn {
     /// When it went idle, and for how long it may be used from then on.
     since: Instant,
     keep_for: Duration,
+    /// For requests that come over HTTP/2 and HTTP/3: every one is a task of its own, and
+    /// would otherwise set up a timer of its own.
+    pace: Pace,
+    /// Whether it is with the worker it should be with, see `better_place`.
+    #[cfg(target_os = "linux")]
+    placed: bool,
 }
 
 impl UpConn {
@@ -121,8 +136,64 @@ pub(super) fn sweep(now: Instant) -> bool {
     })
 }
 
-fn pool_put(host: &Arc<str>, c: UpConn, max_idle: usize) {
+/// Connections that stay with the worker that opened them, wherever their packets arrive.
+/// A site with little traffic keeps its few connections in place this way.
+#[cfg(target_os = "linux")]
+const SETTLED: usize = 4;
+
+/// How many more connections a worker may give away than it got. If the network card
+/// delivers everything to one CPU, the others would open connections only to lose them.
+#[cfg(target_os = "linux")]
+const GIVEN: i64 = 32;
+
+#[cfg(target_os = "linux")]
+thread_local! {
+    /// Connections given to other workers, less those that came from them.
+    static BALANCE: std::cell::Cell<i64> = const { std::cell::Cell::new(0) };
+}
+
+/// After its first response: the worker that a connection had better belong to, because its
+/// packets arrive on that worker's CPU. Then a request wakes up one CPU less.
+#[cfg(target_os = "linux")]
+fn better_place(host: &Arc<str>, c: &mut UpConn) -> Option<&'static tokio::runtime::Handle> {
+    let idle = POOL.with(|p| {
+        let p = p.borrow();
+        let h = p.iter().find(|h| h.host == *host);
+        h.map_or(0, |h| h.idle.len())
+    });
+    if idle < SETTLED || BALANCE.get() >= GIVEN {
+        return None;
+    }
+    c.placed = true;
+    // on this machine packets arrive wherever the app happens to run
+    if c.stream.peer_addr().ok()?.ip().to_canonical()
+        == c.stream.local_addr().ok()?.ip().to_canonical()
+    {
+        return None;
+    }
+    crate::server::workers::receiving(&c.stream)
+}
+
+#[cfg_attr(not(target_os = "linux"), allow(unused_mut))]
+fn pool_put(host: &Arc<str>, mut c: UpConn, max_idle: usize) {
     if max_idle == 0 || c.keep_for.is_zero() {
+        return;
+    }
+    #[cfg(target_os = "linux")]
+    if !c.placed
+        && let Some(w) = better_place(host, &mut c)
+    {
+        BALANCE.set(BALANCE.get() + 1);
+        let host = host.clone();
+        w.spawn(async move {
+            BALANCE.set(BALANCE.get() - 1);
+            // a socket is registered with the event loop of one worker
+            if let Ok(s) = c.stream.into_std()
+                && let Ok(stream) = TcpStream::from_std(s)
+            {
+                pool_put(&host, UpConn { stream, ..c }, max_idle);
+            }
+        });
         return;
     }
     super::h1pool::keep_swept();
@@ -283,8 +354,67 @@ fn push_int(out: &mut Vec<u8>, mut n: u64) {
     out.extend_from_slice(&b[at..]);
 }
 
+/// How a response head is written for one version of HTTP.
+pub(crate) trait Form {
+    fn status(out: &mut Vec<u8>, status: u16, reason: &str);
+    fn field(out: &mut Vec<u8>, name: &str, value: &[u8]);
+    fn length(out: &mut Vec<u8>, n: u64);
+    fn server(out: &mut Vec<u8>);
+    fn date(out: &mut Vec<u8>);
+    fn extra(out: &mut Vec<u8>, extra: &crate::fast::Extra);
+    /// What only HTTP/1 has a field for.
+    fn chunked(_: &mut Vec<u8>) {}
+    fn close(_: &mut Vec<u8>) {}
+    fn end(_: &mut Vec<u8>) {}
+}
+
+struct H1;
+
+impl Form for H1 {
+    fn status(out: &mut Vec<u8>, status: u16, reason: &str) {
+        out.extend_from_slice(b"HTTP/1.1 ");
+        let mut code = [0u8; 3];
+        code[0] = b'0' + (status / 100) as u8;
+        code[1] = b'0' + (status / 10 % 10) as u8;
+        code[2] = b'0' + (status % 10) as u8;
+        out.extend_from_slice(&code);
+        out.push(b' ');
+        out.extend_from_slice(reason.as_bytes());
+        out.extend_from_slice(b"\r\n");
+    }
+    fn field(out: &mut Vec<u8>, name: &str, value: &[u8]) {
+        out.extend_from_slice(name.as_bytes());
+        out.extend_from_slice(b": ");
+        out.extend_from_slice(value);
+        out.extend_from_slice(b"\r\n");
+    }
+    fn length(out: &mut Vec<u8>, n: u64) {
+        out.extend_from_slice(b"Content-Length: ");
+        push_int(out, n);
+        out.extend_from_slice(b"\r\n");
+    }
+    fn server(out: &mut Vec<u8>) {
+        out.extend_from_slice(b"Server: nginr\r\n");
+    }
+    fn date(out: &mut Vec<u8>) {
+        push_date(out);
+    }
+    fn extra(out: &mut Vec<u8>, extra: &crate::fast::Extra) {
+        out.extend_from_slice(&extra.h1);
+    }
+    fn chunked(out: &mut Vec<u8>) {
+        out.extend_from_slice(b"Transfer-Encoding: chunked\r\n");
+    }
+    fn close(out: &mut Vec<u8>) {
+        out.extend_from_slice(b"Connection: close\r\n");
+    }
+    fn end(out: &mut Vec<u8>) {
+        out.extend_from_slice(b"\r\n");
+    }
+}
+
 /// Parse an upstream response head and write the client's version of it into `out`.
-fn response_head(
+fn response_head<F: Form>(
     buf: &[u8],
     out: &mut Vec<u8>,
     head_only: bool,
@@ -331,15 +461,7 @@ fn response_head(
     }
     let nominated = &nominated[..nn];
     let start = out.len();
-    out.extend_from_slice(b"HTTP/1.1 ");
-    let mut code = [0u8; 3];
-    code[0] = b'0' + (status / 100) as u8;
-    code[1] = b'0' + (status / 10 % 10) as u8;
-    code[2] = b'0' + (status % 10) as u8;
-    out.extend_from_slice(&code);
-    out.push(b' ');
-    out.extend_from_slice(resp.reason.unwrap_or("").as_bytes());
-    out.extend_from_slice(b"\r\n");
+    F::status(out, status, resp.reason.unwrap_or(""));
 
     let mut keep = version == 1;
     let mut chunked = false;
@@ -403,14 +525,11 @@ fn response_head(
             6 if eq(n, "server") => seen_server = true,
             _ => {}
         }
-        out.extend_from_slice(n.as_bytes());
-        out.extend_from_slice(b": ");
-        out.extend_from_slice(h.value);
-        out.extend_from_slice(b"\r\n");
+        F::field(out, n, h.value);
     }
     if status < 200 {
         // interim response: forwarded as is, the real one follows
-        out.extend_from_slice(b"\r\n");
+        F::end(out);
         return RespParse::Head(RespHead {
             len,
             status,
@@ -424,7 +543,7 @@ fn response_head(
     let framing = if chunked {
         // Transfer-Encoding wins and a Content-Length next to it is dropped (RFC 9112 6.3)
         if status != 204 {
-            out.extend_from_slice(b"Transfer-Encoding: chunked\r\n");
+            F::chunked(out);
         }
         if bodyless {
             Framing::None
@@ -433,9 +552,7 @@ fn response_head(
         }
     } else if let Some(n) = length {
         if status != 204 {
-            out.extend_from_slice(b"Content-Length: ");
-            push_int(out, n);
-            out.extend_from_slice(b"\r\n");
+            F::length(out, n);
         }
         if bodyless {
             Framing::None
@@ -448,16 +565,16 @@ fn response_head(
         Framing::UntilClose
     };
     if server_header && !seen_server {
-        out.extend_from_slice(b"Server: nginr\r\n");
+        F::server(out);
     }
     if !seen_date {
-        push_date(out);
+        F::date(out);
     }
-    out.extend_from_slice(&extra.h1);
+    F::extra(out, extra);
     if client_close || framing == Framing::UntilClose {
-        out.extend_from_slice(b"Connection: close\r\n");
+        F::close(out);
     }
-    out.extend_from_slice(b"\r\n");
+    F::end(out);
     RespParse::Head(RespHead {
         len,
         status,
@@ -501,6 +618,12 @@ impl Chunked {
 
     /// Consume bytes of the body. Returns how many belong to it. Err on bad framing.
     fn feed(&mut self, b: &[u8]) -> Result<usize, ()> {
+        self.walk(b, |_, _| {})
+    }
+
+    /// Like `feed`. `f` gets every piece of the content, and with `true` the trailers.
+    #[inline(always)]
+    fn walk(&mut self, b: &[u8], mut f: impl FnMut(bool, &[u8])) -> Result<usize, ()> {
         let mut i = 0;
         while i < b.len() && self.st != Chunk::Done {
             let c = b[i];
@@ -534,6 +657,7 @@ impl Chunked {
                 }
                 Chunk::Data => {
                     let take = (self.size).min((b.len() - i) as u64);
+                    f(false, &b[i..i + take as usize]);
                     self.size -= take;
                     i += take as usize;
                     if self.size == 0 {
@@ -559,18 +683,22 @@ impl Chunked {
                         b'\r' => Chunk::EndLf,
                         // a bare LF ends the trailers for some parsers and not for others
                         b'\n' => return Err(()),
-                        _ => Chunk::TrailerLine,
+                        _ => {
+                            f(true, &b[i..=i]);
+                            Chunk::TrailerLine
+                        }
                     };
                 }
                 Chunk::TrailerLine => match c {
                     b'\r' => self.st = Chunk::TrailerLf,
                     b'\n' => return Err(()),
-                    _ => {}
+                    _ => f(true, &b[i..=i]),
                 },
                 Chunk::TrailerLf => {
                     if c != b'\n' {
                         return Err(());
                     }
+                    f(true, b"\r\n");
                     self.st = Chunk::Trailer;
                 }
                 Chunk::EndLf => {
@@ -619,23 +747,44 @@ impl ReverseProxy {
         remote_str: &str,
         tls: bool,
     ) -> bool {
-        out.extend_from_slice(h.method.as_bytes());
+        let fields = h.headers.iter().map(|h| (h.name, h.value));
+        self.request_head(
+            (h.method, h.target, h.host),
+            fields,
+            out,
+            remote,
+            remote_str,
+            tls,
+        )
+    }
+
+    /// The same for a request that is a method, a target, a host and a list of fields.
+    #[inline(always)]
+    pub(crate) fn request_head<'h>(
+        &self,
+        (method, target, host): (&str, &str, &[u8]),
+        fields: impl Iterator<Item = (&'h str, &'h [u8])>,
+        out: &mut Vec<u8>,
+        remote: IpAddr,
+        remote_str: &str,
+        tls: bool,
+    ) -> bool {
+        out.extend_from_slice(method.as_bytes());
         out.push(b' ');
-        out.extend_from_slice(h.target.as_bytes());
+        out.extend_from_slice(target.as_bytes());
         out.extend_from_slice(b" HTTP/1.1\r\n");
         let mut xff: Option<&[u8]> = None;
         let mut xfp: Option<&[u8]> = None;
         let mut xfh: Option<&[u8]> = None;
-        for hd in h.headers {
-            let n = hd.name;
+        for (n, value) in fields {
             if hop(n) {
-                if eq(n, "te") && hd.value.eq_ignore_ascii_case(b"trailers") {
+                if eq(n, "te") && value.eq_ignore_ascii_case(b"trailers") {
                     out.extend_from_slice(b"TE: trailers\r\n");
                 }
                 continue;
             }
             // its connection must not be shared afterwards: the full pipeline sees to that
-            if eq(n, "authorization") && super::binds_connection(hd.value) {
+            if eq(n, "authorization") && super::binds_connection(value) {
                 return false;
             }
             if n.len() >= 15 && n.as_bytes()[..12].eq_ignore_ascii_case(b"x-forwarded-") {
@@ -643,19 +792,19 @@ impl ReverseProxy {
                     if xff.is_some() {
                         return false;
                     }
-                    xff = Some(hd.value);
+                    xff = Some(value);
                     continue;
                 } else if eq(n, "x-forwarded-proto") {
-                    xfp = Some(hd.value);
+                    xfp = Some(value);
                     continue;
                 } else if eq(n, "x-forwarded-host") {
-                    xfh = Some(hd.value);
+                    xfh = Some(value);
                     continue;
                 }
             }
             out.extend_from_slice(n.as_bytes());
             out.extend_from_slice(b": ");
-            out.extend_from_slice(hd.value);
+            out.extend_from_slice(value);
             out.extend_from_slice(b"\r\n");
         }
         // X-Forwarded-*: incoming values count only when they come from a trusted proxy
@@ -674,7 +823,7 @@ impl ReverseProxy {
         out.extend_from_slice(b"\r\nX-Forwarded-Host: ");
         match (trusted, xfh) {
             (true, Some(fh)) => out.extend_from_slice(fh),
-            _ => out.extend_from_slice(h.host),
+            _ => out.extend_from_slice(host),
         }
         out.extend_from_slice(b"\r\n\r\n");
         true
@@ -702,10 +851,9 @@ impl ReverseProxy {
         }
         let rest = job.body - inline as u64;
         let replayable = rest == 0;
-        let mut tried: Vec<usize> = Vec::new();
-        let mut attempt = 0usize;
+        let mut tried = Tried::default();
         loop {
-            let Some(idx) = self.policy.pick(&self.ups, &tried, |_| String::new()) else {
+            let Some(idx) = self.policy.pick(&self.ups, &tried.now, |_| String::new()) else {
                 return self.fast_fail(io, w, wbuf, 503, &job, seen, started).await;
             };
             let up = &self.ups[idx];
@@ -714,7 +862,18 @@ impl ReverseProxy {
             st.requests.inc();
             crate::metrics::UPSTREAM_REQUESTS.inc();
             let r = self
-                .attempt(io, w, rbuf, ureq, wbuf, &job, rest, up, seen, attempt == 0)
+                .attempt(
+                    io,
+                    w,
+                    rbuf,
+                    ureq,
+                    wbuf,
+                    &job,
+                    rest,
+                    up,
+                    seen,
+                    tried.count == 0,
+                )
                 .await;
             drop(busy);
             match r {
@@ -756,22 +915,8 @@ impl ReverseProxy {
                 }
                 Err(Fail::Upstream { connect, status }) => {
                     seen.upstream = Some(idx);
-                    st.record_failure(self.max_fails, self.fail_duration);
-                    crate::metrics::UPSTREAM_ERRORS.inc();
-                    tracing::warn!(upstream = %up.hostport, "proxy error ({status})");
-                    tried.push(idx);
-                    attempt += 1;
-                    // not reached, or gone without a word: another one may answer
-                    // (nothing of the body is read from the client before there is a connection)
-                    let can_retry = (connect || replayable && job.idempotent && status == 502)
-                        && (attempt <= self.retries
-                            || (!self.try_duration.is_zero()
-                                && started.elapsed() < self.try_duration));
-                    if can_retry {
-                        if tried.len() >= self.ups.len() {
-                            tried.clear();
-                            tokio::time::sleep(self.pause(attempt, started)).await;
-                        }
+                    let again = connect || replayable && job.idempotent && status == 502;
+                    if self.try_next(idx, status, again, &mut tried, started).await {
                         continue;
                     }
                     return self
@@ -780,6 +925,34 @@ impl ReverseProxy {
                 }
             }
         }
+    }
+
+    /// Upstream `idx` failed with `status`. True if another one should be tried: `again` says
+    /// whether that is safe, and the time to wait for it has passed.
+    async fn try_next(
+        &self,
+        idx: usize,
+        status: u16,
+        again: bool,
+        tried: &mut Tried,
+        started: Instant,
+    ) -> bool {
+        let up = &self.ups[idx];
+        up.state.record_failure(self.max_fails, self.fail_duration);
+        crate::metrics::UPSTREAM_ERRORS.inc();
+        tracing::warn!(upstream = %up.hostport, "proxy error ({status})");
+        tried.now.push(idx);
+        tried.count += 1;
+        // not reached, or gone without a word: another one may answer
+        // (nothing of the body is read from the client before there is a connection)
+        let retry = again
+            && (tried.count <= self.retries
+                || (!self.try_duration.is_zero() && started.elapsed() < self.try_duration));
+        if retry && tried.now.len() >= self.ups.len() {
+            tried.now.clear();
+            tokio::time::sleep(self.pause(tried.count, started)).await;
+        }
+        retry
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -820,6 +993,9 @@ impl ReverseProxy {
                     buf: BytesMut::with_capacity(8 * 1024),
                     since: Instant::now(),
                     keep_for: Duration::ZERO,
+                    pace: Pace::default(),
+                    #[cfg(target_os = "linux")]
+                    placed: false,
                 })
             }
             _ => Err(Fail::Upstream {
@@ -1126,7 +1302,7 @@ impl ReverseProxy {
         let mut interim = 0;
         loop {
             if !conn.buf.is_empty() {
-                match response_head(
+                match response_head::<H1>(
                     &conn.buf,
                     wbuf,
                     job.head_only,
@@ -1192,7 +1368,7 @@ pub fn fuzz_response(data: &[u8]) {
     only_interim(data);
     let extra = crate::fast::Extra::default();
     let mut out = Vec::new();
-    let RespParse::Head(h) = response_head(
+    let RespParse::Head(h) = response_head::<H1>(
         data,
         &mut out,
         flags & 1 != 0,
@@ -1255,7 +1431,7 @@ mod tests {
 
     fn head(raw: &[u8]) -> Option<(String, Framing, bool)> {
         let mut out = Vec::new();
-        match response_head(raw, &mut out, false, false, false, &Default::default()) {
+        match response_head::<H1>(raw, &mut out, false, false, false, &Default::default()) {
             RespParse::Head(h) => Some((String::from_utf8(out).unwrap(), h.framing, h.keep)),
             _ => None,
         }
@@ -1386,7 +1562,7 @@ mod tests {
             let mut out = Vec::new();
             let head_only = rng.bool();
             let extra = Default::default();
-            match response_head(&buf, &mut out, head_only, rng.bool(), rng.bool(), &extra) {
+            match response_head::<H1>(&buf, &mut out, head_only, rng.bool(), rng.bool(), &extra) {
                 RespParse::Head(h) => {
                     assert!(h.len <= buf.len());
                     assert!(out.ends_with(b"\r\n\r\n"));

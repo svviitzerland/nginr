@@ -282,11 +282,15 @@ impl Server {
         // bind new first so a failure leaves the old config untouched
         let mut fresh = Vec::new();
         let n = workers::count();
-        for addr in rt.listeners.keys() {
+        for (addr, l) in &rt.listeners {
             if !ls.contains_key(addr) {
                 let same = |a: &&SocketAddr| a.port() == addr.port();
                 let shared = rt.listeners.keys().filter(same).count() > 1;
-                match listener::bind_group(*addr, n, shared) {
+                // Steering saves CPU time, but while a burst of packets comes in, the worker
+                // on the same CPU waits. For a file it pays off. A proxied request is spread
+                // over several CPUs anyway, and is answered sooner without.
+                let steer = !matches!(&l.kind, ListenerKind::Http(r) if r.only_proxies());
+                match listener::bind_group(*addr, n, shared, steer) {
                     Ok(l) => fresh.push((*addr, l)),
                     Err(e) => return Err(e.to_string()),
                 }

@@ -2,8 +2,11 @@
 //! both, and they matter for the HTTP/1 server behind us.
 
 use super::{files, hpack::Fields};
-use crate::config::build::{ListenerKind, Runtime};
+use crate::config::build::{ListenerKind, Runtime, Site};
+use crate::http::FastKind;
+use crate::proxy::fast::relay::Relay;
 use std::net::{IpAddr, SocketAddr};
+use std::sync::Arc;
 use std::time::Instant;
 
 pub struct Req<'f> {
@@ -23,6 +26,15 @@ pub struct Req<'f> {
     accept_encoding: Option<&'f [u8]>,
     user_agent: &'f [u8],
     referer: &'f [u8],
+}
+
+/// Who answers a request.
+pub(crate) enum Quick {
+    /// The file cache has. The clock as read afterwards.
+    Done(Instant),
+    /// An upstream, with nothing in between that needs the full pipeline.
+    Relay(Box<Relay>),
+    Full,
 }
 
 impl<'f> Req<'f> {
@@ -130,9 +142,9 @@ impl<'f> Req<'f> {
         self.method == b"HEAD"
     }
 
-    /// Answer from the file cache with `f`, and count and log the request. Returns the
-    /// clock as read afterwards, or None if the full pipeline should answer.
-    pub fn from_cache(
+    /// Answer from the file cache with `f`, and count and log the request, or make it one
+    /// for an upstream.
+    pub(crate) fn quick(
         &self,
         rt: &Runtime,
         key: &SocketAddr,
@@ -140,9 +152,22 @@ impl<'f> Req<'f> {
         proto: &'static str,
         now: Instant,
         f: impl FnOnce(files::Hit, bool),
-    ) -> Option<Instant> {
+    ) -> Quick {
+        self.try_quick(rt, key, remote, proto, now, f)
+            .unwrap_or(Quick::Full)
+    }
+
+    fn try_quick(
+        &self,
+        rt: &Runtime,
+        key: &SocketAddr,
+        remote: IpAddr,
+        proto: &'static str,
+        now: Instant,
+        f: impl FnOnce(files::Hit, bool),
+    ) -> Option<Quick> {
         let head_only = self.head_only();
-        if !self.plain || !self.end || !(head_only || self.method == b"GET") {
+        if !self.end || !(head_only || self.method == b"GET") {
             return None;
         }
         let uri = std::str::from_utf8(self.path).ok()?;
@@ -153,14 +178,20 @@ impl<'f> Req<'f> {
         };
         let site = router.route(host)?;
         let plan = site.fast.as_ref()?;
-        let super::Serve::Files(files) = &plan.serve else {
-            return None;
+        let files = match &plan.serve {
+            super::Serve::Files(f) if self.plain => Some(f),
+            super::Serve::Files(_) => return None,
+            super::Serve::Proxy(..) => None,
         };
         let client = super::client_of(rt, remote, self.fields.iter());
         let gate = &plan.gate;
         if !gate.passes(uri, self.user_agent, client, false, self.fields.iter()) {
             return None;
         }
+        let Some(files) = files else {
+            let r = self.relay(rt, site, host, remote, client, proto, now)?;
+            return Some(Quick::Relay(Box::new(r)));
+        };
         let q = files::Query {
             path: uri.split('?').next().unwrap_or("/"),
             head_only,
@@ -194,7 +225,97 @@ impl<'f> Req<'f> {
             };
             super::log(l, line);
         }
-        Some(after)
+        Some(Quick::Done(after))
+    }
+
+    /// The request as an upstream gets it. None if it is one that the full pipeline has to
+    /// look at. Kept out of the way of cached files, which are answered in the caller.
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    fn relay(
+        &self,
+        rt: &Runtime,
+        site: &Arc<Site>,
+        host: &str,
+        remote: IpAddr,
+        client: IpAddr,
+        proto: &'static str,
+        started: Instant,
+    ) -> Option<Relay> {
+        let super::Serve::Proxy(h, _) = &site.fast.as_ref()?.serve else {
+            return None;
+        };
+        let FastKind::Proxy(rp) = h.fast()? else {
+            return None;
+        };
+        let method = if self.head_only() { "HEAD" } else { "GET" };
+        // An HTTP/1 server is about to read this. Whatever could end a line or a word in it,
+        // or has a meaning of its own, is not for a shortcut.
+        let clean = |v: &[u8]| v.iter().all(|b| (0x21..0x7f).contains(b));
+        if !clean(self.path) || self.path.contains(&b'#') {
+            return None;
+        }
+        let path = std::str::from_utf8(self.path).ok()?;
+        let mut cookies = 0;
+        for (n, v) in self.fields.iter().filter(|(n, _)| n[0] != b':') {
+            let token = |b: &u8| b.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(b);
+            let text = |b: &u8| *b == b'\t' || (*b >= 0x20 && *b != 0x7f);
+            if !n.iter().all(token) || !v.iter().all(text) || matches!(n, b"expect" | b"trailer") {
+                return None;
+            }
+            cookies += (n == b"cookie") as usize;
+        }
+        // Cookie may be split into one field per pair. HTTP/1 backends expect one line.
+        let mut cookie: Vec<u8> = Vec::new();
+        if cookies > 1 {
+            for (_, v) in self.fields.iter().filter(|(n, _)| *n == b"cookie") {
+                if !cookie.is_empty() {
+                    cookie.extend_from_slice(b"; ");
+                }
+                cookie.extend_from_slice(v);
+            }
+        }
+        let own = |n: &[u8]| {
+            n[0] == b':'
+                || matches!(n, b"host" | b"content-length")
+                || cookies > 1 && n == b"cookie"
+        };
+        let fields = std::iter::once(("host", self.authority))
+            .chain(
+                self.fields
+                    .iter()
+                    .filter(|(n, _)| !own(n))
+                    // checked above
+                    .map(|(n, v)| (std::str::from_utf8(n).unwrap_or("x"), v)),
+            )
+            .chain((cookies > 1).then_some(("cookie", cookie.as_slice())));
+        let mut head = Vec::with_capacity(512);
+        let who = (method, path, self.authority);
+        if !rp.request_head(who, fields, &mut head, remote, &remote.to_string(), true) {
+            return None;
+        }
+        let kept = site.log.is_some().then(|| {
+            let mut k = super::Kept::default();
+            k.set([
+                method.as_bytes(),
+                host.as_bytes(),
+                self.path,
+                self.user_agent,
+                self.referer,
+            ]);
+            k
+        });
+        Some(Relay {
+            site: site.clone(),
+            head,
+            remote,
+            client,
+            proto,
+            started,
+            head_only: self.head_only(),
+            server_header: rt.global.server_header,
+            kept,
+        })
     }
 
     /// The request for the full pipeline.
@@ -232,5 +353,18 @@ impl<'f> Req<'f> {
             b = b.header(http::header::COOKIE, cookie.as_slice());
         }
         b.body(body).ok()
+    }
+}
+
+/// Upstreams name their fields in any case, these protocols know only small letters.
+pub(crate) fn lower<R>(name: &str, f: impl FnOnce(&str) -> R) -> R {
+    let mut b = [0u8; 64];
+    match b.get_mut(..name.len()) {
+        Some(l) => {
+            l.copy_from_slice(name.as_bytes());
+            l.make_ascii_lowercase();
+            f(std::str::from_utf8(l).unwrap_or(name))
+        }
+        None => f(&name.to_ascii_lowercase()),
     }
 }
