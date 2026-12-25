@@ -86,7 +86,7 @@ pub(crate) fn write_private(p: &Path, s: &str) -> Result<(), String> {
     write_atomic(p, s, 0o600)
 }
 
-pub(super) fn write_atomic(p: &Path, s: &str, mode: u32) -> Result<(), String> {
+pub(crate) fn write_atomic(p: &Path, s: impl AsRef<[u8]>, mode: u32) -> Result<(), String> {
     use std::io::Write;
     static NEXT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
     // a name of its own: during an upgrade two processes may write the same file
@@ -106,7 +106,7 @@ pub(super) fn write_atomic(p: &Path, s: &str, mode: u32) -> Result<(), String> {
     let _ = mode;
     let run = || {
         let mut f = o.open(&tmp)?;
-        f.write_all(s.as_bytes())?;
+        f.write_all(s.as_ref())?;
         f.sync_all()?;
         std::fs::rename(&tmp, p)
     };

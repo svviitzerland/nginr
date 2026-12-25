@@ -131,7 +131,7 @@ nginr fmt --overwrite</code></pre>
 
 	file_server
 }</code></pre>
-<p>Matchers: <code>path</code>, <code>path_regexp</code>, <code>host</code>, <code>method</code>, <code>header</code>, <code>header_regexp</code>, <code>query</code>, <code>remote_ip</code>, <code>client_ip</code>, <code>protocol</code> and <code>not</code>.</p>
+<p>Matchers: <code>path</code>, <code>path_regexp</code>, <code>host</code>, <code>method</code>, <code>header</code>, <code>header_regexp</code>, <code>query</code>, <code>remote_ip</code>, <code>client_ip</code>, <a href="#countries"><code>country</code></a>, <code>protocol</code> and <code>not</code>.</p>
 <p>Paths are compared after decoding. <code>/%61dmin</code>, <code>//admin</code> and <code>/x/../admin</code> all match <code>/admin</code>, so a rule can not be dodged by spelling a path another way. The upstream still gets the path as it was sent. <code>/..;/</code>, which some app servers read as <code>/../</code>, is refused with a 400.</p>
 <h3>handle and handle_path</h3>
 <p><code>handle</code> blocks are exclusive. The most specific one wins. <code>handle_path</code> also strips the matched prefix.</p>
@@ -351,6 +351,29 @@ request_body {
 <p>Rate limits answer <code>429</code> with a <code>Retry-After</code> header. Bcrypt checks run off the request threads and successful logins are remembered for five minutes.</p>
 <p><code>allow</code> and <code>deny</code> are read in order and the first match decides, as in nginx. A nested block can add rules but not lift the ones around it. <code>deny file /etc/nginr/blocked.txt</code> reads a list with one address or network per line.</p>
 <p>Behind a CDN or load balancer, list its addresses in <code>trusted_proxies</code>. Without it every visitor looks like the proxy and shares one limit. <code>max_connections_per_ip</code> always counts the connecting address, so leave it off behind a proxy.</p>
+<h3 id="countries">Countries</h3>
+<pre><code>{
+	geoip
+}
+
+example.com {
+	deny country RU KP
+	reverse_proxy app:8080
+}</code></pre>
+<p>That is all. nginr downloads the free <a href="https://db-ip.com">DB-IP</a> Lite database, stores it and gets the new one each month. To let in a few countries and nobody else, turn it around.</p>
+<pre><code>allow private_ranges country ID SG
+deny all</code></pre>
+<p>Countries have two letters, like <code>ID</code> or <code>US</code>, and <code>unknown</code> stands for public addresses that the database does not have. The rules work in <code>tcp/</code> servers too. As a matcher, <code>country</code> picks what a visitor gets, and <code>{country}</code> tells your app.</p>
+<pre><code>@away not country ID
+redir @away https://global.example.com{uri}
+
+reverse_proxy app:8080 {
+	header_up X-Country {country}
+}</code></pre>
+<p>If the app answers differently per country and you use <code>cache</code>, add <code>{country}</code> to its <code>key</code>.</p>
+<p>Private addresses are in no country, not even for <code>not country</code>, so such a rule does not lock out your own network. The same holds for everyone until the first download is done, which takes a few seconds on the very first start. <code>allow</code> with <code>deny all</code> stays closed during that time.</p>
+<p>To use another database in the MMDB format, like GeoLite2 from MaxMind, name the file with <code>geoip /srv/GeoLite2-Country.mmdb</code>. nginr reads it again when it changes. An <code>https://</code> address works as well and is fetched once a day.</p>
+<div class="note"><p>A country is a good guess and not proof. A VPN gets around it. DB-IP Lite is licensed under <a href="https://creativecommons.org/licenses/by/4.0/">CC BY 4.0</a>. If your pages show what it says, link to <a href="https://db-ip.com">DB-IP.com</a> on them.</p></div>
 <h3>Login through another service</h3>
 <pre><code>app.example.com {
 	forward_auth authelia:9091 {
@@ -418,6 +441,7 @@ challenge @pages {
 <tr><td><code>{host}</code> <code>{path}</code> <code>{query}</code> <code>{uri}</code></td><td>Parts of the request</td></tr>
 <tr><td><code>{method}</code> <code>{scheme}</code> <code>{remote_host}</code></td><td>Method, http or https, address of the connection</td></tr>
 <tr><td><code>{client_ip}</code></td><td>The client, also behind a trusted proxy</td></tr>
+<tr><td><code>{country}</code></td><td>Where the client is, like <code>ID</code>. Empty if nobody knows. Needs <a href="#countries"><code>geoip</code></a></td></tr>
 <tr><td><code>{header.Name}</code> <code>{query.name}</code> <code>{cookie.name}</code></td><td>One header, query value or cookie</td></tr>
 <tr><td><code>{labels.0}</code> <code>{uri.path.0}</code></td><td>Host label or path segment by index</td></tr>
 <tr><td><code>{request_id}</code> <code>{upstream_hostport}</code></td><td>Unique id, chosen upstream</td></tr>

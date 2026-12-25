@@ -29,6 +29,8 @@ In a folder without a `Nginrfile`, `nginr run` picks up the `Caddyfile`.
 | plugin `caddy-docker-proxy` | `docker` in the global options, see [Traefik](traefik.md) |
 | plugin `caddy-dns/cloudflare` | `tls { dns cloudflare {$CF_TOKEN} }`, built in |
 | plugin `caddy-crowdsec-bouncer` | `crowdsec` in the global options, built in |
+| plugin `caddy-maxmind-geolocation` | `geoip` in the global options and `deny country RU` or `@m country ID`, built in, countries only |
+| plugin `caddy-geo-ip` | the same, `{geoip.country_code}` works and is empty instead of `--` |
 
 There is no `xcaddy`. The parts above are in the binary.
 

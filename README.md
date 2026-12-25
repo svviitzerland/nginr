@@ -180,7 +180,7 @@ You should not have to choose between fast, easy and secure.
 * Web application firewall, automatic bans and block lists from CrowdSec
 * `challenge`, a small puzzle for browsers that keeps scrapers out
 * `forward_auth` for Authelia, Authentik, oauth2-proxy and others
-* Basic auth, IP allow and deny lists, rate limiting and request size limits
+* Basic auth, allow and deny lists for addresses and countries, rate limiting and request size limits
 
 **Operations**
 * Hot reload with `nginr reload`, applied to open connections at once

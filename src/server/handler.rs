@@ -73,6 +73,7 @@ where
                 .map(|v| v.as_bytes()),
         );
     }
+    ctx.geo = rt.global.geoip.clone();
     if crate::crowdsec::blocks(ctx.client) {
         let r = crate::http::error_response(StatusCode::FORBIDDEN);
         crate::metrics::CROWDSEC_BLOCKED.inc();

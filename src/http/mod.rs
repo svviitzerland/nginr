@@ -86,6 +86,8 @@ pub struct Ctx {
     /// The answer depends on who asks: a `cache` around the handler that said so must not
     /// keep it.
     pub private: bool,
+    /// Where to look up countries.
+    pub geo: Option<std::sync::Arc<crate::geoip::Geo>>,
 }
 
 impl Ctx {
@@ -105,6 +107,14 @@ impl Ctx {
             cache_status: None,
             user: None,
             private: false,
+            geo: None,
+        }
+    }
+    /// Where the client is.
+    pub fn place(&self) -> crate::geoip::Place {
+        match &self.geo {
+            Some(g) => g.place(self.client),
+            None => crate::geoip::Place::Nowhere,
         }
     }
     pub fn scheme(&self) -> &'static str {

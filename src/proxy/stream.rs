@@ -14,7 +14,7 @@
 use super::upstream::{Policy, Upstream};
 use crate::config::parser::Node;
 use crate::http::Ctx;
-use crate::util::Cidr;
+use crate::http::handlers::limits::Access;
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -27,7 +27,8 @@ pub struct StreamProxy {
     dial_timeout: Duration,
     max_fails: u32,
     fail_duration: Duration,
-    rules: Vec<(bool, Vec<Cidr>, bool)>, // (allow, nets, all)
+    rules: Access,
+    geo: Option<Arc<crate::geoip::Geo>>,
     idle_timeout: Option<Duration>,
     /// Tell the upstream who the client is: Some(true) with version 2 of the protocol.
     send_proxy: Option<bool>,
@@ -87,27 +88,16 @@ async fn relay(a: &mut TcpStream, b: &mut TcpStream) -> std::io::Result<(u64, u6
 }
 
 impl StreamProxy {
-    pub fn build(directives: &[Node]) -> Result<StreamProxy, String> {
+    pub fn build(
+        directives: &[Node],
+        geo: Option<Arc<crate::geoip::Geo>>,
+    ) -> Result<StreamProxy, String> {
         let mut proxy: Option<&Node> = None;
         let mut rules = Vec::new();
         for d in directives {
             match d.name.as_str() {
                 "proxy" | "reverse_proxy" => proxy = Some(d),
-                "allow" | "deny" => {
-                    let mut nets = Vec::new();
-                    let mut all = false;
-                    for a in &d.args {
-                        if a == "all" {
-                            all = true;
-                        } else {
-                            nets.push(
-                                Cidr::parse(a)
-                                    .ok_or_else(|| format!("{}: bad address {a}", d.loc()))?,
-                            );
-                        }
-                    }
-                    rules.push((d.name == "allow", nets, all));
-                }
+                "allow" | "deny" => rules.push((None, d.clone())),
                 other => {
                     return Err(format!(
                         "{}: unknown tcp directive '{other}' (expected proxy/allow/deny)",
@@ -173,19 +163,11 @@ impl StreamProxy {
             dial_timeout,
             max_fails,
             fail_duration,
-            rules,
+            rules: Access::build(&rules)?,
+            geo,
             idle_timeout,
             send_proxy,
         })
-    }
-
-    fn permitted(&self, ip: std::net::IpAddr) -> bool {
-        for (allow, nets, all) in &self.rules {
-            if *all || nets.iter().any(|c| c.contains(ip)) {
-                return *allow;
-            }
-        }
-        true
     }
 
     pub async fn serve(
@@ -194,7 +176,8 @@ impl StreamProxy {
         remote: SocketAddr,
         local: SocketAddr,
     ) {
-        if !self.permitted(remote.ip()) {
+        let ip = remote.ip();
+        if !self.rules.admits(ip, self.geo.as_deref(), |_| true) {
             return;
         }
         if crate::crowdsec::blocks(remote.ip()) {

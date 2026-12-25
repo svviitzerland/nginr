@@ -30,6 +30,7 @@ hyper-rustls = { version = "0.27.11", default-features = false, features = ["htt
 hyper-util = { version = "0.1.22", features = ["full"] }
 instant-acme = { version = "0.8.6", default-features = false, features = ["hyper-rustls", "rcgen", "aws-lc-rs", "time", "x509-parser"] }
 libc = "0.2.192"
+maxminddb = "0.34.1"
 mimalloc = "0.1.52"
 mime_guess = "2.0.5"
 moka = { version = "0.12.16", features = ["sync"] }

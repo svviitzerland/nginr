@@ -11,6 +11,7 @@ pub mod docker;
 pub mod doctor;
 pub mod fast;
 pub mod fetch;
+pub mod geoip;
 pub mod http;
 pub mod limits;
 pub mod logging;

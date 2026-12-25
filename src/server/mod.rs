@@ -212,6 +212,16 @@ impl Server {
             }
             None => crate::crowdsec::clear(),
         }
+        if let Some(g) = &rt.global.geoip {
+            let work = g.clone().follow(rt.global.storage.clone());
+            let tok = token.clone();
+            tokio::spawn(async move {
+                tokio::select! {
+                    _ = tok.cancelled() => {}
+                    _ = work => {}
+                }
+            });
+        }
         if let Some(c) = &rt.global.tracing {
             // ends by itself, requests of this configuration may outlive it
             tokio::spawn(crate::otlp::run(c.clone()));
