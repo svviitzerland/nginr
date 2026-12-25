@@ -263,7 +263,7 @@ input[type="range"]::-moz-range-thumb { width: 28px; height: 28px; border: 0; bo
 /* orange is the web, pale blue is AI, here and in the machine */
 .lede b { font-weight: 650; }
 .lede .web { color: var(--rust-deep); }
-.lede .ai { color: var(--ice); }
+.lede .ai, .hero h1 .ai { color: var(--ice); }
 .play h2 { font-weight: 700; }
 .deck { --on: var(--rust); --wash: #57301b; display: flex; align-items: center; gap: 10px; width: fit-content; max-width: 100%; margin: 18px auto 0; padding: 6px; border-radius: 99px; background: var(--panel); }
 .cool .deck { --on: var(--ice); --wash: #2b4552; }

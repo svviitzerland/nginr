@@ -6,9 +6,9 @@
   </picture>
 </p>
 
-<h3 align="center">Fast as nginx. Easy as Caddy. Secure by default.</h3>
+<h3 align="center">Fast as nginx. Easy as Caddy. Fluent in AI.</h3>
 
-<p align="center">One server for your websites and your AI.</p>
+<p align="center">One server for your websites and your AI, secure by default.</p>
 
 <p align="center">
   <a href="https://svviitzerland.github.io/nginr/">Website</a> ·
