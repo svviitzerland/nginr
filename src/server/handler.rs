@@ -155,6 +155,8 @@ where
                 chain: &errors.entries,
                 parent: None,
             };
+            // another answer, with fields of its own
+            ctx.decided = Default::default();
             let mut er = n.run(ereq, &mut ctx).await?;
             // keep the original status unless the error route chose one explicitly
             if er.status() == StatusCode::OK || er.extensions().get::<ErrorMarker>().is_some() {

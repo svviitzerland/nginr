@@ -642,70 +642,75 @@ impl Handler for ReverseProxy {
                         resp
                     })
                 } else {
-                    // the client picks the connection, and reports it here once it has one
-                    let picked =
-                        hyper_util::client::legacy::connect::capture_connection(&mut out_req);
-                    let h2c = self.h2c && !upgrade;
-                    // `header_up Host` asks for a name that is not the one in the address
-                    let renamed = !upgrade
-                        && up.scheme == Scheme::Https
-                        && match out_req.headers().get(header::HOST) {
-                            Some(h) if h.as_bytes() == up.host.as_bytes() => {
-                                // the client says the same, with the port
-                                out_req.headers_mut().remove(header::HOST);
-                                false
+                    // On the heap: it is large, and every request would carry it along, also
+                    // the many that go through the pool above.
+                    let other = Box::pin(async {
+                        // the client picks the connection, and reports it here once it has one
+                        let picked =
+                            hyper_util::client::legacy::connect::capture_connection(&mut out_req);
+                        let h2c = self.h2c && !upgrade;
+                        // `header_up Host` asks for a name that is not the one in the address
+                        let renamed = !upgrade
+                            && up.scheme == Scheme::Https
+                            && match out_req.headers().get(header::HOST) {
+                                Some(h) if h.as_bytes() == up.host.as_bytes() => {
+                                    // the client says the same, with the port
+                                    out_req.headers_mut().remove(header::HOST);
+                                    false
+                                }
+                                h => h.is_some(),
+                            };
+                        let grpc = out_req
+                            .headers()
+                            .get(header::CONTENT_TYPE)
+                            .is_some_and(|v| v.as_bytes().starts_with(b"application/grpc"));
+                        let own = h2c || renamed && grpc && !self.tcfg.h1_only;
+                        let h1_only = upgrade || renamed && !own;
+                        let special = (bound || h1_only).then(|| TransportCfg {
+                            // no pool, and so no connection that others use
+                            max_idle_per_host: max_idle,
+                            // an upgrade does not exist in HTTP/2
+                            h1_only: h1_only || self.tcfg.h1_only,
+                            h2c,
+                            ..self.tcfg.clone()
+                        });
+                        let tcfg = special.as_ref().unwrap_or(&self.tcfg);
+                        let dialed = std::sync::atomic::AtomicBool::new(false);
+                        let fut = async {
+                            if own {
+                                let r = h2pool::send(out_req, tcfg, &dialed).await;
+                                return r.map_err(UpErr::H2);
                             }
-                            h => h.is_some(),
+                            let r = transport::client(tcfg).request(out_req).await;
+                            r.map_err(UpErr::Client)
                         };
-                    let grpc = out_req
-                        .headers()
-                        .get(header::CONTENT_TYPE)
-                        .is_some_and(|v| v.as_bytes().starts_with(b"application/grpc"));
-                    let own = h2c || renamed && grpc && !self.tcfg.h1_only;
-                    let h1_only = upgrade || renamed && !own;
-                    let special = (bound || h1_only).then(|| TransportCfg {
-                        // no pool, and so no connection that others use
-                        max_idle_per_host: max_idle,
-                        // an upgrade does not exist in HTTP/2
-                        h1_only: h1_only || self.tcfg.h1_only,
-                        h2c,
-                        ..self.tcfg.clone()
-                    });
-                    let tcfg = special.as_ref().unwrap_or(&self.tcfg);
-                    let dialed = std::sync::atomic::AtomicBool::new(false);
-                    let fut = async {
-                        if own {
-                            let r = h2pool::send(out_req, tcfg, &dialed).await;
-                            return r.map_err(UpErr::H2);
+                        let wait = HeadWait {
+                            hard: self.resp_header_timeout,
+                            idle: self.read_idle,
+                            dial: self.tcfg.dial_timeout,
+                            progress,
+                            sent: sent.clone(),
+                            bodyless: replayable,
+                            t0: t0_body,
+                            probe: || match &*picked.connection_metadata() {
+                                _ if own && dialed.load(Ordering::Relaxed) => Probe::Conn(None),
+                                None => Probe::Dialing,
+                                // other streams share an HTTP/2 connection: its reads say
+                                // nothing about this request
+                                Some(c) if c.is_negotiated_h2() => Probe::Conn(None),
+                                Some(c) => {
+                                    let mut e = http::Extensions::new();
+                                    c.get_extras(&mut e);
+                                    Probe::Conn(e.get::<watch::Mark>().map(|m| m.get()))
+                                }
+                            },
+                        };
+                        match wait.run(fut).await {
+                            Some(r) => r.map_err(Some),
+                            None => Err(None),
                         }
-                        let r = transport::client(tcfg).request(out_req).await;
-                        r.map_err(UpErr::Client)
-                    };
-                    let wait = HeadWait {
-                        hard: self.resp_header_timeout,
-                        idle: self.read_idle,
-                        dial: self.tcfg.dial_timeout,
-                        progress,
-                        sent: sent.clone(),
-                        bodyless: replayable,
-                        t0: t0_body,
-                        probe: || match &*picked.connection_metadata() {
-                            _ if own && dialed.load(Ordering::Relaxed) => Probe::Conn(None),
-                            None => Probe::Dialing,
-                            // other streams share an HTTP/2 connection: its reads say
-                            // nothing about this request
-                            Some(c) if c.is_negotiated_h2() => Probe::Conn(None),
-                            Some(c) => {
-                                let mut e = http::Extensions::new();
-                                c.get_extras(&mut e);
-                                Probe::Conn(e.get::<watch::Mark>().map(|m| m.get()))
-                            }
-                        },
-                    };
-                    match wait.run(fut).await {
-                        Some(r) => r.map_err(Some),
-                        None => Err(None),
-                    }
+                    });
+                    other.await
                 };
                 match res {
                     Ok(mut resp) => {

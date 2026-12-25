@@ -92,6 +92,8 @@ pub struct Ctx {
     pub location: Option<(std::sync::Arc<route::Selector>, usize)>,
     /// The request, on its way to another `location`.
     pub moved: Option<Box<Req>>,
+    /// What the answer has from `header` directives already.
+    pub decided: handlers::headers::Decided,
     /// Where to look up countries.
     pub geo: Option<std::sync::Arc<crate::geoip::Geo>>,
 }
@@ -115,6 +117,7 @@ impl Ctx {
             private: false,
             location: None,
             moved: None,
+            decided: Default::default(),
             geo: None,
         }
     }

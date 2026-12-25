@@ -9,6 +9,7 @@ use crate::config::parser::Node;
 use crate::http::placeholder::Template;
 use crate::http::{BoxFut, Ctx, Handler, HandlerResult, Next, Req};
 use http::{HeaderMap, HeaderName, HeaderValue};
+use std::sync::Arc;
 
 #[derive(Debug, Clone)]
 pub enum Op {
@@ -101,9 +102,26 @@ pub fn apply(ops: &[Op], h: &mut HeaderMap, req: &Req, ctx: &Ctx) {
     }
 }
 
-/// Response extension: the fields that `header` directives further in have set.
-#[derive(Clone, Default)]
-struct Decided(Vec<HeaderName>);
+/// The response fields that `header` directives further in have set. Mostly there is one such
+/// directive, and that should cost nothing.
+#[derive(Default)]
+pub struct Decided {
+    first: Option<Arc<[HeaderName]>>,
+    more: Vec<Arc<[HeaderName]>>,
+}
+
+impl Decided {
+    fn has(&self, k: &HeaderName) -> bool {
+        self.first.iter().chain(&self.more).any(|s| s.contains(k))
+    }
+    fn add(&mut self, set: &Arc<[HeaderName]>) {
+        match self.first {
+            _ if set.is_empty() => {}
+            None => self.first = Some(set.clone()),
+            Some(_) => self.more.push(set.clone()),
+        }
+    }
+}
 
 /// Response extension: the config removed the Server header on purpose.
 #[derive(Clone, Copy)]
@@ -111,6 +129,8 @@ pub struct NoServerHeader;
 
 pub struct Header {
     ops: Vec<Op>,
+    /// The fields it sets.
+    sets: Arc<[HeaderName]>,
     request: bool,
     dynamic: bool,
 }
@@ -131,7 +151,13 @@ impl Header {
             Op::Set(_, t) | Op::Add(_, t) | Op::Default(_, t) => !t.is_static(),
             _ => false,
         });
+        let set = |o: &Op| match o {
+            // our own `Alt-Svc` is the innermost, and there to be changed
+            Op::Set(k, _) if k != http::header::ALT_SVC => Some(k.clone()),
+            _ => None,
+        };
         Ok(Header {
+            sets: ops.iter().filter_map(set).collect(),
             ops,
             request,
             dynamic,
@@ -203,26 +229,14 @@ impl Handler for Header {
                 http::Request::new(crate::http::empty_body())
             };
             let mut resp = next.run(req, ctx).await?;
-            let mut done = resp
-                .extensions_mut()
-                .remove::<Decided>()
-                .unwrap_or_default();
-            let set = |o: &Op| match o {
-                // our own `Alt-Svc` is the innermost, and there to be changed
-                Op::Set(k, _) if k != http::header::ALT_SVC => Some(k.clone()),
-                _ => None,
-            };
-            if done.0.is_empty() {
-                apply(&self.ops, resp.headers_mut(), &snapshot, ctx);
-            } else {
-                let open = |o: &&Op| set(o).is_none_or(|k| !done.0.contains(&k));
+            if self.sets.iter().any(|k| ctx.decided.has(k)) {
+                let open = |o: &&Op| !matches!(o, Op::Set(k, _) if ctx.decided.has(k));
                 let ops: Vec<Op> = self.ops.iter().filter(open).cloned().collect();
                 apply(&ops, resp.headers_mut(), &snapshot, ctx);
+            } else {
+                apply(&self.ops, resp.headers_mut(), &snapshot, ctx);
             }
-            done.0.extend(self.ops.iter().filter_map(set));
-            if !done.0.is_empty() {
-                resp.extensions_mut().insert(done);
-            }
+            ctx.decided.add(&self.sets);
             if self
                 .ops
                 .iter()
