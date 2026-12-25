@@ -228,7 +228,7 @@ fn add_use_and_remove() {
 
 /// The way of a record, with a plugin from outside: `PLUGIN=x.wasm ARGS=a,b BASE=http://…`.
 #[tokio::test]
-#[ignore = "needs a plugin and a server, see docs/plugins.md"]
+#[ignore = "needs a plugin and a server"]
 async fn a_real_plugin() {
     nginr::init_crypto();
     let var = |k: &str| std::env::var(k).unwrap();
