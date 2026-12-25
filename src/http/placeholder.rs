@@ -113,6 +113,13 @@ impl Template {
         self.parts.iter().all(|p| matches!(p, Part::Lit(_)))
     }
 
+    /// Whether this asks where the client is.
+    pub fn uses_country(&self) -> bool {
+        self.parts
+            .iter()
+            .any(|p| matches!(p, Part::Var(Var::Country)))
+    }
+
     /// Whether this names the logged in user, which only exists after `basic_auth`.
     pub fn uses_user(&self) -> bool {
         self.parts.iter().any(|p| matches!(p, Part::Var(Var::User)))

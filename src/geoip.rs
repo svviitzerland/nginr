@@ -110,6 +110,8 @@ enum Source {
 pub struct Geo {
     source: Source,
     db: ArcSwapOption<Db>,
+    /// When the file was written that `build` read.
+    seen: Option<SystemTime>,
 }
 
 impl std::fmt::Debug for Geo {
@@ -143,13 +145,15 @@ impl Geo {
         if n.block.is_some() {
             return Err(e("geoip has no options".into()));
         }
-        let db = match &source {
-            Source::File(p) => Some(Arc::new(read(p).map_err(e)?)),
-            _ => None,
+        // looked at first: a file that is replaced meanwhile is read again
+        let (seen, db) = match &source {
+            Source::File(p) => (changed(p), Some(Arc::new(read(p).map_err(e)?))),
+            _ => (None, None),
         };
         Ok(Geo {
             source,
             db: ArcSwapOption::new(db),
+            seen,
         })
     }
 
@@ -221,21 +225,27 @@ impl Geo {
     }
 
     async fn watch(&self, p: PathBuf) {
-        let mut seen = changed(&p);
+        let mut seen = self.seen;
+        let mut told = None;
         loop {
             tokio::time::sleep(LOOK).await;
             let now = changed(&p);
             if now.is_none() || now == seen {
                 continue;
             }
-            seen = now;
             let at = p.clone();
             match blocking(move || read(&at)).await {
                 Ok(d) => {
+                    seen = now;
                     self.db.store(Some(Arc::new(d)));
                     tracing::info!("geoip: {} was read again", p.display());
                 }
-                Err(e) => tracing::error!("geoip: {e}. The database from before stays in use"),
+                // tried again each time, in case only its permissions were wrong
+                Err(e) if told != now => {
+                    told = now;
+                    tracing::error!("geoip: {e}. The database from before stays in use");
+                }
+                Err(_) => {}
             }
         }
     }
@@ -322,11 +332,13 @@ impl Geo {
                 // it came over the network: look at all of it before it decides anything
                 db.verify().map_err(|e| e.to_string())?;
                 useful(&db)?;
-                if let Some(d) = to.parent() {
-                    std::fs::create_dir_all(d).map_err(|e| e.to_string())?;
-                }
                 // without a copy on disk it is downloaded again after a restart, no more
-                if let Err(e) = crate::tls::internal::write_atomic(&to, &bytes, 0o644) {
+                let dir = to.parent().map_or(Ok(()), std::fs::create_dir_all);
+                let kept =
+                    dir.map_err(|e| format!("creating a directory for {}: {e}", to.display()));
+                let kept =
+                    kept.and_then(|_| crate::tls::internal::write_atomic(&to, &bytes, 0o644));
+                if let Err(e) = kept {
                     tracing::warn!("geoip: {e}");
                 }
                 Ok(db)

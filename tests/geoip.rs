@@ -218,6 +218,59 @@ async fn a_download_is_checked_and_kept() {
     assert!(!dir.path().join("geoip").exists());
 }
 
+/// It works from memory where nothing can be stored.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_download_without_a_place() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("db"), mmdb("country", NETS)).unwrap();
+    // a file where the directory should be
+    std::fs::write(dir.path().join("geoip"), "").unwrap();
+    let (files, p) = (free_port(), free_port());
+    let web = format!(
+        ":{files} {{\n\troot * {}\n\tfile_server\n}}\n",
+        dir.path().display()
+    );
+    let _w = start(dir.path(), "", &web).await;
+    let site = format!(":{p} {{\n\tdeny country RU\n\trespond hi\n}}\n");
+    let _s = start(
+        dir.path(),
+        &format!("geoip http://127.0.0.1:{files}/db"),
+        &site,
+    )
+    .await;
+    for i in 0.. {
+        if status(p, "2.2.3.4").await == "403" {
+            break;
+        }
+        assert!(i < 100, "the database is not used");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+/// Several conditions in a `not`: who is nowhere is let through because of the country, but
+/// the path counts as ever.
+#[tokio::test(flavor = "multi_thread")]
+async fn not_with_more_than_a_country() {
+    let dir = tempfile::tempdir().unwrap();
+    let p = free_port();
+    let rule = |path: &str| {
+        format!(
+            "@x{path} {{\n\t\tnot {{\n\t\t\tcountry ID\n\t\t\tpath /{path}\n\t\t}}\n\t}}\n\theader @x{path} X-{path} yes\n\t"
+        )
+    };
+    let site = format!(":{p} {{\n\t{}{}respond hi\n}}\n", rule(""), rule("other"));
+    let _s = start(dir.path(), &file(dir.path()), &site).await;
+    for (ip, root, other) in [
+        ("1.2.3.4", false, true),
+        ("2.2.3.4", true, true),
+        ("10.0.0.1", false, true),
+    ] {
+        let a = ask(p, ip).await.to_ascii_lowercase();
+        assert_eq!(a.contains("\r\nx-: yes"), root, "{ip}");
+        assert_eq!(a.contains("\r\nx-other: yes"), other, "{ip}");
+    }
+}
+
 #[test]
 fn mistakes_are_explained() {
     let dir = tempfile::tempdir().unwrap();
@@ -237,6 +290,7 @@ fn mistakes_are_explained() {
         "@x {\n\t\tcountry RU\n\t}",
         "@x {\n\t\tnot country RU\n\t}",
         "header X-C {country}",
+        "header X-C {http.request.geoip.country_code}",
     ] {
         assert!(why("", line).contains("`geoip`"), "{line}");
         assert_eq!(why(&file(dir.path()), line), "", "{line}");
@@ -248,6 +302,7 @@ fn mistakes_are_explained() {
     assert!(tcp("").contains("`geoip`"));
     assert_eq!(tcp(&file(dir.path())), "");
     assert_eq!(why("", "header country x"), "");
+    assert_eq!(why("", "header X-C \\{country}"), "");
     assert!(why(&file(dir.path()), "deny country UK").contains("GB"));
     let asn = dir.path().join("asn.mmdb");
     std::fs::write(&asn, mmdb("asn", NETS)).unwrap();

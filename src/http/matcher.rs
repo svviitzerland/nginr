@@ -394,7 +394,17 @@ fn cond_matches(c: &Cond, req: &Req, ctx: &mut Ctx) -> bool {
                 .is_some_and(|v| v.starts_with("application/grpc")),
             _ => false,
         },
-        Cond::Not(inner) => !inner.matches(req, ctx),
+        Cond::Not(inner) => {
+            let country = |c: &Cond| matches!(c, Cond::Country(_));
+            // Who is nowhere is no reason for a `not` to match either. The other conditions
+            // still are.
+            if inner.conds.iter().any(country) && ctx.place() == crate::geoip::Place::Nowhere {
+                ctx.private = true;
+                let mut rest = inner.conds.iter().filter(|c| !country(c));
+                return !rest.all(|c| cond_matches(c, req, ctx));
+            }
+            !inner.matches(req, ctx)
+        }
     }
 }
 

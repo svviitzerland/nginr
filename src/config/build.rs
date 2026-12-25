@@ -248,7 +248,7 @@ fn by_country(n: &Node) -> Option<&Node> {
         _ if matcher => n.args.iter().find(|a| *a != "not").is_some_and(is),
         _ => false,
     };
-    let names = |a: &String| a.contains("{country}") || a.contains("{geoip.country_code}");
+    let names = |a: &String| crate::http::placeholder::Template::parse(a).uses_country();
     if asks || n.args.iter().any(names) {
         return Some(n);
     }
