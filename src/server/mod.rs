@@ -13,7 +13,7 @@ pub mod listener;
 mod padding;
 pub mod proxy_protocol;
 pub mod quic;
-mod quiet;
+pub mod quiet;
 pub mod workers;
 
 use crate::config::build::{ListenerKind, Runtime};
@@ -587,8 +587,8 @@ impl Server {
         let slot = Arc::new(slot);
         let quiet = quiet::Quiet::new();
         let seen = quiet.clone();
-        let service =
-            hyper::service::service_fn(move |mut req: hyper::Request<hyper::body::Incoming>| {
+        let service = hyper::service::service_fn(
+            move |mut req: hyper::Request<hyper::body::Incoming>| {
                 let rt = me.local_runtime();
                 if req.headers().contains_key(hyper::header::UPGRADE) {
                     // a tunnel outlives this function: it keeps the slot
@@ -596,14 +596,17 @@ impl Server {
                 }
                 let me = me.clone();
                 let h1 = req.version() < hyper::Version::HTTP_2;
-                let open = (!h1).then(|| seen.open());
+                let open = seen.open();
+                let seen = seen.clone();
                 if h1 {
                     seen.is_h1();
                 }
                 async move {
                     let mut r = handler::handle(req, rt, key, remote, local, tls).await;
-                    if let Some(o) = open {
-                        return r.map(|r| o.watch(r));
+                    if h1
+                        && matches!(&r, Ok(r) if r.status() == hyper::StatusCode::SWITCHING_PROTOCOLS)
+                    {
+                        seen.is_tunnel();
                     }
                     if h1
                         && me.stopping.load(Ordering::Relaxed)
@@ -615,10 +618,12 @@ impl Server {
                             hyper::header::HeaderValue::from_static("close"),
                         );
                     }
-                    r
+                    r.map(|r| open.watch(r))
                 }
-            });
-        let io = TokioIo::new(crate::fast::Rewind::new(pre, stream, self.clone()));
+            },
+        );
+        let io = crate::fast::Rewind::new(pre, stream, self.clone(), quiet.clone());
+        let io = TokioIo::new(io);
         if tls || rt.global.h2c {
             let builder = http_builder(&rt);
             drop(rt);
@@ -1035,10 +1040,16 @@ impl<E: std::fmt::Display> ResultLike for Result<(), E> {
     }
 }
 
+/// For hyper this is one wait. [`crate::fast::Rewind`] knows the two apart and is the first
+/// to end it.
+fn waits(rt: &Runtime) -> Duration {
+    rt.global.idle_timeout + rt.global.read_header_timeout
+}
+
 fn h1_builder(rt: &Runtime) -> hyper::server::conn::http1::Builder {
     let mut b = hyper::server::conn::http1::Builder::new();
     b.timer(TokioTimer::new())
-        .header_read_timeout(rt.global.read_header_timeout)
+        .header_read_timeout(waits(rt))
         .keep_alive(true)
         // as the fast lane, nginx and Caddy write them
         .title_case_headers(true)
@@ -1051,7 +1062,7 @@ fn http_builder(rt: &Runtime) -> auto::Builder<TokioExecutor> {
     let mut b = auto::Builder::new(TokioExecutor::new());
     b.http1()
         .timer(TokioTimer::new())
-        .header_read_timeout(rt.global.read_header_timeout)
+        .header_read_timeout(waits(rt))
         .keep_alive(true)
         // as the fast lane, nginx and Caddy write them
         .title_case_headers(true)

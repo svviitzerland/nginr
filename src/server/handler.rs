@@ -49,8 +49,14 @@ where
         return Ok(r);
     }
     let host = crate::http::request_host(&req);
-    let Some(ListenerKind::Http(router)) = rt.listeners.get(&key).map(|l| &l.kind) else {
-        return Ok(crate::http::error_response(StatusCode::MISDIRECTED_REQUEST));
+    let Some(ListenerKind::Http(router)) = listener(&rt, &key, local, tls).map(|l| &l.kind) else {
+        let mut r = crate::http::error_response(StatusCode::MISDIRECTED_REQUEST);
+        if req.version() < http::Version::HTTP_2 {
+            // the next one goes where somebody listens now
+            r.headers_mut()
+                .insert(header::CONNECTION, HeaderValue::from_static("close"));
+        }
+        return Ok(r);
     };
     let Some(site) = router.route(&host).cloned() else {
         let mut r = crate::http::text_response(
@@ -275,4 +281,24 @@ fn drop_listed(h: &mut http::HeaderMap) {
 
 fn metrics_observe(resp: &Resp, ctx: &Ctx) {
     crate::metrics::observe(resp.status().as_u16(), ctx.start.elapsed().as_secs_f64());
+}
+
+/// The listener of a connection. A reload may have moved it to another address, and what
+/// would reach that one now goes on there.
+fn listener<'a>(
+    rt: &'a crate::config::build::Runtime,
+    key: &SocketAddr,
+    local: SocketAddr,
+    tls: bool,
+) -> Option<&'a crate::config::build::ListenerCfg> {
+    rt.listeners.get(key).or_else(|| {
+        let ip = local.ip().to_canonical();
+        rt.listeners.values().find(|l| {
+            let at = l.addr.ip();
+            l.addr.port() == key.port()
+                && l.tls == tls
+                && (at.to_canonical() == ip
+                    || at.is_unspecified() && (at.is_ipv6() || ip.is_ipv4()))
+        })
+    })
 }

@@ -152,7 +152,7 @@ pub struct Store {
 
 /// A key that is being filled.
 struct Slot {
-    lock: Arc<RwLock<()>>,
+    lock: Arc<RwLock<bool>>,
     /// Since when its body is on the way to the client that asked first.
     passing: Option<Instant>,
 }
@@ -213,7 +213,8 @@ pub fn purge_all() -> usize {
 struct Fill {
     store: Arc<Store>,
     key: String,
-    lock: tokio::sync::OwnedRwLockWriteGuard<()>,
+    /// Holds whether an answer came.
+    lock: tokio::sync::OwnedRwLockWriteGuard<bool>,
 }
 
 impl Drop for Fill {
@@ -545,7 +546,7 @@ impl Cache {
                     }
                 }
                 Some(Err(_)) => {
-                    return Read::Pass(crate::http::error_response(StatusCode::BAD_GATEWAY));
+                    return Read::Broken;
                 }
             }
         }
@@ -587,6 +588,8 @@ enum Read {
     Part(http::response::Parts, BytesMut, Body),
     /// Not for the cache.
     Pass(Resp),
+    /// The app broke off.
+    Broken,
 }
 
 /// A body on its way to the client, and the copy that goes into the cache if it ends well.
@@ -670,6 +673,8 @@ impl Handler for Cache {
             let m = req.method().clone();
             if (m != Method::GET && m != Method::HEAD)
                 || req.headers().contains_key(header::AUTHORIZATION)
+                // a WebSocket can have the address of a page
+                || req.headers().contains_key(header::UPGRADE)
                 || (ctx.user.is_some() && !self.key.uses_user())
             {
                 ctx.cache_status = Some("BYPASS");
@@ -695,7 +700,8 @@ impl Handler for Cache {
 
             // Lookup, waiting on an in-flight fill for the same key (cache lock).
             let mut waited = false;
-            let guard = loop {
+            let start = Instant::now();
+            let mut guard = loop {
                 if let Some(e) = self.store.data.get(&key) {
                     let age = e.stored.elapsed();
                     if age < e.fresh_for {
@@ -713,7 +719,7 @@ impl Handler for Cache {
                     match locks.get(&key) {
                         Some(s) => (s.lock.clone(), None, s.passing),
                         None => {
-                            let l = Arc::new(RwLock::new(()));
+                            let l = Arc::new(RwLock::new(false));
                             // taken before anyone else can see it
                             let g = l.clone().try_write_owned().ok();
                             let slot = Slot {
@@ -742,12 +748,12 @@ impl Handler for Cache {
                     ctx.cache_status = Some("STALE");
                     return Ok(Self::respond(s, "STALE", head, &have));
                 }
-                let gone = passing.map_or(Duration::ZERO, |t| t.elapsed());
-                let left = self.lock_timeout.saturating_sub(gone);
-                if !left.is_zero() {
-                    let _ = tokio::time::timeout(left, lock.read()).await;
-                }
-                waited = true;
+                let since = passing.map_or(start, |t| t.min(start));
+                let left = self.lock_timeout.saturating_sub(since.elapsed());
+                // The client that asked for all may have left before there was an answer.
+                // Then one of those that wait takes its place, and the others wait on.
+                waited = left.is_zero()
+                    || !matches!(tokio::time::timeout(left, lock.read()).await, Ok(a) if !*a);
             };
 
             crate::metrics::CACHE_MISSES.inc();
@@ -771,7 +777,11 @@ impl Handler for Cache {
             // An access rule further in is not asked on a hit, so what it let through stays
             // out of the cache.
             let outer = std::mem::replace(&mut ctx.private, false);
-            let resp = next.run(req, ctx).await?;
+            let resp = next.run(req, ctx).await;
+            if let Some(g) = &mut guard {
+                *g.lock = true;
+            }
+            let resp = resp?;
             let private = std::mem::replace(&mut ctx.private, outer) || ctx.private;
             ctx.private |= private;
             // an error page is made for each request, by `handle_errors`
@@ -878,6 +888,13 @@ impl Handler for Cache {
                     Response::from_parts(parts, tee.boxed_unsync())
                 }
                 Read::Pass(r) => r,
+                Read::Broken => match old {
+                    Some(s) if s.stored.elapsed() < s.fresh_for + s.stale_error => {
+                        ctx.cache_status = Some("STALE");
+                        return Ok(Self::respond(&s, "STALE", head, &have));
+                    }
+                    _ => crate::http::error_response(StatusCode::BAD_GATEWAY),
+                },
             };
             ctx.cache_status = Some("MISS");
             Ok(out)

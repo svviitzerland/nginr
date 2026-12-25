@@ -341,6 +341,30 @@ async fn upstream_read<S: FastIo>(
     }
 }
 
+/// Write some of a request body, unless the upstream answers first: None.
+async fn push(conn: &mut UpConn, data: &[u8]) -> std::io::Result<Option<usize>> {
+    use std::io::ErrorKind::{UnexpectedEof, WouldBlock, WriteZero};
+    loop {
+        match conn.stream.try_write(data) {
+            Ok(0) => return Err(WriteZero.into()),
+            Ok(n) => return Ok(Some(n)),
+            Err(e) if e.kind() == WouldBlock => {}
+            Err(e) => return Err(e),
+        }
+        let either = tokio::io::Interest::READABLE | tokio::io::Interest::WRITABLE;
+        if !conn.stream.ready(either).await?.is_readable() {
+            continue;
+        }
+        match conn.stream.try_read_buf(&mut conn.buf) {
+            Ok(0) => return Err(UnexpectedEof.into()),
+            Ok(_) if only_interim(&conn.buf) => {}
+            Ok(_) => return Ok(None),
+            Err(e) if e.kind() == WouldBlock => {}
+            Err(e) => return Err(e),
+        }
+    }
+}
+
 fn push_int(out: &mut Vec<u8>, mut n: u64) {
     let mut b = [0u8; 20];
     let mut at = b.len();
@@ -1116,24 +1140,23 @@ impl ReverseProxy {
                     }
                 }
                 let take = (left.min(rbuf.len() as u64)) as usize;
-                let relay = async {
-                    let mut done = 0;
-                    while done < take {
-                        let step = conn.stream.write(&rbuf[done..take]);
-                        match w.pace.run(self.read_idle, step).await? {
-                            0 => return Err(std::io::ErrorKind::WriteZero.into()),
-                            n => done += n,
+                let mut done = 0;
+                while done < take {
+                    // `read_idle` bounds every step of it
+                    let step = push(&mut conn, &rbuf[done..take]);
+                    match w.pace.run(self.read_idle, step).await {
+                        Ok(Some(n)) => done += n,
+                        Err(e) if e.kind() == std::io::ErrorKind::TimedOut => {
+                            return Err(TIMED_OUT);
+                        }
+                        // Answered already, or it takes no more. An upstream that says no
+                        // to an upload and closes has its answer on the way: `read_head`
+                        // finds it, or that there is none.
+                        Ok(None) | Err(_) => {
+                            early = true;
+                            break 'body;
                         }
                     }
-                    Ok::<(), std::io::Error>(())
-                };
-                // `read_idle` bounds every step of it
-                match relay.await {
-                    Ok(()) => {}
-                    Err(e) if e.kind() == std::io::ErrorKind::TimedOut => {
-                        return Err(TIMED_OUT);
-                    }
-                    Err(_) => return Err(upstream_err()),
                 }
                 rbuf.advance(take);
                 left -= take as u64;

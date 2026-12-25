@@ -1520,17 +1520,85 @@ pub struct Rewind<S> {
     server: std::sync::Arc<crate::server::Server>,
     sleep: Option<Pin<Box<tokio::time::Sleep>>>,
     waiting: bool,
+    quiet: std::sync::Arc<crate::server::quiet::Quiet>,
+    turn: Turn,
+    /// Requests that were answered when `turn` was set.
+    seen: usize,
+    turn_sleep: Option<Pin<Box<tokio::time::Sleep>>>,
+}
+
+/// What an HTTP/1.1 connection of the full pipeline waits for while no request runs. hyper
+/// has one limit for both.
+#[derive(Clone, Copy)]
+enum Turn {
+    /// The first byte of the next request.
+    Next(Instant),
+    /// The rest of a head.
+    Head(Instant),
+    /// HTTP/2 has limits of its own.
+    Free,
 }
 
 impl<S> Rewind<S> {
-    pub fn new(pre: Bytes, io: S, server: std::sync::Arc<crate::server::Server>) -> Self {
+    pub fn new(
+        pre: Bytes,
+        io: S,
+        server: std::sync::Arc<crate::server::Server>,
+        quiet: std::sync::Arc<crate::server::quiet::Quiet>,
+    ) -> Self {
         Rewind {
             pre,
             io,
             server,
             sleep: None,
             waiting: false,
+            quiet,
+            turn: Turn::Head(Instant::now()),
+            seen: 0,
+            turn_sleep: None,
         }
+    }
+
+    /// Something was read.
+    fn got(&mut self, b: &[u8]) {
+        if self.seen == 0 && b.starts_with(b"PRI ") {
+            self.turn = Turn::Free;
+        } else if let Turn::Next(_) = self.turn {
+            self.turn = Turn::Head(Instant::now());
+        }
+    }
+
+    /// Nothing to read: whether that has been so for too long.
+    fn late(&mut self, cx: &mut Context<'_>) -> bool {
+        let Some(n) = self.quiet.between() else {
+            return false;
+        };
+        if n != self.seen && !matches!(self.turn, Turn::Free) {
+            self.seen = n;
+            self.turn = Turn::Next(Instant::now());
+        }
+        let g = &self.server.current.load().global;
+        let due = match self.turn {
+            Turn::Next(t) => t + g.idle_timeout,
+            Turn::Head(t) => t + g.read_header_timeout,
+            Turn::Free => return false,
+        };
+        let due = tokio::time::Instant::from_std(due);
+        let s = self
+            .turn_sleep
+            .get_or_insert_with(|| Box::pin(tokio::time::sleep_until(due)));
+        // most requests come before the limit, so the timer is moved only when it is too
+        // late or has fired
+        if s.deadline() > due {
+            s.as_mut().reset(due);
+        }
+        while s.as_mut().poll(cx).is_ready() {
+            if tokio::time::Instant::now() >= due {
+                return true;
+            }
+            s.as_mut().reset(due);
+        }
+        false
     }
 
     /// Account for the outcome of one write step: Pending past the limit becomes an error.
@@ -1565,10 +1633,20 @@ impl<S: AsyncRead + Unpin> AsyncRead for Rewind<S> {
         if !self.pre.is_empty() {
             let n = self.pre.len().min(buf.remaining());
             buf.put_slice(&self.pre[..n]);
-            self.pre.advance(n);
+            let b = self.pre.split_to(n);
+            self.got(&b);
             return Poll::Ready(Ok(()));
         }
-        Pin::new(&mut self.io).poll_read(cx, buf)
+        let had = buf.filled().len();
+        let r = Pin::new(&mut self.io).poll_read(cx, buf);
+        match &r {
+            Poll::Ready(Ok(())) => self.got(&buf.filled()[had..]),
+            Poll::Pending if self.late(cx) => {
+                return Poll::Ready(Err(io::ErrorKind::TimedOut.into()));
+            }
+            _ => {}
+        }
+        r
     }
 }
 

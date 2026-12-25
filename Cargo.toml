@@ -26,6 +26,7 @@ http-body-util = "0.1.5"
 httparse = "1"
 httpdate = "1.0.4"
 hyper = { version = "1.13.1", features = ["full"] }
+h2 = "0.4.21"
 hyper-rustls = { version = "0.27.11", default-features = false, features = ["http1", "http2", "tls12", "webpki-roots", "logging", "aws-lc-rs"] }
 hyper-util = { version = "0.1.22", features = ["full"] }
 instant-acme = { version = "0.8.6", default-features = false, features = ["hyper-rustls", "rcgen", "aws-lc-rs", "time", "x509-parser"] }

@@ -986,7 +986,7 @@ impl Conn {
         {
             let own = self.control.is_some() as usize;
             let done = self.streams.is_empty() && q.streams().send_streams() <= own;
-            let grace = || self.env.server.local_runtime().global.grace_period;
+            let grace = || self.env.server.grace();
             if done || !self.connected || now.duration_since(at) > grace() {
                 self.close(q, now, NO_ERROR);
             }
@@ -1026,7 +1026,17 @@ impl Conn {
             self.fault(q, now, id, Bad(REQUEST_INCOMPLETE));
         }
         if stuck && now.duration_since(self.moved) > g.write_timeout {
-            return self.close(q, now, NO_ERROR);
+            // a video that was paused, maybe. Other requests may be fine and go on.
+            self.moved = now;
+            let ids = self.streams.iter().filter(|(_, s)| !s.out.is_empty());
+            for id in ids.map(|(id, _)| *id).collect::<Vec<_>>() {
+                self.streams.remove(&id);
+                let _ = q.recv_stream(id).stop(REQUEST_CANCELLED.into());
+                let _ = q.send_stream(id).reset(REQUEST_CANCELLED.into());
+            }
+            if self.streams.is_empty() {
+                return self.close(q, now, NO_ERROR);
+            }
         }
         // a handler may take longer than the client is allowed to be silent
         if works && now.duration_since(self.pinged) > self.env.idle / 3 {

@@ -1338,7 +1338,9 @@ pub async fn serve<S: FastIo>(io: &mut S, cx: ConnCx<'_>, local: SocketAddr) {
     let mut preface = true;
     // when a response blocked on the client's flow control window gives up
     let mut stall: Option<Instant> = None;
-    // wakes the connection when a held request's body is overdue
+    // the last request at that time
+    let mut stall_id = 0;
+    // wakes the connection when a held request's body is overdue, or an answer stalled
     let mut body_timer: Option<Pin<Box<tokio::time::Sleep>>> = None;
     // the deadline of a write that was interrupted to reset an overdue request
     let mut write_until: Option<tokio::time::Instant> = None;
@@ -1407,6 +1409,24 @@ pub async fn serve<S: FastIo>(io: &mut S, cx: ConnCx<'_>, local: SocketAddr) {
             (Some(due), None) => body_timer = Some(Box::pin(tokio::time::sleep_until(due.into()))),
             _ => {}
         }
+        // Answers that the client gave no room for in all that time, a video that was paused
+        // for example. Other requests on the connection may be fine and go on.
+        if stall.is_some_and(|s| s <= c.now) {
+            stall = None;
+            let stuck = c
+                .streams
+                .iter()
+                .filter(|(_, s)| !s.ready && !s.out.is_empty());
+            let stuck: Vec<u32> = stuck.map(|(id, _)| *id).collect();
+            for id in stuck {
+                c.rst_ours(id, CANCEL);
+                c.drop_stream(id);
+            }
+            // whoever asked for something else meanwhile is still there
+            if c.streams.is_empty() && c.last_id == stall_id {
+                c.goaway(NO_ERROR);
+            }
+        }
         let before = c.wbuf.len();
         c.pump();
         let progressed = c.wbuf.len() > before;
@@ -1462,8 +1482,9 @@ pub async fn serve<S: FastIo>(io: &mut S, cx: ConnCx<'_>, local: SocketAddr) {
             // client's, and it is bounded. Pings do not make it longer.
             if progressed || stall.is_none() {
                 stall = Some(Instant::now() + rt.global.idle_timeout);
+                stall_id = c.last_id;
             }
-            cx.st.set(stall.unwrap());
+            cx.st.park();
         } else if c.bridged == 0 {
             stall = None;
             // the clock was read while answering, unless a write had to wait since
@@ -1476,6 +1497,12 @@ pub async fn serve<S: FastIo>(io: &mut S, cx: ConnCx<'_>, local: SocketAddr) {
             cx.st.park();
         }
         drop(rt);
+        let due = [body_due, stall].into_iter().flatten().min();
+        match (due, &mut body_timer) {
+            (Some(due), Some(t)) => t.as_mut().reset(due.into()),
+            (Some(due), None) => body_timer = Some(Box::pin(tokio::time::sleep_until(due.into()))),
+            _ => {}
+        }
         // more to do without new input: output still queued, or frames still buffered
         let busy = !c.ready.is_empty()
             || (!preface && rbuf.len() >= 9 && {
@@ -1490,7 +1517,7 @@ pub async fn serve<S: FastIo>(io: &mut S, cx: ConnCx<'_>, local: SocketAddr) {
             if let Poll::Ready(Some(ev)) = ev_rx.poll_recv(pcx) {
                 return Poll::Ready(Woke::Ev(ev));
             }
-            if body_due.is_some()
+            if due.is_some()
                 && let Some(t) = &mut body_timer
                 && t.as_mut().poll(pcx).is_ready()
             {

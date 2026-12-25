@@ -206,7 +206,44 @@ fn build(cfg: &TransportCfg) -> Client {
     if cfg.h2c {
         b.http2_only(true);
     }
-    b.build(super::watch::Watch(conn))
+    b.build(super::watch::Watch {
+        inner: conn,
+        // the timeout for TCP, and as much again for TLS
+        limit: cfg.dial_timeout * 2,
+    })
+}
+
+/// Whether the connection ended before a byte of an answer.
+pub fn hung_up(e: &hyper_util::client::legacy::Error) -> bool {
+    let mut e: Option<&(dyn std::error::Error + 'static)> = std::error::Error::source(e);
+    while let Some(s) = e {
+        if let Some(h) = s.downcast_ref::<hyper::Error>()
+            && h.is_incomplete_message()
+        {
+            return true;
+        }
+        if let Some(i) = s.downcast_ref::<io::Error>() {
+            use io::ErrorKind::{BrokenPipe, ConnectionReset};
+            return matches!(i.kind(), ConnectionReset | BrokenPipe);
+        }
+        e = s.source();
+    }
+    false
+}
+
+/// Whether an HTTP/2 upstream says that it has not looked at the request: it was refused,
+/// or came after the last one that a connection about to close still takes.
+pub fn untouched(e: &hyper_util::client::legacy::Error) -> bool {
+    let mut e: Option<&(dyn std::error::Error + 'static)> = std::error::Error::source(e);
+    while let Some(s) = e {
+        if let Some(h) = s.downcast_ref::<h2::Error>() {
+            let refused = h.is_reset() && h.reason() == Some(h2::Reason::REFUSED_STREAM);
+            let leaving = h.is_go_away() && h.reason() == Some(h2::Reason::NO_ERROR);
+            return h.is_remote() && (refused || leaving);
+        }
+        e = s.source();
+    }
+    false
 }
 
 pub fn tls_client_config(insecure: bool) -> rustls::ClientConfig {

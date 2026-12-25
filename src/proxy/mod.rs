@@ -306,11 +306,15 @@ impl ReverseProxy {
         let h2c = tcfg.h2c || ups.iter().any(|u| u.scheme == Scheme::H2c);
         tcfg.h2c = h2c;
         let policy = Policy::parse(&policy_args, &ups).map_err(e)?;
-        let client = transport::client(&tcfg);
         let ups = Arc::new(ups);
         if health.uri.is_some() {
             let ups2 = ups.clone();
-            let client2 = client.clone();
+            // a connection of its own for each check: a pooled one may be closed by the app at
+            // the very moment it is used, and that says nothing about the app
+            let client2 = transport::client(&TransportCfg {
+                max_idle_per_host: 0,
+                ..tcfg.clone()
+            });
             b.spawn(async move { active_health(ups2, client2, health).await });
         } else {
             // a verdict of a check that an earlier config had would never be lifted
@@ -530,14 +534,21 @@ impl Handler for ReverseProxy {
             let started = Instant::now();
             let mut tried: Vec<usize> = Vec::new();
             let mut attempt = 0usize;
+            // sent once more to the same upstream, over a new connection
+            let mut again: Option<usize> = None;
             loop {
-                let Some(idx) = self.policy.select(&self.ups, &snapshot, ctx, &tried) else {
+                let next = match again {
+                    Some(i) if !tried.contains(&i) => Some(i),
+                    _ => self.policy.select(&self.ups, &snapshot, ctx, &tried),
+                };
+                let Some(idx) = next else {
                     ctx.error_status = Some(StatusCode::SERVICE_UNAVAILABLE);
                     return Ok(error_response(StatusCode::SERVICE_UNAVAILABLE));
                 };
                 let up = &self.ups[idx];
                 ctx.upstream = Some(up.hostport.clone());
-                let this_parts = if may_retry {
+                let pooled = up.scheme == Scheme::Http && !self.h2c && !upgrade;
+                let this_parts = if may_retry || (!pooled && again.is_none()) {
                     parts.as_ref().map(|p| p.clone_without_extensions())
                 } else {
                     parts.take()
@@ -545,7 +556,6 @@ impl Handler for ReverseProxy {
                 let Some(this_parts) = this_parts else {
                     return Ok(error_response(StatusCode::BAD_GATEWAY));
                 };
-                let pooled = up.scheme == Scheme::Http && !self.h2c && !upgrade;
                 let p = match self.prepare(this_parts, up, ctx, upgrade, &snapshot, pooled) {
                     Ok(p) => p,
                     Err(s) => return Ok(error_response(s)),
@@ -738,6 +748,21 @@ impl Handler for ReverseProxy {
                         };
                         ctx.error_status = Some(status);
                         return Ok(error_response(status));
+                    }
+                    // The connection was closed just as it was used, or the upstream has not
+                    // looked at the request. `h1pool` does the same for plain HTTP/1.1.
+                    Err(Some(UpErr::Client(e)))
+                        if again.is_none()
+                            && !upgrade
+                            && (replayable || sent.unread.lock().is_some())
+                            && (transport::untouched(&e)
+                                || idempotent
+                                    && replayable
+                                    && t0.elapsed() < STALE
+                                    && transport::hung_up(&e)) =>
+                    {
+                        again = Some(idx);
+                        body = sent.unread.lock().take();
                     }
                     Err(err) => {
                         st.record_failure(self.max_fails, self.fail_duration);
@@ -1058,6 +1083,9 @@ impl HttpBody for GuardedBody {
         self.inner.size_hint()
     }
 }
+
+/// A pooled connection that the upstream had closed shows at once.
+const STALE: Duration = Duration::from_secs(1);
 
 async fn active_health(ups: Arc<Vec<Upstream>>, client: Client, cfg: HealthCfg) {
     let uri = cfg.uri.clone().unwrap_or_else(|| "/".into());

@@ -1,6 +1,7 @@
 //! Tells when an HTTP/2 connection that hyper serves has nothing left to live for. hyper
 //! itself only asks whether the client still answers pings, so a client that opens downloads
 //! and never reads them, or asks for nothing at all, would stay for as long as it likes.
+//! For HTTP/1.1 it tells whether a request is running.
 
 use crate::http::{Body, BoxError, Resp};
 use crate::proxy::watch::now_ms;
@@ -16,6 +17,10 @@ use std::time::Duration;
 pub struct Quiet {
     /// HTTP/1.1 has limits of its own.
     h1: AtomicBool,
+    /// The connection is a tunnel now.
+    tunnel: AtomicBool,
+    /// Requests so far.
+    count: AtomicUsize,
     /// Requests whose answer is not complete.
     open: AtomicUsize,
     /// Answers with something to send that the client gives no room for.
@@ -28,6 +33,8 @@ impl Quiet {
     pub fn new() -> Arc<Quiet> {
         Arc::new(Quiet {
             h1: AtomicBool::new(false),
+            tunnel: AtomicBool::new(false),
+            count: AtomicUsize::new(0),
             open: AtomicUsize::new(0),
             stuck: AtomicUsize::new(0),
             moved: AtomicU64::new(now_ms()),
@@ -38,8 +45,19 @@ impl Quiet {
         self.h1.store(true, Relaxed);
     }
 
+    pub fn is_tunnel(&self) {
+        self.tunnel.store(true, Relaxed);
+    }
+
+    /// How many requests there were, once all of them are answered. None while one is not.
+    pub fn between(&self) -> Option<usize> {
+        let busy = self.tunnel.load(Relaxed) || self.open.load(Relaxed) > 0;
+        (!busy).then(|| self.count.load(Relaxed))
+    }
+
     /// A request came in.
     pub fn open(self: &Arc<Self>) -> Open {
+        self.count.fetch_add(1, Relaxed);
         self.open.fetch_add(1, Relaxed);
         self.moved.store(now_ms(), Relaxed);
         Open(self.clone())
@@ -50,7 +68,8 @@ impl Quiet {
         loop {
             let ms = limit().as_millis() as u64;
             let since = now_ms().saturating_sub(self.moved.load(Relaxed));
-            let ours = self.open.load(Relaxed) > 0 && self.stuck.load(Relaxed) == 0;
+            // one that the client does not read says nothing about the others
+            let ours = self.open.load(Relaxed) > self.stuck.load(Relaxed);
             if self.h1.load(Relaxed) {
                 return std::future::pending().await;
             }

@@ -1332,6 +1332,7 @@ dependencies = [
  "crc32fast",
  "fastrand",
  "futures-util",
+ "h2",
  "h3",
  "h3-quinn",
  "http",
