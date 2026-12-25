@@ -43,8 +43,15 @@ where
     if req.version() >= http::Version::HTTP_2 {
         join_cookies(req.headers_mut());
     }
-    if !crate::http::host_ok(&req) || crate::http::hidden_dots(req.uri().path()) {
-        let r = crate::http::error_response(StatusCode::BAD_REQUEST);
+    let wrong = match unclear(&mut req) {
+        Some(s) => Some(s),
+        None if !crate::http::host_ok(&req) || crate::http::hidden_dots(req.uri().path()) => {
+            Some(StatusCode::BAD_REQUEST)
+        }
+        None => None,
+    };
+    if let Some(s) = wrong {
+        let r = crate::http::error_response(s);
         metrics_observe(&r, &Ctx::new(remote, local, tls, "/".parse().unwrap()));
         return Ok(r);
     }
@@ -229,6 +236,36 @@ where
         });
     }
     Ok(resp)
+}
+
+/// What two readers could take for different requests, RFC 9112 sections 3.2 and 6.1. A
+/// `Host` that differs from `:authority` is not among them: proxies in front send that.
+fn unclear<B>(req: &mut http::Request<B>) -> Option<StatusCode> {
+    let bad = Some(StatusCode::BAD_REQUEST);
+    if req.version() == http::Version::HTTP_11 && !req.headers().contains_key(header::HOST) {
+        return bad;
+    }
+    if req.version() >= http::Version::HTTP_2 {
+        let mut all = req.headers().get_all(header::CONTENT_LENGTH).iter();
+        if let Some(first) = all.next().cloned() {
+            if all.any(|l| l != first) {
+                return bad;
+            }
+            req.headers_mut().insert(header::CONTENT_LENGTH, first);
+        }
+        return None;
+    }
+    // `GET x`, which is neither a path nor a URL
+    let u = req.uri();
+    if u.scheme().is_none() && u.authority().is_some() && req.method() != http::Method::CONNECT {
+        return bad;
+    }
+    // a coding under the chunks would be lost on the way
+    let mut te = req.headers().get_all(header::TRANSFER_ENCODING).iter();
+    if te.any(|v| !v.as_bytes().trim_ascii().eq_ignore_ascii_case(b"chunked")) {
+        return Some(StatusCode::NOT_IMPLEMENTED);
+    }
+    None
 }
 
 /// HTTP/2 clients may send one Cookie field per pair. Everything behind this point, HTTP/1

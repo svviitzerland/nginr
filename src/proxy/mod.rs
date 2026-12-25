@@ -716,6 +716,13 @@ impl Handler for ReverseProxy {
                                 crate::http::empty_body(),
                             ));
                         }
+                        if let Some(what) = misframed(&resp) {
+                            tracing::warn!(upstream = %up.hostport, "proxy error: {what}");
+                            st.record_failure(self.max_fails, self.fail_duration);
+                            crate::metrics::UPSTREAM_ERRORS.inc();
+                            ctx.error_status = Some(StatusCode::BAD_GATEWAY);
+                            return Ok(error_response(StatusCode::BAD_GATEWAY));
+                        }
                         let (mut rparts, rbody) = resp.into_parts();
                         let keep = h1pool::usable_for(
                             self.tcfg.idle_timeout,
@@ -1082,6 +1089,23 @@ impl HttpBody for GuardedBody {
     fn size_hint(&self) -> SizeHint {
         self.inner.size_hint()
     }
+}
+
+/// What makes the end of an answer unclear, or the answer one to another question. The fast
+/// lane turns the same down.
+fn misframed<B>(r: &http::Response<B>) -> Option<&'static str> {
+    if r.status() == StatusCode::SWITCHING_PROTOCOLS {
+        return Some("it switched protocols without being asked");
+    }
+    let h = r.headers();
+    let mut te = h.get_all(header::TRANSFER_ENCODING).iter();
+    if te.any(|v| !v.as_bytes().trim_ascii().eq_ignore_ascii_case(b"chunked")) {
+        return Some("it sent a transfer coding other than chunked");
+    }
+    let mut len = h.get_all(header::CONTENT_LENGTH).iter();
+    let first = len.next()?.as_bytes();
+    let number = !first.is_empty() && first.iter().all(u8::is_ascii_digit);
+    (!number || len.next().is_some()).then_some("its Content-Length is not one number")
 }
 
 /// A pooled connection that the upstream had closed shows at once.

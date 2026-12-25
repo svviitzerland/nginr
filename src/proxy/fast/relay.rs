@@ -345,7 +345,6 @@ impl ReverseProxy {
             }
         }
         let start = out.len();
-        let mut interim = 0;
         loop {
             if conn.buf.capacity() - conn.buf.len() < 1024 {
                 conn.buf.reserve(8 * 1024);
@@ -362,10 +361,6 @@ impl ReverseProxy {
                     // the client is not told, as on the full pipeline
                     RespParse::Head(h) if h.status < 200 => {
                         out.truncate(start);
-                        interim += 1;
-                        if interim > MAX_INTERIM {
-                            return Err(upstream_err());
-                        }
                         conn.buf.advance(h.len);
                         if conn.buf.is_empty() {
                             break;

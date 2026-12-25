@@ -302,10 +302,11 @@ impl Handler for Encode {
         Box::pin(async move {
             let accept = req
                 .headers()
-                .get(header::ACCEPT_ENCODING)
-                .and_then(|v| v.to_str().ok())
-                .unwrap_or("")
-                .to_string();
+                .get_all(header::ACCEPT_ENCODING)
+                .iter()
+                .filter_map(|v| v.to_str().ok())
+                .collect::<Vec<_>>()
+                .join(",");
             let method = req.method().clone();
             let mut resp = next.run(req, ctx).await?;
             if let Some(enc) = self.pick(&accept)
@@ -319,7 +320,9 @@ impl Handler for Encode {
                 .headers()
                 .get(header::CONTENT_TYPE)
                 .and_then(|v| v.to_str().ok())
-                .is_some_and(|ct| compressible(ct) && !ct.starts_with("text/event-stream"));
+                .map_or(resp.status() == StatusCode::NOT_MODIFIED, |ct| {
+                    compressible(ct) && !ct.starts_with("text/event-stream")
+                });
             if varies && !resp.headers().contains_key(header::CONTENT_ENCODING) {
                 resp = vary(resp);
             }

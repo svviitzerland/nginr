@@ -12,6 +12,7 @@
 //! cache [<matcher>] { ttl 5m; stale 1m; max_size 512MB; max_item_size 8MB; zone api; key {host}{uri} }
 //! ```
 
+use super::file_server::{RangeResult, parse_range};
 use crate::config::build::BuildCtx;
 use crate::config::parser::Node;
 use crate::http::placeholder::Template;
@@ -56,6 +57,8 @@ struct Policy {
 struct Have {
     etags: Vec<HeaderValue>,
     since: Option<SystemTime>,
+    range: Option<HeaderValue>,
+    if_range: Option<HeaderValue>,
 }
 
 impl Have {
@@ -64,11 +67,31 @@ impl Have {
         Have {
             etags: h.get_all(header::IF_NONE_MATCH).iter().cloned().collect(),
             since: field(header::IF_MODIFIED_SINCE).and_then(|v| httpdate::parse_http_date(v).ok()),
+            range: h.get(header::RANGE).cloned(),
+            if_range: h.get(header::IF_RANGE).cloned(),
         }
     }
 
     fn any(&self) -> bool {
         !self.etags.is_empty() || self.since.is_some()
+    }
+
+    /// The part of a stored page that the client asks for.
+    fn part(&self, e: &Entry) -> RangeResult {
+        let Some(r) = self.range.as_ref().and_then(|v| v.to_str().ok()) else {
+            return RangeResult::Ignore;
+        };
+        // the rest of an older page would not fit. A weak tag says too little for this.
+        let same = |v: &HeaderValue| {
+            !v.as_bytes().starts_with(b"W/")
+                && [header::ETAG, header::LAST_MODIFIED]
+                    .iter()
+                    .any(|n| e.headers.get(n) == Some(v))
+        };
+        match self.if_range.as_ref().is_none_or(same) {
+            true => parse_range(r, e.body.len() as u64),
+            false => RangeResult::Ignore,
+        }
     }
 
     /// Whether the client's copy is this one.
@@ -148,7 +171,11 @@ fn for_cdn(text: &str) -> Option<Vec<(String, Option<String>)>> {
 pub struct Store {
     data: Moka<String, Arc<Entry>>,
     locks: Mutex<HashMap<String, Slot>>,
+    /// Pages whose last answer was not for the cache. Nobody waits for the next one.
+    pass: Moka<String, ()>,
 }
+
+const PASS: Duration = Duration::from_secs(60);
 
 /// A key that is being filled.
 struct Slot {
@@ -168,6 +195,10 @@ impl Store {
                 .time_to_live(max_age)
                 .build(),
             locks: Mutex::new(HashMap::new()),
+            pass: Moka::builder()
+                .max_capacity(10_000)
+                .time_to_live(PASS)
+                .build(),
         }
     }
     pub fn clear(&self) {
@@ -254,6 +285,7 @@ impl Fill {
         let locks = self.store.locks.lock();
         if self.current(&locks) {
             self.store.data.insert(self.key.clone(), e);
+            self.store.pass.invalidate(&self.key);
         }
     }
 }
@@ -266,6 +298,8 @@ pub struct Cache {
     stale: Duration,
     max_item: usize,
     key: Template,
+    /// The key is not from the config.
+    ours: bool,
     lock_timeout: Duration,
 }
 
@@ -280,6 +314,8 @@ const KEPT: [http::HeaderName; 5] = [
     header::CONNECTION,
 ];
 
+const KEY: &str = "{method}|{scheme}|{hostport}|{uri}";
+
 impl Cache {
     pub fn build(n: &Node, b: &mut BuildCtx) -> Result<Cache, String> {
         let mut ttl = None;
@@ -288,7 +324,7 @@ impl Cache {
         let mut max_size = 256 * 1024 * 1024u64;
         let mut max_item = 8 * 1024 * 1024usize;
         let mut zone = b.name(n);
-        let mut key = "{method}|{scheme}|{hostport}|{uri}".to_string();
+        let mut key = None;
         let mut lock_timeout = Duration::from_secs(5);
         for c in n.children() {
             match c.name.as_str() {
@@ -304,7 +340,7 @@ impl Cache {
                         .cloned()
                         .ok_or_else(|| format!("{}: zone needs a name", c.loc()))?
                 }
-                "key" => key = c.args.join(" "),
+                "key" => key = Some(c.args.join(" ")),
                 "lock_timeout" => lock_timeout = c.duration()?,
                 other => return Err(format!("{}: unknown cache option '{other}'", c.loc())),
             }
@@ -316,13 +352,25 @@ impl Cache {
             max_ttl,
             stale,
             max_item,
-            key: Template::parse(&key),
+            ours: key.is_none(),
+            key: Template::parse(key.as_deref().unwrap_or(KEY)),
             lock_timeout,
         })
     }
 
     /// The key without what the client accepts.
     fn base_key(&self, req: &Req, ctx: &Ctx) -> String {
+        let mut k = self.named(req, ctx);
+        // `handle_path /a/*` and `handle_path /b/*` lead to different apps, and what is left
+        // of the path is the same
+        if self.ours && ctx.original_uri.path() != req.uri().path() {
+            k.push('|');
+            k.push_str(ctx.original_uri.path());
+        }
+        k
+    }
+
+    fn named(&self, req: &Req, ctx: &Ctx) -> String {
         if req.method() == Method::GET {
             return self.key.render(req, ctx);
         }
@@ -500,6 +548,36 @@ impl Cache {
             ] {
                 r.headers_mut().remove(n);
             }
+            entry.label(&mut r, status_label);
+            return r;
+        }
+        let part = match entry.status == StatusCode::OK && !head {
+            true => have.part(entry),
+            false => RangeResult::Ignore,
+        };
+        let size = entry.body.len();
+        let (status, body, range) = match part {
+            RangeResult::Ok(a, b) => (
+                StatusCode::PARTIAL_CONTENT,
+                entry.body.slice(a as usize..=b as usize),
+                format!("bytes {a}-{b}/{size}"),
+            ),
+            RangeResult::Unsatisfiable => (
+                StatusCode::RANGE_NOT_SATISFIABLE,
+                Bytes::new(),
+                format!("bytes */{size}"),
+            ),
+            RangeResult::Ignore => (entry.status, entry.body.clone(), String::new()),
+        };
+        if let Ok(v) = HeaderValue::from_str(&range)
+            && !range.is_empty()
+        {
+            let len = body.len();
+            let mut r = Response::new(crate::http::full_body(body));
+            *r.status_mut() = status;
+            *r.headers_mut() = entry.headers.clone();
+            r.headers_mut().insert(header::CONTENT_RANGE, v);
+            r.headers_mut().insert(header::CONTENT_LENGTH, len.into());
             entry.label(&mut r, status_label);
             return r;
         }
@@ -738,7 +816,7 @@ impl Handler for Cache {
                         lock: g,
                     });
                 }
-                if waited {
+                if waited || self.store.pass.contains_key(&key) {
                     break None; // writer gave up or response uncacheable: go to origin ourselves
                 }
                 // A stale copy can be served right away while someone else refreshes.
@@ -839,8 +917,11 @@ impl Handler for Cache {
             } else {
                 None
             }) else {
-                if guard.is_some() && old.is_some() && resp.status().is_success() {
-                    self.store.data.invalidate(&key);
+                if guard.is_some() {
+                    if old.is_some() && resp.status().is_success() {
+                        self.store.data.invalidate(&key);
+                    }
+                    self.store.pass.insert(key, ());
                 }
                 ctx.cache_status = Some("MISS");
                 let mut resp = resp;
@@ -887,7 +968,10 @@ impl Handler for Cache {
                     };
                     Response::from_parts(parts, tee.boxed_unsync())
                 }
-                Read::Pass(r) => r,
+                Read::Pass(r) => {
+                    self.store.pass.insert(key, ());
+                    r
+                }
                 Read::Broken => match old {
                     Some(s) if s.stored.elapsed() < s.fresh_for + s.stale_error => {
                         ctx.cache_status = Some("STALE");

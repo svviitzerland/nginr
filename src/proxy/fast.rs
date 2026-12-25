@@ -1322,6 +1322,7 @@ impl ReverseProxy {
         let mut interim = 0;
         loop {
             if !conn.buf.is_empty() {
+                let start = wbuf.len();
                 match response_head::<H1>(
                     &conn.buf,
                     wbuf,
@@ -1332,9 +1333,9 @@ impl ReverseProxy {
                 ) {
                     RespParse::Head(h) if h.status < 200 => {
                         interim += 1;
+                        // an app that works on something for long may send `102` all the time
                         if interim > MAX_INTERIM {
-                            wbuf.clear();
-                            return Err(upstream_err());
+                            wbuf.truncate(start);
                         }
                         conn.buf.advance(h.len);
                         continue;

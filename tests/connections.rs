@@ -442,3 +442,192 @@ async fn a_reload_brings_its_certificates_or_changes_nothing() {
     let now = shown(port).await;
     assert!(now != one && now != two);
 }
+
+/// An app that gives each path one answer, and how often it was asked.
+async fn pages(f: fn(&str) -> String) -> (u16, Arc<AtomicUsize>) {
+    let count = Arc::new(AtomicUsize::new(0));
+    let seen = count.clone();
+    let port = app(move |_, mut s| {
+        let seen = seen.clone();
+        async move {
+            let h = head(&mut s).await;
+            seen.fetch_add(1, Ordering::SeqCst);
+            let r = f(h.split(' ').nth(1).unwrap_or(""));
+            let _ = s.write_all(r.as_bytes()).await;
+        }
+    })
+    .await;
+    (port, count)
+}
+
+async fn raw(port: u16, r: &str) -> String {
+    let mut s = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+    s.write_all(r.as_bytes()).await.unwrap();
+    let mut out = Vec::new();
+    let _ = in_time(s.read_to_end(&mut out)).await;
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn plain(path: &str, more: &str) -> String {
+    format!("GET {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n{more}\r\n")
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_part_of_a_cached_page() {
+    let (up, count) = pages(|_| {
+        "HTTP/1.1 200 OK\r\nETag: \"v1\"\r\nLast-Modified: Thu, 24 Dec 2026 10:00:00 GMT\r\nContent-Length: 10\r\nConnection: close\r\n\r\n0123456789".into()
+    })
+    .await;
+    let port = free_port();
+    let cache = "\tcache {\n\t\tttl 1m\n\t}\n";
+    let _s = start(
+        "",
+        &format!(":{port} {{\n{cache}\treverse_proxy 127.0.0.1:{up}\n}}\n"),
+    )
+    .await;
+    raw(port, &plain("/", "")).await;
+    for (more, status, body) in [
+        ("Range: bytes=2-4\r\n", 206, "234"),
+        ("Range: bytes=-3\r\n", 206, "789"),
+        ("Range: bytes=20-\r\n", 416, ""),
+        ("Range: bytes=2-4\r\nIf-Range: \"v1\"\r\n", 206, "234"),
+        (
+            "Range: bytes=2-4\r\nIf-Range: Thu, 24 Dec 2026 10:00:00 GMT\r\n",
+            206,
+            "234",
+        ),
+        // what the client has is of an older page
+        (
+            "Range: bytes=2-4\r\nIf-Range: \"v0\"\r\n",
+            200,
+            "0123456789",
+        ),
+    ] {
+        let r = raw(port, &plain("/", more)).await;
+        assert!(r.starts_with(&format!("HTTP/1.1 {status}")), "{more}{r}");
+        assert!(r.ends_with(&format!("\r\n\r\n{body}")), "{more}{r}");
+        if status == 206 {
+            let len = format!("content-length: {}\r\n", body.len());
+            assert!(r.to_lowercase().contains(&len), "{r}");
+            assert!(r.to_lowercase().contains("/10\r\n"), "{r}");
+        }
+    }
+    assert_eq!(count.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_shared_zone_tells_apps_apart() {
+    let (a, _) =
+        pages(|_| "HTTP/1.1 200 OK\r\nContent-Length: 1\r\nConnection: close\r\n\r\na".into())
+            .await;
+    let (b, _) =
+        pages(|_| "HTTP/1.1 200 OK\r\nContent-Length: 1\r\nConnection: close\r\n\r\nb".into())
+            .await;
+    let port = free_port();
+    let part = |n: &str, up: u16| {
+        format!(
+            "\thandle_path /{n}/* {{\n\t\tcache {{\n\t\t\tttl 1m\n\t\t\tzone z\n\t\t}}\n\t\treverse_proxy 127.0.0.1:{up}\n\t}}\n"
+        )
+    };
+    let _s = start(
+        "",
+        &format!(":{port} {{\n{}{}}}\n", part("a", a), part("b", b)),
+    )
+    .await;
+    for (n, hit) in [("a", false), ("b", false), ("a", true), ("b", true)] {
+        let r = raw(port, &plain(&format!("/{n}/x"), "")).await;
+        assert!(r.ends_with(&format!("\r\n\r\n{n}")), "{r}");
+        assert_eq!(r.contains("X-Cache: HIT"), hit, "{r}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn nobody_waits_for_a_page_that_is_not_kept() {
+    let up = app(|_, mut s| async move {
+        head(&mut s).await;
+        sleep(Duration::from_millis(600)).await;
+        let _ = s.write_all(b"HTTP/1.1 200 OK\r\nCache-Control: no-store\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok").await;
+    })
+    .await;
+    let port = free_port();
+    let _s = start(
+        "",
+        &format!(":{port} {{\n\tcache\n\treverse_proxy 127.0.0.1:{up}\n}}\n"),
+    )
+    .await;
+    get(port, "").await;
+    let t = Instant::now();
+    let all: Vec<_> = (0..5)
+        .map(|_| tokio::spawn(async move { get(port, "").await }))
+        .collect();
+    for a in all {
+        assert!(a.await.unwrap().ends_with("ok"));
+    }
+    assert!(
+        t.elapsed() < Duration::from_millis(1100),
+        "{:?}",
+        t.elapsed()
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_app_may_say_often_that_it_is_still_busy() {
+    let (up, _) = pages(|_| {
+        let busy = "HTTP/1.1 102 Processing\r\n\r\n".repeat(50);
+        format!("{busy}HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok")
+    })
+    .await;
+    for more in ["", FULL] {
+        let port = free_port();
+        let _s = start(
+            "",
+            &format!(":{port} {{\n{more}\treverse_proxy 127.0.0.1:{up}\n}}\n"),
+        )
+        .await;
+        let r = get(port, "").await;
+        assert!(r.contains("HTTP/1.1 200") && r.ends_with("ok"), "{r}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn what_could_be_read_in_two_ways_goes_no_further() {
+    let (up, count) = pages(|p| match p {
+        "/two" => "HTTP/1.1 200 OK\r\nContent-Length: 2, 2\r\nConnection: close\r\n\r\nok".into(),
+        "/coded" => "HTTP/1.1 200 OK\r\nTransfer-Encoding: gzip, chunked\r\nConnection: close\r\n\r\n2\r\nok\r\n0\r\n\r\n".into(),
+        "/ws" => "HTTP/1.1 101 Switching Protocols\r\nConnection: upgrade\r\nUpgrade: x\r\n\r\n".into(),
+        _ => "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok".into(),
+    })
+    .await;
+    for more in ["", FULL] {
+        let port = free_port();
+        let _s = start(
+            "",
+            &format!(
+                ":{port} {{\n{more}\treverse_proxy 127.0.0.1:{up} {{\n\t\tmax_fails 0\n\t}}\n}}\n"
+            ),
+        )
+        .await;
+        for path in ["/two", "/coded", "/ws"] {
+            let r = raw(port, &plain(path, "")).await;
+            assert!(r.starts_with("HTTP/1.1 502"), "{more}{path}: {r}");
+        }
+        let before = count.load(Ordering::SeqCst);
+        for (ask, status) in [
+            ("GET / HTTP/1.1\r\nConnection: close\r\n\r\n", 400),
+            (
+                "GET ! HTTP/1.1\r\nHost: a\r\nConnection: close\r\n\r\n",
+                400,
+            ),
+            (
+                "POST / HTTP/1.1\r\nHost: a\r\nConnection: close\r\nTransfer-Encoding: gzip, chunked\r\n\r\n0\r\n\r\n",
+                501,
+            ),
+        ] {
+            let r = raw(port, ask).await;
+            assert!(r.starts_with(&format!("HTTP/1.1 {status}")), "{ask}{r}");
+        }
+        assert_eq!(count.load(Ordering::SeqCst), before);
+        let r = raw(port, "GET / HTTP/1.0\r\n\r\n").await;
+        assert!(r.contains(" 200 "), "{r}");
+    }
+}

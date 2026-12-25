@@ -554,7 +554,12 @@ impl FileServer {
                 .and_then(|v| v.to_str().ok())
             {
                 None => true,
-                Some(v) => v == etag,
+                // a date only if it is exactly the one we give
+                Some(v) => {
+                    v == etag
+                        || httpdate::parse_http_date(v)
+                            .is_ok_and(|t| unix_secs(t) == unix_secs(mtime))
+                }
             };
             if if_range_ok {
                 match parse_range(rh, size) {
@@ -815,13 +820,13 @@ pub fn content_type(path: &Path) -> HeaderValue {
     HeaderValue::from_str(&v).unwrap_or(HeaderValue::from_static("application/octet-stream"))
 }
 
-enum RangeResult {
+pub(super) enum RangeResult {
     Ok(u64, u64),
     Unsatisfiable,
     Ignore,
 }
 
-fn parse_range(h: &str, size: u64) -> RangeResult {
+pub(super) fn parse_range(h: &str, size: u64) -> RangeResult {
     let Some(spec) = h.strip_prefix("bytes=") else {
         return RangeResult::Ignore;
     };
@@ -832,7 +837,8 @@ fn parse_range(h: &str, size: u64) -> RangeResult {
         return RangeResult::Ignore;
     };
     if size == 0 {
-        return RangeResult::Unsatisfiable;
+        // there is nothing to leave out
+        return RangeResult::Ignore;
     }
     if a.is_empty() {
         // suffix: last N bytes

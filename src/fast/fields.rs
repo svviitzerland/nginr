@@ -321,6 +321,9 @@ impl<'f> Req<'f> {
     /// The request for the full pipeline.
     pub fn build<B>(&self, version: http::Version, body: B) -> Option<http::Request<B>> {
         let (scheme, authority, path) = (self.scheme, self.authority, self.path);
+        if !matches!(scheme, b"http" | b"https") {
+            return None;
+        }
         let mut uri = Vec::with_capacity(scheme.len() + authority.len() + path.len() + 3);
         if !authority.is_empty() {
             uri.extend_from_slice(scheme);
