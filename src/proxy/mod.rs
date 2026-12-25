@@ -39,7 +39,8 @@ pub struct HealthCfg {
     pub uri: Option<String>,
     pub interval: Duration,
     pub timeout: Duration,
-    pub status: Option<String>,
+    /// Any of these is fine. Empty: every 2xx.
+    pub status: Vec<String>,
     pub port: Option<u16>,
     pub body_contains: Option<String>,
 }
@@ -49,6 +50,7 @@ pub struct ReverseProxy {
     policy: Policy,
     retries: usize,
     try_duration: Duration,
+    try_interval: Duration,
     max_fails: u32,
     fail_duration: Duration,
     unhealthy_status: Vec<String>,
@@ -161,6 +163,24 @@ pub(crate) fn binds_connection(authorization: &[u8]) -> bool {
         .any(|s| scheme.eq_ignore_ascii_case(s))
 }
 
+/// What `status_matches` understands. A typo would match nothing, and every check would fail.
+fn status_pattern(c: &Node) -> Result<Vec<String>, String> {
+    let fine = |p: &String| {
+        let b = p.as_bytes();
+        b.len() == 3
+            && (b'1'..=b'5').contains(&b[0])
+            && (p.ends_with("xx") || b.iter().all(u8::is_ascii_digit))
+    };
+    match !c.args.is_empty() && c.args.iter().all(fine) {
+        true => Ok(c.args.clone()),
+        false => Err(format!(
+            "{}: {} takes codes such as 200 or 5xx",
+            c.loc(),
+            c.name
+        )),
+    }
+}
+
 fn status_matches(pat: &str, s: StatusCode) -> bool {
     let code = s.as_u16().to_string();
     if pat.len() == 3 && pat.ends_with("xx") {
@@ -177,6 +197,7 @@ impl ReverseProxy {
         let mut policy_args: Vec<String> = vec![];
         let mut retries: Option<usize> = None;
         let mut try_duration = Duration::ZERO;
+        let mut try_interval = Duration::from_millis(250);
         let mut max_fails = 1u32;
         let mut fail_duration = Duration::from_secs(10);
         let mut unhealthy_status = vec![];
@@ -187,7 +208,7 @@ impl ReverseProxy {
             uri: None,
             interval: Duration::from_secs(10),
             timeout: Duration::from_secs(5),
-            status: None,
+            status: vec![],
             port: None,
             body_contains: None,
         };
@@ -201,8 +222,19 @@ impl ReverseProxy {
                 "lb_policy" => policy_args = c.args.clone(),
                 "lb_retries" => retries = Some(c.number()?),
                 "lb_try_duration" => try_duration = c.duration()?,
-                "lb_try_interval" => {}
-                "health_uri" | "health_path" => health.uri = c.args.first().cloned(),
+                "lb_try_interval" => {
+                    // never without a break
+                    try_interval = c.duration()?.max(Duration::from_millis(10))
+                }
+                "health_uri" | "health_path" => {
+                    let bad = || format!("{}: {} needs a path, as /health", c.loc(), c.name);
+                    let mut uri = c.args.first().cloned().ok_or_else(bad)?;
+                    if !uri.starts_with('/') {
+                        uri.insert(0, '/');
+                    }
+                    uri.parse::<http::uri::PathAndQuery>().map_err(|_| bad())?;
+                    health.uri = Some(uri);
+                }
                 "health_interval" => {
                     health.interval = c.duration()?;
                     if health.interval.is_zero() {
@@ -210,12 +242,22 @@ impl ReverseProxy {
                     }
                 }
                 "health_timeout" => health.timeout = c.duration()?,
-                "health_status" => health.status = c.args.first().cloned(),
+                "health_status" => health.status = status_pattern(c)?,
                 "health_port" => health.port = Some(c.number()?),
-                "health_body" => health.body_contains = c.args.first().cloned(),
+                "health_body" => {
+                    health.body_contains = match c.args.as_slice() {
+                        [text] => Some(text.clone()),
+                        _ => {
+                            return Err(format!(
+                                "{}: health_body needs one text, in quotes if it has spaces",
+                                c.loc()
+                            ));
+                        }
+                    }
+                }
                 "max_fails" => max_fails = c.number()?,
                 "fail_duration" | "fail_timeout" => fail_duration = c.duration()?,
-                "unhealthy_status" => unhealthy_status = c.args.clone(),
+                "unhealthy_status" => unhealthy_status = status_pattern(c)?,
                 "header_up" => header_up.push(parse_op(
                     c.args
                         .first()
@@ -264,7 +306,18 @@ impl ReverseProxy {
                                 tls_upstream = true;
                                 tcfg.insecure = true;
                             }
-                            "versions" => tcfg.h2c = t.args.iter().any(|v| v == "h2c"),
+                            "versions" => {
+                                let known = |v: &String| ["1.1", "2", "h2c"].contains(&&**v);
+                                if t.args.is_empty() || !t.args.iter().all(known) {
+                                    return Err(format!(
+                                        "{}: versions takes 1.1, 2 and h2c",
+                                        t.loc()
+                                    ));
+                                }
+                                let has = |n: &str| t.args.iter().any(|v| v == n);
+                                tcfg.h2c = has("h2c");
+                                tcfg.h1_only = !has("2") && !has("h2c");
+                            }
                             other => {
                                 return Err(format!(
                                     "{}: unknown transport option '{other}'",
@@ -336,6 +389,7 @@ impl ReverseProxy {
             policy,
             retries,
             try_duration,
+            try_interval,
             max_fails,
             fail_duration,
             unhealthy_status,
@@ -352,7 +406,7 @@ impl ReverseProxy {
     /// How long to wait before the next round of tries. What `lb_try_duration` allows does
     /// not go on after it.
     fn pause(&self, attempt: usize, started: Instant) -> Duration {
-        let p = Duration::from_millis(250);
+        let p = self.try_interval;
         if attempt <= self.retries {
             return p;
         }
@@ -1199,8 +1253,8 @@ async fn active_health(ups: Arc<Vec<Upstream>>, client: Client, cfg: HealthCfg) 
                 let resp = client.request(req).await.map_err(|e| e.to_string())?;
                 let status = resp.status();
                 let body = if cfg.body_contains.is_some() {
-                    let b = resp
-                        .into_body()
+                    // an answer without an end must not fill the memory
+                    let b = http_body_util::Limited::new(resp.into_body(), 16 << 20)
                         .collect()
                         .await
                         .map_err(|e| e.to_string())?
@@ -1214,9 +1268,9 @@ async fn active_health(ups: Arc<Vec<Upstream>>, client: Client, cfg: HealthCfg) 
             .await;
             let ok = match res {
                 Ok(Ok((status, body))) => {
-                    let status_ok = match &cfg.status {
-                        Some(p) => status_matches(p, status),
-                        None => status.is_success(),
+                    let status_ok = match cfg.status.as_slice() {
+                        [] => status.is_success(),
+                        all => all.iter().any(|p| status_matches(p, status)),
                     };
                     let body_ok = match (&cfg.body_contains, body) {
                         (Some(want), Some(b)) => b.contains(want.as_str()),

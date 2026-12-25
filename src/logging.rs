@@ -78,6 +78,8 @@ fn could_open(p: &Path) -> std::io::Result<()> {
 pub struct AccessLog {
     inner: Arc<Inner>,
     format: Format,
+    /// Lines with a lower status are left out, see `level`.
+    from: u16,
 }
 
 /// Writer threads that have not finished, and the logs they serve. A writer outlives its
@@ -414,6 +416,7 @@ impl AccessLog {
         let mut path = None;
         let mut format = Format::Json;
         let mut roll = None;
+        let mut from = 0;
         for c in n.children() {
             match c.name.as_str() {
                 "output" => {
@@ -436,7 +439,20 @@ impl AccessLog {
                         Some(o) => return Err(format!("{}: unknown log format '{o}'", c.loc())),
                     }
                 }
-                "level" => {}
+                "level" => {
+                    let l = c.args.first().map(|l| l.to_ascii_lowercase());
+                    from = match l.as_deref() {
+                        Some("debug" | "info") => 0,
+                        // as in Caddy: a failure of the server is an error, all else is not
+                        Some("warn" | "error") => 500,
+                        _ => {
+                            return Err(format!(
+                                "{}: level is debug, info, warn or error",
+                                c.loc()
+                            ));
+                        }
+                    }
+                }
                 o => return Err(format!("{}: unknown log option '{o}'", c.loc())),
             }
         }
@@ -530,7 +546,11 @@ impl AccessLog {
         let mut logs = LOGS.lock();
         logs.retain(|l| l.strong_count() > 0);
         logs.push(Arc::downgrade(&inner));
-        Ok(AccessLog { inner, format })
+        Ok(AccessLog {
+            inner,
+            format,
+            from,
+        })
     }
 
     /// Queue one finished line. Never blocks on the disk.
@@ -551,6 +571,9 @@ impl AccessLog {
     }
 
     pub fn write(&self, r: &Record) {
+        if r.status < self.from {
+            return;
+        }
         LINE.with(|l| {
             let mut line = l.borrow_mut();
             line.clear();

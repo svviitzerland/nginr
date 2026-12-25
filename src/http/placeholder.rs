@@ -360,7 +360,19 @@ fn render_var(v: &Var, req: &Req, ctx: &Ctx, out: &mut String) {
                 .unwrap_or_default();
             let _ = write!(out, "{}", t.as_secs());
         }
-        Var::TimeRfc3339 => out.push_str(&httpdate::fmt_http_date(std::time::SystemTime::now())),
+        Var::TimeRfc3339 => {
+            // `Sun, 06 Nov 1994 08:49:37 GMT`
+            let t = httpdate::fmt_http_date(std::time::SystemTime::now());
+            const MONTHS: &str = "JanFebMarAprMayJunJulAugSepOctNovDec";
+            let month = MONTHS.find(&t[8..11]).unwrap_or(0) / 3 + 1;
+            let _ = write!(
+                out,
+                "{}-{month:02}-{}T{}Z",
+                &t[12..16],
+                &t[5..7],
+                &t[17..25]
+            );
+        }
         Var::User => out.push_str(ctx.user.as_deref().unwrap_or("")),
     }
 }

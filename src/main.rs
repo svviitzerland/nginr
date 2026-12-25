@@ -386,6 +386,10 @@ fn main() {
                     s.trim_end_matches(['\n', '\r']).to_string()
                 }
             };
+            if pw.is_empty() {
+                eprintln!("the password is empty");
+                std::process::exit(1);
+            }
             match bcrypt::hash(pw, cost) {
                 Ok(h) => {
                     println!("{h}");

@@ -409,9 +409,11 @@ impl Policy {
                         if a == b {
                             b = c[(c.iter().position(|&x| x == a).unwrap() + 1) % n];
                         }
-                        let la = ups[a].state.inflight.get() as usize;
-                        let lb = ups[b].state.inflight.get() as usize;
-                        Some(if la <= lb { a } else { b })
+                        // one more for each, so that the weight counts when both are idle
+                        let load = |i: usize| {
+                            (ups[i].state.inflight.get() + 1) as f64 / ups[i].weight as f64
+                        };
+                        Some(if load(a) <= load(b) { a } else { b })
                     }
                 }
             }
@@ -428,7 +430,15 @@ impl Policy {
                         best.push(i);
                     }
                 }
-                (!best.is_empty()).then(|| best[fastrand::usize(..best.len())])
+                // with little to do they are mostly equal, and the weight still counts
+                let all: u64 = best.iter().map(|&i| ups[i].weight as u64).sum();
+                let mut at = fastrand::u64(..all.max(1));
+                best.into_iter().find(|&i| {
+                    let w = ups[i].weight as u64;
+                    let hit = at < w;
+                    at = at.saturating_sub(w);
+                    hit
+                })
             }
             Policy::RoundRobin(cw) => {
                 let mut cw = cw[crate::metrics::shard() % RR_SHARDS].0.lock();

@@ -209,6 +209,13 @@ fn parse_global(nodes: &[Node]) -> Result<GlobalOptions, String> {
                     match c.name.as_str() {
                         "max_connections" => g.max_connections = c.number()?,
                         "protocols" => {
+                            let known = |p: &String| ["h1", "h2", "h2c", "h3"].contains(&&**p);
+                            if c.args.is_empty() || !c.args.iter().all(known) {
+                                return Err(format!(
+                                    "{}: protocols takes h1, h2, h2c and h3",
+                                    c.loc()
+                                ));
+                            }
                             g.h2 = c.args.iter().any(|p| p == "h2");
                             g.h2c = c.args.iter().any(|p| p == "h2c");
                             g.h3 = c.args.iter().any(|p| p == "h3");

@@ -119,7 +119,7 @@ pub enum Cond {
     ClientIp(Vec<Cidr>),
     /// Where the client is.
     Country(crate::geoip::Countries),
-    Protocol(String),
+    Protocol(Protocol),
     Not(Box<MatcherSet>),
 }
 
@@ -297,7 +297,12 @@ fn parse_cond(name: &str, args: &[String], n: &Node) -> Result<Cond, String> {
         "country" => Cond::Country(crate::geoip::Countries::parse(args, n)?),
         "protocol" => {
             need(1)?;
-            Cond::Protocol(args[0].to_ascii_lowercase())
+            Cond::Protocol(Protocol::parse(&args[0]).ok_or_else(|| {
+                format!(
+                    "{}: unknown protocol '{}'. Use http, https, grpc, http/1.0, http/1.1, http/2 or http/3, or http/2+ for that and later ones",
+                    n.loc(), args[0]
+                )
+            })?)
         }
         "not" => {
             let mut inner = MatcherSet::default();
@@ -314,6 +319,39 @@ fn parse_cond(name: &str, args: &[String], n: &Node) -> Result<Cond, String> {
         }
         other => return Err(format!("{}: unknown matcher '{other}'", n.loc())),
     })
+}
+
+/// What `protocol` asks for.
+#[derive(Debug, Clone)]
+pub enum Protocol {
+    Tls(bool),
+    Exactly(http::Version),
+    Since(http::Version),
+    Grpc,
+}
+
+impl Protocol {
+    fn parse(s: &str) -> Option<Protocol> {
+        let s = s.to_ascii_lowercase();
+        let (name, later) = match s.strip_suffix('+') {
+            Some(n) => (n, true),
+            None => (&*s, false),
+        };
+        let v = match name {
+            "https" if !later => return Some(Protocol::Tls(true)),
+            "http" if !later => return Some(Protocol::Tls(false)),
+            "grpc" if !later => return Some(Protocol::Grpc),
+            "http/1.0" => http::Version::HTTP_10,
+            "http/1.1" => http::Version::HTTP_11,
+            "http/2" | "h2" => http::Version::HTTP_2,
+            "http/3" | "h3" => http::Version::HTTP_3,
+            _ => return None,
+        };
+        Some(match later {
+            true => Protocol::Since(v),
+            false => Protocol::Exactly(v),
+        })
+    }
 }
 
 fn glob_eq(pat: &str, v: &str) -> bool {
@@ -444,18 +482,15 @@ fn cond_matches(c: &Cond, req: &Req, ctx: &mut Ctx) -> bool {
             ctx.private = true;
             c.contain(ctx.place())
         }
-        Cond::Protocol(p) => match p.as_str() {
-            "https" => ctx.tls,
-            "http" => !ctx.tls,
-            "http/3" | "h3" => req.version() == http::Version::HTTP_3,
-            "http/2" | "h2" => req.version() == http::Version::HTTP_2,
-            "http/1.1" => req.version() == http::Version::HTTP_11,
-            "grpc" => req
+        Cond::Protocol(p) => match p {
+            Protocol::Tls(tls) => ctx.tls == *tls,
+            Protocol::Exactly(v) => req.version() == *v,
+            Protocol::Since(v) => req.version() >= *v,
+            Protocol::Grpc => req
                 .headers()
                 .get(http::header::CONTENT_TYPE)
                 .and_then(|v| v.to_str().ok())
                 .is_some_and(|v| v.starts_with("application/grpc")),
-            _ => false,
         },
         Cond::Not(inner) => {
             let country = |c: &Cond| matches!(c, Cond::Country(_));
