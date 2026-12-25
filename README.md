@@ -153,19 +153,21 @@ How we measured, and what to keep in mind, is in the [benchmarks](docs/benchmark
 
 ## For your AI too (experimental)
 
-One address for Claude, GPT, Gemini and the model on your own machine. If the first is down, the next one answers. An app made for OpenAI can use Claude and the other way round.
+One address for Claude, GPT, Gemini and the model on your own machine. An app made for OpenAI can use Claude and the other way round. If one is down, the next one answers.
 
 ```nginr
 ai.example.com {
-	ai {
-		key web sha256:0c3a1f0e5f7b9d2846a1c3e5f7092b4d6f8a0c2e4f6071829a3b4c5d6e7f8091 1M/day
-		model smart anthropic/claude-opus-5-6 openai/gpt-4o
-		model local ollama/qwen3
-	}
+	ai
 }
 ```
 
-Your apps get keys of their own with a limit, and the real ones stay on the server. [How it works](docs/ai.md)
+```sh
+nginr ai add anthropic      # asks for your key and keeps it encrypted
+nginr ai add ollama
+nginr ai key web            # a key for your app
+```
+
+The real keys stay on the server, and each app gets its own with a limit if you want one. [How it works](docs/ai.md)
 
 ## Safe on the first day
 

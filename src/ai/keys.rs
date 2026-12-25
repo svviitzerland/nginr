@@ -1,7 +1,7 @@
 //! The keys clients come with, what each may use and how much of it.
 //!
-//! Only the SHA-256 of a key is in the config. That is enough because the keys are made by
-//! `nginr ai-key` from 32 random bytes: there is nothing to guess, unlike with a password.
+//! Only the SHA-256 of a key is kept. That is enough because the keys are made by
+//! `nginr ai key` from 32 random bytes: there is nothing to guess, unlike with a password.
 
 use crate::config::parser::Node;
 use parking_lot::Mutex;
@@ -31,7 +31,7 @@ pub fn create() -> Result<(String, String), String> {
     Ok((key, hashed))
 }
 
-fn now() -> u64 {
+pub fn now() -> u64 {
     std::time::UNIX_EPOCH.elapsed().map_or(0, |d| d.as_secs())
 }
 
@@ -137,6 +137,7 @@ struct Limit {
     /// Counts requests instead of tokens.
     requests: bool,
     count: Arc<Count>,
+    text: String,
 }
 
 /// `1M/day` or `60r/m`.
@@ -165,6 +166,7 @@ fn parse_limit(s: &str, id: &str) -> Option<Limit> {
     let kind = if requests { "requests" } else { "tokens" };
     Some(Limit {
         max: max as u64,
+        text: s.into(),
         requests,
         count: count(format!("{id} {kind} {secs}"), secs),
     })
@@ -175,11 +177,39 @@ pub struct Key {
     /// Which models it may use. Empty: all.
     models: Vec<String>,
     limits: Vec<Limit>,
+    pub hint: String,
+    pub created: u64,
+    /// Made by a command and not in the config.
+    pub saved: bool,
 }
 
 impl Key {
-    pub fn may_use(&self, model: &str) -> bool {
-        self.models.is_empty() || self.models.iter().any(|m| m == model)
+    /// `asked` is what the client calls it, `model` the entry that fits.
+    pub fn may_use(&self, model: &str, asked: &str) -> bool {
+        self.models.is_empty()
+            || (self.models.iter()).any(|m| m == model || super::matched(m, asked).is_some())
+    }
+
+    /// Not all models are for it.
+    pub fn is_limited(&self) -> bool {
+        !self.models.is_empty()
+    }
+
+    pub fn show(&self) -> serde_json::Value {
+        let limits: Vec<_> = self
+            .limits
+            .iter()
+            .map(|l| {
+                serde_json::json!({
+                    "limit": l.text, "max": l.max, "used": l.count.with(|s| s.used),
+                    "seconds_left": l.count.secs - now() % l.count.secs,
+                })
+            })
+            .collect();
+        serde_json::json!({
+            "name": *self.name, "hint": self.hint, "models": self.models, "limits": limits,
+            "created": self.created, "from": super::from(self.saved),
+        })
     }
 
     /// Set tokens aside for a request. Or how long to wait until there are some again.
@@ -223,6 +253,18 @@ impl Key {
     }
 }
 
+/// Of a key, a provider or a model.
+pub fn good_name(name: &str) -> Result<(), String> {
+    let fits = |c: char| c.is_ascii_alphanumeric() || "._-@".contains(c);
+    match (1..=60).contains(&name.len()) && name.chars().all(fits) {
+        true => Ok(()),
+        false => Err(format!(
+            "'{}' can not be a name. Use letters, digits and . _ - @",
+            name.chars().take(60).collect::<String>().escape_debug()
+        )),
+    }
+}
+
 #[derive(Default)]
 pub struct Keys(HashMap<[u8; 32], Arc<Key>>);
 
@@ -231,67 +273,77 @@ impl Keys {
     pub fn add(&mut self, n: &Node) -> Result<(), String> {
         let [name, hashed, limits @ ..] = n.args.as_slice() else {
             return Err(format!(
-                "{}: usage: key <name> <hash>. `nginr ai-key <name>` makes one",
+                "{}: usage: key <name> <hash>. `nginr ai key <name>` makes one without the config",
                 n.loc()
             ));
         };
-        let fits = |c: char| c.is_ascii_alphanumeric() || "._-@".contains(c);
-        if name.is_empty() || !name.chars().all(fits) {
-            return Err(format!(
-                "{}: the name of a key has only letters, digits and . _ - @",
-                n.loc()
-            ));
-        }
-        // never repeats what is there, it may be the key itself
-        let digest = hashed.strip_prefix("sha256:").and_then(unhex);
-        let digest = digest.ok_or_else(|| {
-            format!(
-                "{}: key '{name}' needs its hash and not the key itself. `nginr ai-key {name}` makes both",
-                n.loc()
-            )
-        })?;
-        let id = hex(&digest[..8]);
-        let mut key = Key {
-            name: name.as_str().into(),
-            models: vec![],
-            limits: vec![],
-        };
-        let mut words: Vec<&String> = limits.iter().collect();
+        let e = |m: String| format!("{}: {m}", n.loc());
+        let mut words = limits.to_vec();
+        let mut models = vec![];
         for c in n.children() {
             match c.name.as_str() {
-                "limit" if !c.args.is_empty() => words.extend(&c.args),
-                "models" if !c.args.is_empty() => key.models.extend(c.args.iter().cloned()),
+                "limit" if !c.args.is_empty() => words.extend_from_slice(&c.args),
+                "models" if !c.args.is_empty() => models.extend_from_slice(&c.args),
                 "limit" | "models" => return Err(format!("{}: {} is empty", c.loc(), c.name)),
                 o => return Err(format!("{}: unknown key option '{o}'", c.loc())),
             }
         }
-        for w in words {
-            key.limits.push(parse_limit(w, &id).ok_or_else(|| {
-                format!(
-                    "{}: '{w}' is not a limit such as 1M/day for tokens or 60r/m for requests",
-                    n.loc()
-                )
-            })?);
-        }
-        if self.0.values().any(|k| k.name == key.name)
-            || self.0.insert(digest, Arc::new(key)).is_some()
-        {
-            return Err(format!("{}: key '{name}' is there twice", n.loc()));
-        }
+        self.insert(name, hashed, models, &words).map_err(e)?;
         Ok(())
+    }
+
+    /// One that a command made. The config comes first where both have the name.
+    pub fn add_saved(&mut self, k: &crate::saved::Key) -> Result<(), String> {
+        let key = self.insert(&k.name, &k.hash, k.models.clone(), &k.limits)?;
+        (key.hint, key.created, key.saved) = (k.hint.clone(), k.created, true);
+        Ok(())
+    }
+
+    fn insert(
+        &mut self,
+        name: &str,
+        hashed: &str,
+        models: Vec<String>,
+        limits: &[String],
+    ) -> Result<&mut Key, String> {
+        good_name(name)?;
+        // never repeats what is there, it may be the key itself
+        let digest = hashed.strip_prefix("sha256:").and_then(unhex);
+        let digest = digest.ok_or_else(|| {
+            format!(
+                "key '{name}' needs its hash and not the key itself. `nginr ai key {name} --offline` makes both"
+            )
+        })?;
+        let id = hex(&digest[..8]);
+        let limits = limits
+            .iter()
+            .map(|w| {
+                parse_limit(w, &id).ok_or_else(|| {
+                    format!("'{w}' is not a limit such as 1M/day for tokens or 60r/m for requests")
+                })
+            })
+            .collect::<Result<_, _>>()?;
+        if self.0.values().any(|k| *k.name == *name) || self.0.contains_key(&digest) {
+            return Err(format!("key '{name}' is there twice"));
+        }
+        let key = Arc::new(Key {
+            name: name.into(),
+            models,
+            limits,
+            hint: String::new(),
+            created: 0,
+            saved: false,
+        });
+        let key = self.0.entry(digest).insert_entry(key).into_mut();
+        Ok(Arc::get_mut(key).expect("nobody else has it yet"))
+    }
+
+    pub fn all(&self) -> impl Iterator<Item = &Key> {
+        self.0.values().map(|k| &**k)
     }
 
     pub fn is_empty(&self) -> bool {
         self.0.is_empty()
-    }
-
-    /// Names in `models` that no model has.
-    pub fn strangers(&self, known: impl Fn(&str) -> bool) -> Option<(&str, &str)> {
-        let all = self
-            .0
-            .values()
-            .flat_map(|k| k.models.iter().map(move |m| (&*k.name, m.as_str())));
-        all.into_iter().find(|(_, m)| !known(m))
     }
 
     pub fn find(&self, headers: &http::HeaderMap) -> Option<Arc<Key>> {
@@ -371,7 +423,7 @@ mod tests {
         assert!(k.find(&with("authorization", &key)).is_none());
         // the key itself in the config is a mistake, and not repeated in the message
         let e = keys(&format!("key web {key}")).err().unwrap();
-        assert!(!e.contains(&key) && e.contains("ai-key"), "{e}");
+        assert!(!e.contains(&key) && e.contains("ai key"), "{e}");
         assert!(keys(&format!("key a {hashed}\nkey b {hashed}")).is_err());
         assert!(keys(&format!("key a {hashed} 5/never")).is_err());
         assert!(keys(&format!("key a {hashed} 0/day")).is_err());

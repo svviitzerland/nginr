@@ -21,6 +21,7 @@ pub mod nginx_import;
 pub mod otlp;
 pub mod plugins;
 pub mod proxy;
+pub mod saved;
 pub mod server;
 pub mod tls;
 pub mod util;

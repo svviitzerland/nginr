@@ -37,25 +37,23 @@ const KNOWN: &[Known] = &[
         anthropic: true,
     },
     openai("openai", "https://api.openai.com/v1", "OPENAI_API_KEY"),
+    Known {
+        name: "openrouter",
+        base: "https://openrouter.ai/api/v1",
+        env: "OPENROUTER_API_KEY",
+        openai: true,
+        anthropic: true,
+    },
     openai(
         "gemini",
         "https://generativelanguage.googleapis.com/v1beta/openai",
         "GEMINI_API_KEY",
     ),
     openai("groq", "https://api.groq.com/openai/v1", "GROQ_API_KEY"),
-    openai(
-        "mistral",
-        "https://api.mistral.ai/openai/v1",
-        "MISTRAL_API_KEY",
-    ),
+    openai("mistral", "https://api.mistral.ai/v1", "MISTRAL_API_KEY"),
     openai("deepseek", "https://api.deepseek.com", "DEEPSEEK_API_KEY"),
     openai("xai", "https://api.x.ai/v1", "XAI_API_KEY"),
     openai("together", "https://api.together.ai/v1", "TOGETHER_API_KEY"),
-    openai(
-        "openrouter",
-        "https://openrouter.ai/api/v1",
-        "OPENROUTER_API_KEY",
-    ),
     Known {
         name: "ollama",
         base: "http://localhost:11434/v1",
@@ -73,17 +71,49 @@ pub struct Place {
 
 pub struct Provider {
     pub name: Arc<str>,
+    /// The one nginr knows that it is.
+    kind: Option<&'static Known>,
     pub places: Vec<Place>,
     /// The key alone and as a bearer token. Marked as sensitive, so they print as such.
     pub key: Option<(HeaderValue, HeaderValue)>,
     pub openai: bool,
     pub anthropic: bool,
+    /// Why it can not be asked, such as a key that is missing.
+    pub trouble: Option<String>,
+    /// Added by a command and not in the config.
+    pub saved: bool,
+    hint: String,
+    /// The models it has, and when it said so.
+    list: tokio::sync::Mutex<Option<(Instant, Arc<Vec<String>>)>>,
+}
+
+/// What a provider said when it was asked with its key.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Said {
+    Yes(Vec<String>),
+    /// It does not want this key.
+    No,
+    /// Not reached, or it can not tell.
+    Nothing(String),
+}
+
+fn kind(name: &str) -> Option<&'static Known> {
+    KNOWN.iter().find(|k| k.name == name)
+}
+
+/// The providers nginr knows, and whether they need a key.
+pub fn names() -> impl Iterator<Item = (&'static str, bool)> {
+    KNOWN.iter().map(|k| (k.name, !k.env.is_empty()))
 }
 
 impl Provider {
-    fn new(name: &str, bases: Vec<String>, openai: bool, anthropic: bool) -> Provider {
+    fn new(name: &str, kind: Option<&'static Known>, mut bases: Vec<String>) -> Provider {
+        if bases.is_empty() {
+            bases.extend(kind.map(|k| k.base.to_string()));
+        }
         Provider {
             name: name.into(),
+            kind,
             places: bases
                 .into_iter()
                 .map(|base| Place {
@@ -92,59 +122,69 @@ impl Provider {
                 })
                 .collect(),
             key: None,
-            openai,
-            anthropic,
+            openai: kind.is_none_or(|k| k.openai),
+            anthropic: kind.is_some_and(|k| k.anthropic),
+            trouble: None,
+            saved: false,
+            hint: String::new(),
+            list: Default::default(),
         }
     }
 
-    /// One that nginr knows, with its key from the environment.
-    pub fn known(name: &str, at: &Node) -> Result<Provider, String> {
-        let Some(k) = KNOWN.iter().find(|k| k.name == name) else {
-            let all: Vec<_> = KNOWN.iter().map(|k| k.name).collect();
-            return Err(format!(
-                "{}: unknown provider '{name}'. There are {}, and `provider {name} <url>` adds one",
-                at.loc(),
-                all.join(", ")
-            ));
+    pub fn is(&self, name: &str) -> bool {
+        self.kind.is_some_and(|k| k.name == name)
+    }
+
+    /// One that only a model names. Without a key, or without anybody of that name, the
+    /// config is still good: `nginr ai add` can come later.
+    pub fn named(name: &str) -> Provider {
+        let mut p = Provider::new(name, kind(name), vec![]);
+        match p.kind {
+            Some(_) => p.key_from_env(),
+            None => {
+                p.trouble = Some(format!(
+                    "there is no provider {name}. Add it with `nginr ai add {name} <url>`"
+                ))
+            }
+        }
+        p
+    }
+
+    fn key_from_env(&mut self) {
+        let Some(k) = self.kind.filter(|k| !k.env.is_empty()) else {
+            return;
         };
-        let mut p = Provider::new(name, vec![k.base.into()], k.openai, k.anthropic);
-        if !k.env.is_empty() {
-            let v = std::env::var(k.env).unwrap_or_default();
-            p.set_key(&v).map_err(|e| {
-                format!(
-                    "{}: {name} needs a key. Set {} in the environment of nginr, or `provider {name} {{ key_file <path> }}` ({e})",
-                    at.loc(),
-                    k.env
-                )
-            })?;
+        let v = std::env::var(k.env).unwrap_or_default();
+        let e = match v.is_empty() {
+            true => Err("not set".to_string()),
+            false => self.set_key(&v),
+        };
+        if let Err(e) = e {
+            self.trouble = Some(format!(
+                "{} has no key. Add it with `nginr ai add {}`, or set {} in the environment of nginr ({e})",
+                self.name, k.name, k.env
+            ));
         }
-        Ok(p)
     }
 
-    /// `provider <name> [<url>…] { key … | key_file … ; format openai anthropic }`
+    /// `provider <name> [<known one>|<url>…] { key … | key_file … ; format openai anthropic }`
     pub fn build(n: &Node) -> Result<Provider, String> {
-        let [name, urls @ ..] = n.args.as_slice() else {
+        let [name, rest @ ..] = n.args.as_slice() else {
             return Err(format!("{}: usage: provider <name> <url>", n.loc()));
         };
-        let known = KNOWN.iter().find(|k| k.name == name);
-        if name.is_empty() || name.contains(['/', '*']) {
-            return Err(format!("{}: '{name}' can not name a provider", n.loc()));
+        super::keys::good_name(name).map_err(|e| format!("{}: {e}", n.loc()))?;
+        let (known, urls) = match rest.split_first() {
+            Some((k, urls)) if kind(k).is_some() => (kind(k), urls),
+            _ => (kind(name), rest),
+        };
+        let bases = bases(urls).map_err(|e| format!("{}: {e}", n.loc()))?;
+        if bases.is_empty() && known.is_none() {
+            return Err(format!(
+                "{}: provider {name} needs a URL, nginr does not know it",
+                n.loc()
+            ));
         }
-        let mut bases = Vec::new();
-        for u in urls {
-            bases.push(base(u).map_err(|e| format!("{}: {e}", n.loc()))?);
-        }
-        if bases.is_empty() {
-            let k = known.ok_or_else(|| {
-                format!(
-                    "{}: provider {name} needs a URL, nginr does not know it",
-                    n.loc()
-                )
-            })?;
-            bases.push(k.base.into());
-        }
-        let (openai, anthropic) = known.map_or((true, false), |k| (k.openai, k.anthropic));
-        let mut p = Provider::new(name, bases, openai, anthropic);
+        let mut p = Provider::new(name, known, bases);
         for c in n.children() {
             let e = |m: String| format!("{}: {m}", c.loc());
             let one = match c.args.as_slice() {
@@ -158,29 +198,54 @@ impl Provider {
                     let v = std::fs::read_to_string(f).map_err(|x| e(format!("{f}: {x}")))?;
                     p.set_key(v.trim()).map_err(|x| e(format!("{f}: {x}")))?;
                 }
-                "format" => {
-                    (p.openai, p.anthropic) = (false, false);
-                    for a in &c.args {
-                        match a.as_str() {
-                            "openai" => p.openai = true,
-                            "anthropic" => p.anthropic = true,
-                            o => {
-                                return Err(e(format!("format is openai or anthropic, not '{o}'")));
-                            }
-                        }
-                    }
-                    if !p.openai && !p.anthropic {
-                        return Err(e("format is openai, anthropic or both".into()));
-                    }
-                }
+                "format" => p.set_format(&c.args).map_err(e)?,
                 o => return Err(e(format!("unknown provider option '{o}'"))),
             }
         }
         // the usual key goes to the usual address only
-        if p.key.is_none() && urls.is_empty() && known.is_some_and(|k| !k.env.is_empty()) {
-            p.key = Provider::known(name, n)?.key;
+        if p.key.is_none() && urls.is_empty() {
+            p.key_from_env();
         }
         Ok(p)
+    }
+
+    /// One that a command added.
+    pub fn saved(
+        s: &crate::saved::Provider,
+        storage: &std::path::Path,
+    ) -> Result<Provider, String> {
+        super::keys::good_name(&s.name)?;
+        let known = match &s.kind {
+            Some(k) => Some(kind(k).ok_or_else(|| format!("nginr does not know {k}"))?),
+            None => None,
+        };
+        let bases = bases(&s.urls)?;
+        if bases.is_empty() && known.is_none() {
+            return Err(format!("{} needs a URL", s.name));
+        }
+        let mut p = Provider::new(&s.name, known, bases);
+        (p.saved, p.hint) = (true, s.hint.clone());
+        if !s.format.is_empty() {
+            p.set_format(&s.format)?;
+        }
+        match s.open(storage) {
+            Ok(Some(k)) => p.set_key(&k)?,
+            Ok(None) if s.urls.is_empty() && known.is_some_and(|k| !k.env.is_empty()) => {
+                p.trouble = Some(format!("{} has no key", s.name));
+            }
+            Ok(None) => {}
+            Err(e) => p.trouble = Some(e),
+        }
+        Ok(p)
+    }
+
+    fn set_format(&mut self, all: &[String]) -> Result<(), String> {
+        if all.is_empty() || all.iter().any(|a| a != "openai" && a != "anthropic") {
+            return Err("format is openai, anthropic or both".into());
+        }
+        self.openai = all.iter().any(|a| a == "openai");
+        self.anthropic = all.iter().any(|a| a == "anthropic");
+        Ok(())
     }
 
     fn set_key(&mut self, key: &str) -> Result<(), String> {
@@ -193,8 +258,122 @@ impl Provider {
             Ok::<_, String>(v)
         };
         self.key = Some((make(key.into())?, make(format!("Bearer {key}"))?));
+        self.hint = crate::saved::hint(key);
         Ok(())
     }
+
+    /// The headers that carry the key.
+    pub fn sign(&self, mut b: http::request::Builder, anthropic: bool) -> http::request::Builder {
+        if let Some((plain, bearer)) = &self.key {
+            if anthropic {
+                b = b.header("x-api-key", plain);
+            }
+            if !anthropic || !self.is("anthropic") {
+                b = b.header(http::header::AUTHORIZATION, bearer);
+            }
+        }
+        b
+    }
+
+    /// Ask it something that costs nothing.
+    pub async fn check(&self) -> Said {
+        if let Some(t) = &self.trouble {
+            return Said::Nothing(t.clone());
+        }
+        if self.is("openrouter") {
+            // its list of models is for everybody
+            match self.get("/key").await {
+                Ok((200, _)) => {}
+                Ok((401 | 403, _)) => return Said::No,
+                Ok((s, _)) => return Said::Nothing(format!("it answered {s}")),
+                Err(e) => return Said::Nothing(e),
+            }
+        }
+        let path = if self.anthropic && !self.openai {
+            "/models?limit=1000"
+        } else {
+            "/models"
+        };
+        match self.get(path).await {
+            Ok((200, b)) => Said::Yes(models(&b)),
+            // Gemini and xAI say 400 to a wrong key
+            Ok((401 | 403, _)) => Said::No,
+            Ok((400, _)) if self.is("gemini") || self.is("xai") => Said::No,
+            Ok((s, _)) => Said::Nothing(format!("it answered {s}")),
+            Err(e) => Said::Nothing(e),
+        }
+    }
+
+    async fn get(&self, path: &str) -> Result<(u16, bytes::Bytes), String> {
+        use http_body_util::BodyExt;
+        let base = &self.places.first().ok_or("it has no address")?.base;
+        let anthropic = self.anthropic && !self.openai;
+        let mut b = http::Request::get(format!("{base}{path}")).header("user-agent", "nginr");
+        if anthropic {
+            b = b.header("anthropic-version", super::VERSION);
+        }
+        let req = self.sign(b, anthropic).body(crate::http::full_body(""));
+        let req = req.map_err(|e| e.to_string())?;
+        let run = async {
+            let r = crate::proxy::transport::client(&Default::default());
+            let r = r.request(req).await.map_err(|e| {
+                let why = std::error::Error::source(&e).map(|s| format!(" ({s})"));
+                format!("{base} can not be reached{}", why.unwrap_or_default())
+            })?;
+            let status = r.status().as_u16();
+            let body = r.into_body().map_err(Into::into).boxed_unsync();
+            let b = crate::http::read_body(body, 16 << 20).await;
+            Ok((status, b.ok().flatten().unwrap_or_default()))
+        };
+        let limit = Duration::from_secs(8);
+        let r = tokio::time::timeout(limit, run).await;
+        r.unwrap_or_else(|_| Err("no answer in time".into()))
+    }
+
+    /// The names of its models, asked for once an hour.
+    pub async fn models(&self) -> Arc<Vec<String>> {
+        let mut l = self.list.lock().await;
+        if let Some((at, all)) = &*l {
+            // after a failure sooner
+            let keep = if all.is_empty() { 30 } else { 3600 };
+            if at.elapsed() < Duration::from_secs(keep) {
+                return all.clone();
+            }
+        }
+        let all = match self.check().await {
+            Said::Yes(v) => v,
+            _ => vec![],
+        };
+        let all = Arc::new(all);
+        *l = Some((Instant::now(), all.clone()));
+        all
+    }
+
+    pub fn show(&self) -> serde_json::Value {
+        let urls: Vec<_> = self.places.iter().map(|p| &p.base).collect();
+        serde_json::json!({
+            "name": *self.name, "kind": self.kind.map(|k| k.name), "urls": urls,
+            "key": self.key.is_some(), "hint": self.hint, "trouble": self.trouble,
+            "from": super::from(self.saved),
+        })
+    }
+}
+
+fn models(b: &[u8]) -> Vec<String> {
+    let v: serde_json::Value = serde_json::from_slice(b).unwrap_or_default();
+    let all = v["data"].as_array().or(v.as_array());
+    all.into_iter()
+        .flatten()
+        .filter_map(|m| m["id"].as_str())
+        // Gemini puts it in front of every name and takes them without
+        .map(|m| m.strip_prefix("models/").unwrap_or(m).to_string())
+        .filter(|m| (1..=200).contains(&m.len()) && !m.chars().any(char::is_control))
+        .take(5000)
+        .collect()
+}
+
+fn bases(urls: &[String]) -> Result<Vec<String>, String> {
+    urls.iter().map(|u| base(u)).collect()
 }
 
 fn base(u: &str) -> Result<String, String> {
@@ -255,7 +434,7 @@ impl Target {
 pub fn order(targets: &[Target]) -> Vec<(&Target, usize)> {
     let now = now_ms();
     let (mut good, mut resting) = (Vec::new(), Vec::new());
-    for t in targets {
+    for t in targets.iter().filter(|t| t.provider.trouble.is_none()) {
         let mut places: Vec<_> = (0..t.provider.places.len())
             .map(|i| {
                 (

@@ -639,15 +639,10 @@ async fn a_request_that_takes_too_long_counts_too() {
 #[test]
 fn a_config_that_is_not_safe_does_not_load() {
     let (key, hash) = nginr::ai::keys::create().unwrap();
-    let e = refuses("model m ollama/x");
-    assert!(e.contains("nginr ai-key") && e.contains("public"), "{e}");
     let e = refuses(&format!("key web {key}\nmodel m ollama/x"));
     assert!(!e.contains(&key), "{e}");
     for bad in [
-        "public".to_string(),
         format!("public\nkey web {hash}\nmodel m ollama/x"),
-        format!("key web {hash} {{\nmodels other\n}}\nmodel m ollama/x"),
-        "public\nmodel m nobody/x".into(),
         "public\nmodel m ollama".into(),
         "public\nmodel m ollama/*".into(),
         "public\nmodel m ollama/x\nmodel m ollama/y".into(),
@@ -660,11 +655,233 @@ fn a_config_that_is_not_safe_does_not_load() {
     ] {
         refuses(&bad);
     }
-    // the key of a known provider does not go to another address
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn what_is_not_set_up_lets_nobody_in() {
+    // no key: nobody, and not everybody
+    let n = nginr("model m ollama/x").await;
+    assert_eq!(n.ask(CHAT, "", hello("m")).await.0, 401);
+    assert_eq!(n.ask(CHAT, "nginr-x", hello("m")).await.0, 401);
     // SAFETY: no other test of this file reads this variable.
     unsafe { std::env::remove_var("MISTRAL_API_KEY") };
-    let e = refuses("public\nmodel m mistral/x");
-    assert!(e.contains("MISTRAL_API_KEY"), "{e}");
+    let n = nginr("public\nmodel a mistral/x\nmodel b nobody/x").await;
+    for m in ["a", "b"] {
+        let (s, v) = n.ask(CHAT, "", hello(m)).await;
+        assert!(s == 502 && v.to_string().contains("not set up"), "{v}");
+    }
+}
+
+/// A server of its own, and the commands that talk to it.
+struct Real {
+    dir: tempfile::TempDir,
+    port: u16,
+    admin: u16,
+    child: std::process::Child,
+}
+
+impl Real {
+    fn new(ai: &str) -> Real {
+        let dir = tempfile::tempdir().unwrap();
+        let (port, admin) = (free_port(), free_port());
+        let src = format!(
+            "{{\n\tadmin localhost:{admin}\n\tstorage {}\n}}\n:{port} {{\n\t{ai}\n}}\n",
+            dir.path().join("data").display()
+        );
+        std::fs::write(dir.path().join("Nginrfile"), src).unwrap();
+        let child = Real::start(dir.path());
+        Real {
+            dir,
+            port,
+            admin,
+            child,
+        }
+    }
+    fn start(dir: &std::path::Path) -> std::process::Child {
+        common::nginr()
+            .args(["run", "--config"])
+            .arg(dir.join("Nginrfile"))
+            .stdout(std::fs::File::create(dir.join("log")).unwrap())
+            .spawn()
+            .unwrap()
+    }
+    async fn up(&self) {
+        for _ in 0..200 {
+            let a = TcpStream::connect(("127.0.0.1", self.admin)).await.is_ok();
+            if a && TcpStream::connect(("127.0.0.1", self.port)).await.is_ok() {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        panic!("it does not start");
+    }
+    fn stop(&mut self) {
+        // SAFETY: a signal to a child that has not been waited for.
+        unsafe { libc::kill(self.child.id() as i32, libc::SIGTERM) };
+        self.child.wait().unwrap();
+    }
+    /// `nginr ai …` with something typed in.
+    async fn ai(&self, args: &[&str], input: &str) -> (bool, String) {
+        use std::io::Write;
+        let mut c = common::nginr();
+        c.arg("ai").args(args);
+        c.arg("--address").arg(format!("localhost:{}", self.admin));
+        c.stdin(std::process::Stdio::piped());
+        c.stdout(std::process::Stdio::piped());
+        c.stderr(std::process::Stdio::piped());
+        let input = input.to_string();
+        tokio::task::spawn_blocking(move || {
+            let mut p = c.spawn().unwrap();
+            let _ = writeln!(p.stdin.take().unwrap(), "{input}");
+            let o = p.wait_with_output().unwrap();
+            let all = [o.stdout, o.stderr].concat();
+            (o.status.success(), String::from_utf8(all).unwrap())
+        })
+        .await
+        .unwrap()
+    }
+    async fn ask(&self, key: &str, model: &str) -> (u16, Value) {
+        let n = reqwest::Client::new();
+        let r = n.post(format!("http://127.0.0.1:{}{CHAT}", self.port));
+        let r = r.bearer_auth(key).body(hello(model).to_string());
+        let r = r.send().await.unwrap();
+        let s = r.status().as_u16();
+        (s, serde_json::from_str(&r.text().await.unwrap()).unwrap())
+    }
+}
+
+impl Drop for Real {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+fn key_in(out: &str) -> String {
+    let k = out.split_whitespace().find(|w| w.starts_with("nginr-"));
+    k.expect(out).to_string()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn everything_by_command() {
+    const SECRET: &str = "sk-right-0123456789-0123456789";
+    // knows two models and one key
+    let up = Fake::new(|h, b| {
+        let h = h.to_ascii_lowercase();
+        if !h.contains(&format!("bearer {SECRET}")) {
+            return whole("401 Unauthorized", "", json!({"error": {"message": "no"}}));
+        }
+        match h.starts_with("get /v1/models ") {
+            true => whole(
+                "200 OK",
+                "",
+                json!({"data": [{"id": "big"}, {"id": "little"}]}),
+            ),
+            false => whole("200 OK", "", chat(b["model"].as_str().unwrap())),
+        }
+    })
+    .await;
+    let mut n = Real::new("ai");
+    n.up().await;
+    let url = format!("http://127.0.0.1:{}", up.port);
+
+    let (ok, out) = n.ai(&["add", "nobody"], "").await;
+    assert!(!ok && out.contains("does not know nobody"), "{out}");
+    let (ok, out) = n.ai(&["add", "gpu", &url], "sk-wrong").await;
+    assert!(!ok && out.contains("does not accept this key"), "{out}");
+    assert!(!n.dir.path().join("data/saved.json").exists());
+    let (ok, out) = n.ai(&["add", "gpu", &url], SECRET).await;
+    assert!(
+        ok && out.contains("2 models") && out.contains("gpu/big"),
+        "{out}"
+    );
+    // one that is not there now is kept, and says so
+    let gone = format!("http://127.0.0.1:{}", free_port());
+    let (ok, out) = n.ai(&["add", "later", &gone], "").await;
+    assert!(ok && out.contains("could not be checked"), "{out}");
+
+    // still nobody gets in without a key
+    assert_eq!(n.ask("", "gpu/big").await.0, 401);
+    let (ok, out) = n.ai(&["key", "web", "--limit", "1k/week"], "").await;
+    assert!(ok && out.contains("OPENAI_BASE_URL"), "{out}");
+    let web = key_in(&out);
+    let (ok, _) = n.ai(&["key", "web"], "").await;
+    assert!(!ok, "a second one of that name");
+    let (ok, _) = n.ai(&["key", "bad", "--limit", "x/day"], "").await;
+    assert!(!ok);
+
+    // no list of models needed
+    let (s, v) = n.ask(&web, "gpu/big").await;
+    assert_eq!(
+        (s, &v["choices"][0]["message"]["content"]),
+        (200, &json!("big")),
+        "{v}"
+    );
+    // a name alone is not guessed at
+    let (s, v) = n.ask(&web, "big").await;
+    assert!(s == 404 && v.to_string().contains("gpu/big"), "{v}");
+    assert_eq!(n.ask(&web, "gpu/").await.0, 404);
+
+    let (ok, _) = n.ai(&["model", "smart", "later/x", "gpu/little"], "").await;
+    assert!(ok);
+    let (_, v) = n.ask(&web, "smart").await;
+    assert_eq!(v["choices"][0]["message"]["content"], "little");
+    let (ok, out) = n.ai(&["model", "bad", "none/x"], "").await;
+    assert!(!ok && out.contains("no provider none"), "{out}");
+    let (_, out) = n
+        .ai(&["key", "small", "--models", "smart,gpu/little"], "")
+        .await;
+    let small = key_in(&out);
+    assert_eq!(n.ask(&small, "smart").await.0, 200);
+    assert_eq!(n.ask(&small, "gpu/little").await.0, 200);
+    let (s, v) = n.ask(&small, "gpu/big").await;
+    assert_eq!(s, 404);
+    assert!(
+        !n.ask(&small, "big").await.1.to_string().contains("gpu/big"),
+        "{v}"
+    );
+
+    // all of it is there after a restart, and none of it can be read
+    n.stop();
+    n.child = Real::start(n.dir.path());
+    n.up().await;
+    assert_eq!(n.ask(&web, "gpu/big").await.0, 200);
+    let (ok, out) = n.ai(&["list"], "").await;
+    for has in [
+        "gpu",
+        "…6789",
+        "2 models",
+        "smart",
+        "later/x, then gpu/little",
+        "web",
+        "of 1k/week",
+    ] {
+        assert!(ok && out.contains(has), "{has}: {out}");
+    }
+    let shown = reqwest::Client::new().get(format!("http://127.0.0.1:{}/ai", n.admin));
+    let shown = shown
+        .header("host", "localhost")
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    let file = std::fs::read_to_string(n.dir.path().join("data/saved.json")).unwrap();
+    let log = std::fs::read_to_string(n.dir.path().join("log")).unwrap();
+    for text in [&out, &shown, &file, &log] {
+        for secret in [SECRET, &web, &small] {
+            assert!(!text.contains(secret), "{text}");
+        }
+    }
+
+    // and what is removed is gone at once
+    assert!(n.ai(&["key", "web", "--remove"], "").await.0);
+    assert_eq!(n.ask(&web, "smart").await.0, 401);
+    assert!(n.ai(&["remove", "gpu"], "").await.0);
+    assert!(!n.ai(&["remove", "gpu"], "").await.0);
+    assert_eq!(n.ask(&small, "gpu/little").await.0, 404);
+    assert_eq!(n.ask(&small, "smart").await.0, 502);
 }
 
 #[tokio::test(flavor = "multi_thread")]

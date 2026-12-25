@@ -2,12 +2,14 @@
 //!
 //! ```text
 //! ai {
-//!     key web sha256:… 1M/day
 //!     model smart  anthropic/claude-opus-5-6 openai/gpt-4o
 //!     model local  gpu/qwen3
 //!     provider gpu http://10.0.0.5:8000 http://10.0.0.6:8000
 //! }
 //! ```
+//!
+//! `ai` alone is enough. Providers, models and the keys of clients can also come from
+//! `nginr ai`, see [`manage`], and are encrypted in the storage directory.
 //!
 //! A client speaks the API of OpenAI or of Anthropic, whichever it knows, and names a model
 //! of this list. The first target that works answers, and if it speaks the other API the
@@ -26,6 +28,7 @@
 
 mod convert;
 pub mod keys;
+pub mod manage;
 mod provider;
 mod sse;
 pub mod stats;
@@ -91,8 +94,17 @@ impl Api {
     fn is_anthropic(self) -> bool {
         matches!(self, Api::Messages | Api::Count)
     }
-    /// What to ask `p` in, None if it can not answer this at all.
-    fn at(self, p: &Provider) -> Option<Api> {
+    /// What to ask for `model` at `p` in, None if it can not answer this at all.
+    fn at(self, p: &Provider, model: &str) -> Option<Api> {
+        if p.is("openrouter") {
+            // it has the API of Anthropic for the models of Anthropic, and counts nothing
+            let claude = model.trim_start_matches('~').starts_with("anthropic/");
+            match self {
+                Api::Count => return None,
+                Api::Messages if !claude => return Some(Api::Chat),
+                _ => {}
+            }
+        }
         match self {
             Api::Chat if p.openai => Some(Api::Chat),
             Api::Chat => Some(Api::Messages),
@@ -252,6 +264,8 @@ impl Fields {
 
 struct Model {
     name: String,
+    /// Made by a command and not in the config.
+    saved: bool,
     targets: Vec<Target>,
 }
 
@@ -263,7 +277,13 @@ fn matched<'a>(pattern: &str, name: &'a str) -> Option<&'a str> {
     }
 }
 
+fn from(saved: bool) -> &'static str {
+    if saved { "saved" } else { "config" }
+}
+
 pub struct Ai {
+    providers: Vec<Arc<Provider>>,
+    public: bool,
     keys: Keys,
     models: Vec<Model>,
     /// How long to wait for the beginning of an answer: of a stream, and of a whole one.
@@ -272,17 +292,22 @@ pub struct Ai {
 }
 
 impl Ai {
-    pub fn build(n: &Node) -> Result<Ai, String> {
+    pub fn build(
+        n: &Node,
+        storage: &std::path::Path,
+        saved: &crate::saved::Saved,
+    ) -> Result<Ai, String> {
         if let Some(a) = n.args.first() {
             return Err(format!("{}: ai takes a block, not '{a}'", n.loc()));
         }
         let mut ai = Ai {
+            providers: vec![],
+            public: false,
             keys: Keys::default(),
             models: vec![],
             timeout: (Duration::from_secs(120), Duration::from_secs(600)),
             max_body: 32 << 20,
         };
-        let mut public = false;
         let mut own: HashMap<String, Arc<Provider>> = HashMap::new();
         for c in n.children().iter().filter(|c| c.name == "provider") {
             let p = Provider::build(c)?;
@@ -291,12 +316,34 @@ impl Ai {
                 return Err(format!("{}: provider {name} is there twice", c.loc()));
             }
         }
+        for s in &saved.providers {
+            if own.contains_key(&s.name) {
+                continue;
+            }
+            match Provider::saved(s, storage) {
+                Ok(p) => {
+                    own.insert(s.name.clone(), Arc::new(p));
+                }
+                Err(e) => tracing::error!("ai: the saved provider {}: {e}", s.name),
+            }
+        }
+        ai.providers = own.values().cloned().collect();
+        ai.providers.sort_by(|a, b| a.name.cmp(&b.name));
         for c in n.children() {
             match c.name.as_str() {
                 "provider" => {}
                 "key" => ai.keys.add(c)?,
-                "model" => ai.model(c, &mut own)?,
-                "public" if c.args.is_empty() => public = true,
+                "model" => {
+                    let [name, targets @ ..] = c.args.as_slice() else {
+                        return Err(format!(
+                            "{}: usage: model <name> <provider>/<model>",
+                            c.loc()
+                        ));
+                    };
+                    ai.model(name, targets, false, &mut own)
+                        .map_err(|e| format!("{}: {e}", c.loc()))?
+                }
+                "public" if c.args.is_empty() => ai.public = true,
                 "timeout" => {
                     let d = c.duration()?;
                     if d.is_zero() {
@@ -308,66 +355,90 @@ impl Ai {
                 o => return Err(format!("{}: unknown ai option '{o}'", c.loc())),
             }
         }
+        if ai.public && !ai.keys.is_empty() {
+            return Err(format!(
+                "{}: `public` lets everybody in, so keys have no use",
+                n.loc()
+            ));
+        }
+        for m in &saved.models {
+            if ai.models.iter().any(|o| o.name == m.name) {
+                continue;
+            }
+            if let Err(e) = ai.model(&m.name, &m.targets, true, &mut own) {
+                tracing::error!("ai: the saved model {}: {e}", m.name);
+            }
+        }
+        // whatever a provider has, as <provider>/<model>
+        for p in &ai.providers {
+            let name = format!("{}/*", p.name);
+            if !ai.models.iter().any(|m| m.name == name) {
+                ai.models.push(Model {
+                    targets: vec![Target::new(p.clone(), "*")],
+                    saved: p.saved,
+                    name,
+                });
+            }
+        }
+        if !ai.public {
+            for k in &saved.keys {
+                if let Err(e) = ai.keys.add_saved(k) {
+                    tracing::error!("ai: a saved key: {e}");
+                }
+            }
+            if ai.keys.is_empty() {
+                tracing::warn!(
+                    "{}: ai lets nobody in yet. `nginr ai key <name>` makes a key for an app",
+                    n.loc()
+                );
+            }
+        }
         if ai.models.is_empty() {
-            return Err(format!(
-                "{}: ai needs a model, such as `model smart anthropic/<model>`",
+            tracing::warn!(
+                "{}: ai has no provider yet. Add one with `nginr ai add anthropic`",
                 n.loc()
-            ));
+            );
         }
-        if ai.keys.is_empty() != public {
-            return Err(match public {
-                true => format!(
-                    "{}: `public` lets everybody in, so keys have no use",
-                    n.loc()
-                ),
-                false => format!(
-                    "{}: ai needs a key for its clients, or everybody could spend your money. `nginr ai-key <name>` makes one. If something else protects this site, say `public`",
-                    n.loc()
-                ),
-            });
-        }
-        if let Some((k, m)) = ai.keys.strangers(|m| ai.models.iter().any(|o| o.name == m)) {
-            return Err(format!(
-                "{}: key {k} names model '{m}', which is not there",
-                n.loc()
-            ));
+        let mut all: Vec<_> = own.values().filter_map(|p| p.trouble.as_ref()).collect();
+        all.sort();
+        for t in all {
+            tracing::warn!("ai: {t}");
         }
         Ok(ai)
     }
 
-    /// `model <name> <provider>/<model>…`
-    fn model(&mut self, n: &Node, own: &mut HashMap<String, Arc<Provider>>) -> Result<(), String> {
-        let e = |m: String| Err(format!("{}: {m}", n.loc()));
-        let [name, targets @ ..] = n.args.as_slice() else {
-            return e("usage: model <name> <provider>/<model>".into());
-        };
+    /// `<name> <provider>/<model>…`
+    fn model(
+        &mut self,
+        name: &str,
+        targets: &[String],
+        saved: bool,
+        own: &mut HashMap<String, Arc<Provider>>,
+    ) -> Result<(), String> {
         if targets.is_empty() {
-            return e(format!("model {name} needs a target such as openai/{name}"));
+            return Err(format!("model {name} needs a target such as openai/{name}"));
         }
         if self.models.iter().any(|m| m.name == *name) {
-            return e(format!("model {name} is there twice"));
+            return Err(format!("model {name} is there twice"));
         }
         let mut all = Vec::new();
         for t in targets {
             let Some((p, m)) = t.split_once('/').filter(|(_, m)| !m.is_empty()) else {
-                return e(format!("'{t}' is not <provider>/<model>"));
+                return Err(format!("'{t}' is not <provider>/<model>"));
             };
+            keys::good_name(p)?;
             let stars = (name.matches('*').count(), m.matches('*').count());
             if stars.0 > 1 || stars.1 > stars.0 {
-                return e(format!("'{t}' has a * that nothing in '{name}' fills"));
+                return Err(format!("'{t}' has a * that nothing in '{name}' fills"));
             }
-            let p = match own.get(p) {
-                Some(p) => p.clone(),
-                None => {
-                    let new = Arc::new(Provider::known(p, n)?);
-                    own.insert(p.into(), new.clone());
-                    new
-                }
-            };
-            all.push(Target::new(p, m));
+            let p = own
+                .entry(p.to_string())
+                .or_insert_with(|| Arc::new(Provider::named(p)));
+            all.push(Target::new(p.clone(), m));
         }
         self.models.push(Model {
-            name: name.clone(),
+            name: name.into(),
+            saved,
             targets: all,
         });
         Ok(())
@@ -378,13 +449,13 @@ impl Ai {
         exact.or_else(|| {
             self.models
                 .iter()
-                .find(|m| matched(&m.name, name).is_some())
+                .find(|m| matched(&m.name, name).is_some_and(|f| !f.is_empty()))
         })
     }
 
-    /// Who asks. None without keys, an error with a wrong one.
+    /// Who asks. None if everybody may, an error with a wrong key.
     fn who(&self, req: &Req) -> Result<Option<Arc<Key>>, Fail> {
-        if self.keys.is_empty() {
+        if self.public {
             return Ok(None);
         }
         let k = self.keys.find(req.headers());
@@ -396,32 +467,77 @@ impl Ai {
         })
     }
 
+    /// The names a client can ask for. What stands for many is asked for at the provider.
+    async fn names(&self, key: Option<&Key>) -> Vec<String> {
+        let may = |m: &str, asked: &str| key.is_none_or(|k| k.may_use(m, asked));
+        let lists = self.models.iter().map(|m| async move {
+            let one = m.targets.first().filter(|_| m.name.contains('*'));
+            match one {
+                None => vec![m.name.clone()],
+                Some(t) => (t.provider.models().await.iter())
+                    .filter_map(|id| Some(m.name.replace('*', matched(&t.model, id)?)))
+                    .collect(),
+            }
+        });
+        let lists = futures_util::future::join_all(lists).await;
+        let mut out = Vec::new();
+        for (m, names) in self.models.iter().zip(lists) {
+            out.extend(names.into_iter().filter(|n| may(&m.name, n)));
+        }
+        let mut seen = std::collections::HashSet::new();
+        out.retain(|n| seen.insert(n.clone()));
+        out
+    }
+
     /// `/v1/models` and `/v1/models/<name>`, with the models this key may use.
-    fn list(&self, req: &Req, one: Option<&str>) -> Result<Resp, Fail> {
-        let key = self.who(req)?;
-        let may = |m: &&Model| key.as_ref().is_none_or(|k| k.may_use(&m.name));
-        let anthropic = req.headers().contains_key("anthropic-version");
-        let show = |m: &Model| match anthropic {
-            true => json!({"type": "model", "id": m.name, "display_name": m.name,
+    async fn list(
+        &self,
+        key: Option<Arc<Key>>,
+        anthropic: bool,
+        one: Option<&str>,
+    ) -> Result<Resp, Fail> {
+        let show = |m: &String| match anthropic {
+            true => json!({"type": "model", "id": m, "display_name": m,
                 "created_at": "2025-01-01T00:00:00Z"}),
-            false => json!({"id": m.name, "object": "model", "created": 1735689600,
+            false => json!({"id": m, "object": "model", "created": 1735689600,
                 "owned_by": "nginr"}),
         };
-        // a name with a * is not one that can be asked for
-        let mut all = self.models.iter().filter(may);
+        let all = self.names(key.as_deref()).await;
         let v = match one {
-            Some(id) => all.find(|m| m.name == id).map(show).ok_or_else(no_model)?,
+            Some(id) => {
+                let id = percent_encoding::percent_decode_str(id).decode_utf8_lossy();
+                let m = all.iter().find(|m| **m == *id);
+                m.map(show).ok_or_else(no_model)?
+            }
             None => {
-                let all: Vec<_> = all.filter(|m| !m.name.contains('*')).map(show).collect();
-                let id = |v: Option<&Value>| v.map_or(Value::Null, |v| v["id"].clone());
+                let id = |v: Option<&String>| v.map_or(Value::Null, |v| v.as_str().into());
                 match anthropic {
                     true => json!({"has_more": false, "first_id": id(all.first()),
-                        "last_id": id(all.last()), "data": all}),
-                    false => json!({"object": "list", "data": all}),
+                        "last_id": id(all.last()),
+                        "data": all.iter().map(show).collect::<Vec<_>>()}),
+                    false => json!({"object": "list",
+                        "data": all.iter().map(show).collect::<Vec<_>>()}),
                 }
             }
         };
         Ok(answer(StatusCode::OK, v.to_string()))
+    }
+
+    /// A name without its provider is not guessed at: the same model can be somewhere else at
+    /// another price. The client hears which ones there are.
+    async fn no_such(&self, name: &str, key: Option<&Key>) -> Fail {
+        let mut f = no_model();
+        if name.contains('/') || name.len() > 200 {
+            return f;
+        }
+        let end = format!("/{name}");
+        let all = self.names(key).await;
+        let near: Vec<_> = all.iter().filter(|m| m.ends_with(&end)).take(5).collect();
+        if !near.is_empty() {
+            let near: Vec<_> = near.iter().map(|m| m.as_str()).collect();
+            f.message = format!("There is no model of that name. Try {}.", near.join(" or "));
+        }
+        f
     }
 
     async fn ask(&self, api: Api, req: Req, ctx: &mut Ctx) -> Result<Resp, Fail> {
@@ -449,9 +565,18 @@ impl Ai {
         let name: String = fields
             .get("model")
             .ok_or_else(|| bad("The request names no model.".into()))?;
-        let model = self.find(&name).ok_or_else(no_model)?;
-        if key.as_ref().is_some_and(|k| !k.may_use(&model.name)) {
-            return Err(no_model());
+        let model = self
+            .find(&name)
+            .filter(|m| (key.as_ref()).is_none_or(|k| k.may_use(&m.name, &name)));
+        let Some(model) = model else {
+            return Err(self.no_such(&name, key.as_deref()).await);
+        };
+        if key.as_ref().is_some_and(|k| k.is_limited())
+            && let Some(f) = other_models(&fields, &name)
+        {
+            return Err(bad(format!(
+                "This key may use certain models only, so the request can not have {f}."
+            )));
         }
         if fields.get::<bool>("background") == Some(true) {
             // it would be answered elsewhere, where nobody counts it
@@ -467,8 +592,11 @@ impl Ai {
             fields,
         };
         drop(body);
-        if api == Api::Count && !model.targets.iter().any(|t| t.provider.anthropic) {
-            // the others have nothing like it, and clients only want to know when it gets full
+        let counts = |t: &Target| {
+            api.at(&t.provider, &t.model.replace('*', ask.fills))
+                .is_some()
+        };
+        if api == Api::Count && !model.targets.iter().any(counts) {
             let v = json!({"input_tokens": ask.guess});
             return Ok(answer(StatusCode::OK, v.to_string()));
         }
@@ -502,7 +630,14 @@ impl Ai {
             lost: 0,
             usage: Usage::default(),
         };
-        self.run(ask, model, bill, ctx).await
+        let guess = json!({"input_tokens": ask.guess});
+        match self.run(ask, model, bill, ctx).await {
+            // Not all can count, and clients only want to know when it gets full.
+            Err(f) if api == Api::Count && f.status != StatusCode::BAD_REQUEST => {
+                Ok(answer(StatusCode::OK, guess.to_string()))
+            }
+            r => r,
+        }
     }
 
     async fn run(
@@ -512,9 +647,15 @@ impl Ai {
         mut bill: Bill,
         ctx: &mut Ctx,
     ) -> Result<Resp, Fail> {
-        let mut last = None;
+        let broken = model.targets.iter().any(|t| t.provider.trouble.is_some());
+        let mut last = broken.then(|| {
+            Fail::new(
+                StatusCode::BAD_GATEWAY,
+                "This model is not set up yet. `nginr ai list` on the server says why.",
+            )
+        });
         for (t, place) in provider::order(&model.targets).into_iter().take(TRIES) {
-            let Some(to) = ask.api.at(&t.provider) else {
+            let Some(to) = ask.api.at(&t.provider, &t.model.replace('*', ask.fills)) else {
                 continue;
             };
             ctx.upstream = Some(t.label.clone());
@@ -561,6 +702,10 @@ impl Ai {
                 }
                 Err(Trouble::Next(f, rest, why)) => {
                     bill.sent = false;
+                    if ask.api == Api::Count {
+                        // that says nothing about its answers
+                        continue;
+                    }
                     t.rest(place, rest);
                     crate::metrics::UPSTREAM_ERRORS.inc();
                     stats::failed(&model.name, &t.label);
@@ -576,6 +721,24 @@ impl Ai {
             )
         }))
     }
+}
+
+/// What makes a provider use another model than the one that was asked for. OpenRouter has
+/// many of these, and Anthropic some.
+fn other_models(f: &Fields, name: &str) -> Option<&'static str> {
+    if name.contains("@preset") {
+        return Some("a preset");
+    }
+    let given = |k: &&str| f.get::<Value>(k).is_some_and(|v| !v.is_null());
+    let one = ["models", "fallbacks", "preset", "plugins"];
+    one.into_iter().find(given).or_else(|| {
+        let tools = f.get::<Vec<Value>>("tools").unwrap_or_default();
+        let runs_one = |t: &Value| {
+            let kind = t["type"].as_str().unwrap_or("");
+            !t["model"].is_null() || kind.starts_with("openrouter:")
+        };
+        tools.iter().any(runs_one).then_some("such a tool")
+    })
 }
 
 fn no_model() -> Fail {
@@ -621,7 +784,7 @@ impl Ask<'_> {
             .map_err(|e| bad(e.to_string()))?;
         let v = match to {
             Api::Messages => convert::chat_to_messages(&v),
-            _ => convert::messages_to_chat(&v, &*t.provider.name == "openai"),
+            _ => convert::messages_to_chat(&v, t.provider.is("openai")),
         };
         Ok(v.map_err(bad)?.to_string())
     }
@@ -661,14 +824,7 @@ async fn attempt(
             },
         )
         .header(header::USER_AGENT, "nginr");
-    if let Some((plain, bearer)) = &p.key {
-        if to.is_anthropic() {
-            b = b.header("x-api-key", plain);
-        }
-        if !to.is_anthropic() || &*p.name != "anthropic" {
-            b = b.header(header::AUTHORIZATION, bearer);
-        }
-    }
+    b = p.sign(b, to.is_anthropic());
     if to.is_anthropic() {
         let same = ask.api == to;
         let v = ask.version.clone().filter(|_| same);
@@ -1091,8 +1247,13 @@ impl Handler for Ai {
             } else if let Some(api) = api {
                 self.ask(api, req, ctx).await
             } else {
-                let one = req.uri().path().strip_prefix("/v1/models/");
-                self.list(&req, one)
+                let key = self.who(&req);
+                let (head, _) = req.into_parts();
+                let one = head.uri.path().strip_prefix("/v1/models/");
+                match key {
+                    Ok(k) => self.list(k, anthropic, one).await,
+                    Err(e) => Err(e),
+                }
             };
             Ok(r.unwrap_or_else(|f| f.response(anthropic)))
         })
@@ -1117,6 +1278,45 @@ mod tests {
             "[]",
         ] {
             assert!(serde_json::from_str::<Fields>(bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn openrouter_in_its_own_way() {
+        let o = Provider::named("openrouter");
+        let at = |a: Api, m: &str| a.at(&o, m);
+        assert_eq!(at(Api::Chat, "anthropic/claude-x"), Some(Api::Chat));
+        assert_eq!(at(Api::Messages, "anthropic/claude-x"), Some(Api::Messages));
+        assert_eq!(
+            at(Api::Messages, "~anthropic/claude-latest"),
+            Some(Api::Messages)
+        );
+        assert_eq!(at(Api::Messages, "openai/gpt-4o"), Some(Api::Chat));
+        assert_eq!(at(Api::Count, "anthropic/claude-x"), None);
+    }
+
+    #[test]
+    fn ways_to_another_model() {
+        let other = |s: &str| {
+            let f: Fields = serde_json::from_str(s).unwrap();
+            other_models(&f, &f.get::<String>("model").unwrap())
+        };
+        assert_eq!(
+            other(
+                r#"{"model":"a","models":null,"tools":[{"type":"function","function":{"name":"model"}}]}"#
+            ),
+            None
+        );
+        for bad in [
+            r#"{"model":"a","models":["b"]}"#,
+            r#"{"model":"a","fallbacks":[{"model":"b"}]}"#,
+            r#"{"model":"a@preset/x"}"#,
+            r#"{"model":"a","preset":"@preset/x"}"#,
+            r#"{"model":"a","plugins":[{"id":"fusion"}]}"#,
+            r#"{"model":"a","tools":[{"type":"openrouter:subagent"}]}"#,
+            r#"{"model":"a","tools":[{"type":"advisor","model":"b"}]}"#,
+        ] {
+            assert!(other(bad).is_some(), "{bad}");
         }
     }
 

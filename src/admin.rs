@@ -192,7 +192,8 @@ async fn route(req: http::Request<Incoming>, server: Arc<Server>) -> Resp {
             serde_json::json!({
                 "server": "nginr", "version": env!("CARGO_PKG_VERSION"),
                 "endpoints": ["GET /config", "GET /config.json", "POST /load", "POST /reload", "POST /stop", "POST /upgrade",
-                              "GET /metrics", "GET /upstreams", "GET /certificates", "DELETE /cache", "GET /bans", "DELETE /bans?ip=<address>", "GET /status", "GET /health"]
+                              "GET /metrics", "GET /upstreams", "GET /certificates", "DELETE /cache", "GET /bans", "DELETE /bans?ip=<address>", "GET /status", "GET /health",
+                              "GET /ai", "POST and DELETE /ai/providers, /ai/keys, /ai/models", "POST /ai/check?name=<provider>"]
             }),
         ),
         (Method::GET, "/health") => text(StatusCode::OK, "ok\n", "text/plain"),
@@ -289,6 +290,27 @@ async fn route(req: http::Request<Incoming>, server: Arc<Server>) -> Resp {
             status_page(&server),
             "text/html; charset=utf-8",
         ),
+        (method, path) if path == "/ai" || path.starts_with("/ai/") => {
+            let q = req.uri().query().unwrap_or("").to_string();
+            let name = crate::http::placeholder::query_param(&q, "name");
+            let body = http_body_util::Limited::new(req.into_body(), 1 << 20);
+            let Ok(body) = body.collect().await else {
+                return json(
+                    StatusCode::BAD_REQUEST,
+                    serde_json::json!({"error": "the request could not be read"}),
+                );
+            };
+            let body = body.to_bytes();
+            let r = crate::ai::manage::route(&server, &method, path, name.as_deref(), &body);
+            match r.await {
+                Some(Ok(v)) => json(StatusCode::OK, v),
+                Some(Err(e)) => json(StatusCode::BAD_REQUEST, serde_json::json!({"error": e})),
+                None => json(
+                    StatusCode::NOT_FOUND,
+                    serde_json::json!({"error": "not found"}),
+                ),
+            }
+        }
         _ => json(
             StatusCode::NOT_FOUND,
             serde_json::json!({"error": "not found"}),

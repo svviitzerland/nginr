@@ -14,7 +14,7 @@
 | `nginr health` | Check that a server is up, for containers |
 | `nginr adapt` | Convert an nginx config |
 | `nginr hash-password` | Make a bcrypt hash for basic auth |
-| `nginr ai-key <name>` | Make a key for an app that uses [`ai`](ai.md) |
+| `nginr ai add`, `remove`, `model`, `key`, `list` | Providers, models and keys of [`ai`](ai.md), while nginr runs |
 | `nginr trust` | Trust the local CA |
 | `nginr file-server` | Serve a folder without a config |
 | `nginr reverse-proxy` | Put an app behind HTTPS without a config |
