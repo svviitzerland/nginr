@@ -64,12 +64,11 @@ pub struct ReverseProxy {
 }
 
 /// hop-by-hop headers (RFC 9110 §7.6.1)
-const HOP: [&str; 10] = [
+const HOP: [&str; 9] = [
     "connection",
     "proxy-authenticate",
     "proxy-authorization",
     "te",
-    "trailer",
     "transfer-encoding",
     "upgrade",
     "keep-alive",

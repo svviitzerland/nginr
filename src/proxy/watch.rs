@@ -88,7 +88,12 @@ impl<T: hyper::rt::Read + Unpin> hyper::rt::Read for WatchIo<T> {
         cx: &mut Context<'_>,
         buf: hyper::rt::ReadBufCursor<'_>,
     ) -> Poll<io::Result<()>> {
-        let r = Pin::new(&mut self.io).poll_read(cx, buf);
+        let r = match Pin::new(&mut self.io).poll_read(cx, buf) {
+            // Many apps close TLS without saying so. Whether an answer is complete is for its
+            // length or its chunks to tell, and one without either ends here.
+            Poll::Ready(Err(e)) if e.kind() == io::ErrorKind::UnexpectedEof => Poll::Ready(Ok(())),
+            r => r,
+        };
         if let Poll::Ready(Ok(())) = r {
             self.mark.0.store(now_ms(), Ordering::Relaxed);
         }

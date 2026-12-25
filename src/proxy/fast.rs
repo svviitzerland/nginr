@@ -269,7 +269,7 @@ fn eq(a: &str, b: &str) -> bool {
 fn hop(name: &str) -> bool {
     match name.len() {
         2 => eq(name, "te"),
-        7 => eq(name, "upgrade") || eq(name, "trailer"),
+        7 => eq(name, "upgrade"),
         10 => eq(name, "connection") || eq(name, "keep-alive"),
         16 => eq(name, "proxy-connection"),
         17 => eq(name, "transfer-encoding"),
