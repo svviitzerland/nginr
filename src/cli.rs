@@ -135,6 +135,8 @@ pub enum Ui {
     },
 }
 
+pub const UNREACHABLE: &str = "cannot reach admin API";
+
 /// Minimal blocking HTTP/1.1 client for the admin API (keeps the CLI dependency-free).
 pub fn admin(address: &str, method: &str, path: &str, body: &str) -> Result<String, String> {
     let addr = if address.starts_with("localhost:") {
@@ -143,7 +145,7 @@ pub fn admin(address: &str, method: &str, path: &str, body: &str) -> Result<Stri
         address.to_string()
     };
     let mut s = std::net::TcpStream::connect(&addr)
-        .map_err(|e| format!("cannot reach admin API at {address}: {e} (is nginr running?)"))?;
+        .map_err(|e| format!("{UNREACHABLE} at {address}: {e} (is nginr running?)"))?;
     let _ = s.set_read_timeout(Some(Duration::from_secs(60)));
     let req = format!(
         "{method} {path} HTTP/1.1\r\nHost: localhost\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",

@@ -1614,3 +1614,43 @@ site.test {{\n\ttls internal\n\trespond ok\n}}\n"
         "{r}"
     );
 }
+
+/// `systemctl reload` works without the admin API, and finds one that listens elsewhere.
+#[tokio::test(flavor = "multi_thread")]
+async fn reload_from_the_command_line() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("Nginrfile");
+    let (port, admin) = (free_port(), free_port());
+    for how in ["off".to_string(), format!("127.0.0.1:{admin}")] {
+        let write = |text: &str| {
+            let head = format!(
+                "{{\n\tadmin {how}\n\tstorage {}\n}}\n",
+                dir.path().display()
+            );
+            std::fs::write(&file, format!("{head}:{port} {{\n\t{text}\n}}\n")).unwrap();
+        };
+        write("respond old");
+        let mut proc = spawn(&file);
+        up(port).await;
+        let pid = proc.id().unwrap().to_string();
+        let reload = || {
+            let mut c = std::process::Command::new(env!("CARGO_BIN_EXE_nginr"));
+            c.args(["reload", "--config"]).arg(&file);
+            if how == "off" {
+                c.env("MAINPID", &pid);
+            }
+            c.output().unwrap()
+        };
+        write("respond new");
+        let o = reload();
+        assert!(o.status.success(), "{how} {o:?}");
+        until("the new config", async || {
+            get(port, "/", "").await.ends_with("new")
+        })
+        .await;
+        write("nonsense");
+        assert!(!reload().status.success(), "{how}");
+        assert!(get(port, "/", "").await.ends_with("new"));
+        proc.kill().await.unwrap();
+    }
+}

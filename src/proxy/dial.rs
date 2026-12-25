@@ -1,13 +1,42 @@
 //! Opens a TCP connection to `host:port`.
 
+use super::watch::now_ms;
 use futures_util::stream::{FuturesUnordered, StreamExt};
 use std::io::{Error, ErrorKind, Result};
 use std::net::SocketAddr;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 use tokio::net::TcpStream;
 
 /// How long one address may take before the next one is tried beside it.
 const NEXT: Duration = Duration::from_millis(250);
+
+/// When this machine was last unable to open a connection, in [`now_ms`].
+static STUCK: AtomicU64 = AtomicU64::new(0);
+
+/// Out of files, ports or memory: that is about us and not about the upstream.
+fn ours(e: &Error) -> bool {
+    let codes = [
+        libc::EMFILE,
+        libc::ENFILE,
+        libc::EADDRNOTAVAIL,
+        libc::ENOBUFS,
+        libc::ENOMEM,
+    ];
+    e.raw_os_error().is_some_and(|c| codes.contains(&c))
+}
+
+pub fn note(e: &Error) {
+    if ours(e) {
+        STUCK.store(now_ms().max(1), Ordering::Relaxed);
+    }
+}
+
+/// Whether that was just now, so that a failure says nothing about an upstream.
+pub fn stuck() -> bool {
+    let at = STUCK.load(Ordering::Relaxed);
+    at != 0 && now_ms().saturating_sub(at) < 1000
+}
 
 /// Connect within `limit`. A name can stand for several addresses, and one that swallows
 /// packets must not use up the time of the others.
@@ -20,7 +49,8 @@ pub async fn tcp(hostport: &str, limit: Duration) -> Result<TcpStream> {
     };
     let s = tokio::time::timeout(limit, dial)
         .await
-        .map_err(|_| Error::from(ErrorKind::TimedOut))??;
+        .map_err(|_| Error::from(ErrorKind::TimedOut))?
+        .inspect_err(note)?;
     let _ = s.set_nodelay(true);
     Ok(s)
 }
@@ -52,6 +82,13 @@ async fn first(mut addrs: impl Iterator<Item = SocketAddr>) -> Result<TcpStream>
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn whose_fault_it_is() {
+        assert!(!ours(&Error::from_raw_os_error(libc::ECONNREFUSED)));
+        assert!(!ours(&Error::from(ErrorKind::TimedOut)));
+        assert!(ours(&Error::from_raw_os_error(libc::EMFILE)));
+    }
 
     #[tokio::test]
     async fn a_dead_address_does_not_stop_the_others() {

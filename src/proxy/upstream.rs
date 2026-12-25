@@ -98,7 +98,7 @@ impl UpstreamState {
     /// nginx `max_fails` / `fail_timeout` semantics.
     pub fn record_failure(&self, max_fails: u32, window: Duration) {
         self.failures_total.fetch_add(1, Ordering::Relaxed);
-        if max_fails == 0 || window.is_zero() {
+        if max_fails == 0 || window.is_zero() || super::dial::stuck() {
             return;
         }
         let mut f = self.fails.lock();

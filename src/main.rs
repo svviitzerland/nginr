@@ -324,7 +324,7 @@ fn main() {
                 std::process::exit(2);
             };
             match std::fs::read_to_string(&path) {
-                Ok(src) => admin_call(&address, "POST", "/load", Some(src)),
+                Ok(src) => reload(&path, &address, src),
                 Err(e) => {
                     eprintln!("reading {}: {e}", path.display());
                     1
@@ -572,6 +572,67 @@ async fn watch_file(server: std::sync::Arc<nginr::server::Server>, path: PathBuf
             if let Err(e) = server.reload_from_file().await {
                 tracing::error!("reload failed, keeping current config: {e}");
             }
+        }
+    }
+}
+
+/// Hand the config to the running server. Where that listens is in the config itself. If its
+/// admin API is off, systemd has said which process it is, and a signal does it too.
+fn reload(path: &std::path::Path, address: &str, src: String) -> i32 {
+    const USUAL: &str = "localhost:2019";
+    let mut ask = vec![address.to_string()];
+    let mut off = false;
+    if address == USUAL
+        && let Ok(doc) = nginr::config::parser::parse_file(path)
+        && let Some(n) = doc.global.iter().find(|n| n.name == "admin")
+        && let Some(a) = n.args.first()
+    {
+        off = a == "off";
+        if !off && *a != USUAL {
+            ask.insert(0, a.clone());
+        }
+    }
+    let main: Option<i32> = std::env::var("MAINPID").ok().and_then(|p| p.parse().ok());
+    let main = main.filter(|p| *p > 1);
+    if !(off && main.is_some()) {
+        let mut last = String::new();
+        for a in &ask {
+            match cli::admin(a, "POST", "/load", &src) {
+                Err(e) if e.starts_with(cli::UNREACHABLE) => last = e,
+                Err(e) => {
+                    eprintln!("{e}");
+                    return 1;
+                }
+                Ok(text) => {
+                    println!("{text}");
+                    return 0;
+                }
+            }
+        }
+        if main.is_none() {
+            eprintln!("{last}");
+            if off {
+                eprintln!("The config turns the admin API off. Send SIGHUP to the server instead");
+            }
+            return 1;
+        }
+    }
+    // the server only logs what is wrong with it, so look first
+    nginr::logging::CHECKING.store(true, Ordering::Relaxed);
+    if let Err(e) = nginr::config::build::load_file(path) {
+        eprintln!("{e}");
+        return 1;
+    }
+    let pid = main.unwrap_or_default();
+    // SAFETY: a plain signal to the process systemd named.
+    match unsafe { libc::kill(pid, libc::SIGHUP) } {
+        0 => {
+            println!("asked process {pid} to reload");
+            0
+        }
+        _ => {
+            eprintln!("process {pid}: {}", std::io::Error::last_os_error());
+            1
         }
     }
 }

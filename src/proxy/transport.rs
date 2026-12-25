@@ -125,7 +125,15 @@ impl tower_service::Service<http::Uri> for Dial {
             });
         }
         let f = self.tcp.call(dst);
-        Box::pin(async move { Ok(Sock::Tcp(f.await?)) })
+        Box::pin(async move {
+            let s = f.await.inspect_err(|e| {
+                let io = std::error::Error::source(e).and_then(|e| e.downcast_ref());
+                if let Some(io) = io {
+                    super::dial::note(io);
+                }
+            });
+            Ok(Sock::Tcp(s?))
+        })
     }
 }
 
