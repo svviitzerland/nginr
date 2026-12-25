@@ -277,6 +277,8 @@ input[type="range"]::-moz-range-thumb { width: 28px; height: 28px; border: 0; bo
 .moves { display: flex; align-items: center; gap: 2px; }
 .moves[hidden] { display: none; }
 .moves button { padding: 0 16px; }
+/* as wide as the longer of its two names, so nothing moves when the name changes */
+.moves [data-wide]::after { content: attr(data-wide) / ""; display: block; height: 0; white-space: pre; overflow: hidden; visibility: hidden; }
 .moves button[aria-pressed="true"] { background: var(--wash); color: var(--ink); }
 .moves .flag { margin: 0 10px 0 6px; }
 .play .say { margin-top: 20px; min-height: 1.6em; font-size: clamp(1.1rem, 1.6vw, 1.25rem); color: var(--soft); text-align: center; }
@@ -292,7 +294,8 @@ input[type="range"]::-moz-range-thumb { width: 28px; height: 28px; border: 0; bo
   .side2 { width: 100%; }
   .moves { flex-wrap: wrap; justify-content: center; }
   .moves button { padding: 0 13px; font-size: 15px; }
-  .moves .flag { margin: 2px 0 8px; }
+  [data-moves="ai"]:not([hidden]) { display: grid; grid-template-columns: auto auto; }
+  .moves .flag { grid-column: 1 / -1; justify-self: center; margin: 2px 0 8px; }
   .hero .tag3.spare { display: none; }
   .play .say { min-height: 3.2em; }
 }

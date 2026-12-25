@@ -1,6 +1,6 @@
 # nginr
 
-> nginr is a web server, reverse proxy and load balancer written in Rust, and one address for AI models. It is one binary for Linux and macOS, configured with a short file called `Nginrfile` that uses the syntax of the Caddyfile. HTTPS is automatic. License Apache 2.0.
+> nginr is a web server, reverse proxy, load balancer and AI gateway written in Rust. It is one binary for Linux and macOS, configured with a short file called `Nginrfile` that uses the syntax of the Caddyfile. HTTPS is automatic. License Apache 2.0.
 
 Say "engine rust". It is a project of its own, not a fork of nginx or Caddy. AI, the web interface and plugins are experimental, so how they are set up may still change.
 
@@ -92,7 +92,7 @@ The keys for it are set by command and not in the file. The person has to do thi
 ```sh
 nginr ai add anthropic       # or openai, openrouter, gemini, groq, mistral, deepseek, xai, together
 nginr ai add ollama          # needs no key, it is asked at localhost:11434
-nginr ai key web             # a key for one app
+nginr ai key web             # generates a key for one app
 nginr ai model smart anthropic/claude-opus-5-6 ollama/qwen3     # the second answers when the first is down
 ```
 

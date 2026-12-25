@@ -34,7 +34,7 @@ pub enum Ai {
         #[arg(long, default_value = ADDRESS)]
         address: String,
     },
-    /// Make a key for an app: `nginr ai key web --limit 1M/day`
+    /// Generate a key for an app: `nginr ai key web --limit 1M/day`
     Key {
         /// What the key is for, shown in logs and metrics
         name: String,
@@ -353,7 +353,7 @@ fn add(
         println!("! No site has `ai` yet. Write it into one in the Nginrfile and reload:");
         println!("\n    ai.example.com {{\n    \tai\n    }}");
     } else if have["keys"].as_array().is_none_or(Vec::is_empty) && have["public"] != true {
-        println!("\nNow make a key for your app with `nginr ai key web`");
+        println!("\nNow generate a key for your app with `nginr ai key web`");
     }
     Ok(())
 }
@@ -470,7 +470,7 @@ fn show(address: &str) -> Result<(), String> {
     if keys.is_empty() {
         match v["public"] == true {
             true => println!("  none needed, the site is `public`"),
-            false => println!("  none, make one with `nginr ai key web`"),
+            false => println!("  none, generate one with `nginr ai key web`"),
         }
     }
     Ok(())

@@ -3,11 +3,11 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>nginr | One server for your websites and your AI</title>
-<meta name="description" content="nginr is a web server and reverse proxy in Rust, and one address for all your AI models. Fast as nginx, easy as Caddy, secure for web and AI.">
+<title>nginr | Web server, reverse proxy and AI gateway in Rust</title>
+<meta name="description" content="nginr is a web server, reverse proxy, load balancer and AI gateway in Rust. Fast as nginx, easy as Caddy, secure for web and AI.">
 <meta name="theme-color" content="#14110f">
-<meta property="og:title" content="nginr | One server for your websites and your AI">
-<meta property="og:description" content="nginr is a web server and reverse proxy in Rust, and one address for all your AI models. Fast as nginx, easy as Caddy, secure for web and AI.">
+<meta property="og:title" content="nginr | Web server, reverse proxy and AI gateway in Rust">
+<meta property="og:description" content="nginr is a web server, reverse proxy, load balancer and AI gateway in Rust. Fast as nginx, easy as Caddy, secure for web and AI.">
 <meta property="og:type" content="website">
 <meta property="og:url" content="https://svviitzerland.github.io/nginr/">
 <meta property="og:image" content="https://svviitzerland.github.io/nginr/assets/og.png">
@@ -57,7 +57,7 @@
 <section class="hero">
   <div class="wrap pitch">
     <h1><span>Fast as nginx.</span> <span>Easy as Caddy.</span><br><span>Secure for <b class="web">web</b> and <b class="ai">AI</b>.</span></h1>
-    <p class="lede">One server for your <b class="web">websites</b> and your <b class="ai">AI</b>. It answers your visitors, keeps every connection private and gives your apps one address for Claude, GPT and your own models.</p>
+    <p class="lede">A <b class="web">web server</b>, reverse proxy, load balancer and <b class="ai">AI gateway</b> in Rust.</p>
     <div class="cmd">
       <code>curl -fsSL https://raw.githubusercontent.com/svviitzerland/nginr/main/install.sh | sh</code>
       <button class="copy" type="button">Copy</button>
@@ -74,11 +74,11 @@
       <div class="moves" data-moves="web" role="group" aria-label="What to do on a website">
         <button type="button" data-do="file" aria-pressed="false">Open a picture</button>
         <button type="button" data-do="proxy" aria-pressed="false">Use an app</button>
-        <button type="button" data-do="down" aria-pressed="false">Break app 2</button>
+        <button type="button" data-do="down" data-wide="Break app 2&#10;Repair app 2" aria-pressed="false">Break app 2</button>
       </div>
       <div class="moves" data-moves="ai" role="group" aria-label="What to do with AI" hidden>
         <button type="button" data-do="ask" aria-pressed="false">Ask an AI</button>
-        <button type="button" data-do="hush" aria-pressed="false">Take Claude down</button>
+        <button type="button" data-do="hush" data-wide="Take Claude down&#10;Wake Claude up" aria-pressed="false">Take Claude down</button>
         <span class="flag ai">Experimental</span>
       </div>
     </div>

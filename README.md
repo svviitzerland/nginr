@@ -8,7 +8,7 @@
 
 <h3 align="center">Fast as nginx. Easy as Caddy. Secure for web and AI.</h3>
 
-<p align="center">One server for your websites and your AI.</p>
+<p align="center">A web server, reverse proxy, load balancer and AI gateway in Rust.</p>
 
 <p align="center">
   <a href="https://svviitzerland.github.io/nginr/">Website</a> ·
@@ -32,9 +32,21 @@
   <a href="https://svviitzerland.github.io/nginr/"><img alt="Visitors and apps that use AI pass through nginr, to three apps in orange and three AI models in blue" src="assets/machine.gif" width="830"></a>
 </p>
 
-nginr (say "engine rust") is a web server, reverse proxy and load balancer written in Rust.
+nginr is said "engine rust". In the picture orange is the web and blue is AI, and both take the same door.
 
-It is also [one address for your AI models](#one-address-for-your-ai-experimental). In the picture orange is the web and blue is AI, and both take the same door.
+One small file covers both.
+
+```nginr
+app.example.com {
+	reverse_proxy localhost:3000
+}
+
+ai.example.com {
+	ai
+}
+```
+
+The first site puts your app behind HTTPS. The second is one address for Claude, GPT, Ollama and the rest.
 
 It takes the best ideas in web serving and puts them in one small binary.
 
@@ -56,17 +68,16 @@ Try it right away. This serves the folder you are in on `localhost:8080`.
 nginr file-server --root . --browse
 ```
 
-When you have a domain, put an app behind it. That one line is a real HTTPS site.
+For your own sites and your AI, write an `Nginrfile` like the one above and start it with `nginr run`. Docker, systemd and other ways are in the [install guide](docs/install.md). To let an AI write it, give it [llms.txt](https://svviitzerland.github.io/nginr/llms.txt).
 
-```sh
-nginr reverse-proxy --from example.com --to localhost:3000
-```
+## For the web
 
-For more than one site, write an `Nginrfile` and start it with `nginr run`. Docker, systemd and other ways are in the [install guide](docs/install.md). To let an AI write it, give it [llms.txt](https://svviitzerland.github.io/nginr/llms.txt).
+The three lines for `app.example.com` are all you write. The certificate, its renewal, the redirect, HTTP/2, WebSockets and the forwarded headers are all there.
 
-## You have written this before
+<details>
+<summary><b>The same app in nginx</b></summary>
 
-One app behind HTTPS, in nginx.
+<br>
 
 ```nginx
 server {
@@ -97,33 +108,32 @@ server {
 
 Then you set up Certbot, and hope the renewal still works in three months.
 
-Here is the same app in nginr.
+</details>
 
-```nginr
-app.example.com {
-	reverse_proxy localhost:3000
-}
+No file at all works too.
+
+```sh
+nginr reverse-proxy --from example.com --to localhost:3000
 ```
 
-The certificate, its renewal, the redirect, HTTP/2, WebSockets and the forwarded headers are all still there. You just stop writing them.
+## For AI (experimental)
 
-## One address for your AI (experimental)
-
-You know this one too. Five apps, each with a real key in its `.env`, each made for one provider. Then that provider goes down, and so do all five.
-
-```nginr
-ai.example.com {
-	ai
-}
-```
+The word `ai` is all you write. Then add your models and generate a key for each app.
 
 ```sh
 nginr ai add anthropic      # asks for your key and keeps it encrypted
 nginr ai add ollama         # the model on your own machine
-nginr ai key web            # a key for your app
+nginr ai key web            # generates a key for your app
 ```
 
-Now your apps ask nginr. The real keys stay on the server, and each app gets its own, with a limit if you want one. An app made for OpenAI can use Claude and the other way round. If one model is down, the next one answers. [How it works](docs/ai.md)
+Point your app at nginr. It keeps the SDK it has.
+
+```sh
+export OPENAI_BASE_URL=https://ai.example.com/v1
+export OPENAI_API_KEY=nginr-...
+```
+
+The real keys stay on the server, and each app gets its own, with a limit if you want one. An app made for OpenAI can use Claude and the other way round. If one model is down, the next one answers. [How it works](docs/ai.md)
 
 ## Rather click than type? (experimental)
 
