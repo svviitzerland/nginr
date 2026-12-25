@@ -2,12 +2,14 @@
 //! active + passive health checks and retries. Plain HTTP/1.1 backends use nginr's own
 //! per-worker connection pool (see h1pool), the rest go through hyper's client.
 
+pub mod dial;
 pub mod fast;
 pub mod fastcgi;
 pub mod h1pool;
 pub mod ketama;
 pub mod stream;
 pub mod transport;
+pub mod tunnel;
 pub mod upstream;
 pub mod watch;
 
@@ -405,7 +407,7 @@ impl ReverseProxy {
         let incoming_xfh = parts.headers.get(&XFH).filter(|_| trusted).cloned();
         let p = parts;
         p.uri = new_uri;
-        p.version = if self.h2c {
+        p.version = if self.h2c && !upgrade {
             Version::HTTP_2
         } else {
             Version::HTTP_11
@@ -521,7 +523,7 @@ impl Handler for ReverseProxy {
                     | http::Method::DELETE
                     | http::Method::TRACE
             );
-            let may_retry = !upgrade && (self.retries > 0 || !self.try_duration.is_zero());
+            let may_retry = self.retries > 0 || !self.try_duration.is_zero();
             let (parts, body) = req.into_parts();
             let mut parts = Some(parts);
             let mut body = Some(body);
@@ -626,11 +628,18 @@ impl Handler for ReverseProxy {
                     // the client picks the connection, and reports it here once it has one
                     let picked =
                         hyper_util::client::legacy::connect::capture_connection(&mut out_req);
-                    let h2c = self.h2c;
-                    let client = if bound {
-                        // no pool, and so no connection that others use
+                    let h2c = self.h2c && !upgrade;
+                    let client = if bound || upgrade {
                         transport::client(&TransportCfg {
-                            max_idle_per_host: 0,
+                            // no pool, and so no connection that others use
+                            max_idle_per_host: if bound {
+                                0
+                            } else {
+                                self.tcfg.max_idle_per_host
+                            },
+                            // an upgrade does not exist in HTTP/2
+                            h1_only: upgrade,
+                            h2c,
                             ..self.tcfg.clone()
                         })
                     } else {
@@ -678,15 +687,15 @@ impl Handler for ReverseProxy {
                             let (rparts, _) = resp.into_parts();
                             if let Some(su) = server_upgrade {
                                 let slot = slot.clone();
+                                let stall = self.read_idle;
                                 tokio::spawn(async move {
                                     let _slot = slot;
                                     let _busy = st;
                                     match tokio::try_join!(su, up_upgrade) {
                                         Ok((a, b)) => {
-                                            let mut a = hyper_util::rt::TokioIo::new(a);
-                                            let mut b = hyper_util::rt::TokioIo::new(b);
-                                            let _ =
-                                                tokio::io::copy_bidirectional(&mut a, &mut b).await;
+                                            let a = hyper_util::rt::TokioIo::new(a);
+                                            let b = hyper_util::rt::TokioIo::new(b);
+                                            let _ = tunnel::run(a, b, 8 * 1024, Some(stall)).await;
                                         }
                                         Err(e) => tracing::debug!("upgrade failed: {e}"),
                                     }
@@ -761,8 +770,8 @@ impl Handler for ReverseProxy {
                         let lost = replayable && idempotent && status == StatusCode::BAD_GATEWAY;
                         // a body nobody has read from yet can still go to another one
                         body = sent.unread.lock().take();
-                        let can_retry = (connect && (replayable || body.is_some()) || lost)
-                            && !upgrade
+                        let can_retry = (connect && (replayable || body.is_some())
+                            || lost && !upgrade)
                             && (attempt <= self.retries
                                 || (!self.try_duration.is_zero()
                                     && started.elapsed() < self.try_duration));
@@ -1056,7 +1065,8 @@ async fn active_health(ups: Arc<Vec<Upstream>>, client: Client, cfg: HealthCfg) 
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     loop {
         tick.tick().await;
-        for up in ups.iter() {
+        // side by side: one that is silent must not delay the news about the others
+        let checks = ups.iter().map(|up| async {
             let hostport = match cfg.port {
                 Some(p) => format!(
                     "{}:{p}",
@@ -1075,7 +1085,7 @@ async fn active_health(ups: Arc<Vec<Upstream>>, client: Client, cfg: HealthCfg) 
                 .body(crate::http::empty_body())
             {
                 Ok(r) => r,
-                Err(_) => continue,
+                Err(_) => return,
             };
             let res = tokio::time::timeout(cfg.timeout, async {
                 let resp = client.request(req).await.map_err(|e| e.to_string())?;
@@ -1116,6 +1126,7 @@ async fn active_health(ups: Arc<Vec<Upstream>>, client: Client, cfg: HealthCfg) 
                     tracing::warn!(upstream = %up.hostport, "health check failed: upstream is unhealthy");
                 }
             }
-        }
+        });
+        futures_util::future::join_all(checks).await;
     }
 }

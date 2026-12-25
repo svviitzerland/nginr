@@ -63,13 +63,9 @@ impl Addr {
         p.parse::<u16>().ok()?;
         Some(Addr::Tcp(format!("{h}:{p}")))
     }
-    async fn dial(&self) -> std::io::Result<Box<dyn Io>> {
+    async fn dial(&self, limit: Duration) -> std::io::Result<Box<dyn Io>> {
         match self {
-            Addr::Tcp(a) => {
-                let s = tokio::net::TcpStream::connect(a).await?;
-                let _ = s.set_nodelay(true);
-                Ok(Box::new(s))
-            }
+            Addr::Tcp(a) => Ok(Box::new(super::dial::tcp(a, limit).await?)),
             #[cfg(unix)]
             Addr::Unix(p) => Ok(Box::new(tokio::net::UnixStream::connect(p).await?)),
             #[cfg(not(unix))]
@@ -78,8 +74,13 @@ impl Addr {
     }
 }
 
+/// How long an address that could not be reached is asked last, in milliseconds.
+const REST: u64 = 10_000;
+
 pub struct PhpFastCgi {
     ups: Vec<Addr>,
+    /// Until when each of them comes last, because it could not be reached.
+    down: Vec<AtomicU64>,
     turn: AtomicUsize,
     /// Where PHP sees the files, when that is not where nginr sees them.
     root: Option<String>,
@@ -113,6 +114,7 @@ impl PhpFastCgi {
     pub fn build(n: &Node, trusted: &[Cidr]) -> Result<PhpFastCgi, String> {
         let mut p = PhpFastCgi {
             ups: Vec::new(),
+            down: Vec::new(),
             turn: AtomicUsize::new(0),
             root: None,
             index: "index.php".into(),
@@ -129,6 +131,7 @@ impl PhpFastCgi {
                 )
             })?);
         }
+        p.down = p.ups.iter().map(|_| AtomicU64::new(0)).collect();
         if p.ups.is_empty() {
             return Err(format!(
                 "{}: php_fastcgi needs an address such as php:9000 or unix//run/php/php-fpm.sock",
@@ -310,13 +313,21 @@ impl PhpFastCgi {
 
     async fn dial(&self) -> Option<(Box<dyn Io>, &Addr)> {
         let first = self.turn.fetch_add(1, Ordering::Relaxed);
-        for i in 0..self.ups.len() {
-            let a = &self.ups[first.wrapping_add(i) % self.ups.len()];
-            match tokio::time::timeout(self.dial_timeout, a.dial()).await {
-                Ok(Ok(s)) => return Some((s, a)),
+        let all = (0..self.ups.len()).map(|i| first.wrapping_add(i) % self.ups.len());
+        let now = watch::now_ms();
+        let rests = |i: &usize| self.down[*i].load(Ordering::Relaxed) > now;
+        let (late, order): (Vec<_>, Vec<_>) = all.partition(rests);
+        for i in order.into_iter().chain(late) {
+            let a = &self.ups[i];
+            match tokio::time::timeout(self.dial_timeout, a.dial(self.dial_timeout)).await {
+                Ok(Ok(s)) => {
+                    self.down[i].store(0, Ordering::Relaxed);
+                    return Some((s, a));
+                }
                 Ok(Err(e)) => tracing::warn!("php_fastcgi: {a:?}: {e}"),
                 Err(_) => tracing::warn!("php_fastcgi: {a:?}: no connection in time"),
             }
+            self.down[i].store(watch::now_ms() + REST, Ordering::Relaxed);
         }
         None
     }

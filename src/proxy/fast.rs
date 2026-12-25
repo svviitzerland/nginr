@@ -434,7 +434,7 @@ fn response_head<F: Form>(
     let (Some(status), Some(version)) = (resp.code, resp.version) else {
         return RespParse::Bad;
     };
-    if !(100..=599).contains(&status) || status == 101 {
+    if !(100..=999).contains(&status) || status == 101 {
         return RespParse::Bad;
     }
     // Fields the response's Connection header names are hop-by-hop too.
@@ -985,20 +985,16 @@ impl ReverseProxy {
     }
 
     async fn dial(&self, up: &Upstream) -> Result<UpConn, Fail> {
-        let connect = TcpStream::connect(&*up.hostport);
-        match tokio::time::timeout(self.tcfg.dial_timeout, connect).await {
-            Ok(Ok(stream)) => {
-                let _ = stream.set_nodelay(true);
-                Ok(UpConn {
-                    stream,
-                    buf: BytesMut::with_capacity(8 * 1024),
-                    since: Instant::now(),
-                    keep_for: Duration::ZERO,
-                    pace: Pace::default(),
-                    #[cfg(target_os = "linux")]
-                    placed: false,
-                })
-            }
+        match super::dial::tcp(&up.hostport, self.tcfg.dial_timeout).await {
+            Ok(stream) => Ok(UpConn {
+                stream,
+                buf: BytesMut::with_capacity(8 * 1024),
+                since: Instant::now(),
+                keep_for: Duration::ZERO,
+                pace: Pace::default(),
+                #[cfg(target_os = "linux")]
+                placed: false,
+            }),
             _ => Err(Fail::Upstream {
                 connect: true,
                 status: 502,

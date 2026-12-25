@@ -17,7 +17,6 @@ use crate::http::Ctx;
 use crate::http::handlers::limits::Access;
 use std::net::SocketAddr;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 use tokio::net::TcpStream;
 
@@ -32,59 +31,6 @@ pub struct StreamProxy {
     idle_timeout: Option<Duration>,
     /// Tell the upstream who the client is: Some(true) with version 2 of the protocol.
     send_proxy: Option<bool>,
-}
-
-/// How long one side may stay silent after the other has finished sending.
-const HALF_CLOSED: Duration = Duration::from_secs(60);
-
-/// Copy both ways. Once one side is done the other gets to finish, but not to hold the
-/// connection without sending anything.
-async fn relay(a: &mut TcpStream, b: &mut TcpStream) -> std::io::Result<(u64, u64)> {
-    async fn pump(
-        r: &mut tokio::net::tcp::ReadHalf<'_>,
-        w: &mut tokio::net::tcp::WriteHalf<'_>,
-        other_done: &AtomicBool,
-        done: &AtomicBool,
-        wake: &tokio::sync::Notify,
-    ) -> std::io::Result<u64> {
-        use tokio::io::{AsyncReadExt, AsyncWriteExt};
-        let mut buf = vec![0; 16 * 1024];
-        let mut total = 0;
-        loop {
-            let n = tokio::select! {
-                biased;
-                n = r.read(&mut buf) => n?,
-                _ = wake.notified(), if !other_done.load(Ordering::Relaxed) => continue,
-                _ = tokio::time::sleep(HALF_CLOSED), if other_done.load(Ordering::Relaxed) => {
-                    return Err(std::io::ErrorKind::TimedOut.into());
-                }
-            };
-            if n == 0 {
-                break;
-            }
-            w.write_all(&buf[..n]).await?;
-            total += n as u64;
-        }
-        w.shutdown().await?;
-        done.store(true, Ordering::Relaxed);
-        Ok(total)
-    }
-    let (a_done, b_done) = (AtomicBool::new(false), AtomicBool::new(false));
-    let (a_wake, b_wake) = (tokio::sync::Notify::new(), tokio::sync::Notify::new());
-    let (mut ar, mut aw) = a.split();
-    let (mut br, mut bw) = b.split();
-    tokio::try_join!(
-        async {
-            let r = pump(&mut ar, &mut bw, &b_done, &a_done, &a_wake).await;
-            b_wake.notify_one();
-            r
-        },
-        async {
-            let r = pump(&mut br, &mut aw, &a_done, &b_done, &b_wake).await;
-            a_wake.notify_one();
-            r
-        }
-    )
 }
 
 impl StreamProxy {
@@ -195,9 +141,8 @@ impl StreamProxy {
             };
             tried.push(i);
             let up = &self.ups[i];
-            match tokio::time::timeout(self.dial_timeout, TcpStream::connect(&*up.hostport)).await {
-                Ok(Ok(mut out)) => {
-                    let _ = out.set_nodelay(true);
+            match super::dial::tcp(&up.hostport, self.dial_timeout).await {
+                Ok(mut out) => {
                     let _busy = up.state.begin();
                     up.state.requests.inc();
                     // finds peers that vanished without a word
@@ -211,9 +156,9 @@ impl StreamProxy {
                             return;
                         }
                     }
-                    let copy = relay(&mut inbound, &mut out);
+                    let copy = super::tunnel::run(&mut inbound, &mut out, 16 * 1024, None);
                     let _ = match self.idle_timeout {
-                        Some(t) => tokio::time::timeout(t, copy).await.unwrap_or(Ok((0, 0))),
+                        Some(t) => tokio::time::timeout(t, copy).await.unwrap_or(Ok(())),
                         None => copy.await,
                     };
                     return;

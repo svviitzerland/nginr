@@ -138,6 +138,8 @@ pub struct TransportCfg {
     pub max_idle_per_host: usize,
     pub insecure: bool,
     pub h2c: bool,
+    /// Never HTTP/2, also when the upstream offers it.
+    pub h1_only: bool,
 }
 
 impl Default for TransportCfg {
@@ -148,6 +150,7 @@ impl Default for TransportCfg {
             max_idle_per_host: 256,
             insecure: false,
             h2c: false,
+            h1_only: false,
         }
     }
 }
@@ -182,10 +185,14 @@ fn build(cfg: &TransportCfg) -> Client {
     let builder = hyper_rustls::HttpsConnectorBuilder::new()
         .with_tls_config(tls)
         .https_or_http();
-    let conn = builder.enable_http1().enable_http2().wrap_connector(Dial {
+    let dial = Dial {
         tcp: http,
         timeout: cfg.dial_timeout,
-    });
+    };
+    let conn = match cfg.h1_only {
+        true => builder.enable_http1().wrap_connector(dial),
+        false => builder.enable_http1().enable_http2().wrap_connector(dial),
+    };
 
     let mut b = hyper_util::client::legacy::Client::builder(TokioExecutor::new());
     b.timer(TokioTimer::new())

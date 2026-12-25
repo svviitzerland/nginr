@@ -118,8 +118,7 @@ async fn connect(hostport: &str, dial_timeout: Duration) -> Result<(Sender, Mark
             let s = tokio::net::UnixStream::connect(path).await?;
             return Ok(Sock::Unix(TokioIo::new(s)));
         }
-        let s = tokio::net::TcpStream::connect(hostport).await?;
-        let _ = s.set_nodelay(true);
+        let s = super::dial::tcp(hostport, dial_timeout).await?;
         Ok::<_, std::io::Error>(Sock::Tcp(TokioIo::new(s)))
     };
     let stream = match tokio::time::timeout(dial_timeout, dial).await {
