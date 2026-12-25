@@ -1,5 +1,7 @@
 # Guides
 
+nginr serves your websites and is one address for your AI models. Start with [Install](install.md), then pick what you need.
+
 | | |
 |---|---|
 | [Install](install.md) | Script, Docker, systemd, by hand |

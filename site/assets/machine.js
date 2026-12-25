@@ -5,11 +5,8 @@
 // written down as async steps that walk along a path, so the drawing and the story are one.
 (() => {
   const LANES = [-5.7, -2.3, 1.1, 4.5];
-  const CLIENTS = [-6.6, -3.6, -0.6, 2.4, 5.4];
-  const APPS = [-4.4, -0.6, 3.2];
   const COLS = [-2.7, -1.6, -0.5, 0.6];
   const OFF = [-0.85, 0, 0.85];
-  const BUS = [10.2, 11, 11.8];
   const CLIENT_X = -17.5;
   const LOOP_X = -5.8;
   const DECK = 3.7;
@@ -22,6 +19,11 @@
   const REQ = [255, 132, 66];
   const ANS = [255, 228, 208];
   const BAD = [255, 78, 78];
+  // orange is the web, pale blue is AI, cream is a new version of the settings
+  const CREAM = { t: [255, 236, 218], a: [190, 164, 142], b: [140, 116, 98] };
+  const ICE = { t: [58, 80, 92], a: [38, 55, 65], b: [28, 41, 49] };
+  const ASK = [120, 200, 240];
+  const TOLD = [214, 240, 252];
 
   const calm = matchMedia('(prefers-reduced-motion: reduce)').matches;
   const mix = (a, b, k) => [a[0] + (b[0] - a[0]) * k, a[1] + (b[1] - a[1]) * k, a[2] + (b[2] - a[2]) * k];
@@ -69,7 +71,15 @@
   ];
   const LOGO_CUT = new Path2D('M352 172L292 230L352 288');
 
-  window.Machine = function Machine(stage, view) {
+  // with `ai` there are apps that ask AI models among the clients, and models next to the apps
+  window.Machine = function Machine(stage, view, { ai = false } = {}) {
+    const CLIENTS = ai ? [-7.6, -5, -2.4, 2.8, 5.4] : [-6.6, -3.6, -0.6, 2.4, 5.4];
+    const APPS = ai ? [-7.6, -4.4, -1.2] : [-4.4, -0.6, 3.2];
+    const MODELS = ai ? [3, 6.2, 9.4] : [];
+    const BUS = ai ? [9.8, 10.4, 11] : [10.2, 11, 11.8];
+    const LINES = [11.7, 12.3, 12.9];
+    const VISITORS = ai ? 3 : CLIENTS.length;
+    const anyone = () => Math.random() * VISITORS | 0;
     const canvas = stage.querySelector('canvas');
     const g = canvas.getContext('2d');
     const layer = document.createElement('div');
@@ -77,11 +87,12 @@
     canvas.after(layer);
     const caption = stage.querySelector('.say');
 
-    const m = { view, mode: '', focus: -1, ambient: true, up: [true, true, true] };
+    const m = { view, mode: '', focus: -1, ambient: true, up: [true, true, true], awake: [true, true, true] };
     const packets = [];
     const rings = [];
     const beams = [];
     const skip = [0, 0, 0];
+    const rested = [0, 0, 0];
     let epoch = 0;
     let turn = 0;
 
@@ -117,10 +128,16 @@
         pins.push(box(flats, x - 0.13, x + 0.13, y - 0.13, y + 0.13, 0.25, 0.4, { ...lane, rest: 0.2, heat: 0.2, show: () => m.mode === 'memory' && w === m.focus }));
       }
       const loans = OFF.map(d => box(solids, 4.6, 6.4, c + d - 0.32, c + d + 0.32, 0.25, 0.8, { ...lane, rest: 0.75, heat: 0.75, show: () => m.mode === 'memory' && w === m.focus }));
-      return { c, tile, loop, cells, flag, pool, gate, steps, pins, loans };
+      const line = ai && box(solids, 5.1, 7.3, c + 1.18, c + 1.38, 0.25, 0.6, { ...lane, mat: ICE, ice: true, rest: 0.25, heat: 0.25, show: () => m.mode !== 'memory' || w !== m.focus });
+      return { c, tile, loop, cells, flag, pool, gate, steps, pins, loans, line };
     });
-    const clients = CLIENTS.map(y => box(solids, CLIENT_X - 0.8, CLIENT_X + 0.8, y - 0.8, y + 0.8, -0.35, 0));
-    const apps = APPS.map((y, k) => box(solids, 14, 16.6, y - 1.3, y + 1.3, -0.6, 0.7, { app: k }));
+    const clients = CLIENTS.map((y, i) => box(solids, CLIENT_X - 0.8, CLIENT_X + 0.8, y - 0.8, y + 0.8, -0.35, 0, i < VISITORS ? {} : { mat: ICE, ice: true, rest: 0.25, heat: 0.25 }));
+    const wide = ai ? 1.1 : 1.3;
+    const apps = APPS.map((y, k) => box(solids, 14, 14 + 2 * wide, y - wide, y + wide, -0.6, 0.7, { app: k }));
+    const models = MODELS.map(y => [
+      box(solids, 14, 16.2, y - 1.1, y + 1.1, -0.6, 0.3, { mat: ICE, ice: true }),
+      box(solids, 14.5, 15.7, y - 0.6, y + 0.6, 0.3, 0.95, { mat: ICE, ice: true, rest: 0.6, heat: 0.6 }),
+    ]);
     const disk = [0, 1, 2].map(i => box(solids, -2.2, 0.2, -11.4, -9.6, -0.6 + i * 0.5, -0.2 + i * 0.5, { show: () => m.mode === '' }));
     const main = box(solids, -8.4, -5.6, 7.2, 8.8, 0, 0.9);
     const conf = [
@@ -128,7 +145,7 @@
       box(solids, -0.9, 1, 7.2, 8.8, 0, 0.6, { cold: 1, show: () => m.mode === 'reload' }),
     ];
     const logs = box(solids, 4.4, 7.2, 7.2, 8.8, 0, 0.55);
-    m.parts = { workers, apps, conf, main, logs, clients, disk };
+    m.parts = { workers, apps, models, conf, main, logs, clients, disk };
 
     /* ---------- the wires ---------- */
     // requests and the drawn lines share these ways, so a light never leaves its line
@@ -141,10 +158,15 @@
       [LOOP_X, LANES[w], ON], [4.3, LANES[w], ON], [4.3, LANES[w] + OFF[k], ON], [8.1, LANES[w] + OFF[k], ON],
       [9, LANES[w] + OFF[k], 0], [BUS[k], LANES[w] + OFF[k], 0], [BUS[k], APPS[k], 0], [15.3, APPS[k], 0],
     ];
+    const modelWay = (w, k) => [
+      [LOOP_X, LANES[w], ON], [4.3, LANES[w], ON], [4.3, LANES[w] + 1.28, ON], [8.1, LANES[w] + 1.28, ON],
+      [9, LANES[w] + 1.28, 0], [LINES[k], LANES[w] + 1.28, 0], [LINES[k], MODELS[k], 0], [15.1, MODELS[k], 0],
+    ];
     const cellWay = (w, col) => [[LOOP_X, LANES[w], ON], [COLS[col], LANES[w], ON]];
     const wires = [];
     LANES.forEach((_, w) => {
-      CLIENTS.forEach((_, i) => wires.push({ w: trace(clientWay(i, w)), lane: w, app: -1 }));
+      CLIENTS.forEach((_, i) => wires.push(i < VISITORS ? { w: trace(clientWay(i, w)), lane: w, app: -1 } : { w: trace(clientWay(i, w).slice(0, 4)), lane: w, app: -1, ice: true }));
+      MODELS.forEach((_, k) => wires.push({ w: trace(modelWay(w, k)), lane: w, app: k, ice: true }));
       OFF.forEach((_, k) => wires.push({ w: trace(appWay(w, k)), lane: w, app: k }));
     });
 
@@ -187,7 +209,7 @@
     function draw(b) {
       if (b.show && !b.show()) return;
       const f = fade(b);
-      const glow = b.cold ? FROST : EMBER;
+      const glow = b.cold ? CREAM : b.ice ? FROST : EMBER;
       const heat = b.cold ? Math.max(b.heat, 0.55 * b.cold) : b.heat;
       const col = k => mix(mix(b.mat[k], glow[k], Math.min(1, heat)), BG, f);
       const edge = `rgba(255,226,204,${(b.off ? 0.12 : 0.2) * (1 - f)})`;
@@ -206,7 +228,7 @@
       side([[b.x0, Y, b.z0], [b.x1, Y, b.z0], [b.x1, Y, b.z1], [b.x0, Y, b.z1]], col('b'));
       side([[b.x0, b.y0, b.z1], [b.x1, b.y0, b.z1], [b.x1, b.y1, b.z1], [b.x0, b.y1, b.z1]], col('t'));
       if (b.logo) logo(b, col('t'), f);
-      if (heat > 0.5 && !b.glass) spot([(b.x0 + b.x1) / 2, (b.y0 + b.y1) / 2, b.z1], (heat - 0.4) * 1.5, b.cold ? FROST.t : REQ, (1 - f) * 0.4);
+      if (heat > 0.5 && !b.glass) spot([(b.x0 + b.x1) / 2, (b.y0 + b.y1) / 2, b.z1], (heat - 0.4) * 1.5, b.cold ? CREAM.t : b.ice ? ASK : REQ, (1 - f) * 0.4);
     }
     function logo(b, ground, f) {
       const o = at([b.x0, b.y0, b.z1]);
@@ -331,6 +353,7 @@
         if (!b.hold) b.heat = rest + (b.heat - rest) * cool;
       }));
       apps.forEach((b, i) => { b.off = !m.up[i]; b.mat = b.off ? BASE : IRON; if (skip[i] && now > skip[i]) skip[i] = 0; });
+      models.forEach((parts, i) => { if (rested[i] && now > rested[i]) rested[i] = 0; parts.forEach((b, j) => { b.off = !m.awake[i]; b.mat = b.off ? BASE : ICE; b.rest = j && !b.off ? 0.6 : 0; }); });
 
       draw(board);
       // a lit seam around the board
@@ -348,15 +371,17 @@
       const order = (a, b) => deep(a.x0 + a.x1, a.y0 + a.y1) - deep(b.x0 + b.x1, b.y0 + b.y1);
       flats.filter(b => b.z1 === 0.25).sort(order).forEach(draw);
       // one stroke for all lines of a kind, so that shared stretches are not brighter
-      const kinds = { 0.07: [], 0.1: [], 0.3: [] };
+      const kinds = {};
       wires.forEach(w => {
         const f = m.focus >= 0 && w.lane !== m.focus;
-        kinds[f ? 0.07 : w.app >= 0 && !m.up[w.app] ? 0.1 : 0.3].push(w.w);
+        const up = w.app < 0 || (w.ice ? m.awake : m.up)[w.app];
+        const key = `${w.ice ? '130,200,235' : '255,140,84'},${f ? 0.07 : up ? 0.3 : 0.1}`;
+        (kinds[key] = kinds[key] || []).push(w.w);
       });
-      Object.entries(kinds).forEach(([a, list]) => {
+      Object.entries(kinds).forEach(([c, list]) => {
         g.beginPath();
         list.forEach(w => w.p.forEach((p, i) => { const q = at(p); if (i) g.lineTo(q[0], q[1]); else g.moveTo(q[0], q[1]); }));
-        g.strokeStyle = `rgba(255,140,84,${a})`;
+        g.strokeStyle = `rgba(${c})`;
         g.lineWidth = 1.4;
         g.stroke();
       });
@@ -433,7 +458,7 @@
 
     m.file = async (o = {}) => {
       const w = o.w ?? (Math.random() * 4 | 0);
-      const c = o.c ?? (Math.random() * CLIENTS.length | 0);
+      const c = o.c ?? anyone();
       const col = o.col ?? (Math.random() * 4 | 0);
       const say = o.say ? m.say : () => {};
       const v = o.say ? 13 : 19;
@@ -458,7 +483,7 @@
 
     m.proxy = async (o = {}) => {
       const w = o.w ?? (Math.random() * 4 | 0);
-      const c = o.c ?? (Math.random() * CLIENTS.length | 0);
+      const c = o.c ?? anyone();
       const say = o.say ? m.say : () => {};
       const v = o.say ? 13 : 19;
       const q = workers[w];
@@ -498,6 +523,51 @@
       lit(q.pool[k]);
       say('The answer goes on to the visitor right away. The line to the app stays open for the next one.');
       await go(back(clientWay(c, w)), { v, c: ANS, big: o.say });
+      lit(clients[c]);
+    };
+
+    // an app asks an AI model. The key is changed at the worker and the answer comes in pieces.
+    m.ask = async (o = {}) => {
+      const w = o.w ?? (Math.random() * 4 | 0);
+      const c = o.c ?? VISITORS + (Math.random() * (CLIENTS.length - VISITORS) | 0);
+      const say = o.say ? m.say : () => {};
+      const v = o.say ? 13 : 19;
+      const q = workers[w];
+      const names = m.names || ['model 1', 'model 2', 'model 3'];
+      lit(clients[c]);
+      say('An app of yours asks an AI. It knows only nginr, and it has a key of its own.');
+      await go(clientWay(c, w), { v, big: o.say, c: ASK });
+      lit(q.loop);
+      say('nginr checks that key and puts the real one in its place.');
+      if (o.say) await wait(1500);
+      const left = [0, 1, 2].filter(k => !rested[k]);
+      let k = o.model ?? left[0] ?? 0;
+      for (let tries = 0; ; tries++) {
+        lit(q.line);
+        await go(modelWay(w, k), { v, big: o.say, c: ASK });
+        if (m.awake[k]) break;
+        rested[k] = performance.now() + 10000;
+        if (o.say) rings.push({ p: [15.1, MODELS[k], 1], r: 1.6, left: 0 });
+        m.say(`${names[k]} does not answer. nginr leaves it alone for 10 seconds and asks the next one.`);
+        await go(back(modelWay(w, k)), { v, c: BAD, big: o.say });
+        rings.length = 0;
+        lit(q.loop);
+        const next = [0, 1, 2].find(n => n !== k && !rested[n]);
+        if (next === undefined || tries > 1) { m.say('No model is left, so your app gets an error.'); await go(back(clientWay(c, w)), { v, c: BAD, big: o.say }); return; }
+        k = next;
+        if (o.say) await wait(600);
+      }
+      models[k].forEach(b => lit(b, 1.3));
+      say(`${names[k]} answers, word by word.`);
+      if (o.say) await wait(700);
+      const n = calm ? 1 : o.say ? 7 : 3;
+      const word = async (i, way, big) => { if (i) await wait(i * 150); await go(back(way), { v, c: TOLD, tail: 1.2, big }); };
+      const all = Array.from({ length: n }, (_, i) => word(i, modelWay(w, k), o.say && !i).then(() => {
+        lit(q.loop, 0.8);
+        if (!i) say('Each word goes on to your app at once.');
+        return word(0, clientWay(c, w), o.say && !i);
+      }));
+      await Promise.all(all);
       lit(clients[c]);
     };
 
@@ -552,7 +622,7 @@
         }
       };
       loan.back = () => { put(home); loan.away = false; pin.hold = false; loan.back = null; };
-      const c = Math.random() * CLIENTS.length | 0;
+      const c = anyone();
       m.say('A quiet visitor starts to speak.');
       await go(clientWay(c, w), { v: 15, big: true });
       lit(q.loop);
@@ -658,7 +728,7 @@
       say(next, 'in use');
       m.say('All fine. Each worker uses the new settings from its next visitor on.');
       for (let w = 0; w < 4; w++) {
-        const r = beam(next, w, next === 2 ? FROST.t : REQ);
+        const r = beam(next, w, next === 2 ? CREAM.t : REQ);
         await wait(420);
         const f = workers[w].flag;
         f.cold = next === 2 ? 1 : 0;
@@ -682,7 +752,9 @@
       packets.length = rings.length = beams.length = 0;
       solids.concat(flats).forEach(b => { b.hold = false; });
       m.up = [true, true, true];
+      m.awake = [true, true, true];
       skip.fill(0);
+      rested.fill(0);
       Object.assign(m, { mode: '', focus: -1, ambient: false }, o);
       workers.forEach(q => { q.flag.rest = 0.5; q.cells.forEach((col, i) => col.forEach(b => { b.rest = m.mode === 'files' ? (made[i] ? 0.55 : 0.04) : 0.34; })); });
       tags.forEach(t => t.e.classList.remove('on'));
@@ -710,7 +782,8 @@
       since += dt;
       if (m.ambient && !calm && since > 0.24 && packets.length < 26) {
         since = 0;
-        (Math.random() < 0.55 ? m.file : m.proxy)();
+        const r = Math.random();
+        (ai && r > 0.68 ? m.ask : r < (ai ? 0.4 : 0.55) ? m.file : m.proxy)();
       }
       frame(dt);
     };
@@ -743,7 +816,7 @@
       e.preventDefault();
     });
     workers.forEach(q => { q.flag.rest = 0.5; });
-    m.at = { LANES, CLIENTS, APPS, COLS, CLIENT_X, LOOP_X, DECK };
+    m.at = { LANES, CLIENTS, APPS, MODELS, COLS, CLIENT_X, LOOP_X, DECK };
     size();
     return m;
   };

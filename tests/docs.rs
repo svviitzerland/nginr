@@ -31,7 +31,7 @@ fn configs_in_the_docs_load() {
         unsafe { std::env::set_var(k, "x") };
     }
     let root = Path::new(env!("CARGO_MANIFEST_DIR"));
-    let mut files = vec![root.join("README.md")];
+    let mut files = vec![root.join("README.md"), root.join("site/llms.txt")];
     for dir in ["docs", "docs/migrate"] {
         let all = std::fs::read_dir(root.join(dir)).unwrap();
         let all = all.map(|e| e.unwrap().path());
@@ -89,6 +89,35 @@ fn links_in_the_docs_work() {
         }
     }
     assert!(n >= 30, "only {n} links found");
+}
+
+/// What an AI is told to read is there, on the website or in this repository.
+#[test]
+fn links_for_ai_work() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let text = std::fs::read_to_string(root.join("site/llms.txt")).unwrap();
+    // these two are made from the docs when the website is published
+    let made = ["llms-full.txt", "docs/index.html.md"];
+    let link = regex::Regex::new(r"https://[^)\s]+").unwrap();
+    let mut n = 0;
+    for m in link.find_iter(&text) {
+        let (dir, file) = if let Some(f) = m
+            .as_str()
+            .strip_prefix("https://raw.githubusercontent.com/svviitzerland/nginr/main/")
+        {
+            (root.to_owned(), f)
+        } else if let Some(f) = m
+            .as_str()
+            .strip_prefix("https://svviitzerland.github.io/nginr/")
+        {
+            (root.join("site"), f)
+        } else {
+            continue;
+        };
+        assert!(made.contains(&file) || dir.join(file).exists(), "{file}");
+        n += 1;
+    }
+    assert!(n >= 15, "only {n} links found");
 }
 
 /// The one-liners in the tables, each put into a site of its own.

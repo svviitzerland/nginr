@@ -16,25 +16,34 @@
   const stage = $('[data-stage]');
   const narrow = matchMedia('(max-width: 700px)');
   if (stage && window.Machine) {
-    const view = () => ({ yaw: -0.76, pitch: 0.58, at: [-0.7, 0.4, 0], span: narrow.matches ? 35 : 37, put: [0.5, 0.5], tall: 0.58 });
-    const m = window.Machine(stage, view());
+    const view = () => ({ yaw: -0.76, pitch: 0.58, at: [0.6, 0.9, 0], span: narrow.matches ? 40 : 41, put: [0.5, 0.5], tall: 0.55 });
+    const m = window.Machine(stage, view(), { ai: true });
+    m.names = ['Claude', 'GPT', 'Your own model'];
     narrow.addEventListener('change', () => { m.view = view(); });
-    const { CLIENT_X, APPS, LANES } = m.at;
-    m.tag('clients', [CLIENT_X, -8.2, 0], 'visitors', { say: 'Everybody who opens your site, on a phone or a laptop.', side: 'up' });
+    const { CLIENT_X, APPS, MODELS, LANES } = m.at;
+    m.tag('clients', [CLIENT_X, -9.2, 0], 'visitors', { say: 'Everybody who opens your site, on a phone or a laptop.', side: 'up' });
+    m.tag('askers', [CLIENT_X, 7, 0], 'apps that use AI', { say: 'Your chat, your editor or anything else that talks to an AI.', side: 'down' }).e.classList.add('ai');
     m.tag('kernel', [-10.7, LANES[0] - 1.6, 2.9], 'front door', { say: 'The operating system leads each visitor to one worker.', side: 'up' });
     m.tag('w', [-1, LANES[0] - 1.6, 0.4], 'workers', { say: 'One worker for each processor core. A worker looks after its visitors from start to finish, so nobody waits for another one.', side: 'up' });
     m.tag('conf', [-2.6, 9.4, 0], 'your settings', { say: 'One short file, the Nginrfile. You can change it while nginr runs.', side: 'down' });
     const names = APPS.map((y, i) => m.tag('app' + i, [16.8, y, 0.4], `app ${i + 1}`, { side: 'right' }));
+    const minds = MODELS.map((y, i) => m.tag('model' + i, [16.6, y, 0.4], ['Claude', 'GPT', 'your own model'][i], { side: 'right' }));
+    minds.forEach(t => t.e.classList.add('ai'));
+    // a phone has room for the two that can break
+    [names[0], names[2], minds[1], minds[2]].forEach(t => t.e.classList.add('spare'));
     // each button tells one story, step by step, with nobody else on the machine
     const play = $('[data-play]');
     const text = $('.say', play);
     const steps = $('[data-steps]', play);
     const keys = $$('[data-do]', play);
     const down = $('[data-do="down"]');
+    const hush = $('[data-do="hush"]');
     const STORY = {
       file: ['You ask for a picture. The front door leads you to a free worker.', 'The worker finds your site.', 'The picture lies ready on its shelf, so nobody has to search for it.', 'It comes back to you.', 'Done. One worker did everything, and that is why it is quick.'],
       proxy: ['You want something from an app, like your orders.', 'The worker picks an app. The line to it is already open.', 'The app answers.', 'The answer comes back to you.', 'Done. The app never talks to visitors itself.'],
       down: ['App 2 just broke, and you ask for something.', 'The worker tries app 2.', 'No answer. nginr leaves app 2 out for 10 seconds and asks another one.', 'The other app answers.', 'The answer comes back to you.', 'Done. App 2 is broken and you noticed nothing.'],
+      ask: ['Your app asks an AI. It knows only nginr, and it has a key of its own.', 'nginr checks that key and puts the real one in its place.', 'Claude answers, word by word.', 'Each word goes on to your app at once.', 'Done. The real key never left your server.'],
+      hush: ['Claude just went down, and your app asks something.', 'nginr checks the key of the app and asks Claude.', 'No answer. nginr asks GPT instead.', 'GPT answers, word by word.', 'Each word goes on to your app at once.', 'Done. Your app never knew that Claude was down.'],
     };
     const you = m.tag('you', [CLIENT_X, 0, 0], 'you', { side: 'up' });
     you.e.classList.add('you');
@@ -47,35 +56,52 @@
       [...steps.children].forEach((e, i) => { e.className = i < n ? 'done' : i === n ? 'now' : ''; });
     };
     const mark = what => keys.forEach(b => {
-      b.classList.toggle('plain', b.dataset.do !== what);
       b.setAttribute('aria-pressed', String(b.dataset.do === what));
     });
+    const jobs = $$('[data-job]', play);
+    const turnTo = job => {
+      play.classList.toggle('cool', job === 'ai');
+      press(jobs, jobs.find(b => b.dataset.job === job));
+      $$('[data-moves]', play).forEach(e => { e.hidden = e.dataset.moves !== job; });
+    };
     const broken = is => {
       m.up[1] = !is;
       down.textContent = is ? 'Repair app 2' : 'Break app 2';
       names[1].e.classList.toggle('bad', is);
     };
+    const asleep = is => {
+      m.awake[0] = !is;
+      hush.textContent = is ? 'Wake Claude up' : 'Take Claude down';
+      minds[0].e.classList.toggle('bad', is);
+    };
     const tell = async what => {
       const mine = ++run;
+      const ofAi = what === 'ask' || what === 'hush';
       mark(what);
-      const was = m.up[1];
+      const was = [m.up[1], m.awake[0]];
       // from the start again, also when a story is under way
       m.set({ ambient: false });
-      broken(what === 'down' ? was : !was);
-      if (what === 'down' && !was) {
+      broken(what === 'down' ? was[0] : !was[0]);
+      asleep(what === 'hush' ? was[1] : !was[1]);
+      const again = what === 'down' && !was[0] ? 'App 2 works again, and visitors go there too.' : what === 'hush' && !was[1] ? 'Claude is back, and it is asked first again.' : '';
+      if (again) {
         steps.replaceChildren();
         you.e.style.opacity = 0;
-        text.textContent = 'App 2 works again, and visitors go there too.';
+        text.textContent = again;
         m.ambient = true;
         return;
       }
+      if (what === 'ask') asleep(false);
       steps.replaceChildren(...STORY[what].map(() => document.createElement('i')));
       let n = 0;
       m.say = () => { if (mine === run) show(what, Math.min(n++, STORY[what].length - 1)); };
-      you.p = [CLIENT_X, m.at.CLIENTS[2], 0.9];
+      const c = ofAi ? 3 : 1;
+      you.e.textContent = ofAi ? 'your app' : 'you';
+      you.e.classList.toggle('ai', ofAi);
+      you.p = [CLIENT_X, m.at.CLIENTS[c], 0.9];
       you.e.style.opacity = 1;
       const app = what === 'down' ? 1 : m.up[1] ? turn++ % 3 : (turn++ % 2) * 2;
-      await (what === 'file' ? m.file({ say: true, c: 2 }) : m.proxy({ say: true, c: 2, app }));
+      await (ofAi ? m.ask({ say: true, c, w: 2, model: 0 }) : what === 'file' ? m.file({ say: true, c }) : m.proxy({ say: true, c, app }));
       if (mine !== run) return;
       show(what, STORY[what].length - 1);
       m.say = () => {};
@@ -85,12 +111,15 @@
       m.ambient = true;
     };
     m.say = () => {};
-    keys.forEach(b => b.addEventListener('click', () => {
-      tell(b.dataset.do);
+    const start = what => {
+      tell(what);
       // the picture has to be in view, that is where it happens
       const r = stage.getBoundingClientRect();
       if (r.top < -60 || play.getBoundingClientRect().bottom > innerHeight) play.scrollIntoView({ block: 'end', behavior: calm ? 'auto' : 'smooth' });
-    }));
+    };
+    keys.forEach(b => b.addEventListener('click', () => start(b.dataset.do)));
+    // the switch shows the other job at once
+    jobs.forEach(b => b.addEventListener('click', () => { turnTo(b.dataset.job); start(b.dataset.job === 'ai' ? 'ask' : 'file'); }));
   }
 
   /* ---------- cards ---------- */
@@ -208,7 +237,7 @@
       c.say('nginr reads the new file and checks every line first.');
       for (let i = 0; i < 4; i++) { s.flash(cap, 'on', 130); await rest(260); }
       n++;
-      box.setAttribute('class', `b ${n % 2 ? 'frost' : 'lit'}`);
+      box.setAttribute('class', `b ${n % 2 ? 'open' : 'lit'}`);
       c.say('Done. The new settings are in use, and nobody had to wait.');
       busy = false;
     });
@@ -436,7 +465,7 @@
       note: 'Visitors of /api reach the app. Everybody else gets the pages.',
     },
   };
-  const WORDS = /\b(reverse_proxy|root|encode|file_server|try_files|handle|lb_policy|health_uri|redir|header|waf|ban|rate_limit|log|servers|protocols)\b/;
+  const WORDS = /\b(ai|ui|reverse_proxy|root|encode|file_server|try_files|handle|lb_policy|health_uri|redir|header|waf|ban|rate_limit|log|servers|protocols)\b/;
   const paint = (line, el) => {
     const hit = line.match(WORDS);
     if (!hit || line.trim().indexOf(hit[0]) !== 0) { el.append(line); return; }
@@ -558,6 +587,9 @@
     [/^log/, 'Writes a line for every request.'],
     [/lb_policy/, 'A new visitor goes to the copy that is least busy.'],
     [/health_uri/, 'Asks /health on the app every 10 seconds. An app that does not answer gets no visitors.'],
+    [/^ai$/, 'One address for all your models. Add them with nginr ai add anthropic, and make a key with nginr ai key web.'],
+    [/^ui$/, 'The page to manage nginr in your browser. It needs the plugin first, with sudo nginr add ui.'],
+    [/^admin\./, 'A name of its own for the page where you manage nginr.'],
     [/reverse_proxy app1/, 'Your three copies. Put their real addresses here.'],
     [/reverse_proxy/, 'Passes visitors on to your app.'],
     [/handle \/api/, 'Everything under /api goes to the app.'],
@@ -593,9 +625,10 @@
     const pages = y => { const g = s.group('pages'); [0, 0.62, 1.24].forEach((z, i) => s.block(END, y, z, 2.3, 2.5, 0.34, i === 2 ? 'open' : 'warm', g)); [0.5, 1, 1.5].forEach((d, i) => s.face(g, 'line3', [[END + 1.9 - d, y + 0.35, 1.59], [END + 2.05 - d, y + 0.35, 1.59], [END + 2.05 - d, y + [2.1, 1.7, 1.3][i], 1.59], [END + 1.9 - d, y + [2.1, 1.7, 1.3][i], 1.59]])); return g; };
     if (kind === 'share') s.apps = [-0.7, 2, 4.7].map(y => s.rack(END, y, 1.7, 1.9, 2.5));
     if (kind === 'files') s.apps = [pages(1.7)];
+    if (kind === 'ai') s.apps = [-0.9, 1.9, 4.7].map(y => { const g = s.group('mind'); s.block(END, y, 0, 2.2, 2.1, 0.9, '', g); const c = s.group('core'); g.append(c); s.block(END + 0.5, y + 0.45, 0.9, 1.2, 1.2, 0.8, '', c); return g; });
     if (kind === 'app') s.apps = [s.rack(END, 1.3, 2.4, 3.2, 3)];
     if (kind === 'both') s.apps = [s.rack(END, -0.5, 2.1, 2.5, 2.7), pages(3.5)];
-    if (on.has('health') && kind !== 'files') s.tag([END + 1, 0.6, 3.1], 'checked', 'middle', -30);
+    if (on.has('health') && kind !== 'files' && kind !== 'ai') s.tag([END + 1, 0.6, 3.1], 'checked', 'middle', -30);
 
     // the gates, the far ones first
     const lane = (list, y, up) => {
@@ -625,7 +658,7 @@
     named(s.in).forEach(g => s.tag([g.x, 0.35, 3.65], g.text, 'end', 0));
     named(s.off).forEach(g => s.tag([g.x, 5.8, 0], g.text, 'middle', 34));
     s.tag([1, 2.1, 4.4], 'private, HTTPS', 'end', -2);
-    s.tag([-4.6, 4.2, 0], on.has('h3') ? 'visitor, HTTP/3 too' : 'visitor', 'middle', 28);
+    s.tag([-4.6, 4.2, 0], kind === 'ai' ? 'your apps' : on.has('h3') ? 'visitor, HTTP/3 too' : 'visitor', 'middle', 28);
     s.layer = l => x => {
       if (x < 1) return [s.front];
       const next = l.gates.find(g => g.x < x);
@@ -719,7 +752,7 @@
   const wire = $('[data-wire]');
   const main = $('main');
   const [base, lit] = $$('path', wire);
-  const bead = $('circle', wire);
+  const bead = $('[data-bead]');
   let len = 0;
   let ys = [];
   const lay = () => {
@@ -745,26 +778,36 @@
     base.setAttribute('d', d);
     lit.setAttribute('d', d);
     len = lit.getTotalLength();
+    was = null;
     lit.style.strokeDasharray = len;
     // the length at which the wire has reached a height
     ys = [];
     for (let i = 0; i <= 400; i++) ys.push(lit.getPointAtLength(len * i / 400).y);
     glow();
   };
-  let shown = 0;
   let moving = 0;
+  let was = null;
+  let gap = 0;
+  // Going down, the bead stands still on the screen while the page moves behind it. Where the
+  // wire runs sideways it has more way to go than the page, and glides after it.
   const glow = () => {
-    const want = innerHeight * 0.62 - main.getBoundingClientRect().top;
+    if (!len) return;
+    const top = main.getBoundingClientRect().top;
+    const want = innerHeight * 0.62 - top;
     let i = ys.findIndex(y => y > want);
     if (i < 0) i = 400;
     const to = i ? len * (i - (i < 400 ? (ys[i] - want) / (ys[i] - ys[i - 1] || 1) : 0)) / 400 : 0;
-    shown += (to - shown) * (calm ? 1 : 0.14);
-    if (Math.abs(to - shown) < 0.5) shown = to;
+    if (was) gap += (to - was[0]) - (want - was[1]);
+    was = [to, want];
+    gap = calm || !i || i === 400 ? 0 : gap * 0.86;
+    if (Math.abs(gap) < 0.5) gap = 0;
+    const shown = Math.min(len, Math.max(0, to - gap));
     lit.style.strokeDashoffset = len - shown;
     const p = lit.getPointAtLength(shown);
-    bead.setAttribute('cx', p.x);
-    bead.setAttribute('cy', p.y);
-    moving = shown === to ? 0 : requestAnimationFrame(glow);
+    const near = Math.abs(p.y - want) < 3;
+    bead.style.transform = `translate(${p.x}px, ${near ? innerHeight * 0.62 : p.y + top}px)`;
+    bead.classList.toggle('down', near && [-80, 80].every(d => Math.abs(lit.getPointAtLength(shown + d).x - p.x) < 0.1 && shown + d > 0 && shown + d < len));
+    moving = gap ? requestAnimationFrame(glow) : 0;
   };
   addEventListener('scroll', () => { if (!moving) moving = requestAnimationFrame(glow); }, { passive: true });
   new ResizeObserver(lay).observe(main);

@@ -199,6 +199,7 @@ window.Iso.glyph = (svg, name) => {
     app: () => app(0, 0),
     files: () => sheets(0, 0),
     both: () => { app(1.9, 1.9); sheets(-1.9, -1.9); },
+    ai: () => { s.block(0, 0, 0, 3, 3, 1, 'lit'); s.block(0.75, 0.75, 1, 1.5, 1.5, 1.1, 'lit'); },
     share: () => [2.7, 0, -2.7].forEach(k => s.block(k * 0.75, k * 0.75, 0, 1.6, 1.6, 1.5, 'lit')),
     off: () => { s.block(0, 0, 0, 3, 3, 0.5); s.block(0.4, 0.4, 0.5, 1, 2.2, 0.7, 'warm'); },
     big: () => { s.block(0, 0, 0, 3, 3, 2.6, 'warm'); s.block(-1.6, 1.4, 0, 0.9, 0.9, 0.7, 'lit'); },

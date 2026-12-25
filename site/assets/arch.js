@@ -5,21 +5,26 @@
   const Y = -0.76;
   // where the camera goes, and what the scene is about
   const SCENES = {
-    map: { view: { yaw: Y, pitch: 0.58, at: [-0.9, 0.8, 0], span: 38 }, set: { mode: '', ambient: true }, say: 'Drag to turn the machine. Press a name to learn what it does.' },
+    map: { view: { yaw: Y, pitch: 0.58, at: [0.8, 1.2, 0], span: 42 }, set: { mode: '', ambient: true }, say: 'Drag to turn the machine. Press a name to learn what it does.' },
     lanes: { view: { yaw: Y, pitch: 0.5, at: [-0.4, 1.4, 1.2], span: 30 }, set: { mode: 'lanes', focus: 2 }, say: 'Below is the short way. Upstairs are the extra steps.' },
     memory: { view: { yaw: Y, pitch: 0.66, at: [-2.4, 4.4, 0], span: 21 }, set: { mode: 'memory', focus: 3 }, say: 'Each small pin is a visitor who is connected but quiet.' },
     files: { view: { yaw: Y, pitch: 0.68, at: [-3, 4, 0], span: 20 }, set: { mode: 'files', focus: 3 }, say: 'The same file, packed in up to four ways. Browsers choose the one they like.' },
-    proxy: { view: { yaw: -0.66, pitch: 0.6, at: [3.6, 1, 0], span: 30 }, set: { mode: 'proxy', focus: 1 }, say: 'Three copies of an app. They take turns.' },
-    limits: { view: { yaw: Y, pitch: 0.6, at: [-1, 0.6, 0], span: 36 }, set: { mode: 'limits', focus: 1 }, say: 'The ring shows how much patience is left.' },
+    proxy: { view: { yaw: -0.66, pitch: 0.6, at: [4.8, 0.6, 0], span: 31 }, set: { mode: 'proxy', focus: 1 }, say: 'Three copies of an app. They take turns.' },
+    ai: { view: { yaw: -0.7, pitch: 0.6, at: [2.8, 4.6, 0], span: 35 }, set: { mode: 'ai', focus: 2 }, say: 'Blue is AI. Your apps ask on the left, the models are on the right.' },
+    limits: { view: { yaw: Y, pitch: 0.6, at: [0.6, 1, 0], span: 41 }, set: { mode: 'limits', focus: 1 }, say: 'The ring shows how much patience is left.' },
     reload: { view: { yaw: -0.52, pitch: 0.7, at: [-1, 2.2, 0.6], span: 25 }, set: { mode: 'reload' }, say: 'The small tile on each worker shows which settings it uses.' },
   };
   const fit = v => ({ ...v, tall: 0.62, put: small.matches ? [0.5, 0.56] : [0.5, 0.5], span: small.matches ? v.span * 0.97 : v.span });
-  const m = window.Machine(stage, fit(SCENES.map.view));
+  const m = window.Machine(stage, fit(SCENES.map.view), { ai: true });
+  m.names = ['Claude', 'GPT', 'Your own model'];
 
   /* ---------- names on the parts ---------- */
-  const { LANES, APPS, COLS, CLIENT_X, DECK } = m.at;
+  const { LANES, APPS, MODELS, COLS, CLIENT_X, DECK } = m.at;
   const all = ['', 'limits'];
-  m.tag('clients', [CLIENT_X, -8.3, 0], 'visitors', { in: [...all, 'lanes'], say: 'Everybody who opens your site, with any browser.' });
+  m.tag('askers', [CLIENT_X, 7, 0], 'apps that use AI', { in: ['', 'ai'], side: 'down', say: 'Your chat, your editor or anything else that talks to an AI.' }).e.classList.add('ai');
+  const minds = MODELS.map((y, i) => m.tag('m' + i, [16.6, y, 0.4], ['Claude', 'GPT', 'own model'][i], { in: ['', 'ai'], side: 'right' }));
+  minds.forEach(t => t.e.classList.add('ai'));
+  m.tag('clients', [CLIENT_X, -9.2, 0], 'visitors', { in: [...all, 'lanes'], say: 'Everybody who opens your site, with any browser.' });
   m.tag('kernel', [-10.7, LANES[0] - 1.6, 2.9], 'front door', { in: all, side: 'up', say: 'The operating system. On Linux it leads each visitor to the worker on the processor core where their data arrives.' });
   m.tag('loop', [-5.8, LANES[0] - 1, 1.8], 'worker', { in: [''], side: 'up', say: 'There is one worker for each processor core. It looks after thousands of visitors by helping whoever is ready.' });
   m.tag('cache', [-1, LANES[0] - 1.1, 0.5], 'ready files', { in: [''], side: 'up extra', say: 'Files that were asked for before, packed and ready. Each worker has a shelf of its own.' });
@@ -77,6 +82,7 @@
       for (let i = 0; i < 12; i++) setTimeout(() => { if (now === 'proxy') m.proxy({ w: 1, c: i % 5 }); }, i * 160);
       return m.wait(2400);
     },
+    ask: () => m.ask({ say: true, w: m.focus >= 0 ? m.focus : undefined }),
     wake: () => m.wake(),
     wake3: () => { [0, 500, 1000].forEach(t => setTimeout(() => { if (now === 'memory') m.wake(); }, t)); return m.wait(4500); },
     reload: () => m.reload(false),
@@ -91,10 +97,22 @@
     downs.textContent = off ? 'Repair app 2' : 'Break app 2';
     paint();
   };
+  const hush = document.querySelector('[data-act="hush"]');
+  const asleep = off => {
+    m.awake[0] = !off;
+    hush.setAttribute('aria-pressed', String(off));
+    hush.textContent = off ? 'Wake Claude up' : 'Take Claude down';
+    minds[0].e.classList.toggle('bad', off);
+  };
   document.querySelectorAll('[data-act]').forEach(b => b.addEventListener('click', async () => {
     const what = b.dataset.act;
     const scene = b.closest('[data-step]').id;
     if (scene !== now) enter(scene);
+    if (what === 'hush') {
+      asleep(m.awake[0]);
+      m.say(m.awake[0] ? 'Claude is back. nginr asks it again once its 10 seconds are over.' : 'Claude is down. Ask something and see who answers.');
+      return;
+    }
     if (what !== 'down') b.parentElement.querySelectorAll('.btn').forEach(o => o.classList.toggle('plain', o !== b));
     if (what === 'down') {
       stopped(m.up[1]);
@@ -125,6 +143,7 @@
     turn++;
     show(id);
     stopped(false);
+    asleep(false);
     count.fill(0);
     paint();
     links.forEach(a => a.toggleAttribute('aria-current', a.hash === '#' + id));

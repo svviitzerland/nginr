@@ -13,9 +13,11 @@
 <meta property="og:image" content="https://svviitzerland.github.io/nginr/assets/og.png">
 <meta property="og:image:width" content="1200">
 <meta property="og:image:height" content="630">
-<meta property="og:image:alt" content="A castle with the nginr sign over its gate guards a small town. Fast as nginx. Easy as Caddy. Secure by default.">
+<meta property="og:image:alt" content="A castle with the nginr sign over its gate guards a small town. Fast as nginx. Easy as Caddy. Secure for web and AI.">
 <meta name="twitter:card" content="summary_large_image">
 <link rel="icon" href="../favicon.svg" type="image/svg+xml">
+<link rel="alternate" type="text/plain" href="../llms.txt" title="For AI">
+<link rel="alternate" type="text/markdown" href="./index.html.md" title="As Markdown">
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
 <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Onest:wght@400..800&amp;display=swap">
@@ -28,6 +30,8 @@
     <a class="brand" href="../" aria-label="nginr, home"><img src="../assets/logo.svg" alt="" width="22" height="24">nginr</a>
     <nav aria-label="Main">
       <a href="../architecture/">How it works</a>
+      <a href="../#ai">AI</a>
+      <a class="wide mid" href="../#interface">Interface</a>
       <a class="wide" href="../#benchmarks">Speed</a>
       <a class="wide" href="../#security">Security</a>
       <a class="wide mid" href="../plugins/">Plugins</a>
@@ -43,10 +47,10 @@
 <main id="main" class="wrap">
   <button class="btn plain doc-menu" type="button" aria-expanded="false">Sections</button>
   <div class="docs">
-    <aside class="side" aria-label="Docs"><h2>Start</h2><a href="#introduction">Introduction</a><a href="#install">Install</a><a href="#quick-start">Quick start</a><a href="../architecture/">Architecture</a><h2>Config</h2><a href="#nginrfile">The Nginrfile</a><a href="#addresses">Site addresses</a><a href="#matchers">Matchers and routing</a><h2>Serving</h2><a href="#static-files">Static files</a><a href="#compression">Compression</a><a href="#redirects">Redirects and rewrites</a><a href="#headers">Headers</a><h2>Proxy</h2><a href="#reverse-proxy">Reverse proxy</a><a href="#load-balancing">Load balancing</a><a href="#health-checks">Health checks</a><a href="#php">PHP</a><a href="#containers">Container labels</a><a href="#cache">Response cache</a><a href="#tcp">TCP proxy</a><h2>Security</h2><a href="#https">Automatic HTTPS</a><a href="#security">Security model</a><a href="#access">Access control and limits</a><a href="#waf">Firewall and bans</a><h2>Operate</h2><a href="#placeholders">Placeholders</a><a href="#logging">Logging</a><a href="#global-options">Global options</a><a href="#admin">Admin API and metrics</a><a href="#zero-downtime">Zero downtime</a><h2>More</h2><a href="#plugins">Plugins <sup class="flag">Experimental</sup></a><a href="#migrate">Move to nginr</a><a href="#benchmarks">Benchmarks</a><a href="#cli">CLI reference</a></aside>
+    <aside class="side" aria-label="Docs"><h2>Start</h2><a href="#introduction">Introduction</a><a href="#install">Install</a><a href="#quick-start">Quick start</a><a href="#with-an-ai">Let an AI write it</a><a href="../architecture/">Architecture</a><h2>Config</h2><a href="#nginrfile">The Nginrfile</a><a href="#addresses">Site addresses</a><a href="#matchers">Matchers and routing</a><h2>Serving</h2><a href="#static-files">Static files</a><a href="#compression">Compression</a><a href="#redirects">Redirects and rewrites</a><a href="#headers">Headers</a><h2>Proxy</h2><a href="#reverse-proxy">Reverse proxy</a><a href="#load-balancing">Load balancing</a><a href="#health-checks">Health checks</a><a href="#php">PHP</a><a href="#containers">Container labels</a><a href="#cache">Response cache</a><a href="#tcp">TCP proxy</a><h2>AI <sup class="flag ai">Experimental</sup></h2><a href="#ai">One address for AI</a><a href="#ai-names">Names and limits</a><h2>Security</h2><a href="#https">Automatic HTTPS</a><a href="#security">Security model</a><a href="#access">Access control and limits</a><a href="#waf">Firewall and bans</a><h2>Operate</h2><a href="#interface">Web interface <sup class="flag">Experimental</sup></a><a href="#site-command">Sites by command</a><a href="#placeholders">Placeholders</a><a href="#logging">Logging</a><a href="#global-options">Global options</a><a href="#admin">Admin API and metrics</a><a href="#zero-downtime">Zero downtime</a><h2>More</h2><a href="#plugins">Plugins <sup class="flag">Experimental</sup></a><a href="#migrate">Move to nginr</a><a href="#benchmarks">Benchmarks</a><a href="#cli">CLI reference</a></aside>
     <article class="prose"><section id="introduction">
 <h1>nginr docs</h1>
-<p class="lead">nginr is a web server, reverse proxy and load balancer in Rust. These docs are short on purpose. Each section shows the config you need and nothing more.</p>
+<p class="lead">nginr is a web server, reverse proxy and load balancer in Rust, and one address for your AI models. These docs are short on purpose. Each section shows the config you need and nothing more.</p>
 <div class="note"><p>New here? Read <a href='#install'>Install</a> and <a href='#quick-start'>Quick start</a>. That covers most sites in five minutes.</p></div>
 </section><section id="install"><h2>Install</h2>
 <p>One command on Linux and macOS, x86_64 and ARM64.</p>
@@ -98,6 +102,11 @@ sudo systemctl enable --now nginr
 sudo systemctl reload nginr    # after a change
 journalctl -u nginr            # the log</code></pre>
 <p>Certificates are kept in <code>/var/lib/nginr</code>. The files you serve have to be readable for everybody.</p>
+</section><section id="with-an-ai"><h2>Let an AI write it</h2>
+<p>There is a page made for AI assistants, with the rules, examples and links they need. Paste this into yours and say what you want.</p>
+<pre><code>Read https://svviitzerland.github.io/nginr/llms.txt
+and write an Nginrfile for app.example.com, my app runs on port 3000.</code></pre>
+<p>Check what you get with <code>nginr validate</code>, it finds every directive that does not exist. The whole docs are in <a href="../llms-full.txt">one file</a> too.</p>
 </section><section id="nginrfile"><h2>The Nginrfile</h2>
 <p>A config is a list of sites. Each site starts with one or more addresses and holds directives in braces.</p>
 <pre><code>{
@@ -300,6 +309,34 @@ reverse_proxy app:8080</code></pre>
 	deny all
 }</code></pre>
 <p>With <code>proxy_protocol v2</code> inside <code>proxy</code> the upstream learns who the client is. The other way round, <code>proxy_protocol 10.0.0.0/8</code> in the global options reads that header from a load balancer in front of nginr. It has to come with every connection from those addresses and is never read from others.</p>
+</section><section id="ai"><h2>One address for AI <sup class="flag ai">Experimental</sup></h2>
+<p>Your apps talk to nginr, and nginr talks to Claude, GPT, Gemini or the model on your own machine.</p>
+<pre><code>ai.example.com {
+	ai
+}</code></pre>
+<p>That is all the config needs. The rest is a few commands, and each one works at once.</p>
+<pre><code>nginr ai add anthropic      # asks for your key, checks it and keeps it encrypted
+nginr ai add openrouter     # hundreds of models with one key
+nginr ai add ollama         # the model on your own machine
+nginr ai key web            # makes a key for your app and shows how to use it
+nginr ai list               # what there is and whether it works</code></pre>
+<p>Your app needs the address and its key. It works with the SDK of OpenAI and with that of Anthropic, and either one can use every model. nginr translates where it has to.</p>
+<pre><code>export OPENAI_BASE_URL=https://ai.example.com/v1
+export OPENAI_API_KEY=nginr-...
+
+export ANTHROPIC_BASE_URL=https://ai.example.com
+export ANTHROPIC_API_KEY=nginr-...</code></pre>
+<p>A model is <code>&lt;provider&gt;/&lt;model&gt;</code>, such as <code>anthropic/claude-opus-5-6</code> or <code>ollama/qwen3</code>. nginr knows <code>anthropic</code>, <code>openai</code>, <code>openrouter</code>, <code>gemini</code>, <code>groq</code>, <code>mistral</code>, <code>deepseek</code>, <code>xai</code>, <code>together</code> and <code>ollama</code>. Anything else needs its address, as in <code>nginr ai add gpu http://10.0.0.5:8000</code>.</p>
+<div class="note"><p>Leave <a href="#waf"><code>waf</code></a> off for this site, because questions about code can look like an attack. The keys protect it.</p></div>
+</section><section id="ai-names"><h2>Names and limits for AI</h2>
+<p>Give several models one name. They are tried in this order, and your app asks for <code>smart</code>.</p>
+<pre><code>nginr ai model smart anthropic/claude-opus-5-6 openrouter/openai/gpt-4o ollama/qwen3</code></pre>
+<p>The next one is asked when there is no answer, too much traffic, an error at the provider or a refused key. A mistake in the request goes back to the app. An answer that has begun stays where it is.</p>
+<pre><code>nginr ai key web --limit 1M/day --models smart
+nginr ai key web --remove</code></pre>
+<p><code>1M/day</code> are tokens, in and out together. <code>60r/m</code> are requests. A day starts at midnight UTC. Without <code>--models</code> a key can use every model, also the expensive ones.</p>
+<p>The real keys never reach an app, a log or an error message. What people ask and what they get is not logged.</p>
+<div class="next"><a href="https://github.com/svviitzerland/nginr/blob/main/docs/ai.md">Full guide</a><a href="../#ai">Try it in the picture</a></div>
 </section><section id="https"><h2>Automatic HTTPS</h2>
 <p>Every site with a public name gets a Let's Encrypt certificate. nginr renews it when the CA asks for that, or once a third of its lifetime is left, and retries with backoff if the CA is down.</p>
 <pre><code>{
@@ -460,6 +497,26 @@ challenge @pages {
 	crowdsec http://localhost:8080 {$CROWDSEC_KEY}
 }</code></pre>
 <p>Clients that your CrowdSec has decided to block are refused on every site and TCP server. Get the key with <code>cscli bouncers add nginr</code>. nginr asks for changes every 10 seconds and keeps the last list while CrowdSec is down. Decisions other than a ban count as one.</p>
+</section><section id="interface"><h2>Web interface <sup class="flag">Experimental</sup></h2>
+<p>Sites, AI, safety and users in your browser. It is a plugin, so without it there is no page and no login on your server.</p>
+<pre><code>sudo nginr add ui</code></pre>
+<pre><code>admin.example.com {
+	ui
+}</code></pre>
+<pre><code>sudo systemctl reload nginr
+nginr ui password                # for the user admin
+nginr ui password bob --look     # bob may look and change nothing
+nginr ui list</code></pre>
+<p>Until a password is set nobody can sign in. It works only with HTTPS or on the machine itself, and after five wrong passwords an address has to wait 15 minutes. It can not read or change the Nginrfile, see files, run commands or add plugins.</p>
+<p>The safest interface is one that nobody else can reach. Put it on <code>http://localhost:8080</code> with <code>bind 127.0.0.1</code> and go there with <code>ssh -L 8080:localhost:8080 you@your-server</code>.</p>
+<div class="note"><p>Whoever may change everything can send any site to any app that this server reaches. There is no second factor (yet).</p></div>
+<div class="next"><a href="../#interface">Try it</a><a href="https://github.com/svviitzerland/nginr/blob/main/docs/ui.md">Full guide</a></div>
+</section><section id="site-command"><h2>Sites by command</h2>
+<p>A site does not need the Nginrfile. This one is live at once and gets its certificate by itself.</p>
+<pre><code>nginr site add app.example.com localhost:3000
+nginr site list
+nginr site remove app.example.com</code></pre>
+<p>Several apps share the work. <code>--waf</code> turns the firewall on, <code>--rate 20r/s</code> sets a limit, <code>--allow 10.0.0.0/8</code> lets only that network in and <code>--redirect</code> sends visitors to a URL. If the Nginrfile has the same address, the Nginrfile counts.</p>
 </section><section id="placeholders"><h2>Placeholders</h2>
 <p>Use request values anywhere a directive takes text.</p>
 <div class="tscroll"><table><tr><th>Placeholder</th><th>Value</th></tr>
@@ -651,6 +708,9 @@ tcp/:5432 {
 <tr><td><code>nginr file-server</code></td><td>Serve a folder with no config</td></tr>
 <tr><td><code>nginr reverse-proxy</code></td><td>Proxy with no config</td></tr>
 <tr><td><code>nginr adapt</code></td><td>Convert an nginx config</td></tr>
+<tr><td><code>nginr site</code></td><td><code>add</code>, <code>remove</code> and <code>list</code> <a href="#site-command">sites</a> while it runs</td></tr>
+<tr><td><code>nginr ai</code></td><td><code>add</code>, <code>remove</code>, <code>model</code>, <code>key</code> and <code>list</code> for <a href="#ai">AI</a></td></tr>
+<tr><td><code>nginr ui</code></td><td><code>password</code>, <code>list</code> and <code>remove</code> for users of the <a href="#interface">web interface</a></td></tr>
 <tr><td><code>nginr hash-password</code></td><td>Make a bcrypt hash</td></tr>
 <tr><td><code>nginr trust</code></td><td>Trust the local CA</td></tr>
 <tr><td><code>nginr version</code></td><td>Print the version</td></tr>
@@ -664,7 +724,7 @@ tcp/:5432 {
   <div class="wrap foot">
     <div>
       <a class="brand" href="../"><img src="../assets/logo.svg" alt="" width="28" height="30">nginr</a>
-      <p>Free and open source. Written in Rust, with thanks to nginx, Caddy and Pingora for the ideas.</p>
+      <p>For your web and your AI. Free, open source and written in Rust, with thanks to nginx, Caddy and Pingora for the ideas.</p>
     </div>
     <nav aria-label="Start">
       <h2>Start</h2>
@@ -675,9 +735,12 @@ tcp/:5432 {
     <nav aria-label="Learn">
       <h2>Learn</h2>
       <a href="../architecture/">How it works</a>
+      <a href="../#ai">AI</a>
+      <a href="../#interface">Web interface</a>
       <a href="../docs/">Docs</a>
       <a href="../plugins/">Plugins</a>
       <a href="../docs/#benchmarks">Benchmarks</a>
+      <a href="../llms.txt">For AI assistants</a>
     </nav>
     <nav aria-label="Project">
       <h2>Project</h2>

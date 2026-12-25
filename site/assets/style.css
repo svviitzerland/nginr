@@ -24,6 +24,9 @@
   --rust: #ff7a3d;
   --rust-deep: #ffa477;
   --rust-wash: #33190d;
+  --ice: #a9d8ea;
+  --ice-wash: #17262d;
+  --on-ice: #0c1a20;
   --sans: "Onest", "Archivo", system-ui, -apple-system, "Segoe UI", sans-serif;
   --mono: "JetBrains Mono", ui-monospace, "SF Mono", Menlo, monospace;
   --wrap: 1120px;
@@ -128,6 +131,8 @@ summary::marker { color: var(--rust); }
 .tag3.down { --dy: 0%; }
 button.tag3 { pointer-events: auto; cursor: pointer; text-decoration: underline dotted; text-decoration-color: var(--rust); text-underline-offset: 3px; }
 button.tag3:hover, button.tag3.on { background: var(--rust); color: #1b0d05; text-decoration-color: transparent; }
+.tag3.ai { background: rgba(23, 38, 45, 0.86); color: #cfe9f4; }
+.ai .flag, .flag.ai { background: var(--ice); color: var(--on-ice); }
 .tag3.bad { color: #ff9c9c; text-decoration: line-through; }
 
 /* 3D pictures */
@@ -227,7 +232,7 @@ footer { position: relative; padding: 40px 0 0; overflow: hidden; }
 @media (max-width: 960px) {
   .nav nav a.wide:not(.mid) { display: none; }
 }
-@media (max-width: 720px) {
+@media (max-width: 800px) {
   .nav nav a.mid { display: none; }
 }
 @media (max-width: 560px) {
@@ -248,3 +253,7 @@ footer { position: relative; padding: 40px 0 0; overflow: hidden; }
 }
 
 .sr { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
+/* the bar gives up what it can spare before anything is cut off */
+@media (max-width: 660px) { .nav .gh { display: none; } }
+@media (max-width: 389px) { .nav nav a { padding: 8px 7px; font-size: 13.5px; } .nav .btn { padding-inline: 12px; font-size: 13.5px; } }
+@media (max-width: 359px) { .nav .brand { display: none; } .nav nav a { padding: 8px 5px; } .nav .btn { padding-inline: 9px; } }
