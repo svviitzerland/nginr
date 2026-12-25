@@ -32,6 +32,31 @@ pub fn pinned() -> bool {
     PINNED.load(Ordering::Relaxed)
 }
 
+/// The worker on the CPU where the packets of `s` arrive, if that is not the calling one.
+#[cfg(target_os = "linux")]
+pub fn receiving(s: &impl std::os::fd::AsRawFd) -> Option<&'static Handle> {
+    if !PINNED.load(Ordering::Relaxed) || UNEVEN.load(Ordering::Relaxed) {
+        return None;
+    }
+    let mut cpu: libc::c_int = -1;
+    let mut len = std::mem::size_of::<libc::c_int>() as libc::socklen_t;
+    // SAFETY: the kernel writes at most `len` bytes into `cpu`, on a live fd.
+    let (r, here) = unsafe {
+        let r = libc::getsockopt(
+            s.as_raw_fd(),
+            libc::SOL_SOCKET,
+            libc::SO_INCOMING_CPU,
+            &mut cpu as *mut _ as *mut libc::c_void,
+            &mut len,
+        );
+        (r, libc::sched_getcpu())
+    };
+    if r != 0 || cpu < 0 || cpu == here {
+        return None;
+    }
+    handles().get(cpu as usize)
+}
+
 /// Pin the calling thread to one CPU.
 #[cfg(target_os = "linux")]
 fn pin(cpu: usize) -> bool {

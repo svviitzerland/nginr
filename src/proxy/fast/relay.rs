@@ -53,7 +53,7 @@ fn piece(buf: &mut BytesMut, n: usize) -> Bytes {
 }
 
 impl Relay {
-    pub async fn run<O: Out>(self, mut out: O) {
+    pub async fn run<O: Out>(self: Box<Self>, mut out: O) {
         let Some(Plan {
             serve: Serve::Proxy(h, extra),
             gate,

@@ -152,6 +152,7 @@
       <div><dt>Nothing blocks</dt><dd>A worker is an event loop. It serves thousands of connections by doing a little work for whichever one is ready.</dd></div>
       <div><dt>Linux does the steering</dt><dd>Pinning and steering need Linux on x86_64, ARM64 or RISC-V. On macOS the kernel spreads connections its own way.</dd></div>
       <div><dt>It backs off when it should</dt><dd>If one worker gets less than a quarter of its fair share, steering is turned off and the kernel spreads connections evenly. nginr logs when it does.</dd></div>
+      <div><dt>Backends work the other way around</dt><dd>On an address that only proxies, the kernel spreads the clients. A connection to a backend instead goes to the worker on whose core its packets arrive. That gives the lowest latency when requests come in bursts.</dd></div>
       <div><dt>One switch</dt><dd><code>cpu_affinity off</code> turns pinning and steering off.</dd></div>
     </dl>
   </div>

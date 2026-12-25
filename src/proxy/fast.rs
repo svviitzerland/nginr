@@ -83,6 +83,9 @@ struct UpConn {
     /// For requests that come over HTTP/2 and HTTP/3: every one is a task of its own, and
     /// would otherwise set up a timer of its own.
     pace: Pace,
+    /// Whether it is with the worker it should be with, see `better_place`.
+    #[cfg(target_os = "linux")]
+    placed: bool,
 }
 
 impl UpConn {
@@ -133,8 +136,64 @@ pub(super) fn sweep(now: Instant) -> bool {
     })
 }
 
-fn pool_put(host: &Arc<str>, c: UpConn, max_idle: usize) {
+/// Connections that stay with the worker that opened them, wherever their packets arrive.
+/// A site with little traffic keeps its few connections in place this way.
+#[cfg(target_os = "linux")]
+const SETTLED: usize = 4;
+
+/// How many more connections a worker may give away than it got. If the network card
+/// delivers everything to one CPU, the others would open connections only to lose them.
+#[cfg(target_os = "linux")]
+const GIVEN: i64 = 32;
+
+#[cfg(target_os = "linux")]
+thread_local! {
+    /// Connections given to other workers, less those that came from them.
+    static BALANCE: std::cell::Cell<i64> = const { std::cell::Cell::new(0) };
+}
+
+/// After its first response: the worker that a connection had better belong to, because its
+/// packets arrive on that worker's CPU. Then a request wakes up one CPU less.
+#[cfg(target_os = "linux")]
+fn better_place(host: &Arc<str>, c: &mut UpConn) -> Option<&'static tokio::runtime::Handle> {
+    let idle = POOL.with(|p| {
+        let p = p.borrow();
+        let h = p.iter().find(|h| h.host == *host);
+        h.map_or(0, |h| h.idle.len())
+    });
+    if idle < SETTLED || BALANCE.get() >= GIVEN {
+        return None;
+    }
+    c.placed = true;
+    // on this machine packets arrive wherever the app happens to run
+    if c.stream.peer_addr().ok()?.ip().to_canonical()
+        == c.stream.local_addr().ok()?.ip().to_canonical()
+    {
+        return None;
+    }
+    crate::server::workers::receiving(&c.stream)
+}
+
+#[cfg_attr(not(target_os = "linux"), allow(unused_mut))]
+fn pool_put(host: &Arc<str>, mut c: UpConn, max_idle: usize) {
     if max_idle == 0 || c.keep_for.is_zero() {
+        return;
+    }
+    #[cfg(target_os = "linux")]
+    if !c.placed
+        && let Some(w) = better_place(host, &mut c)
+    {
+        BALANCE.set(BALANCE.get() + 1);
+        let host = host.clone();
+        w.spawn(async move {
+            BALANCE.set(BALANCE.get() - 1);
+            // a socket is registered with the event loop of one worker
+            if let Ok(s) = c.stream.into_std()
+                && let Ok(stream) = TcpStream::from_std(s)
+            {
+                pool_put(&host, UpConn { stream, ..c }, max_idle);
+            }
+        });
         return;
     }
     super::h1pool::keep_swept();
@@ -935,6 +994,8 @@ impl ReverseProxy {
                     since: Instant::now(),
                     keep_for: Duration::ZERO,
                     pace: Pace::default(),
+                    #[cfg(target_os = "linux")]
+                    placed: false,
                 })
             }
             _ => Err(Fail::Upstream {
