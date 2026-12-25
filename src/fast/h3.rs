@@ -250,6 +250,9 @@ struct Stream {
     frames: Frames,
     /// The request headers are complete.
     seen: bool,
+    /// It had an unknown frame. Clients are told to send some (RFC 9114 section 7.2.8), so
+    /// one with each request is not held against them.
+    greased: bool,
     trailers: Option<HeaderMap>,
     /// The request is complete.
     fin: bool,
@@ -275,6 +278,7 @@ impl Stream {
         Stream {
             frames: Frames::new(),
             seen: false,
+            greased: false,
             trailers: None,
             fin: false,
             left: None,
@@ -618,7 +622,11 @@ impl Conn {
                     }
                 }
                 Item::Piece(p) => self.body(now, id, s, p)?,
-                Item::Unknown => self.control(now)?,
+                Item::Unknown => {
+                    if std::mem::replace(&mut s.greased, true) {
+                        self.control(now)?;
+                    }
+                }
                 Item::Frame(..) | Item::Data => return Err(Fatal(FRAME_UNEXPECTED)),
             }
         }

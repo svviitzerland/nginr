@@ -891,3 +891,26 @@ async fn a_site_for_certain_clients_stays_closed() {
         assert!(!b.windows(6).any(|w| w == b"secret"));
     }
 }
+
+/// Clients send frames that mean nothing, so that servers stay used to them. Many requests
+/// with one each are not an attack.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_busy_client_may_send_unknown_frames() {
+    let port = free_port();
+    let _s = start(port, "tls internal\nrespond ok").await;
+    let (c, _ep) = connect(port).await;
+    let all = (0..16).map(|_| {
+        let c = c.clone();
+        tokio::spawn(async move {
+            for _ in 0..150 {
+                // each clone sends one with its first request
+                let url = format!("https://localhost:{port}/");
+                let r = ask(&mut c.clone(), "GET", url, &[], &[]).await;
+                assert_eq!(r.unwrap().1, b"ok");
+            }
+        })
+    });
+    for t in all.collect::<Vec<_>>() {
+        t.await.unwrap();
+    }
+}
