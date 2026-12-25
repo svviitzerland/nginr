@@ -161,7 +161,7 @@
   <div class="wrap">
     <div class="a-head">
       <h2>Two lanes for a request</h2>
-      <p>The fast lane is nginr's own HTTP/1.1 and HTTP/2 code. It does the two things most sites do: send a file and pass a request to a backend. The full pipeline runs everything else through a chain of handlers. Which lane a site gets is decided once, when the config loads.</p>
+      <p>The fast lane is nginr's own HTTP/1.1, HTTP/2 and HTTP/3 code. It does the two things most sites do: send a file and pass a request to a backend. The full pipeline runs everything else through a chain of handlers. Which lane a site gets is decided once, when the config loads.</p>
     </div>
     <div class="route" data-route>
       <div class="seg" role="group" aria-label="Request to follow">
@@ -210,7 +210,7 @@
       <div><dt>The fast lane steps aside for</dt><dd>Matchers, rewrites, redirects, auth, rate limits, the response cache, templates, <code>handle_errors</code> and headers built from placeholders.</dd></div>
       <div><dt>And for</dt><dd>Files over 1 MB, <code>Range</code> requests, directory listings, missing files, WebSocket upgrades, chunked request bodies and anything malformed.</dd></div>
       <div><dt>The handover is invisible</dt><dd>It happens before one byte of the answer is written. The connection stays open and the client can not tell.</dd></div>
-      <div><dt>HTTP/2</dt><dd>Plain file hits are answered by the HTTP/2 engine itself. Any other request takes the detour alone and its connection stays where it is.</dd></div>
+      <div><dt>HTTP/2</dt><dd>Plain file hits are answered by the HTTP/2 engine itself, and proxied requests without a body go straight to the backend. Any other request takes the detour alone and its connection stays where it is.</dd></div>
       <div><dt>Both lanes must agree</dt><dd>Every commit sends the same requests down both. Responses and access logs have to match.</dd></div>
       <div><dt>One switch</dt><dd><code>fast_lane off</code> sends every request through the full pipeline.</dd></div>
     </dl>
@@ -337,7 +337,7 @@
       <div><dt>Retired before the backend hangs up</dt><dd>If a backend announces its own keep alive limit, pooled connections are dropped just before it. That removes the random 502 from reusing a connection that is closing.</dd></div>
       <div><dt>One length or nothing</dt><dd>A backend's answer has exactly one length or it is refused. Ambiguous framing never reaches a client.</dd></div>
       <div><dt>Retries are safe</dt><dd>A request is sent to another backend only when it never left, or when it is safe to repeat.</dd></div>
-      <div><dt>HTTP/2 clients</dt><dd>A proxied request from an HTTP/2 client runs on the full pipeline.</dd></div>
+      <div><dt>HTTP/2 and HTTP/3 clients</dt><dd>A proxied request without a body takes the short way as well. The answer goes from the backend's bytes straight into the client's compressed headers. A request with a body runs on the full pipeline.</dd></div>
     </dl>
   </div>
 </section>
@@ -470,7 +470,7 @@
 
     <h3 class="a-sub">What it does not do</h3>
     <dl class="list a-facts">
-      <div><dt>HTTP/3 is off by default</dt><dd>It has an engine of its own, and cached files skip the full pipeline there too. Encryption happens per packet, so HTTP/2 still needs less CPU, and proxied requests over HTTP/3 are slower than in nginx.</dd></div>
+      <div><dt>HTTP/3 is off by default</dt><dd>It has an engine of its own, and cached files and plain proxied requests skip the full pipeline there too. Encryption happens per packet, so HTTP/2 still needs less CPU.</dd></div>
       <div><dt>No <code>sendfile</code> and no <code>io_uring</code></dt><dd>Files over 1 MB are read and written in user space by the full pipeline.</dd></div>
       <div><dt>A cache miss reads the disk on the worker</dt><dd>Cached files are at most 1 MB so the pause is short. On a slow disk it is real.</dd></div>
       <div><dt>The response cache is in memory only</dt><dd>It is empty after a restart.</dd></div>
