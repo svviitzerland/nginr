@@ -111,10 +111,46 @@ enum Cmd {
         #[arg(long)]
         out: Option<PathBuf>,
     },
+    /// Install plugins, such as DNS providers: nginr add hetzner (experimental)
+    Add {
+        /// Names from `nginr plugins`, or .wasm files of your own
+        #[arg(required = true)]
+        plugins: Vec<String>,
+    },
+    /// Remove a plugin (experimental)
+    Remove {
+        #[arg(required = true)]
+        plugins: Vec<String>,
+    },
+    /// List the plugins there are and the ones that are installed (experimental)
+    Plugins,
     /// Install the local CA root into the system trust store
     Trust,
     /// Print version
     Version,
+}
+
+fn plugin_work(f: impl Future<Output = i32>) -> i32 {
+    match tokio::runtime::Runtime::new() {
+        Ok(rt) => rt.block_on(f),
+        Err(e) => {
+            eprintln!("{e}");
+            1
+        }
+    }
+}
+
+fn say(r: Result<String, String>) -> i32 {
+    match r {
+        Ok(m) => {
+            println!("{m}");
+            0
+        }
+        Err(e) => {
+            eprintln!("✗ {e}");
+            1
+        }
+    }
 }
 
 fn default_config() -> Option<PathBuf> {
@@ -318,6 +354,23 @@ fn main() {
             }
         }
         Cmd::Adapt { nginx, out } => adapt(&nginx, out.as_deref()),
+        Cmd::Add { plugins } => plugin_work(async {
+            let mut code = 0;
+            for p in &plugins {
+                code |= say(nginr::plugins::add(p).await);
+            }
+            if code == 0 {
+                println!("\nA running nginr uses it after `nginr reload`.");
+            }
+            code
+        }),
+        Cmd::Remove { plugins } => plugins
+            .iter()
+            .fold(0, |c, p| c | say(nginr::plugins::remove(p))),
+        Cmd::Plugins => plugin_work(async {
+            print!("{}", nginr::plugins::show().await);
+            0
+        }),
         Cmd::Trust => match nginr::tls::internal::trust(&nginr::config::build::default_storage()) {
             Ok(()) => 0,
             Err(e) => {

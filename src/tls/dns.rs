@@ -6,12 +6,16 @@
 //!     dns cloudflare {$CF_TOKEN}
 //! }
 //! ```
+//!
+//! Providers other than the ones below come as [plugins](crate::plugins).
 
 use crate::config::parser::Node;
 use crate::fetch::fetch;
+use crate::plugins::Plugin;
 use base64::Engine;
 use http::Method;
 use serde_json::{Value, json};
+use std::sync::Arc;
 use std::time::Duration;
 
 const LIMIT: Duration = Duration::from_secs(30);
@@ -26,6 +30,11 @@ enum Provider {
         url: String,
         auth: Option<String>,
     },
+    Plugin {
+        plugin: Arc<Plugin>,
+        args: Vec<String>,
+        api: Option<String>,
+    },
 }
 
 pub struct Dns {
@@ -37,10 +46,12 @@ pub struct Dns {
 /// Never shows the token.
 impl std::fmt::Debug for Dns {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(match self.provider {
-            Provider::Cloudflare { .. } => "Dns(cloudflare)",
-            Provider::HttpReq { .. } => "Dns(httpreq)",
-        })
+        let name = match &self.provider {
+            Provider::Cloudflare { .. } => "cloudflare",
+            Provider::HttpReq { .. } => "httpreq",
+            Provider::Plugin { plugin, .. } => &plugin.about.name,
+        };
+        write!(f, "Dns({name})")
     }
 }
 
@@ -55,13 +66,13 @@ impl Dns {
     pub fn build(n: &Node) -> Result<Dns, String> {
         let usage = || {
             format!(
-                "{}: usage: {} cloudflare <api token> | httpreq <url> [<user> <password>]",
+                "{}: usage: {} cloudflare <api token> | httpreq <url> [<user> <password>] | <plugin> <its arguments>",
                 n.loc(),
                 n.name
             )
         };
-        let mut wait = Duration::from_secs(20);
-        let mut api = "https://api.cloudflare.com/client/v4".to_string();
+        let mut wait = None;
+        let mut api = None;
         for c in n.children() {
             let v = c
                 .args
@@ -69,10 +80,10 @@ impl Dns {
                 .ok_or_else(|| format!("{}: {} needs a value", c.loc(), c.name))?;
             match c.name.as_str() {
                 "wait" => {
-                    wait = crate::util::parse_duration(v)
-                        .ok_or_else(|| format!("{}: bad duration", c.loc()))?
+                    let d = crate::util::parse_duration(v);
+                    wait = Some(d.ok_or_else(|| format!("{}: bad duration", c.loc()))?)
                 }
-                "api" => api = v.trim_end_matches('/').to_string(),
+                "api" => api = Some(v.trim_end_matches('/').to_string()),
                 o => return Err(format!("{}: unknown {} option '{o}'", c.loc(), n.name)),
             }
         }
@@ -86,7 +97,7 @@ impl Dns {
         let args: Vec<&str> = n.args.iter().map(String::as_str).collect();
         let provider = match args.as_slice() {
             ["cloudflare", token] => Provider::Cloudflare {
-                api,
+                api: api.unwrap_or_else(|| "https://api.cloudflare.com/client/v4".into()),
                 token: token.to_string(),
             },
             ["httpreq", url] => Provider::HttpReq {
@@ -100,9 +111,32 @@ impl Dns {
                     base64::engine::general_purpose::STANDARD.encode(format!("{user}:{pass}"))
                 )),
             },
-            _ => return Err(usage()),
+            ["cloudflare" | "httpreq", ..] | [] => return Err(usage()),
+            [name, args @ ..] => {
+                let found = crate::plugins::find(name).map_err(|e| format!("{}: {e}", n.loc()))?;
+                let plugin = found.ok_or_else(|| {
+                    format!(
+                        "{}: '{name}' is not built in. If there is a plugin for it, `nginr add {name}` installs it",
+                        n.loc()
+                    )
+                })?;
+                if args.len() != plugin.about.args.len() {
+                    return Err(format!("{}: usage: {}", n.loc(), plugin.about.usage()));
+                }
+                if let Some(w) = plugin.about.wait {
+                    wait = wait.or(Some(Duration::from_secs(w.min(3600))));
+                }
+                Provider::Plugin {
+                    plugin: Arc::new(plugin),
+                    args: args.iter().map(|a| a.to_string()).collect(),
+                    api,
+                }
+            }
         };
-        Ok(Dns { provider, wait })
+        Ok(Dns {
+            provider,
+            wait: wait.unwrap_or(Duration::from_secs(20)),
+        })
     }
 
     pub async fn present(&self, name: &str, value: &str) -> Result<Record, String> {
@@ -125,6 +159,16 @@ impl Dns {
                     id: value.to_string(),
                 })
             }
+            Provider::Plugin { plugin, args, api } => {
+                let mut input = task(name, value, args);
+                let state = plugin.call("present", input.clone(), api.clone()).await?;
+                input["state"] = state;
+                input["args"] = Value::Null;
+                Ok(Record {
+                    zone: String::new(),
+                    id: input.to_string(),
+                })
+            }
         }
     }
 
@@ -139,8 +183,22 @@ impl Dns {
             Provider::HttpReq { url, auth } => {
                 httpreq(&format!("{url}/cleanup"), auth, &r.zone, &r.id).await
             }
+            Provider::Plugin { plugin, args, api } => {
+                let old: Value = serde_json::from_str(&r.id).map_err(|e| e.to_string())?;
+                let text = |k: &str| old[k].as_str().unwrap_or("").to_string();
+                let mut input = task(&text("name"), &text("value"), args);
+                input["state"] = old["state"].clone();
+                let done = plugin.call("cleanup", input, api.clone()).await;
+                done.map(|_| ())
+            }
         }
     }
+}
+
+/// What a plugin is told. It has no clock of its own.
+fn task(name: &str, value: &str, args: &[String]) -> Value {
+    let now = std::time::UNIX_EPOCH.elapsed().map_or(0, |d| d.as_secs());
+    json!({"name": name, "value": value, "args": args, "now": now})
 }
 
 async fn httpreq(url: &str, auth: &Option<String>, name: &str, value: &str) -> Result<(), String> {

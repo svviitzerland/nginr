@@ -28,11 +28,12 @@ In a folder without a `Nginrfile`, `nginr run` picks up the `Caddyfile`.
 | plugin `caddy-l4` | `tcp/:5432 { proxy db:5432 }`, built in, TCP only |
 | plugin `caddy-docker-proxy` | `docker` in the global options, see [Traefik](traefik.md) |
 | plugin `caddy-dns/cloudflare` | `tls { dns cloudflare {$CF_TOKEN} }`, built in |
+| plugins `caddy-dns/route53`, `hetzner`, `netcup` | `sudo nginr add route53`, then `tls { dns route53 {$AWS_ID} {$AWS_SECRET} }` |
 | plugin `caddy-crowdsec-bouncer` | `crowdsec` in the global options, built in |
 | plugin `caddy-maxmind-geolocation` | `geoip` in the global options and `deny country RU` or `@m country ID`, built in, countries only |
 | plugin `caddy-geo-ip` | the same, `{geoip.country_code}` works and is empty instead of `--` |
 
-There is no `xcaddy`. The parts above are in the binary.
+There is no `xcaddy`. The parts above are in the binary, or an experimental [plugin](../plugins.md) that `nginr add` installs without a new build.
 
 ## Things that need a change
 
@@ -82,5 +83,5 @@ For another DNS provider, `dns httpreq https://my-service` calls a service of yo
 * The JSON config and its API. `POST /load` takes an Nginrfile
 * `templates`, `map`, `intercept`, `handle_response`, `tracing`, `invoke`
 * Dynamic upstreams from DNS records
-* Plugins
-* DNS providers other than Cloudflare and `httpreq`
+* Plugins for anything but DNS providers
+* DNS providers other than Cloudflare, Route 53, Hetzner, netcup and `httpreq`

@@ -307,7 +307,10 @@ reverse_proxy app:8080</code></pre>
 	}
 	reverse_proxy localhost:3000
 }</code></pre>
-<p>The token needs the permission to edit DNS of that zone and nothing else. <code>acme_dns cloudflare {$CF_TOKEN}</code> in the global options does the same for all sites. For another provider, <code>dns httpreq https://my-service</code> posts the record to a service of your own at <code>/present</code> and <code>/cleanup</code>, as lego does. A record gets 20 seconds to spread, change that with <code>wait 1m</code>.</p>
+<p>The token needs the permission to edit DNS of that zone and nothing else. <code>acme_dns cloudflare {$CF_TOKEN}</code> in the global options does the same for all sites. For Hetzner, netcup and Amazon Route 53, add a plugin first. Plugins are experimental and may still change.</p>
+<pre><code>sudo nginr add hetzner       # then write: dns hetzner {$HETZNER_TOKEN}
+nginr plugins                # all there are</code></pre>
+<p>A plugin runs in a sandbox and can only reach the API of its provider. <a href="https://github.com/svviitzerland/nginr/blob/main/docs/plugins.md">More about plugins</a> and how to write one. For any other provider, <code>dns httpreq https://my-service</code> posts the record to a service of your own at <code>/present</code> and <code>/cleanup</code>, as lego does. A record gets 20 seconds to spread, change that with <code>wait 1m</code>.</p>
 <p><code>acme_ca</code> and <code>acme_ca_root</code> point to a CA of your own.</p>
 <p>Run <code>nginr trust</code> once to make your machine trust the local CA.</p>
 <h3>HTTP/3</h3>
