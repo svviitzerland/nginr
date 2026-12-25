@@ -187,13 +187,16 @@ impl Handler for RequestBody {
 }
 
 /// `rate_limit [<matcher>] <N>r/<s|m|h> [burst <B>] { key <template> }`
-/// Sliding-window per key (default key: client IP). Responds 429 with Retry-After.
+/// Per key (default key: client IP). `N + B` requests may come at once, and the room for them
+/// comes back at the rate. Responds 429 with Retry-After.
 pub struct RateLimit {
     rate: Arc<Rate>,
-    limit: f64,
+    /// How long until there is room for one more.
+    pace: Duration,
+    /// How many may come at once.
+    size: f64,
     /// None: the client address, IPv6 by /64.
     key: Option<Template>,
-    window: Duration,
 }
 
 /// What one client is counted by. An IPv6 customer owns a whole /64 and can change
@@ -258,9 +261,10 @@ impl RateLimit {
         })?;
         Ok(RateLimit {
             rate: Rate::shared(b.name(n), window),
-            limit: limit + burst,
+            pace: Duration::try_from_secs_f64(window.as_secs_f64() / limit)
+                .unwrap_or(Duration::MAX),
+            size: limit + burst,
             key,
-            window,
         })
     }
 }
@@ -272,14 +276,14 @@ impl Handler for RateLimit {
         ctx: &'a mut Ctx,
         next: Next<'a>,
     ) -> BoxFut<'a, HandlerResult> {
-        let est = match &self.key {
-            Some(k) => self.rate.observe(&k.render(&req, ctx), 1),
-            None => self.rate.observe(&client_key(ctx.client), 1),
+        let r = match &self.key {
+            Some(k) => (self.rate).take(&k.render(&req, ctx), self.pace, self.size),
+            None => (self.rate).take(&client_key(ctx.client), self.pace, self.size),
         };
-        if est > self.limit {
+        if let Err(wait) = r {
             crate::metrics::RATE_LIMITED.inc();
             let mut r = error_response(StatusCode::TOO_MANY_REQUESTS);
-            let secs = self.window.as_secs().max(1);
+            let secs = wait.as_secs() + 1;
             if let Ok(v) = HeaderValue::from_str(&secs.to_string()) {
                 r.headers_mut().insert(header::RETRY_AFTER, v);
             }

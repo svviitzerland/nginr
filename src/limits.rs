@@ -1,13 +1,9 @@
-//! Lock-free frequency estimation, ported in spirit from Pingora's `pingora-limits`.
-//!
-//! `Estimator` is a count-min sketch over atomics; `Rate` keeps two of them and computes a
-//! sliding-window rate (previous window weighted by the remaining fraction + current window),
-//! the technique Cloudflare describes for its rate limiting.
+//! Limits on connections and on requests per client.
 
 use parking_lot::Mutex;
 use std::collections::HashMap;
 use std::hash::Hash;
-use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock, Weak};
 use std::time::{Duration, Instant};
 
@@ -57,65 +53,16 @@ impl PerIp {
     }
 }
 
-pub struct Estimator {
-    rows: Box<[(Box<[AtomicI64]>, ahash::RandomState)]>,
-}
+const ROWS: usize = 4;
+const SLOTS: usize = 16 * 1024;
 
-impl Estimator {
-    pub fn new(hashes: usize, slots: usize) -> Self {
-        Estimator {
-            rows: (0..hashes)
-                .map(|_| {
-                    (
-                        (0..slots)
-                            .map(|_| AtomicI64::new(0))
-                            .collect::<Vec<_>>()
-                            .into_boxed_slice(),
-                        ahash::RandomState::new(),
-                    )
-                })
-                .collect(),
-        }
-    }
-
-    pub fn incr<T: Hash>(&self, key: &T, v: i64) -> i64 {
-        self.rows.iter().fold(i64::MAX, |min, (slots, h)| {
-            let i = (h.hash_one(key) as usize) % slots.len();
-            let cur = slots[i].fetch_add(v, Ordering::Relaxed) + v;
-            min.min(cur)
-        })
-    }
-
-    pub fn decr<T: Hash>(&self, key: &T, v: i64) {
-        for (slots, h) in self.rows.iter() {
-            let i = (h.hash_one(key) as usize) % slots.len();
-            slots[i].fetch_sub(v, Ordering::Relaxed);
-        }
-    }
-
-    pub fn get<T: Hash>(&self, key: &T) -> i64 {
-        self.rows.iter().fold(i64::MAX, |min, (slots, h)| {
-            let i = (h.hash_one(key) as usize) % slots.len();
-            min.min(slots[i].load(Ordering::Relaxed))
-        })
-    }
-
-    pub fn reset(&self) {
-        for (slots, _) in self.rows.iter() {
-            for s in slots.iter() {
-                s.store(0, Ordering::Relaxed);
-            }
-        }
-    }
-}
-
+/// A bucket of tokens for each key: a request takes one, and they come back at a steady
+/// pace. Without a lock and without an entry per key. What is kept is the time at which the
+/// bucket is full again, in a few places picked by hashes. Keys that share a place add up
+/// there, and the emptiest place counts, as in a count-min sketch.
 pub struct Rate {
-    slots: [Estimator; 2],
-    interval: Duration,
+    rows: Box<[(Box<[AtomicU64]>, ahash::RandomState)]>,
     start: Instant,
-    /// epoch number of the current window
-    epoch: AtomicU64,
-    roll: Mutex<()>,
 }
 
 /// By name and interval. A config that is turned down in the end must not replace anything.
@@ -123,7 +70,7 @@ type Shared = HashMap<(String, Duration), Weak<Rate>>;
 static SHARED: LazyLock<Mutex<Shared>> = LazyLock::new(Default::default);
 
 impl Rate {
-    /// The counts under `name`, which go on for as long as a configuration uses them.
+    /// The state under `name`, which goes on for as long as a configuration uses it.
     pub fn shared(name: String, interval: Duration) -> Arc<Rate> {
         let mut m = SHARED.lock();
         m.retain(|_, r| r.strong_count() > 0);
@@ -131,62 +78,66 @@ impl Rate {
         if let Some(r) = m.get(&key).and_then(Weak::upgrade) {
             return r;
         }
-        let r = Arc::new(Rate::new(interval));
+        let r = Arc::new(Rate::default());
         m.insert(key, Arc::downgrade(&r));
         r
     }
 
-    pub fn new(interval: Duration) -> Self {
+    /// Take a token for `key`: one comes back every `pace`, and the bucket holds `size`. If
+    /// there is none, how long until there is. A request that is refused takes nothing, so
+    /// a client that keeps asking still gets what it is allowed.
+    pub fn take<T: Hash>(&self, key: &T, pace: Duration, size: f64) -> Result<(), Duration> {
+        self.take_at(key, pace, size, self.start.elapsed())
+    }
+
+    fn take_at<T: Hash>(
+        &self,
+        key: &T,
+        pace: Duration,
+        size: f64,
+        now: Duration,
+    ) -> Result<(), Duration> {
+        let now = now.as_nanos() as u64;
+        let pace = pace.as_nanos().min(u64::MAX as u128 / 4) as u64;
+        let room = (pace as f64 * size) as u64;
+        let mut full = u64::MAX;
+        for (slots, h) in &self.rows {
+            let add = |t: u64| Some(t.max(now).saturating_add(pace));
+            let was =
+                self.slot(slots, h, key)
+                    .fetch_update(Ordering::Relaxed, Ordering::Relaxed, add);
+            full = full.min(was.unwrap_or(0).max(now).saturating_add(pace));
+        }
+        let over = (full - now).saturating_sub(room);
+        if over == 0 {
+            return Ok(());
+        }
+        for (slots, h) in &self.rows {
+            self.slot(slots, h, key).fetch_sub(pace, Ordering::Relaxed);
+        }
+        Err(Duration::from_nanos(over))
+    }
+
+    fn slot<'a, T: Hash>(
+        &self,
+        slots: &'a [AtomicU64],
+        h: &ahash::RandomState,
+        key: &T,
+    ) -> &'a AtomicU64 {
+        &slots[h.hash_one(key) as usize % slots.len()]
+    }
+}
+
+impl Default for Rate {
+    fn default() -> Rate {
+        let row = |_| {
+            let slots: Vec<_> = (0..SLOTS).map(|_| AtomicU64::new(0)).collect();
+            (slots.into_boxed_slice(), ahash::RandomState::new())
+        };
         Rate {
-            slots: [Estimator::new(4, 16 * 1024), Estimator::new(4, 16 * 1024)],
-            interval,
+            rows: (0..ROWS).map(row).collect(),
             start: Instant::now(),
-            epoch: AtomicU64::new(0),
-            roll: Mutex::new(()),
         }
-    }
-
-    fn now_epoch(&self) -> (u64, f64) {
-        let el = self.start.elapsed().as_nanos();
-        let iv = self.interval.as_nanos().max(1);
-        ((el / iv) as u64, (el % iv) as f64 / iv as f64)
-    }
-
-    fn roll_to(&self, e: u64) {
-        let cur = self.epoch.load(Ordering::Acquire);
-        if cur == e {
-            return;
-        }
-        let _g = self.roll.lock();
-        let cur = self.epoch.load(Ordering::Acquire);
-        if cur == e {
-            return;
-        }
-        if e == cur + 1 {
-            // the slot for the new epoch held epoch cur-1: clear it
-            self.slots[(e % 2) as usize].reset();
-        } else {
-            self.slots[0].reset();
-            self.slots[1].reset();
-        }
-        self.epoch.store(e, Ordering::Release);
-    }
-
-    /// Record `n` events for `key`, returning the estimated events in the trailing window.
-    pub fn observe<T: Hash>(&self, key: &T, n: i64) -> f64 {
-        let (e, frac) = self.now_epoch();
-        self.roll_to(e);
-        let cur = self.slots[(e % 2) as usize].incr(key, n) as f64;
-        let prev = self.slots[((e + 1) % 2) as usize].get(key) as f64;
-        prev * (1.0 - frac) + cur
-    }
-
-    pub fn estimate<T: Hash>(&self, key: &T) -> f64 {
-        let (e, frac) = self.now_epoch();
-        self.roll_to(e);
-        let cur = self.slots[(e % 2) as usize].get(key) as f64;
-        let prev = self.slots[((e + 1) % 2) as usize].get(key) as f64;
-        prev * (1.0 - frac) + cur
     }
 }
 
@@ -195,22 +146,33 @@ mod tests {
     use super::*;
 
     #[test]
-    fn estimator_counts() {
-        let e = Estimator::new(4, 1024);
-        e.incr(&"a", 3);
-        e.incr(&"b", 1);
-        e.decr(&"a", 1);
-        assert_eq!(e.get(&"a"), 2);
-        assert_eq!(e.get(&"b"), 1);
+    fn who_asks_too_often_still_gets_what_is_allowed() {
+        let r = Rate::default();
+        let pace = Duration::from_millis(100);
+        // 20 a second for five seconds, with 10 a second allowed and 15 at once
+        let mut got = [0; 5];
+        for i in 0..100u64 {
+            let now = Duration::from_millis(1000 + i * 50);
+            got[i as usize / 20] += r.take_at(&"a", pace, 15.0, now).is_ok() as u32;
+        }
+        assert_eq!(got.iter().sum::<u32>(), 64, "{got:?}");
+        assert!(got[2..].iter().all(|n| (9..=11).contains(n)), "{got:?}");
+        assert!(r.take_at(&"b", pace, 15.0, Duration::from_secs(6)).is_ok());
     }
 
     #[test]
-    fn rate_window() {
-        let r = Rate::new(Duration::from_secs(60));
-        for _ in 0..10 {
-            r.observe(&"k", 1);
+    fn all_at_once_and_then_one_by_one() {
+        let r = Rate::default();
+        let (pace, now) = (Duration::from_secs(12), Duration::from_secs(100));
+        for _ in 0..5 {
+            assert!(r.take_at(&1, pace, 5.0, now).is_ok());
         }
-        assert!(r.estimate(&"k") >= 10.0);
-        assert!(r.estimate(&"other") < 1.0);
+        assert_eq!(r.take_at(&1, pace, 5.0, now), Err(pace));
+        assert_eq!(r.take_at(&1, pace, 5.0, now), Err(pace));
+        assert!(r.take_at(&1, pace, 5.0, now + pace).is_ok());
+        assert!(r.take_at(&1, pace, 5.0, now + pace).is_err());
+        // nothing is allowed at all
+        assert!(r.take_at(&2, Duration::MAX, 0.0, now).is_err());
+        assert!(r.take_at(&2, Duration::MAX, 0.0, now).is_err());
     }
 }
