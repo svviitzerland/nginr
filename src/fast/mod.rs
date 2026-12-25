@@ -1528,13 +1528,13 @@ pub struct Rewind<S> {
 }
 
 /// What an HTTP/1.1 connection of the full pipeline waits for while no request runs. hyper
-/// has one limit for both.
+/// has one limit for both and ends the wait for the next request with it.
 #[derive(Clone, Copy)]
 enum Turn {
     /// The first byte of the next request.
-    Next(Instant),
-    /// The rest of a head.
-    Head(Instant),
+    Next,
+    /// The rest of a head, since then. The clock is only read if there is a wait.
+    Head(Option<Instant>),
     /// HTTP/2 has limits of its own.
     Free,
 }
@@ -1553,7 +1553,7 @@ impl<S> Rewind<S> {
             sleep: None,
             waiting: false,
             quiet,
-            turn: Turn::Head(Instant::now()),
+            turn: Turn::Head(Some(Instant::now())),
             seen: 0,
             turn_sleep: None,
         }
@@ -1563,42 +1563,35 @@ impl<S> Rewind<S> {
     fn got(&mut self, b: &[u8]) {
         if self.seen == 0 && b.starts_with(b"PRI ") {
             self.turn = Turn::Free;
-        } else if let Turn::Next(_) = self.turn {
-            self.turn = Turn::Head(Instant::now());
+        } else if let Turn::Next = self.turn {
+            self.turn = Turn::Head(None);
         }
     }
 
-    /// Nothing to read: whether that has been so for too long.
+    /// Nothing to read: whether a head has been incomplete for too long.
     fn late(&mut self, cx: &mut Context<'_>) -> bool {
+        let Turn::Head(since) = self.turn else {
+            return false;
+        };
         let Some(n) = self.quiet.between() else {
             return false;
         };
-        if n != self.seen && !matches!(self.turn, Turn::Free) {
+        if n != self.seen {
             self.seen = n;
-            self.turn = Turn::Next(Instant::now());
+            self.turn = Turn::Next;
+            return false;
         }
-        let g = &self.server.current.load().global;
-        let due = match self.turn {
-            Turn::Next(t) => t + g.idle_timeout,
-            Turn::Head(t) => t + g.read_header_timeout,
-            Turn::Free => return false,
-        };
-        let due = tokio::time::Instant::from_std(due);
+        let since = since.unwrap_or_else(Instant::now);
+        self.turn = Turn::Head(Some(since));
+        let limit = self.server.current.load().global.read_header_timeout;
+        let due = tokio::time::Instant::from_std(since + limit);
         let s = self
             .turn_sleep
             .get_or_insert_with(|| Box::pin(tokio::time::sleep_until(due)));
-        // most requests come before the limit, so the timer is moved only when it is too
-        // late or has fired
-        if s.deadline() > due {
+        if s.deadline() != due {
             s.as_mut().reset(due);
         }
-        while s.as_mut().poll(cx).is_ready() {
-            if tokio::time::Instant::now() >= due {
-                return true;
-            }
-            s.as_mut().reset(due);
-        }
-        false
+        s.as_mut().poll(cx).is_ready()
     }
 
     /// Account for the outcome of one write step: Pending past the limit becomes an error.

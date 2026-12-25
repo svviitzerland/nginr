@@ -596,11 +596,12 @@ impl Server {
                 }
                 let me = me.clone();
                 let h1 = req.version() < hyper::Version::HTTP_2;
-                let open = seen.open();
-                let seen = seen.clone();
                 if h1 {
                     seen.is_h1();
                 }
+                let bare = h1 && hyper::body::Body::is_end_stream(req.body());
+                let open = seen.open();
+                let seen = seen.clone();
                 async move {
                     let mut r = handler::handle(req, rt, key, remote, local, tls).await;
                     if h1
@@ -617,6 +618,10 @@ impl Server {
                             hyper::header::CONNECTION,
                             hyper::header::HeaderValue::from_static("close"),
                         );
+                    }
+                    if bare {
+                        // whatever comes from the client now is its next request
+                        return r;
                     }
                     r.map(|r| open.watch(r))
                 }
@@ -1040,10 +1045,10 @@ impl<E: std::fmt::Display> ResultLike for Result<(), E> {
     }
 }
 
-/// For hyper this is one wait. [`crate::fast::Rewind`] knows the two apart and is the first
-/// to end it.
+/// For hyper the wait for a request and for its head are one. [`crate::fast::Rewind`] knows
+/// them apart and ends the second one earlier.
 fn waits(rt: &Runtime) -> Duration {
-    rt.global.idle_timeout + rt.global.read_header_timeout
+    rt.global.idle_timeout.max(rt.global.read_header_timeout)
 }
 
 fn h1_builder(rt: &Runtime) -> hyper::server::conn::http1::Builder {

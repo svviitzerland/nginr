@@ -45,6 +45,12 @@ impl Quiet {
         self.h1.store(true, Relaxed);
     }
 
+    fn touch(&self) {
+        if !self.h1.load(Relaxed) {
+            self.moved.store(now_ms(), Relaxed);
+        }
+    }
+
     pub fn is_tunnel(&self) {
         self.tunnel.store(true, Relaxed);
     }
@@ -59,7 +65,7 @@ impl Quiet {
     pub fn open(self: &Arc<Self>) -> Open {
         self.count.fetch_add(1, Relaxed);
         self.open.fetch_add(1, Relaxed);
-        self.moved.store(now_ms(), Relaxed);
+        self.touch();
         Open(self.clone())
     }
 
@@ -104,7 +110,7 @@ impl Open {
 impl Drop for Open {
     fn drop(&mut self) {
         self.0.open.fetch_sub(1, Relaxed);
-        self.0.moved.store(now_ms(), Relaxed);
+        self.0.touch();
     }
 }
 
@@ -135,7 +141,7 @@ impl http_body::Body for Watched {
         cx: &mut Context<'_>,
     ) -> Poll<Option<Result<Frame<Bytes>, BoxError>>> {
         let r = Pin::new(&mut self.body).poll_frame(cx);
-        self.open.0.moved.store(now_ms(), Relaxed);
+        self.open.0.touch();
         // with data in hand it is the client's turn, without it is the app's
         self.turn(r.is_ready());
         r
