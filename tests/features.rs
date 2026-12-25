@@ -966,6 +966,40 @@ async fn a_file_that_changed_is_not_sent_for_the_old_one() {
 }
 
 /// PHP is silent until it has the whole body, and how long that takes is up to the client.
+/// As curl and sync clients send what they do not know the size of. PHP wants to know it.
+#[tokio::test(flavor = "multi_thread")]
+async fn php_gets_a_long_upload_without_a_length() {
+    const PART: usize = 1 << 20;
+    let php = fpm(|p, b| {
+        let right = b.chunks(PART).enumerate();
+        let right = right.filter(|(i, c)| c.len() == PART && c.iter().all(|x| *x == *i as u8));
+        let told = p.contains(&format!("CONTENT_LENGTH={}\n", b.len()));
+        format!("X-A: b\r\n\r\nright {} {told}", right.count()).into_bytes()
+    })
+    .await;
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("index.php"), "x").unwrap();
+    let port = free_port();
+    let site = format!(
+        ":{port} {{\n\troot * {}\n\tphp_fastcgi 127.0.0.1:{php}\n}}\n",
+        dir.path().display()
+    );
+    let _s = start("", &site).await;
+    for parts in [3u8, 16, 40] {
+        let mut ask = b"POST / HTTP/1.1\r\nHost: a\r\nConnection: close\r\n\
+            Transfer-Encoding: chunked\r\n\r\n"
+            .to_vec();
+        for i in 0..parts {
+            ask.extend(format!("{PART:x}\r\n").as_bytes());
+            ask.extend(vec![i; PART]);
+            ask.extend(b"\r\n");
+        }
+        ask.extend(b"0\r\n\r\n");
+        let r = raw(port, &ask).await;
+        assert!(r.contains(&format!("right {parts} true")), "{parts}: {r}");
+    }
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn php_waits_for_a_slow_upload() {
     let php = fpm(|_, b| format!("X-A: b\r\n\r\ngot {}", b.len()).into_bytes()).await;

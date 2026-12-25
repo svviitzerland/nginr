@@ -20,13 +20,14 @@ use crate::http::{
 use crate::proxy::watch;
 use crate::util::Cidr;
 use bytes::{Buf, BufMut, Bytes, BytesMut};
+use futures_util::StreamExt;
 use http::{HeaderName, HeaderValue, StatusCode, header};
 use http_body_util::{BodyExt, StreamBody};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncSeekExt, AsyncWrite, AsyncWriteExt};
 
 const BEGIN: u8 = 1;
 const ABORT: u8 = 2;
@@ -38,8 +39,12 @@ const STDERR: u8 = 7;
 
 /// The largest response head PHP may send.
 const MAX_HEAD: usize = 128 * 1024;
-/// A body of unknown length is collected first, because PHP wants to know the length.
-const MAX_UNSIZED: usize = 16 * 1024 * 1024;
+/// A body of unknown length is collected first, because PHP wants to know the length. So much
+/// of it in memory, and a longer one in a file.
+const IN_MEMORY: usize = 16 << 20;
+/// What all those files together may take, or anybody could fill the disk.
+const ON_DISK: u64 = 1 << 30;
+static STORED: AtomicU64 = AtomicU64::new(0);
 
 trait Io: AsyncRead + AsyncWrite + Unpin + Send {}
 impl<T: AsyncRead + AsyncWrite + Unpin + Send> Io for T {}
@@ -89,6 +94,8 @@ pub struct PhpFastCgi {
     dial_timeout: Duration,
     read_timeout: Duration,
     trusted: Vec<Cidr>,
+    /// Where long bodies of unknown length wait.
+    storage: PathBuf,
 }
 
 /// What to do with a path.
@@ -111,7 +118,7 @@ async fn is_file(root: &Path, path: &str) -> bool {
 }
 
 impl PhpFastCgi {
-    pub fn build(n: &Node, trusted: &[Cidr]) -> Result<PhpFastCgi, String> {
+    pub fn build(n: &Node, trusted: &[Cidr], storage: &Path) -> Result<PhpFastCgi, String> {
         let mut p = PhpFastCgi {
             ups: Vec::new(),
             down: Vec::new(),
@@ -122,6 +129,7 @@ impl PhpFastCgi {
             dial_timeout: Duration::from_secs(3),
             read_timeout: Duration::from_secs(60),
             trusted: trusted.to_vec(),
+            storage: storage.to_path_buf(),
         };
         for a in &n.args {
             p.ups.push(Addr::parse(a).ok_or_else(|| {
@@ -346,13 +354,12 @@ impl PhpFastCgi {
         let mut req = req;
         if length.is_none() && !req.body().is_end_stream() {
             let (p, body) = req.into_parts();
-            let b = match crate::http::read_body(body, MAX_UNSIZED).await {
-                Ok(Some(b)) => b,
-                Ok(None) => return fail(ctx, StatusCode::PAYLOAD_TOO_LARGE),
-                Err(_) => return fail(ctx, StatusCode::BAD_REQUEST),
+            let (body, len) = match collect(body, &self.storage).await {
+                Ok(b) => b,
+                Err(s) => return fail(ctx, s),
             };
-            length = Some(b.len() as u64);
-            req = Req::from_parts(p, crate::http::full_body(b));
+            length = Some(len);
+            req = Req::from_parts(p, body);
         }
         let params = self.params(&req, ctx, root, script, info, length);
         let Some((io, addr)) = self.dial().await else {
@@ -470,6 +477,81 @@ fn parse_head(b: &[u8]) -> Option<http::Response<()>> {
         None => StatusCode::OK,
     };
     Some(r)
+}
+
+/// A part of [`ON_DISK`], given back when the body is gone.
+struct Stored(u64);
+
+impl Stored {
+    fn more(&mut self, n: u64) -> bool {
+        self.0 += n;
+        STORED.fetch_add(n, Ordering::Relaxed) + n <= ON_DISK
+    }
+}
+
+impl Drop for Stored {
+    fn drop(&mut self) {
+        STORED.fetch_sub(self.0, Ordering::Relaxed);
+    }
+}
+
+/// A file without a name, so nothing is left of it whatever happens.
+async fn nameless(dir: &Path) -> std::io::Result<tokio::fs::File> {
+    let path = dir.join(format!("body-{:016x}", fastrand::u64(..)));
+    tokio::fs::create_dir_all(dir).await?;
+    let mut o = tokio::fs::OpenOptions::new();
+    o.read(true).write(true).create_new(true);
+    #[cfg(unix)]
+    o.mode(0o600);
+    let f = o.open(&path).await?;
+    tokio::fs::remove_file(&path).await?;
+    Ok(f)
+}
+
+/// Take in a whole body to learn its length.
+async fn collect(
+    mut body: crate::http::Body,
+    dir: &Path,
+) -> Result<(crate::http::Body, u64), StatusCode> {
+    let disk = |e: std::io::Error| {
+        tracing::error!("php_fastcgi: a request body in {}: {e}", dir.display());
+        StatusCode::INSUFFICIENT_STORAGE
+    };
+    let mut head = BytesMut::new();
+    let mut rest = None;
+    let mut stored = Stored(0);
+    while let Some(f) = body.frame().await {
+        let Ok(d) = f.map_err(|_| StatusCode::BAD_REQUEST)?.into_data() else {
+            continue;
+        };
+        if rest.is_none() && head.len() + d.len() <= IN_MEMORY {
+            head.extend_from_slice(&d);
+            continue;
+        }
+        if !stored.more(d.len() as u64) {
+            return Err(StatusCode::PAYLOAD_TOO_LARGE);
+        }
+        let file = match &mut rest {
+            Some(f) => f,
+            None => rest.insert(nameless(dir).await.map_err(disk)?),
+        };
+        file.write_all(&d).await.map_err(disk)?;
+    }
+    let (head, len) = (head.freeze(), stored.0);
+    let whole = head.len() as u64 + len;
+    let Some(mut file) = rest else {
+        return Ok((crate::http::full_body(head), whole));
+    };
+    file.flush().await.map_err(disk)?;
+    file.rewind().await.map_err(disk)?;
+    let first = futures_util::stream::iter([Ok(head)]);
+    let file = tokio_util::io::ReaderStream::with_capacity(file, 64 * 1024);
+    let all = first.chain(file).map(move |b| {
+        let _ = &stored;
+        b.map(http_body::Frame::data)
+            .map_err(|e| Box::new(e) as BoxError)
+    });
+    Ok((StreamBody::new(all).boxed_unsync(), whole))
 }
 
 struct AbortOnDrop(tokio::task::JoinHandle<()>);
@@ -713,7 +795,7 @@ mod tests {
                 .unwrap()
                 .sites[0]
                 .directives[0];
-        let p = PhpFastCgi::build(n, &[]).unwrap();
+        let p = PhpFastCgi::build(n, &[], Path::new(".")).unwrap();
         let run = |s: &str, i: &str| Pick::Run(s.into(), i.into());
         for (path, want) in [
             ("/", run("/index.php", "")),

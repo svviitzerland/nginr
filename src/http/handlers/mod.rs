@@ -111,6 +111,7 @@ pub fn build(n: &Node, b: &mut BuildCtx) -> Result<SharedHandler, String> {
         "php_fastcgi" => Arc::new(crate::proxy::fastcgi::PhpFastCgi::build(
             n,
             &b.global.trusted_proxies,
+            &b.global.storage,
         )?),
         "status" => Arc::new(StatusH),
         "metrics" => Arc::new(MetricsH),
