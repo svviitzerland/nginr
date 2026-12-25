@@ -295,3 +295,45 @@ fn what_the_admin_api_answers() {
         std::thread::sleep(Duration::from_millis(30));
     }
 }
+
+/// A site that only lets certain clients in must not lose that on the way.
+#[test]
+fn client_certificates_come_along_from_nginx() {
+    let dir = tempfile::tempdir().unwrap();
+    let conf = dir.path().join("nginx.conf");
+    for (verify, want, warned) in [
+        (
+            "ssl_verify_client on; ssl_client_certificate /ca.pem;",
+            "mode require_and_verify",
+            false,
+        ),
+        (
+            "ssl_verify_client optional; ssl_client_certificate /ca.pem;",
+            "mode verify_if_given",
+            false,
+        ),
+        (
+            "ssl_verify_client optional_no_ca; ssl_client_certificate /ca.pem;",
+            "mode require_and_verify",
+            true,
+        ),
+        ("ssl_verify_client on;", "mode require_and_verify", true),
+    ] {
+        for (outside, inside) in [("", verify), (verify, "")] {
+            std::fs::write(
+                &conf,
+                format!("http {{ {outside} server {{ listen 443 ssl; server_name a.test; ssl_certificate /c; ssl_certificate_key /k; {inside} location / {{ proxy_set_header X-Dn $ssl_client_s_dn; proxy_pass http://127.0.0.1:1; }} }} }}"),
+            )
+            .unwrap();
+            let args = ["adapt", "--nginx", conf.to_str().unwrap()];
+            let (code, out, err) = run(&args, "", dir.path());
+            assert_eq!(code, 0, "{err}");
+            assert!(out.contains("client_auth {") && out.contains(want), "{out}");
+            assert!(
+                out.contains("{tls_client_subject}") && !out.contains("TODO"),
+                "{out}"
+            );
+            assert_eq!(err.contains("ssl_verify_client"), warned, "{err}");
+        }
+    }
+}

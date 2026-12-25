@@ -454,6 +454,99 @@ async fn the_same_app_for_the_same_key() {
     }
 }
 
+/// The part of `Set-Cookie` that a client sends back.
+fn cookie(r: &str) -> Option<String> {
+    let l = r
+        .lines()
+        .find(|l| l.to_lowercase().starts_with("set-cookie: "))?;
+    Some(l[12..].split(';').next().unwrap().to_string())
+}
+
+/// Clients stay where they were, with a cookie that nginr sets.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_cookie_that_keeps_clients() {
+    for (policy, name) in [
+        ("sticky", "lb"),
+        ("cookie", "lb"),
+        ("sticky srv", "srv"),
+        ("sticky srv secret", "srv"),
+    ] {
+        for lane in LANES {
+            let (a, b) = (App::new("a").await, App::new("b").await);
+            for app in [&a, &b] {
+                app.say("/own", 200, "Set-Cookie: own=1\r\n", &app.name);
+            }
+            let port = free_port();
+            let _s = start(
+                "",
+                &format!(
+                    ":{port} {{\n{lane}\treverse_proxy 127.0.0.1:{} 127.0.0.1:{} {{\n\t\tlb_policy {policy}\n\t\tlb_retries 1\n\t\thealth_uri /health\n\t\thealth_interval 50ms\n\t}}\n}}\n",
+                    a.port, b.port
+                ),
+            )
+            .await;
+            let mut seen = HashMap::new();
+            for _ in 0..40 {
+                let r = ask(port, "/", "").await;
+                assert!(r.contains("; Path=/; HttpOnly; SameSite=Lax"), "{r}");
+                let c = cookie(&r).unwrap();
+                assert!(
+                    c.starts_with(&format!("{name}=")) && !c.contains("127"),
+                    "{c}"
+                );
+                seen.insert(c, body(&r).to_string());
+            }
+            assert_eq!(seen.len(), 2, "{policy}: {seen:?}");
+            for (c, app) in &seen {
+                for _ in 0..5 {
+                    let r = ask(port, "/", &format!("Cookie: x=1; {c}\r\n")).await;
+                    assert_eq!((body(&r), cookie(&r)), (&**app, None), "{policy}");
+                }
+            }
+            // what the app sets stays, and a cookie that says nothing is replaced
+            let r = ask(port, "/own", &format!("Cookie: {name}=nonsense\r\n")).await;
+            assert_eq!(r.to_lowercase().matches("set-cookie: ").count(), 2, "{r}");
+            // its app is gone: another one, and the client stays there
+            let at_a = seen.iter().find(|(_, app)| *app == "a").unwrap().0;
+            a.say("/health", 500, "", "");
+            until("a to be left out", async || {
+                let r = ask(port, "/", &format!("Cookie: {at_a}\r\n")).await;
+                body(&r) == "b" && cookie(&r).is_some_and(|c| seen[&c] == "b")
+            })
+            .await;
+        }
+    }
+    for bad in ["sticky a=b", "sticky a b c"] {
+        let src = format!(
+            "http://a.test {{\n\treverse_proxy a:1 b:1 {{\n\t\tlb_policy {bad}\n\t}}\n}}\n"
+        );
+        assert!(load("", &src).is_err(), "{bad}");
+    }
+    let tcp = "tcp://:9 {\n\tproxy a:1 b:1 {\n\t\tlb_policy sticky\n\t}\n}\n";
+    assert!(load("", tcp).is_err());
+}
+
+/// Those without the cookie or the field do not all go to the same app.
+#[tokio::test(flavor = "multi_thread")]
+async fn nothing_to_go_by() {
+    for policy in ["cookie sid", "header X-Key", "hash {query.k}"] {
+        let (a, b) = (App::new("a").await, App::new("b").await);
+        let port = free_port();
+        let _s = start(
+            "",
+            &format!(
+                ":{port} {{\n\treverse_proxy 127.0.0.1:{} 127.0.0.1:{} {{\n\t\tlb_policy {policy}\n\t}}\n}}\n",
+                a.port, b.port
+            ),
+        )
+        .await;
+        for _ in 0..40 {
+            ask(port, "/", "").await;
+        }
+        assert!(a.asked("/") > 3 && b.asked("/") > 3, "{policy}");
+    }
+}
+
 /// Everything streams, whatever a Caddyfile says about buffers.
 #[tokio::test(flavor = "multi_thread")]
 async fn answers_are_not_held_back() {
@@ -645,6 +738,54 @@ async fn error_pages_by_class() {
     for (path, text, code) in [("/no", "four 404", 404), ("/bad", "five 503", 503)] {
         let r = ask(port, path, "").await;
         assert_eq!((body(&r), status(&r)), (text, code));
+    }
+}
+
+/// `OPTIONS *` asks about the server as a whole.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_question_about_the_server() {
+    let app = App::new("a").await;
+    for lane in LANES {
+        let (port, back) = (free_port(), format!("127.0.0.1:{}", app.port));
+        let _s = start(
+            &format!("\thttp_port {}\n\tauto_https off", free_port()),
+            &format!("https://localhost:{port} {{\n\ttls internal\n{lane}\t@app header X-App 1\n\thandle @app {{\n\t\treverse_proxy {back}\n\t}}\n\trespond \"{{method}} {{proto}}\"\n}}\n"),
+        )
+        .await;
+        for (version, says) in [
+            ("--http2", "OPTIONS HTTP/2.0"),
+            ("--http1.1", "OPTIONS HTTP/1.1"),
+        ] {
+            let url = format!("https://localhost:{port}/");
+            let args = [
+                "-sk",
+                version,
+                "-X",
+                "OPTIONS",
+                "--request-target",
+                "*",
+                &url,
+            ];
+            let c = tokio::process::Command::new("curl").args(args).output();
+            let c = c.await.unwrap();
+            assert_eq!(String::from_utf8_lossy(&c.stdout), says);
+            let to_app = [
+                "-sk",
+                version,
+                "-X",
+                "OPTIONS",
+                "--request-target",
+                "*",
+                "-H",
+                "X-App: 1",
+                &url,
+            ];
+            app.seen.lock().clear();
+            let c = tokio::process::Command::new("curl").args(to_app).output();
+            assert_eq!(c.await.unwrap().stdout, b"a");
+            let head = app.seen.lock()[0].clone();
+            assert!(head.starts_with("OPTIONS * HTTP/1.1\r\n"), "{head}");
+        }
     }
 }
 
@@ -1032,6 +1173,68 @@ fn typos_do_not_load() {
         let src = format!("http://a.test {{\n\treverse_proxy a:1 {{\n\t\t{option}\n\t}}\n}}\n");
         assert!(load("", &src).is_err(), "{option}");
     }
+    // Most of these are a matcher without its first sign. What was meant for one path would
+    // hold for the whole site.
+    for line in [
+        "abort api/*",
+        "route api/* {\n\t\tabort\n\t}",
+        "cache api/*",
+        "cache {\n\t\tttl 5s 6s\n\t}",
+        "rewrite api/* /x",
+        "redir api/* /x 301",
+        "root api/* /x",
+        "vars api/*",
+        "vars",
+        "request_body api/* {\n\t\tmax_size 1MB\n\t}",
+        "basic_auth api/* {\n\t\tann $2b$04$x\n\t}",
+        "deny 1.1.1.1 {\n\t\tdeny 2.2.2.2\n\t}",
+        "abort {\n\t\tnow\n\t}",
+        "try_files {path} /x {\n\t\tpolicy first\n\t}",
+        "@x path api/*\n\tdeny @x",
+        "@x not path api/*\n\tallow @x",
+        "@x host a.test/\n\trespond @x a",
+        "@x host a.test:80\n\trespond @x a",
+        // only one of the two would count
+        "@x path /a\n\t@x path /b\n\tdeny @x",
+        "rate_limit 0r/s",
+        "rate_limit nanr/s",
+        "redir https://x 999",
+        "redir https://x 200",
+        "error 200",
+        // a client goes on waiting after it
+        "respond x 103",
+    ] {
+        let src = format!("http://a.test {{\n\t{line}\n}}\n");
+        assert!(load("", &src).is_err(), "{line}");
+    }
+    for line in [
+        "request_body 5MB",
+        "@x host *.a.test [::1] ::1\n\trespond @x a",
+        "@x path *.php /a\n\t@x path *.php /a\n\trespond @x a",
+        "vars {\n\t\ta b\n\t}",
+        "redir https://x html",
+    ] {
+        let src = format!("http://a.test {{\n\t{line}\n}}\n");
+        assert!(load("", &src).is_ok(), "{line}");
+    }
+    for address in ["a*.test", "a.*.test", "*.*.test"] {
+        let src = format!("http://{address} {{\n\trespond a\n}}\n");
+        assert!(load("", &src).is_err(), "{address}");
+    }
+    for line in [
+        "admin 2019",
+        "admin localhost:99999",
+        "email nobody",
+        "acme_ca example.com",
+        "server_header fales",
+        "fast_lane of",
+        "cpu_affinity no",
+        "debug off",
+        "workers 2 3",
+        "grace_period 3s {\n\t\tx\n\t}",
+    ] {
+        assert!(load(&format!("\t{line}"), "").is_err(), "{line}");
+    }
     for names in ["", " http3", " h1 h2 H3"] {
         let global = format!("\tservers {{\n\t\tprotocols{names}\n\t}}");
         assert!(load(&global, "").is_err(), "{names}");
@@ -1133,6 +1336,7 @@ fn every_option_is_tried_somewhere() {
         "src/proxy/mod.rs",
         "src/proxy/stream.rs",
         "src/proxy/upstream.rs",
+        "src/tls/client_auth.rs",
         "src/tls/dns.rs",
         "src/ai/mod.rs",
         "src/ai/provider.rs",

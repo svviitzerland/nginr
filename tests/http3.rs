@@ -864,3 +864,30 @@ async fn an_upload_that_asks_first() {
     let status = tokio::time::timeout(Duration::from_secs(5), talk).await;
     assert_eq!(status.expect("an answer in time"), 200);
 }
+
+/// Nobody shows a certificate over QUIC, so a site that wants one does not answer there.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_site_for_certain_clients_stays_closed() {
+    let dir = tempfile::tempdir().unwrap();
+    let key = rcgen::KeyPair::generate().unwrap();
+    let mut p = rcgen::CertificateParams::new(vec![]).unwrap();
+    p.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
+    let ca = dir.path().join("ca.pem");
+    std::fs::write(&ca, p.self_signed(&key).unwrap().pem()).unwrap();
+    for mode in ["require_and_verify", "verify_if_given"] {
+        let port = free_port();
+        let _s = start(
+            port,
+            &format!(
+                "tls internal {{\nclient_auth {{\nmode {mode}\ntrust_pool file {}\n}}\n}}\nrespond secret",
+                ca.display()
+            ),
+        )
+        .await;
+        let (mut c, _ep) = connect(port).await;
+        let url = format!("https://localhost:{port}/");
+        let (r, b) = ask(&mut c, "GET", url, &[], &[]).await.unwrap();
+        assert_eq!(r.status(), 421);
+        assert!(!b.windows(6).any(|w| w == b"secret"));
+    }
+}

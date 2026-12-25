@@ -1335,7 +1335,12 @@ async fn the_host_of_http2_reaches_php_and_matchers() {
         &format!("http://localhost:{plain} {{\n{site}}}\nhttps://localhost:{tls} {{\n\ttls internal\n{site}}}\n"),
     )
     .await;
-    let mut cfg = nginr::proxy::transport::tls_client_config(true);
+    let mut cfg =
+        nginr::proxy::transport::tls_client_config(&nginr::proxy::transport::TransportCfg {
+            insecure: true,
+            ..Default::default()
+        })
+        .unwrap();
     cfg.alpn_protocols = vec![b"h2".to_vec()];
     let tcp = TcpStream::connect(("127.0.0.1", tls)).await.unwrap();
     let name = rustls::pki_types::ServerName::try_from("localhost").unwrap();

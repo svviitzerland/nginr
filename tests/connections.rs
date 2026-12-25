@@ -327,7 +327,12 @@ async fn a_paused_download_does_not_end_the_others() {
         &format!("http://localhost:{plain} {{\n{site}}}\nhttps://localhost:{tls} {{\n\ttls internal\n{site}}}\n"),
     )
     .await;
-    let mut cfg = nginr::proxy::transport::tls_client_config(true);
+    let mut cfg =
+        nginr::proxy::transport::tls_client_config(&nginr::proxy::transport::TransportCfg {
+            insecure: true,
+            ..Default::default()
+        })
+        .unwrap();
     cfg.alpn_protocols = vec![b"h2".to_vec()];
     let tcp = TcpStream::connect(("127.0.0.1", tls)).await.unwrap();
     let name = rustls::pki_types::ServerName::try_from("localhost").unwrap();
@@ -398,7 +403,11 @@ async fn shown(port: u16) -> Vec<u8> {
 }
 
 async fn shown_for(port: u16, name: &'static str) -> Vec<u8> {
-    let cfg = nginr::proxy::transport::tls_client_config(true);
+    let cfg = nginr::proxy::transport::tls_client_config(&nginr::proxy::transport::TransportCfg {
+        insecure: true,
+        ..Default::default()
+    })
+    .unwrap();
     let tcp = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
     let name = rustls::pki_types::ServerName::try_from(name).unwrap();
     let s = tokio_rustls::TlsConnector::from(Arc::new(cfg))
@@ -923,7 +932,12 @@ async fn an_http2_upload_that_asks_first() {
         &format!("https://localhost:{port} {{\n\ttls internal\n\thandle /no {{\n\t\trespond 403\n\t}}\n\treverse_proxy 127.0.0.1:{up}\n}}\n"),
     )
     .await;
-    let mut cfg = nginr::proxy::transport::tls_client_config(true);
+    let mut cfg =
+        nginr::proxy::transport::tls_client_config(&nginr::proxy::transport::TransportCfg {
+            insecure: true,
+            ..Default::default()
+        })
+        .unwrap();
     cfg.alpn_protocols = vec![b"h2".to_vec()];
     let tcp = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
     let name = rustls::pki_types::ServerName::try_from("localhost").unwrap();
