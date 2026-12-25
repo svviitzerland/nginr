@@ -2,7 +2,8 @@
 //!
 //! Unlike nginx's `add_header` (where a child block silently discards the parent's headers),
 //! header directives here compose: every matching `header` along the chain applies, and
-//! response header edits run after the response is produced, so the config always wins.
+//! response header edits run after the response is produced, so the config always wins. Where
+//! two of them set the same field, the inner one counts, and in one block the later one.
 
 use crate::config::parser::Node;
 use crate::http::placeholder::Template;
@@ -99,6 +100,10 @@ pub fn apply(ops: &[Op], h: &mut HeaderMap, req: &Req, ctx: &Ctx) {
         }
     }
 }
+
+/// Response extension: the fields that `header` directives further in have set.
+#[derive(Clone, Default)]
+struct Decided(Vec<HeaderName>);
 
 /// Response extension: the config removed the Server header on purpose.
 #[derive(Clone, Copy)]
@@ -198,7 +203,26 @@ impl Handler for Header {
                 http::Request::new(crate::http::empty_body())
             };
             let mut resp = next.run(req, ctx).await?;
-            apply(&self.ops, resp.headers_mut(), &snapshot, ctx);
+            let mut done = resp
+                .extensions_mut()
+                .remove::<Decided>()
+                .unwrap_or_default();
+            let set = |o: &Op| match o {
+                // our own `Alt-Svc` is the innermost, and there to be changed
+                Op::Set(k, _) if k != http::header::ALT_SVC => Some(k.clone()),
+                _ => None,
+            };
+            if done.0.is_empty() {
+                apply(&self.ops, resp.headers_mut(), &snapshot, ctx);
+            } else {
+                let open = |o: &&Op| set(o).is_none_or(|k| !done.0.contains(&k));
+                let ops: Vec<Op> = self.ops.iter().filter(open).cloned().collect();
+                apply(&ops, resp.headers_mut(), &snapshot, ctx);
+            }
+            done.0.extend(self.ops.iter().filter_map(set));
+            if !done.0.is_empty() {
+                resp.extensions_mut().insert(done);
+            }
             if self
                 .ops
                 .iter()

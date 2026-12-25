@@ -99,7 +99,9 @@ fn first_arg_is_matcher(n: &Node) -> bool {
     match n.name.as_str() {
         // `redir /new 301`
         "redir" if n.args.len() == 2 && code(&n.args[1]) => false,
-        "redir" | "rewrite" | "try_files" | "root" => n.args.len() > 1,
+        // `try_files /maintenance.html {path}` names two files
+        "try_files" => n.args.len() > 1 && a.contains('*'),
+        "redir" | "rewrite" | "root" => n.args.len() > 1,
         "location" => false,
         _ => true,
     }

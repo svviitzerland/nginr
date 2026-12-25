@@ -333,6 +333,7 @@ struct Inh {
 struct Loc {
     path: String,
     regex: bool,
+    exact: bool,
 }
 
 /// How regex captures (`$1`) are rendered.
@@ -693,7 +694,9 @@ fn addresses(listens: &[Listen], names: &[String]) -> Vec<String> {
     let any_ssl = listens.iter().any(|l| l.ssl);
     for l in listens {
         if names.is_empty() {
-            push_unique(&mut out, format!(":{}", l.port));
+            let plain = any_ssl && !l.ssl && l.port != "80";
+            let scheme = if plain { "http://" } else { "" };
+            push_unique(&mut out, format!("{scheme}:{}", l.port));
             continue;
         }
         for n in names {
@@ -1039,6 +1042,14 @@ fn emit_block(
             | "proxy_connect_timeout"
             | "proxy_read_timeout" => {}
             "root" => out.push(ind(n, &format!("root * {}", q(a0)))),
+            // one file, or one for each match of the pattern
+            "alias" if loc.is_some_and(|l| l.exact || l.regex) => {
+                let to = map_vars(ctx, a0, &Caps::Vars);
+                let cut = to.find('{').unwrap_or(to.len());
+                let cut = to[..cut].rfind('/').unwrap_or(0);
+                out.push(ind(n, &format!("root * {}", q(&to[..cut.max(1)]))));
+                out.push(ind(n, &format!("rewrite * {}", q(&to[cut..]))));
+            }
             "alias" => {
                 if let Some(l) = loc.filter(|l| !l.regex) {
                     let pre = l.path.trim_end_matches('/');
@@ -1090,6 +1101,7 @@ fn emit_block(
                 let at = Loc {
                     path: "/".into(),
                     regex: true,
+                    exact: false,
                 };
                 // it hangs below the server, not below the location that names it
                 let server = ctx.server.clone();
@@ -1120,9 +1132,19 @@ fn emit_block(
             "rewrite" => emit_rewrite(ctx, d, loc.is_some(), n, out),
             "add_header" if a.len() >= 2 => {
                 let v = map_vars(ctx, &a[1], &Caps::Vars);
-                out.push(ind(n, &format!("header {} {}", q(&a[0]), q(&v))));
+                // the same field again is one more, as for `Link`
+                let same = |x: &&Dir| {
+                    x.name == d.name && x.args.first().is_some_and(|b| b.eq_ignore_ascii_case(a0))
+                };
+                let more = match dirs.iter().filter(same).count() {
+                    1 => "",
+                    _ => "+",
+                };
+                let field = format!("{more}{}", a[0]);
+                out.push(ind(n, &format!("header {} {}", q(&field), q(&v))));
             }
             "expires" if a0 == "off" => {}
+            "expires" if a0 == "max" => out.push(ind(n, "header Cache-Control max-age=315360000")),
             "expires" => match secs(a0) {
                 Some(s) => out.push(ind(n, &format!("header Cache-Control \"max-age={s}\""))),
                 None => out.push(ind(n, &ctx.unsupported(d))),
@@ -1393,6 +1415,7 @@ fn emit_location(
     let loc = Loc {
         path: path.to_string(),
         regex: modi.starts_with('~'),
+        exact: modi == "=",
     };
     emit_block(
         ctx,

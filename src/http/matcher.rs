@@ -100,12 +100,13 @@ impl HostPattern {
 #[derive(Debug, Clone)]
 pub enum Cond {
     Path(Vec<PathPattern>),
-    PathRegexp(Option<String>, Regex),
+    /// The names its captures go by, as in `{re.name.1}`.
+    PathRegexp(Vec<String>, Regex),
     Host(Vec<HostPattern>),
     Method(Vec<Method>),
     /// header must be present (value None) or equal one of values (`*` globs allowed)
     Header(HeaderName, Vec<String>),
-    HeaderRegexp(HeaderName, Regex),
+    HeaderRegexp(Vec<String>, HeaderName, Regex),
     Query(Vec<(String, String)>),
     /// The peer of the connection.
     RemoteIp(Vec<Cidr>),
@@ -178,6 +179,14 @@ impl MatcherSet {
                 set.add(parse_cond(&c.name, &c.args, c)?);
             }
         }
+        // without a name of its own a pattern goes by the one of the matcher
+        for c in &mut set.conds {
+            if let Cond::PathRegexp(names, _) | Cond::HeaderRegexp(names, _, _) = c
+                && names[0] == "0"
+            {
+                names.push(n.name.trim_start_matches('@').into());
+            }
+        }
         if set.conds.is_empty() {
             return Err(format!("{}: matcher {} has no conditions", n.loc(), n.name));
         }
@@ -206,9 +215,9 @@ fn parse_cond(name: &str, args: &[String], n: &Node) -> Result<Cond, String> {
         "path_regexp" => {
             need(1)?;
             let (cap, re) = if args.len() >= 2 {
-                (Some(args[0].clone()), &args[1])
+                (vec![args[0].clone()], &args[1])
             } else {
-                (None, &args[0])
+                (vec!["0".into()], &args[0])
             };
             Cond::PathRegexp(
                 cap,
@@ -244,14 +253,15 @@ fn parse_cond(name: &str, args: &[String], n: &Node) -> Result<Cond, String> {
         }
         "header_regexp" => {
             need(2)?;
-            let (h, re) = if args.len() >= 3 {
-                (&args[1], &args[2])
+            let (cap, h, re) = if args.len() >= 3 {
+                (args[0].as_str(), &args[1], &args[2])
             } else {
-                (&args[0], &args[1])
+                ("0", &args[0], &args[1])
             };
             let h = HeaderName::from_bytes(h.as_bytes())
                 .map_err(|_| format!("{}: bad header name", n.loc()))?;
             Cond::HeaderRegexp(
+                vec![cap.into()],
                 h,
                 Regex::new(re).map_err(|e| format!("{}: bad regex: {e}", n.loc()))?,
             )
@@ -315,6 +325,28 @@ fn glob_eq(pat: &str, v: &str) -> bool {
     }
 }
 
+/// Remember what the groups of `re` caught, for `{re.name.1}`.
+fn keep(
+    ctx: &mut Ctx,
+    names: &[String],
+    re: &Regex,
+    caps: &regex::Captures,
+    text: impl Fn(&str) -> String,
+) {
+    for n in names {
+        for (i, m) in caps.iter().enumerate() {
+            if let Some(m) = m {
+                ctx.vars.insert(format!("re.{n}.{i}"), text(m.as_str()));
+            }
+        }
+        for group in re.capture_names().flatten() {
+            if let Some(m) = caps.name(group) {
+                ctx.vars.insert(format!("re.{n}.{group}"), text(m.as_str()));
+            }
+        }
+    }
+}
+
 fn cond_matches(c: &Cond, req: &Req, ctx: &mut Ctx) -> bool {
     match c {
         Cond::Path(ps) => {
@@ -341,22 +373,8 @@ fn cond_matches(c: &Cond, req: &Req, ctx: &mut Ctx) -> bool {
                     .replace('+', "%2B")
                     .replace('=', "%3D")
             };
-            {
-                let prefix = cap.as_deref().unwrap_or("0");
-                for (i, m) in caps.iter().enumerate() {
-                    if let Some(m) = m {
-                        ctx.vars
-                            .insert(format!("re.{prefix}.{i}"), text(m.as_str()));
-                    }
-                }
-                for name in re.capture_names().flatten() {
-                    if let Some(m) = caps.name(name) {
-                        ctx.vars
-                            .insert(format!("re.{prefix}.{name}"), text(m.as_str()));
-                    }
-                }
-                true
-            }
+            keep(ctx, cap, re, &caps, text);
+            true
         }
         Cond::Host(hs) => {
             let host = super::request_host(req);
@@ -383,14 +401,16 @@ fn cond_matches(c: &Cond, req: &Req, ctx: &mut Ctx) -> bool {
             ctx.private |= hit;
             hit
         }
-        Cond::HeaderRegexp(h, re) => {
-            let hit = req
-                .headers()
-                .get_all(h)
-                .iter()
-                .any(|v| re.is_match(&String::from_utf8_lossy(v.as_bytes())));
-            ctx.private |= hit;
-            hit
+        Cond::HeaderRegexp(names, h, re) => {
+            for v in req.headers().get_all(h) {
+                let v = String::from_utf8_lossy(v.as_bytes());
+                if let Some(caps) = re.captures(&v) {
+                    keep(ctx, names, re, &caps, str::to_string);
+                    ctx.private = true;
+                    return true;
+                }
+            }
+            false
         }
         Cond::Query(kvs) => {
             let q = req.uri().query().unwrap_or("");

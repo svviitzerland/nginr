@@ -1397,6 +1397,39 @@ async fn php_from_an_nginx_config() {
     }
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn addresses_from_an_nginx_config() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("a.txt"), "a").unwrap();
+    let root = dir.path().display();
+    let port = free_port();
+    let conf = format!(
+        "server {{ listen {port}; root {root}; add_header X-F outer;
+           rewrite ^/old/(.*)$ /new/$1 permanent; rewrite ^/in/(.*)$ /now/$1 last;
+           location /now/ {{ return 200 $uri; }}
+           location = /robots.txt {{ alias {root}/a.txt; }}
+           location ~ ^/f/(.*)$ {{ alias {root}/$1; add_header X-F inner; }}
+           location /app {{ try_files /a.txt =404; }}
+           add_header Link one; add_header Link two; }}"
+    );
+    let c = nginr::nginx_import::convert(&conf).unwrap();
+    start("", &c.nginrfile).await;
+    let ask = |p: &'static str| get(port, p, "");
+    let r = ask("/old/x/y").await.to_lowercase();
+    assert!(
+        r.contains(" 301 ") && r.contains("location: /new/x/y"),
+        "{r}\n{}",
+        c.nginrfile
+    );
+    assert!(ask("/in/x").await.ends_with("/now/x"));
+    assert!(ask("/robots.txt").await.ends_with("\r\n\r\na"));
+    let r = ask("/f/a.txt").await.to_lowercase();
+    assert!(r.contains("x-f: inner") && !r.contains("outer"), "{r}");
+    let r = ask("/app/x").await.to_lowercase();
+    assert!(r.contains("x-f: outer") && r.ends_with("\r\n\r\na"), "{r}");
+    assert!(r.contains("link: one") && r.contains("link: two"), "{r}");
+}
+
 /// What a Caddyfile says has to mean the same here.
 #[tokio::test(flavor = "multi_thread")]
 async fn rules_from_a_caddyfile() {
