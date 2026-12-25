@@ -10,9 +10,11 @@
 //! Limits are fixed and small, and every flood the protocol allows (resets, pings,
 //! settings, empty frames, header continuations) is counted and ends the connection.
 
-use super::fields::Req;
+use super::fields::{Quick, Req};
 use super::hpack::{self, Decoder, Fields};
 use super::{ConnCx, FastIo, Queue, files};
+use crate::proxy::fast::Form;
+use crate::proxy::fast::relay::{Out, Relay};
 use bytes::{Buf, Bytes, BytesMut};
 use http_body_util::BodyExt;
 use std::collections::{HashMap, VecDeque};
@@ -768,12 +770,21 @@ impl<'a> Conn<'a> {
         let rt = self.cx.server.local_runtime();
         // cached files are answered right here
         let (key, remote, start) = (self.cx.key, self.cx.remote.ip(), self.now);
-        let answered = req.from_cache(&rt, &key, remote, "HTTP/2.0", start, |hit, server| {
+        let quick = req.quick(&rt, &key, remote, "HTTP/2.0", start, |hit, server| {
             self.file_response(id, hit, server, start)
         });
-        match answered {
-            Some(now) => self.now = now,
-            None => self.bridge(id, rt, &req, end_stream),
+        match quick {
+            Quick::Done(now) => self.now = now,
+            Quick::Relay(r) => {
+                let shared = Queue::new(&self.queued);
+                let ev = self.ev_tx.clone();
+                self.bridged += 1;
+                let mut s = Stream::new(self.peer_initial);
+                s.shared = Some(shared.clone());
+                s.task = Some(relay(r, Back { id, ev, shared }));
+                self.streams.insert(id, s);
+            }
+            Quick::Full => self.bridge(id, rt, &req, end_stream),
         }
         Ok(())
     }
@@ -1107,6 +1118,90 @@ impl http_body::Body for ChanBody {
     }
     fn is_end_stream(&self) -> bool {
         self.rx.is_none()
+    }
+}
+
+/// How a proxied response gets back to the client, see [`crate::proxy::fast::relay`].
+struct Back {
+    id: u32,
+    ev: mpsc::UnboundedSender<Ev>,
+    shared: Arc<Queue>,
+}
+
+pub(crate) struct Coded;
+
+impl Form for Coded {
+    fn status(out: &mut Vec<u8>, status: u16, _: &str) {
+        hpack::put_status(out, status);
+    }
+    fn field(out: &mut Vec<u8>, name: &str, value: &[u8]) {
+        super::fields::lower(name, |n| hpack::put_field(out, n, value));
+    }
+    fn length(out: &mut Vec<u8>, n: u64) {
+        hpack::put_field(out, "content-length", n.to_string().as_bytes());
+    }
+    fn server(out: &mut Vec<u8>) {
+        hpack::put_named(out, hpack::SERVER, b"nginr");
+    }
+    fn date(out: &mut Vec<u8>) {
+        hpack::put_named(out, hpack::DATE, &super::date_bytes());
+    }
+    fn extra(out: &mut Vec<u8>, extra: &super::Extra) {
+        out.extend_from_slice(&extra.h2);
+    }
+}
+
+/// On its own, so that the size of the task is not on the stack for every request.
+#[inline(never)]
+fn relay(r: Box<Relay>, back: Back) -> tokio::task::AbortHandle {
+    tokio::spawn(r.run(back)).abort_handle()
+}
+
+impl Out for Back {
+    type Form = Coded;
+    fn begin() -> Vec<u8> {
+        Vec::with_capacity(512)
+    }
+    fn whole(&mut self, block: Vec<u8>, body: &[u8]) {
+        let (id, end) = (self.id, body.is_empty());
+        let _ = self.ev.send(Ev::Head { id, block, end });
+        if !end {
+            self.shared.add(body.len());
+            let data = Bytes::copy_from_slice(body);
+            let _ = self.ev.send(Ev::Data {
+                id,
+                data,
+                end: true,
+            });
+        }
+    }
+    fn head(&mut self, block: Vec<u8>) {
+        let (id, end) = (self.id, false);
+        let _ = self.ev.send(Ev::Head { id, block, end });
+    }
+    async fn data(&mut self, data: Bytes) -> bool {
+        self.shared.add(data.len());
+        let (id, end) = (self.id, false);
+        if self.ev.send(Ev::Data { id, data, end }).is_err() {
+            return false;
+        }
+        self.shared.room().await;
+        !self.shared.is_closed()
+    }
+    fn end(&mut self, trailers: &[httparse::Header<'_>]) {
+        let id = self.id;
+        if trailers.is_empty() {
+            let _ = self.ev.send(Ev::End { id });
+            return;
+        }
+        let mut block = Vec::with_capacity(128);
+        for t in trailers {
+            Coded::field(&mut block, t.name, t.value);
+        }
+        let _ = self.ev.send(Ev::Trailers { id, block });
+    }
+    fn reset(&mut self) {
+        let _ = self.ev.send(Ev::Reset { id: self.id });
     }
 }
 

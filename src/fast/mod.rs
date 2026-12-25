@@ -825,25 +825,25 @@ struct Scratch<'a> {
 /// What the access log says about a request, copied out of the read buffer because the
 /// buffer moves on while the upstream answers.
 #[derive(Default)]
-struct Kept {
+pub(crate) struct Kept {
     /// method, host, target, user agent and referer, one after the other
     text: Vec<u8>,
     ends: [u32; 5],
 }
 
 impl Kept {
-    fn set(&mut self, parts: [&[u8]; 5]) {
+    pub fn set(&mut self, parts: [&[u8]; 5]) {
         self.text.clear();
         for (end, part) in self.ends.iter_mut().zip(parts) {
             self.text.extend_from_slice(part);
             *end = self.text.len() as u32;
         }
     }
-    fn get(&self, i: usize) -> &[u8] {
+    pub fn get(&self, i: usize) -> &[u8] {
         let from = if i == 0 { 0 } else { self.ends[i - 1] as usize };
         &self.text[from..self.ends[i] as usize]
     }
-    fn text(&self, i: usize) -> &str {
+    pub fn text(&self, i: usize) -> &str {
         std::str::from_utf8(self.get(i)).unwrap_or("")
     }
 }

@@ -463,6 +463,15 @@ impl HostRouter {
         }
         self.catch_all.as_ref()
     }
+    /// Whether every site passes all its requests on.
+    pub fn only_proxies(&self) -> bool {
+        use crate::fast::{Plan, Serve};
+        let proxy = |s: &Arc<Site>| {
+            let serve = s.fast.as_ref().map(|Plan { serve, .. }| serve);
+            matches!(serve, Some(Serve::Proxy(..)))
+        };
+        self.sites().iter().all(proxy)
+    }
     pub fn sites(&self) -> Vec<Arc<Site>> {
         let mut v: Vec<Arc<Site>> = self.exact.values().cloned().collect();
         v.extend(self.wildcard.iter().map(|(_, s)| s.clone()));

@@ -830,3 +830,56 @@ async fn a_tunnel_keeps_its_connection_slot() {
         "no answer after the tunnel closed"
     );
 }
+
+/// Connections to an upstream move to the worker on whose CPU their packets arrive. No
+/// request may notice, and connections must not be opened over and over.
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread")]
+async fn upstream_connections_change_workers_unnoticed() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    // not the address that connections to it come from, so it does not count as local
+    let l = TcpListener::bind("127.0.0.2:0").await.unwrap();
+    let up = l.local_addr().unwrap().port();
+    let opened = Arc::new(AtomicUsize::new(0));
+    let count = opened.clone();
+    tokio::spawn(async move {
+        while let Ok((mut s, _)) = l.accept().await {
+            count.fetch_add(1, Ordering::Relaxed);
+            tokio::spawn(async move {
+                let mut b = Vec::new();
+                while matches!(s.read_buf(&mut b).await, Ok(n) if n > 0) {
+                    if b.ends_with(b"\r\n\r\n") {
+                        let path = String::from_utf8_lossy(&b);
+                        let path = path.split(' ').nth(1).unwrap().to_string();
+                        let r =
+                            format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n", path.len());
+                        if s.write_all((r + &path).as_bytes()).await.is_err() {
+                            return;
+                        }
+                        b.clear();
+                    }
+                }
+            });
+        }
+    });
+    let p = free_port();
+    let _s = start(&format!(":{p} {{\n\treverse_proxy 127.0.0.2:{up}\n}}\n")).await;
+    let mut all = tokio::task::JoinSet::new();
+    for c in 0..64 {
+        all.spawn(async move {
+            let mut s = TcpStream::connect(("127.0.0.1", p)).await.unwrap();
+            for i in 0..200 {
+                let r = format!("GET /{c}-{i} HTTP/1.1\r\nHost: x\r\n\r\n");
+                s.write_all(r.as_bytes()).await.unwrap();
+                let got = read_response(&mut s).await.unwrap();
+                assert!(got.starts_with("HTTP/1.1 200"), "{got}");
+                assert!(got.ends_with(&format!("\r\n\r\n/{c}-{i}")), "{got}");
+            }
+        });
+    }
+    while let Some(r) = all.join_next().await {
+        r.unwrap();
+    }
+    let n = opened.load(Ordering::Relaxed);
+    assert!(n < 1000, "{n} connections for 64 clients");
+}

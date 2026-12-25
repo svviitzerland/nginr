@@ -41,7 +41,7 @@
 <pre><code>curl -fsSL https://raw.githubusercontent.com/svviitzerland/nginr/main/install.sh | sh</code></pre>
 <p>The script downloads the right binary from GitHub Releases, verifies its SHA-256 checksum and installs it to <code>/usr/local/bin</code>. On Linux it also allows nginr to bind ports 80 and 443 without root.</p>
 <h3>Options</h3>
-<pre><code>NGINR_VERSION=v0.4.0 sh install.sh          # a specific version
+<pre><code>NGINR_VERSION=v0.4.1 sh install.sh          # a specific version
 NGINR_INSTALL_DIR=$HOME/.local/bin sh install.sh   # another folder</code></pre>
 <h3>Docker</h3>
 <p>The image is a download of about 7 MB. It holds one static binary, runs without root and works on a read only disk.</p>
@@ -52,11 +52,11 @@ NGINR_INSTALL_DIR=$HOME/.local/bin sh install.sh   # another folder</code></pre>
 <div class="note"><p>Mount the folder instead of the file if your editor replaces files when it saves. Docker keeps showing the old one otherwise.</p></div>
 <h3>Manual download</h3>
 <p>Grab a tarball from <a href="https://github.com/svviitzerland/nginr/releases">Releases</a>, check it and copy the binary.</p>
-<pre><code>tar xzf nginr-v0.4.0-x86_64-unknown-linux-gnu.tar.gz
-sudo install -m 755 nginr-v0.4.0-x86_64-unknown-linux-gnu/nginr /usr/local/bin/
+<pre><code>tar xzf nginr-v0.4.1-x86_64-unknown-linux-gnu.tar.gz
+sudo install -m 755 nginr-v0.4.1-x86_64-unknown-linux-gnu/nginr /usr/local/bin/
 sudo setcap cap_net_bind_service=+ep /usr/local/bin/nginr</code></pre>
 <h3>Verify a release</h3>
-<pre><code>gh attestation verify nginr-v0.4.0-x86_64-unknown-linux-gnu.tar.gz --repo svviitzerland/nginr</code></pre>
+<pre><code>gh attestation verify nginr-v0.4.1-x86_64-unknown-linux-gnu.tar.gz --repo svviitzerland/nginr</code></pre>
 </section><section id="quick-start"><h2>Quick start</h2>
 <p>No config needed for the common jobs.</p>
 <pre><code># serve the current folder on :8080
@@ -576,42 +576,44 @@ tcp/:5432 {
 	}
 }</code></pre>
 </section><section id="benchmarks"><h2>Benchmarks</h2>
-<p>Two AWS Graviton3 machines in one placement group: a c7g.xlarge server with 4 vCPU and a c7g.2xlarge that runs the load generator and the backend on separate cores. The tools are wrk, h2load and oha. Each run is 15 seconds after a warmup. Numbers are the median of three runs. Requests per second unless noted.</p>
+<p>Two AWS Graviton3 machines in one placement group: a c7g.xlarge server with 4 vCPU and a c7g.4xlarge that runs the load generator and the backend on separate cores. nginr 0.4.1 ran next to nginx 1.31.11 and Caddy 2.11.9, all with HTTP/3 switched on. The tools are wrk, h2load and oha. Each run is 10 seconds after a warmup. Memory is the proportional share (PSS), so pages that nginx workers share count once. Numbers are the median of three runs. Requests per second unless noted.</p>
 <div class="tscroll"><table><tr><th>Test</th><th>nginr</th><th>nginx 1.31</th><th>Caddy 2</th></tr>
-<tr><td>Static file 1 KB, 256 connections</td><td><b>732k</b></td><td>399k</td><td>60k</td></tr>
-<tr><td>Static file 1 KB with access log</td><td><b>610k</b></td><td>380k</td><td>42k</td></tr>
-<tr><td>Static file 1 KB, 10,000 connections</td><td><b>536k</b></td><td>321k</td><td>51k</td></tr>
-<tr><td>Static file 1 MB</td><td>1,476</td><td>1,476</td><td>1,476</td></tr>
-<tr><td>HTTPS HTTP/1.1</td><td><b>529k</b></td><td>294k</td><td>63k</td></tr>
-<tr><td>HTTPS HTTP/2, 16 streams</td><td><b>1.30M</b></td><td>461k</td><td>30k</td></tr>
-<tr><td>New TLS connections</td><td><b>18.4k</b></td><td>9.4k</td><td>7.5k</td></tr>
-<tr><td>Reverse proxy</td><td><b>309k</b></td><td>245k</td><td>32k</td></tr>
-<tr><td>Reverse proxy p99 at 20k rps</td><td>0.35 ms</td><td>0.34 ms</td><td>9.8 ms</td></tr>
-<tr><td>gzip JSON</td><td><b>702k</b></td><td>48k</td><td>30k</td></tr>
-<tr><td>Idle memory</td><td><b>27 MB</b></td><td>134 MB</td><td>48 MB</td></tr>
-<tr><td>Memory under HTTPS load</td><td><b>43 MB</b></td><td>153 MB</td><td>100 MB</td></tr>
-<tr><td>Memory with 10,000 connections</td><td><b>61 MB</b></td><td>141 MB</td><td>513 MB</td></tr>
+<tr><td>Static file 1 KB, 256 connections</td><td><b>714k</b></td><td>398k</td><td>56k</td></tr>
+<tr><td>Static file 1 KB with access log</td><td><b>610k</b></td><td>382k</td><td>41k</td></tr>
+<tr><td>Static file 1 KB, 10,000 connections</td><td><b>552k</b></td><td>316k</td><td>48k</td></tr>
+<tr><td>Static file 1 MB</td><td>1,475</td><td>1,475</td><td>1,475</td></tr>
+<tr><td>HTTPS HTTP/1.1</td><td><b>528k</b></td><td>295k</td><td>61k</td></tr>
+<tr><td>HTTPS HTTP/2, 16 streams</td><td><b>1.27M</b></td><td>459k</td><td>29k</td></tr>
+<tr><td>New TLS connections</td><td><b>18.0k</b></td><td>9.3k</td><td>7.5k</td></tr>
+<tr><td>Reverse proxy</td><td><b>280k</b></td><td>244k</td><td>31k</td></tr>
+<tr><td>Reverse proxy p99 at 20k rps</td><td>0.36 ms</td><td>0.35 ms</td><td>10.4 ms</td></tr>
+<tr><td>gzip JSON</td><td><b>693k</b></td><td>47k</td><td>29k</td></tr>
+<tr><td>Idle memory</td><td><b>42 MB</b></td><td>115 MB</td><td>45 MB</td></tr>
+<tr><td>Memory under HTTPS load</td><td><b>46 MB</b></td><td>123 MB</td><td>68 MB</td></tr>
+<tr><td>Memory with 10,000 connections</td><td><b>66 MB</b></td><td>120 MB</td><td>507 MB</td></tr>
+<tr><td>Memory under HTTP/3 load</td><td><b>79 MB</b></td><td>190 MB</td><td>142 MB</td></tr>
 </table></div>
 <h3>HTTP/3</h3>
-<p>Measured apart from the table above, on one c7a.2xlarge with 4 cores for the server and 4 for h2load, over loopback with an MTU of 1500. Requests per second for files, the middle of two runs. nginx ran with <code>quic_gso on</code>.</p>
-<div class="tscroll"><table><tr><th>Test</th><th>nginr</th><th>nginx 1.30</th><th>H2O 2.3</th><th>Caddy 2.11</th></tr>
-<tr><td>1 KB, 256 connections, 10 streams</td><td><b>1.05M</b></td><td>630k</td><td>102k</td><td>59k</td></tr>
-<tr><td>1 KB, 32 connections, 100 streams</td><td><b>1.51M</b></td><td>810k</td><td>931k</td><td>65k</td></tr>
-<tr><td>100 KB, 64 connections, 10 streams</td><td><b>48.6k</b></td><td>29.8k</td><td>35.5k</td><td>14.7k</td></tr>
-<tr><td>1 MB, 32 connections, 4 streams</td><td><b>4,914</b></td><td>4,267</td><td>3,805</td><td>1,817</td></tr>
-<tr><td>Reverse proxy on 2 cores, 128 connections</td><td>64k to 85k</td><td><b>98k</b></td><td></td><td></td></tr>
+<p>Same machines, with the network at its usual packet size of 1,500 bytes. nginx ran with <code>quic_gso on</code>.</p>
+<div class="tscroll"><table><tr><th>Test</th><th>nginr</th><th>nginx 1.31</th><th>Caddy 2</th></tr>
+<tr><td>1 KB, 256 connections, 10 streams</td><td><b>741k</b></td><td>430k</td><td>32k</td></tr>
+<tr><td>1 KB, 36 connections, 100 streams</td><td><b>1.08M</b></td><td>544k</td><td>38k</td></tr>
+<tr><td>100 KB, 64 connections, 10 streams (network limit)</td><td>14.5k</td><td>14.4k</td><td>7.8k</td></tr>
+<tr><td>1 MB, 32 connections, 4 streams (network limit)</td><td>1,414</td><td>1,407</td><td>1,029</td></tr>
+<tr><td>Reverse proxy, 128 connections, 10 streams</td><td><b>271k</b></td><td>235k</td><td>17k</td></tr>
 </table></div>
-<p>nginx is ahead for proxied requests. H2O used 69% of one core in the first test, so something other than its CPU held it back there. Caddy was measured once.</p>
+<p>With 100 KB and 1 MB files nginr and nginx both fill the network. The slowest 1% of the answers arrive sooner from nginr: 89 ms against 150 ms, and 181 ms against 288 ms.</p>
 <h3>Reading the numbers</h3>
 <ul>
 <li>The 1 MB test is limited by the network link for all three.</li>
-<li>In the HTTP/2 test nginr reached the network limit of the machine with a little over half its CPU in use, so its real ceiling is higher.</li>
-<li>A waiting connection costs nginr about 2 KB. Buffers are borrowed only while bytes are moving, which is why 10,000 connections fit in 61 MB.</li>
+<li>At 20,000 proxied requests per second nginr and nginx are equally quick. The difference is smaller than between two runs of the same server.</li>
+<li>In the HTTP/2 test nginr reached the network limit of the machine with three of its four cores in use, so its real ceiling is higher.</li>
+<li>A waiting connection costs nginr about 2 KB. Buffers are borrowed only while bytes are moving, which is why 10,000 connections fit in 66 MB.</li>
 <li>nginr compresses each file version once and reuses the result. nginx and Caddy compress on every request, which explains the gzip gap. nginx can close it with <code>gzip_static</code> and files you compress ahead of time.</li>
 <li>nginx ran with <code>worker_cpu_affinity auto</code>, <code>reuseport</code>, <code>open_file_cache</code> and upstream keepalive.</li>
 </ul>
 <h3>Why it is fast</h3>
-<p>Simple sites are served by nginr's own HTTP/1.1 and HTTP/2 engines. That means static files, with or without <code>log</code>, <code>encode</code> and fixed <code>header</code> lines, or a plain <code>reverse_proxy</code>, with or without <code>log</code> and fixed <code>header</code> lines. <code>waf</code> and <code>ban</code> keep that lane for requests that have no body and look clean. They keep ready made response bytes per worker, write each burst of responses with one system call and keep every connection on the CPU core its packets arrive on. Anything unusual falls back to the full pipeline on the same connection. Turn this off with <code>fast_lane off</code>. The <a href="../architecture/">architecture page</a> walks through all of it.</p>
+<p>Simple sites are served by nginr's own HTTP/1.1, HTTP/2 and HTTP/3 engines. That means static files, with or without <code>log</code>, <code>encode</code> and fixed <code>header</code> lines, or a plain <code>reverse_proxy</code>, with or without <code>log</code> and fixed <code>header</code> lines. <code>waf</code> and <code>ban</code> keep that lane for requests that have no body and look clean. They keep ready made response bytes per worker, write each burst of responses with one system call and keep every connection on the CPU core its packets arrive on. Anything unusual falls back to the full pipeline on the same connection. Turn this off with <code>fast_lane off</code>. The <a href="../architecture/">architecture page</a> walks through all of it.</p>
 </section><section id="cli"><h2>CLI reference</h2>
 <div class="tscroll"><table><tr><th>Command</th><th>Does</th></tr>
 <tr><td><code>nginr run</code></td><td>Run in the foreground. <code>--config</code>, <code>--watch</code>, <code>--log-format json</code></td></tr>

@@ -6,10 +6,12 @@
 //! Everything else runs on the full pipeline in its own task and streams its response
 //! back, with back-pressure in both directions.
 
-use super::fields::Req;
+use super::fields::{Quick, Req};
 use super::hpack::Fields;
 use super::{Queue, files, qpack};
 use crate::http::{BoxError, Resp};
+use crate::proxy::fast::Form;
+use crate::proxy::fast::relay::{Out, Relay};
 use crate::server::{LocalRt, Server};
 use bytes::{Buf, Bytes};
 use http::{HeaderMap, StatusCode, header};
@@ -703,10 +705,19 @@ impl Conn {
         let (key, remote) = (self.env.key, self.env.remote.ip());
         let block = &mut self.block;
         let mut body = None;
-        let cached = r.from_cache(&rt, &key, remote, "HTTP/3.0", now, |hit, server| {
+        let quick = r.quick(&rt, &key, remote, "HTTP/3.0", now, |hit, server| {
             body = file_response(block, hit, server, now);
         });
-        if cached.is_some() {
+        if let Quick::Relay(r) = quick {
+            s.fin = true;
+            s.since = now;
+            let shared = Queue::new(&self.queued);
+            s.shared = Some(shared.clone());
+            let wire = self.wire(id);
+            s.task = Some(relay(r, Back { wire, shared }));
+            return Ok(());
+        }
+        if let Quick::Done(_) = quick {
             s.fin = true;
             s.out_end = true;
             s.out.push_back(Bytes::copy_from_slice(&self.block));
@@ -1194,6 +1205,104 @@ impl Body for ChanBody {
         self.left
             .map(http_body::SizeHint::with_exact)
             .unwrap_or_default()
+    }
+}
+
+/// How a proxied response gets back to the client, see [`crate::proxy::fast::relay`].
+struct Back {
+    wire: Wire,
+    shared: Arc<Queue>,
+}
+
+pub(crate) struct Coded;
+
+impl Form for Coded {
+    fn status(out: &mut Vec<u8>, status: u16, _: &str) {
+        qpack::put_status(out, status);
+    }
+    fn field(out: &mut Vec<u8>, name: &str, value: &[u8]) {
+        super::fields::lower(name, |n| qpack::put_field(out, n, value));
+    }
+    fn length(out: &mut Vec<u8>, n: u64) {
+        qpack::put_field(out, "content-length", n.to_string().as_bytes());
+    }
+    fn server(out: &mut Vec<u8>) {
+        qpack::put_named(out, qpack::SERVER, b"nginr");
+    }
+    fn date(out: &mut Vec<u8>) {
+        qpack::put_named(out, qpack::DATE, &super::date_bytes());
+    }
+    fn extra(out: &mut Vec<u8>, extra: &super::Extra) {
+        out.extend_from_slice(&extra.h3);
+    }
+}
+
+impl Back {
+    fn send(&self, b: Vec<u8>, last: bool) {
+        self.shared.add(b.len());
+        self.wire.send(match last {
+            true => Act::Last(b.into()),
+            false => Act::Write(b.into()),
+        });
+    }
+}
+
+/// Wrap a field section that was written behind room for its frame.
+fn framed(mut b: Vec<u8>) -> Vec<u8> {
+    let at = seal(&mut b);
+    b.drain(..at);
+    b
+}
+
+/// On its own, so that the size of the task is not on the stack for every request.
+#[inline(never)]
+fn relay(r: Box<Relay>, back: Back) -> tokio::task::AbortHandle {
+    tokio::spawn(r.run(back)).abort_handle()
+}
+
+impl Out for Back {
+    type Form = Coded;
+    fn begin() -> Vec<u8> {
+        let mut b = Vec::with_capacity(512);
+        b.extend_from_slice(&[0; 8]);
+        b.extend_from_slice(&qpack::PREFIX);
+        b
+    }
+    fn whole(&mut self, head: Vec<u8>, body: &[u8]) {
+        let mut b = framed(head);
+        if !body.is_empty() {
+            b.reserve_exact(body.len() + 16);
+            frame_head(&mut b, DATA, body.len());
+            b.extend_from_slice(body);
+        }
+        self.send(b, true);
+    }
+    fn head(&mut self, head: Vec<u8>) {
+        self.send(framed(head), false);
+    }
+    async fn data(&mut self, data: Bytes) -> bool {
+        let mut b = Vec::with_capacity(16);
+        frame_head(&mut b, DATA, data.len());
+        self.send(b, false);
+        self.shared.add(data.len());
+        if !self.wire.send(Act::Write(data)) {
+            return false;
+        }
+        self.shared.room().await;
+        !self.shared.is_closed()
+    }
+    fn end(&mut self, trailers: &[httparse::Header<'_>]) {
+        if !trailers.is_empty() {
+            let mut b = Self::begin();
+            for t in trailers {
+                Coded::field(&mut b, t.name, t.value);
+            }
+            self.send(framed(b), false);
+        }
+        self.wire.send(Act::End);
+    }
+    fn reset(&mut self) {
+        self.wire.send(Act::Reset);
     }
 }
 
