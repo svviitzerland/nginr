@@ -63,10 +63,7 @@ impl Access {
                         let p = args.next().ok_or_else(usage)?;
                         nets.extend(read_list(p).map_err(|e| format!("{}: {e}", n.loc()))?);
                     }
-                    _ => nets.push(
-                        Cidr::parse(a)
-                            .ok_or_else(|| format!("{}: invalid address '{a}'", n.loc()))?,
-                    ),
+                    _ => nets.extend(n.network(a)?),
                 }
             }
             rules.push(Rule {

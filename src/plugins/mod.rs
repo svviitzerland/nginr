@@ -1,12 +1,22 @@
-//! Plugins: small WebAssembly files that teach nginr something it does not know itself,
-//! for now DNS providers.
+//! Plugins: small WebAssembly files that teach nginr something it does not know itself.
 //!
 //! ```text
-//! nginr add hetzner
-//! tls {
-//!     dns hetzner {$HETZNER_TOKEN}
+//! nginr add oidc
+//! example.com {
+//!     plugin oidc https://accounts.google.com {$ID} {$SECRET} {
+//!         allow *@example.com
+//!     }
 //! }
 //! ```
+//!
+//! What a plugin is good for shows in the functions it has:
+//!
+//! | Function | Used by |
+//! |---|---|
+//! | `present`, `cleanup` | `tls { dns <plugin> }` |
+//! | `address` | `dynamic_dns <plugin>` |
+//! | `addresses` | `trusted_proxies`, `allow`, `deny` and others that take networks |
+//! | `request` | `plugin <plugin>` in a site |
 //!
 //! A plugin only computes. It has no files, no network, no environment and no clock. What it
 //! can do is ask nginr for a request to one of the hosts it names in its own description,
@@ -15,8 +25,11 @@
 //! Experimental: what a plugin has to look like, described in docs/plugins.md, may change.
 //! `API` goes up when it does.
 
+pub mod dyndns;
+pub mod lists;
+pub mod store;
+
 use crate::fetch::fetch;
-use crate::util::Cidr;
 use http::Method;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -24,13 +37,12 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use wasmi::{
-    Caller, Config, Engine, Extern, Linker, Memory, Module, Store, StoreLimits, StoreLimitsBuilder,
+    Caller, Config, Engine, Extern, Instance, Linker, Memory, Module, Store, StoreLimits,
+    StoreLimitsBuilder,
 };
 
 /// The version of the interface between nginr and plugins.
 const API: u32 = 1;
-/// Where the list of reviewed plugins is. `NGINR_PLUGINS` names another one.
-const LIST: &str = "https://raw.githubusercontent.com/svviitzerland/nginr-plugins/main/index.json";
 /// For everybody on this machine. Only root can write there, so not nginr itself.
 const SYSTEM: &str = "/usr/local/lib/nginr/plugins";
 
@@ -51,20 +63,45 @@ pub struct About {
     pub version: String,
     #[serde(default)]
     pub about: String,
-    /// The only hosts it can reach.
+    /// The only hosts it can reach. `{issuer}` is the one in the argument of that name.
     pub hosts: Vec<String>,
     /// What to write after its name in the config, such as `api token`.
     #[serde(default)]
     pub args: Vec<String>,
+    /// What may be written into the braces after that.
+    #[serde(default)]
+    pub options: Vec<String>,
+    /// Paths that are its own, such as the one a login comes back to. It gets them even if
+    /// a matcher sends it only other ones.
+    #[serde(default)]
+    pub paths: Vec<String>,
     /// How many seconds a new record takes to reach every name server.
     #[serde(default)]
     pub wait: Option<u64>,
 }
 
 impl About {
+    /// `oidc <issuer> <client id>`
     pub fn usage(&self) -> String {
         let args: String = self.args.iter().map(|a| format!(" <{a}>")).collect();
-        format!("dns {}{args}", self.name)
+        format!("{}{args}", self.name)
+    }
+
+    /// The hosts it can reach with these arguments.
+    fn reach(&self, args: &[String]) -> Result<Vec<String>, String> {
+        let one = |h: &String| {
+            let Some(name) = h.strip_prefix('{').and_then(|h| h.strip_suffix('}')) else {
+                return Ok(h.clone());
+            };
+            let at = self.args.iter().position(|a| a == name);
+            let v = at.and_then(|i| args.get(i)).map_or("", String::as_str);
+            let uri = v.parse::<http::Uri>().ok();
+            let uri = uri.filter(|u| u.scheme_str() == Some("https"));
+            let host = uri.and_then(|u| u.authority().map(|a| a.to_string()));
+            let host = host.filter(|h| !h.contains('@'));
+            host.ok_or_else(|| format!("{name} has to be an address with https://, not '{v}'"))
+        };
+        self.hosts.iter().map(one).collect()
     }
 
     fn check(&self) -> Result<(), String> {
@@ -75,6 +112,10 @@ impl About {
             ));
         }
         let host = |h: &String| {
+            let arg = h.strip_prefix('{').and_then(|h| h.strip_suffix('}'));
+            if let Some(a) = arg {
+                return self.args.iter().any(|x| x == a);
+            }
             h.contains('.')
                 && h.parse::<std::net::IpAddr>().is_err()
                 && h.bytes()
@@ -87,6 +128,11 @@ impl About {
             || !plain(&self.about)
             || !plain(&self.version)
             || !self.args.iter().all(plain)
+            || !self.options.iter().all(plain)
+            || !self
+                .paths
+                .iter()
+                .all(|p| plain(p) && p.starts_with("/.") && p.len() > 3)
         {
             return Err("its description is not valid".into());
         }
@@ -106,12 +152,20 @@ pub struct Plugin {
     module: Module,
 }
 
+/// A plugin with memory of its own.
+struct Live {
+    store: Store<State>,
+    inst: Instance,
+    calls: u32,
+}
+
 struct State {
     limits: StoreLimits,
     hosts: Vec<String>,
     /// Goes in place of the host, for tests and gateways.
     base: Option<String>,
-    rt: tokio::runtime::Handle,
+    /// Without one it can not ask for anything.
+    rt: Option<tokio::runtime::Handle>,
     left: u32,
     until: Instant,
 }
@@ -146,7 +200,11 @@ impl Plugin {
         })
     }
 
-    /// Call `present` or `cleanup`. Runs on a thread that may wait.
+    pub fn has(&self, f: &str) -> bool {
+        self.module.exports().any(|e| e.name() == f)
+    }
+
+    /// Call one of its functions, on a thread that may wait.
     pub async fn call(
         self: &Arc<Self>,
         what: &'static str,
@@ -155,34 +213,30 @@ impl Plugin {
     ) -> Result<Value, String> {
         let me = self.clone();
         let rt = tokio::runtime::Handle::current();
-        let secrets: Vec<String> = input["args"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .filter_map(|a| a.as_str())
-            .filter(|a| a.len() >= 6)
-            .map(str::to_string)
-            .collect();
-        let r = tokio::task::spawn_blocking(move || me.run(what, &input, base, rt)).await;
-        let r = r.unwrap_or_else(|e| Err(e.to_string()));
-        r.map_err(|e| {
-            // it ends up in the log
-            let mut e = e;
-            for s in &secrets {
-                e = e.replace(s, "***");
-            }
-            let e: String = e.chars().filter(|c| !c.is_control()).take(300).collect();
-            format!("{}: {e}", self.about.name)
-        })
+        let secrets = secrets(&input);
+        let r = tokio::task::spawn_blocking(move || {
+            let hosts = me.about.reach(&strings(&input["args"]))?;
+            me.start(hosts, base, Some(rt))?.call(what, &input)
+        });
+        let r = r.await.unwrap_or_else(|e| Err(e.to_string()));
+        r.map_err(|e| self.clean(e, &secrets))
     }
 
-    fn run(
+    /// An error as it may be seen: it ends up in the log.
+    fn clean(&self, mut e: String, secrets: &[String]) -> String {
+        for s in secrets {
+            e = e.replace(s, "***");
+        }
+        let e: String = e.chars().filter(|c| !c.is_control()).take(300).collect();
+        format!("{}: {e}", self.about.name)
+    }
+
+    fn start(
         &self,
-        what: &str,
-        input: &Value,
+        hosts: Vec<String>,
         base: Option<String>,
-        rt: tokio::runtime::Handle,
-    ) -> Result<Value, String> {
+        rt: Option<tokio::runtime::Handle>,
+    ) -> Result<Live, String> {
         let state = State {
             limits: StoreLimitsBuilder::new()
                 .memory_size(MEMORY)
@@ -191,16 +245,11 @@ impl Plugin {
                 .memories(1)
                 .tables(4)
                 .build(),
-            hosts: self.about.hosts.clone(),
+            hosts,
             base,
             rt,
             left: REQUESTS,
             until: Instant::now() + CALL,
-        };
-        let text = |e: wasmi::Error| match e.as_trap_code() {
-            Some(wasmi::TrapCode::OutOfFuel) => "stopped, it took too long".to_string(),
-            Some(t) => format!("crashed: {t}"),
-            None => e.to_string(),
         };
         let mut store = Store::new(&self.engine, state);
         store.limiter(|s| &mut s.limits);
@@ -212,27 +261,146 @@ impl Plugin {
         let inst = linker
             .instantiate_and_start(&mut store, &self.module)
             .map_err(text)?;
+        Ok(Live {
+            store,
+            inst,
+            calls: 0,
+        })
+    }
+}
+
+fn strings(v: &Value) -> Vec<String> {
+    let all = v.as_array().into_iter().flatten();
+    all.filter_map(|a| a.as_str()).map(str::to_string).collect()
+}
+
+/// The arguments, which may be passwords. An address is none.
+fn secrets(input: &Value) -> Vec<String> {
+    let mut v = strings(&input["args"]);
+    v.retain(|a| a.len() >= 6 && !a.contains("://"));
+    v
+}
+
+fn text(e: wasmi::Error) -> String {
+    match e.as_trap_code() {
+        Some(wasmi::TrapCode::OutOfFuel) => "stopped, it took too long".to_string(),
+        Some(t) => format!("crashed: {t}"),
+        None => e.to_string(),
+    }
+}
+
+impl Live {
+    /// After an error there is no telling what state it is in, so it is not used again.
+    fn call(&mut self, what: &str, input: &Value) -> Result<Value, String> {
+        let (store, inst) = (&mut self.store, &self.inst);
+        self.calls += 1;
+        store.data_mut().left = REQUESTS;
+        store.data_mut().until = Instant::now() + CALL;
+        store.set_fuel(FUEL).map_err(text)?;
         let mem = inst
-            .get_memory(&store, "memory")
+            .get_memory(&*store, "memory")
             .ok_or("it has no memory")?;
         let alloc = inst
-            .get_typed_func::<i32, i32>(&store, "alloc")
+            .get_typed_func::<i32, i32>(&*store, "alloc")
             .map_err(text)?;
         let f = inst
-            .get_typed_func::<(i32, i32), i64>(&store, what)
+            .get_typed_func::<(i32, i32), i64>(&*store, what)
             .map_err(text)?;
         let input = input.to_string();
-        let at = alloc.call(&mut store, input.len() as i32).map_err(text)?;
-        mem.write(&mut store, at as u32 as usize, input.as_bytes())
+        let at = alloc.call(&mut *store, input.len() as i32).map_err(text)?;
+        mem.write(&mut *store, at as u32 as usize, input.as_bytes())
             .map_err(|e| e.to_string())?;
-        let out = f.call(&mut store, (at, input.len() as i32)).map_err(text)?;
-        let out = slice(mem.data(&store), out).ok_or("its answer is outside of its memory")?;
+        let out = f.call(&mut *store, (at, input.len() as i32));
+        let at = out.map_err(text)?;
+        let out = slice(mem.data(&*store), at).ok_or("its answer is outside of its memory")?;
         let mut v: Value =
             serde_json::from_slice(out).map_err(|e| format!("its answer is not valid: {e}"))?;
+        if let Some(free) = inst.get_func(&*store, "free")
+            && let Ok(free) = free.typed::<(i32, i32), ()>(&*store)
+        {
+            let (ptr, len) = ((at as u64 >> 32) as i32, at as u32 as i32);
+            free.call(&mut *store, (ptr, len)).map_err(text)?;
+        }
         match v["err"].as_str() {
             Some(e) => Err(e.to_string()),
             None => Ok(v["ok"].take()),
         }
+    }
+}
+
+/// A plugin that is asked for every request. It is kept between them, with what it remembers.
+pub struct Pool {
+    pub plugin: Plugin,
+    args: Vec<String>,
+    options: Value,
+    hosts: Vec<String>,
+    base: Option<String>,
+    idle: parking_lot::Mutex<Vec<Live>>,
+    room: Arc<tokio::sync::Semaphore>,
+}
+
+/// How many run at once, each with a thread.
+const AT_ONCE: usize = 64;
+const KEEP: usize = 16;
+/// Starts afresh after that, in case it never frees memory.
+const CALLS: u32 = 10_000;
+
+impl Pool {
+    pub fn new(
+        plugin: Plugin,
+        args: Vec<String>,
+        options: Value,
+        base: Option<String>,
+    ) -> Result<Pool, String> {
+        let hosts = plugin.about.reach(&args)?;
+        if plugin.has("check") {
+            // it can not ask for anything here, only look at what is written
+            let input = json!({"args": args, "options": options});
+            let r = plugin.start(hosts.clone(), None, None);
+            r.and_then(|mut l| l.call("check", &input))?;
+        }
+        Ok(Pool {
+            plugin,
+            args,
+            options,
+            hosts,
+            base,
+            idle: Default::default(),
+            room: Arc::new(tokio::sync::Semaphore::new(AT_ONCE)),
+        })
+    }
+
+    pub async fn ask(self: &Arc<Self>, mut input: Value) -> Result<Value, String> {
+        input["args"] = json!(self.args);
+        input["options"] = self.options.clone();
+        let secrets = secrets(&input);
+        let wait = tokio::time::timeout(Duration::from_secs(10), self.room.clone().acquire_owned());
+        let Ok(Ok(room)) = wait.await else {
+            return Err(self.plugin.clean("too busy".into(), &[]));
+        };
+        let me = self.clone();
+        let rt = tokio::runtime::Handle::current();
+        let r = tokio::task::spawn_blocking(move || {
+            // held to the end, even if the client is gone by then
+            let _room = room;
+            let live = me.idle.lock().pop();
+            let mut live = match live {
+                Some(l) => l,
+                None => {
+                    let (hosts, base) = (me.hosts.clone(), me.base.clone());
+                    me.plugin.start(hosts, base, None)?
+                }
+            };
+            live.store.data_mut().rt = Some(rt);
+            let out = live.call("request", &input)?;
+            let mut idle = me.idle.lock();
+            if idle.len() < KEEP && live.calls < CALLS {
+                idle.push(live);
+            }
+            Ok(out)
+        });
+        let r = r.await.unwrap_or_else(|e| Err(e.to_string()));
+        r.map_err(|e| self.plugin.clean(e, &secrets))
     }
 }
 
@@ -306,7 +474,8 @@ fn send(s: &State, r: &Value) -> Result<(u16, String), String> {
     };
     let body = r["body"].as_str().unwrap_or("").to_string();
     let limit = REQUEST.min(s.until.saturating_duration_since(Instant::now()));
-    let (status, b) = s.rt.block_on(fetch(method, &to, &headers, body, limit))?;
+    let rt = s.rt.as_ref().ok_or("it can not ask for anything here")?;
+    let (status, b) = rt.block_on(fetch(method, &to, &headers, body, limit))?;
     Ok((status.as_u16(), String::from_utf8_lossy(&b).into_owned()))
 }
 
@@ -341,200 +510,46 @@ pub fn find(name: &str) -> Result<Option<Plugin>, String> {
     Ok(None)
 }
 
-/// What people look for as a plugin and already have.
-const BUILT_IN: &[(&str, &str)] = &[
-    ("waf", "write `waf` in a site"),
-    ("ban", "write `ban 10 in 1m for 1h` in a site"),
-    ("geoip", "write `geoip` in the global options"),
-    (
-        "crowdsec",
-        "write `crowdsec <url> <key>` in the global options",
-    ),
-    ("docker", "write `docker` in the global options"),
-    ("cache", "write `cache` in a site"),
-    ("rate-limit", "write `rate_limit 100r/s` in a site"),
-    ("cloudflare", "write `dns cloudflare <api token>` in `tls`"),
-    ("httpreq", "write `dns httpreq <url>` in `tls`"),
-];
-
-#[derive(Deserialize)]
-struct Listed {
-    name: String,
-    version: String,
-    #[serde(default)]
-    about: String,
-    url: String,
-    sha256: String,
-}
-
-#[derive(Deserialize)]
-struct List {
-    plugins: Vec<Listed>,
-}
-
-/// GET that follows redirects, which a download from GitHub needs. HTTPS all the way, except
-/// from this machine.
-async fn get(url: &str) -> Result<Vec<u8>, String> {
-    let mut url = url.to_string();
-    for _ in 0..5 {
-        let uri: http::Uri = url.parse().map_err(|_| format!("bad address {url}"))?;
-        let host = uri.host().unwrap_or("").trim_matches(['[', ']']);
-        let here = host == "localhost"
-            || (host.parse()).is_ok_and(|i| Cidr::parse("127.0.0.0/8").unwrap().contains(i));
-        if uri.scheme_str() != Some("https") && !here {
-            return Err(format!("{url} is not https"));
-        }
-        let (status, headers, body) =
-            crate::fetch::fetch_all(Method::GET, &url, &[], "", REQUEST).await?;
-        if status.is_redirection()
-            && let Some(l) = headers.get("location").and_then(|l| l.to_str().ok())
-        {
-            url = l.to_string();
-            continue;
-        }
-        if !status.is_success() {
-            return Err(format!("{url} answered {status}"));
-        }
-        if body.len() as u64 > MAX_FILE {
-            return Err(format!("{url} is too large"));
-        }
-        return Ok(body.to_vec());
-    }
-    Err("too many redirects".into())
-}
-
-async fn list() -> Result<Vec<Listed>, String> {
-    let from = std::env::var("NGINR_PLUGINS").unwrap_or_else(|_| LIST.into());
-    let b = match from.contains("://") {
-        true => get(&from).await,
-        false => read(Path::new(&from)),
-    };
-    let b = b.map_err(|e| format!("the list of plugins: {e}"))?;
-    let l: List = serde_json::from_slice(&b).map_err(|e| format!("the list of plugins: {e}"))?;
-    Ok(l.plugins)
-}
-
-/// Where `nginr add` puts them: for the whole machine if it may, else for this user.
-fn target() -> PathBuf {
-    if std::env::var_os("NGINR_DATA").is_none() && is_root() {
-        return SYSTEM.into();
-    }
-    crate::config::build::default_storage().join("plugins")
-}
-
-fn is_root() -> bool {
-    #[cfg(unix)]
-    {
-        // SAFETY: takes nothing and can not fail.
-        unsafe { libc::geteuid() == 0 }
-    }
-    #[cfg(not(unix))]
-    false
-}
-
-/// `nginr add <name or file>`. The message says how to go on.
-pub async fn add(what: &str) -> Result<String, String> {
-    if let Some((_, how)) = BUILT_IN.iter().find(|(n, _)| *n == what) {
-        return Ok(format!(
-            "{what} is built in, there is nothing to add: {how}"
+/// The installed plugin `name`, which has to have the function `f`.
+pub fn need(name: &str, f: &str) -> Result<Plugin, String> {
+    let p = find(name)?.ok_or_else(|| {
+        format!(
+            "'{name}' is not built in. If there is a plugin for it, `nginr add {name}` installs it"
+        )
+    })?;
+    if !p.has(f) {
+        return Err(format!(
+            "the plugin {name} is not made for this. It works as {}",
+            p.places().join(" or ")
         ));
     }
-    let file = what.ends_with(".wasm");
-    let (bytes, listed) = match file {
-        true => (read(Path::new(what))?, None),
-        false => {
-            let all = list().await?;
-            let Some(l) = all.into_iter().find(|l| l.name == what) else {
-                return Err(format!(
-                    "there is no plugin '{what}'. `nginr plugins` shows all of them"
-                ));
-            };
-            let b = get(&l.url).await?;
-            let sum = aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, &b);
-            let hex: String = sum.as_ref().iter().map(|b| format!("{b:02x}")).collect();
-            if !hex.eq_ignore_ascii_case(&l.sha256) {
-                return Err(format!(
-                    "{what}: the download is not the file that was reviewed. Nothing was installed"
-                ));
-            }
-            (b, Some(l))
-        }
-    };
-    let p = Plugin::load(&bytes).map_err(|e| format!("{what}: {e}"))?;
-    let a = &p.about;
-    if listed.as_ref().is_some_and(|l| l.name != a.name) {
-        return Err(format!("{what}: the file is another plugin, {}", a.name));
-    }
-    let dir = target();
-    std::fs::create_dir_all(&dir).map_err(|e| format!("creating {}: {e}", dir.display()))?;
-    let to = dir.join(format!("{}.wasm", a.name));
-    crate::tls::internal::write_atomic(&to, &bytes, 0o644)?;
-    let mut out = format!("✓ {} {}", a.name, a.version);
-    if !a.about.is_empty() {
-        out += &format!("  {}", a.about);
-    }
-    if listed.is_none() {
-        out += "\n  from a file, nobody has reviewed it for you";
-    }
-    out += &format!(
-        "\n  can only talk to {}\n  write in `tls`:  {}",
-        a.hosts.join(", "),
-        a.usage()
-    );
-    Ok(out)
+    Ok(p)
 }
 
-pub fn remove(name: &str) -> Result<String, String> {
-    let mut gone = false;
-    if good_name(name) {
-        for d in places() {
-            let p = d.join(format!("{name}.wasm"));
-            if p.exists() {
-                std::fs::remove_file(&p).map_err(|e| format!("removing {}: {e}", p.display()))?;
-                gone = true;
-            }
-        }
-    }
-    match gone {
-        true => Ok(format!("✓ {name} is removed")),
-        false => Err(format!("{name} is not installed")),
+impl Plugin {
+    /// Where in a config it can be used.
+    pub fn places(&self) -> Vec<String> {
+        let u = self.about.usage();
+        let name = &self.about.name;
+        let all = [
+            ("present", format!("`dns {u}` in `tls`")),
+            (
+                "address",
+                format!("`dynamic_dns {u}` in the global options"),
+            ),
+            (
+                "addresses",
+                format!("`trusted_proxies {name}` or `deny {name}`"),
+            ),
+            ("request", format!("`plugin {u}` in a site")),
+        ];
+        let used = all.into_iter().filter(|(f, _)| self.has(f));
+        used.map(|(_, how)| how).collect()
     }
 }
 
-/// What is installed and what there is.
-pub async fn show() -> String {
-    let mut have: Vec<(String, String, String)> = Vec::new();
-    for d in places() {
-        for f in std::fs::read_dir(d).into_iter().flatten().flatten() {
-            let p = f.path();
-            let name = p.file_stem().unwrap_or_default().to_string_lossy();
-            let wasm = p.extension().is_some_and(|e| e == "wasm");
-            if !wasm || have.iter().any(|h| h.0 == name) {
-                continue;
-            }
-            let (v, a) = match read(&p).and_then(|b| Plugin::load(&b)) {
-                Ok(p) => (p.about.version, p.about.about),
-                Err(e) => ("broken".into(), e),
-            };
-            have.push((name.into_owned(), v, a));
-        }
-    }
-    let line = |mark: &str, n: &str, v: &str, a: &str| format!("{mark} {n:<16} {v:<10} {a}\n");
-    let mut out = String::new();
-    let (all, down) = match list().await {
-        Ok(l) => (l, None),
-        Err(e) => (Vec::new(), Some(e)),
-    };
-    for (n, v, a) in &have {
-        let new = all.iter().find(|l| l.name == *n && l.version != *v);
-        let new = new.map(|l| format!(" ({} is out, run `nginr add {n}`)", l.version));
-        out += &line("✓", n, v, &format!("{a}{}", new.unwrap_or_default()));
-    }
-    for l in all.iter().filter(|l| !have.iter().any(|h| h.0 == l.name)) {
-        out += &line(" ", &l.name, &l.version, &l.about);
-    }
-    if let Some(e) = down {
-        out += &format!("{e}\n");
-    }
-    out + "\n✓ is installed. Add one with `nginr add <name>`. Plugins are experimental and may still change\n"
+/// The paths that belong to the plugin of a `plugin` directive.
+pub fn paths(n: &crate::config::parser::Node) -> Result<Vec<String>, String> {
+    let p = n.args.first().map_or(Ok(None), |name| find(name))?;
+    Ok(p.map_or(Vec::new(), |p| p.about.paths))
 }

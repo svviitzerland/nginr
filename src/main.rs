@@ -111,7 +111,7 @@ enum Cmd {
         #[arg(long)]
         out: Option<PathBuf>,
     },
-    /// Install plugins, such as DNS providers: nginr add hetzner (experimental)
+    /// Install plugins, such as login or DNS providers: nginr add oidc (experimental)
     Add {
         /// Names from `nginr plugins`, or .wasm files of your own
         #[arg(required = true)]
@@ -357,7 +357,7 @@ fn main() {
         Cmd::Add { plugins } => plugin_work(async {
             let mut code = 0;
             for p in &plugins {
-                code |= say(nginr::plugins::add(p).await);
+                code |= say(nginr::plugins::store::add(p).await);
             }
             if code == 0 {
                 println!("\nA running nginr uses it after `nginr reload`.");
@@ -366,9 +366,9 @@ fn main() {
         }),
         Cmd::Remove { plugins } => plugins
             .iter()
-            .fold(0, |c, p| c | say(nginr::plugins::remove(p))),
+            .fold(0, |c, p| c | say(nginr::plugins::store::remove(p))),
         Cmd::Plugins => plugin_work(async {
-            print!("{}", nginr::plugins::show().await);
+            print!("{}", nginr::plugins::store::show().await);
             0
         }),
         Cmd::Trust => match nginr::tls::internal::trust(&nginr::config::build::default_storage()) {

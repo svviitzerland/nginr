@@ -176,10 +176,11 @@ You should not have to choose between fast, easy and secure.
 
 **Security**
 * Automatic HTTPS with ACME, plus a local CA for `localhost` and `*.test`
-* Wildcard certificates through DNS, with Cloudflare, a service of your own or an experimental [plugin](docs/plugins.md) for Route 53, Hetzner and netcup
+* Wildcard certificates through DNS, with Cloudflare, a service of your own or a [plugin](docs/plugins.md) for Route 53, Hetzner, netcup and DuckDNS
 * Web application firewall, automatic bans and block lists from CrowdSec
 * `challenge`, a small puzzle for browsers that keeps scrapers out
 * `forward_auth` for Authelia, Authentik, oauth2-proxy and others
+* Experimental [plugins](docs/plugins.md), such as login with Google or Keycloak and the addresses of Cloudflare
 * Basic auth, allow and deny lists for addresses and countries, rate limiting and request size limits
 
 **Operations**

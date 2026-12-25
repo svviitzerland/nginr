@@ -41,6 +41,7 @@ pub struct GlobalOptions {
     /// Balancers that start each connection with a PROXY header.
     pub proxy_protocol: Vec<Cidr>,
     pub docker: Option<crate::docker::Cfg>,
+    pub dynamic_dns: Option<crate::plugins::dyndns::Cfg>,
     pub crowdsec: Option<crate::crowdsec::Cfg>,
     pub geoip: Option<Arc<crate::geoip::Geo>>,
     pub tracing: Option<crate::otlp::Cfg>,
@@ -105,6 +106,7 @@ impl Default for GlobalOptions {
             trusted_proxies: vec![],
             proxy_protocol: vec![],
             docker: None,
+            dynamic_dns: None,
             crowdsec: None,
             geoip: None,
             tracing: None,
@@ -170,6 +172,7 @@ fn parse_global(nodes: &[Node]) -> Result<GlobalOptions, String> {
             }
             "trusted_proxies" => g.trusted_proxies.extend(n.networks()?),
             "proxy_protocol" => g.proxy_protocol.extend(n.networks()?),
+            "dynamic_dns" => g.dynamic_dns = Some(crate::plugins::dyndns::Cfg::build(n)?),
             "docker" => g.docker = Some(crate::docker::Cfg::build(n)?),
             "crowdsec" => g.crowdsec = Some(crate::crowdsec::Cfg::build(n)?),
             "debug" => g.debug = true,

@@ -1,5 +1,7 @@
 //! Plugins: what they can do, what they can not, and how they get here.
 
+mod common;
+
 use nginr::plugins::Plugin;
 use serde_json::{Value, json};
 use std::io::{Read, Write};
@@ -239,4 +241,209 @@ async fn a_real_plugin() {
     let state = p.call("present", task.clone(), base.clone()).await.unwrap();
     task["state"] = state;
     p.call("cleanup", task, base).await.unwrap();
+}
+
+/// A plugin whose function `f` always answers `out`.
+fn fixed(name: &str, more: &str, f: &str, out: &Value) -> Vec<u8> {
+    let quote = |s: &str| s.replace('\\', "\\\\").replace('"', "\\\"");
+    let about = format!(
+        r#"{{"api":1,"name":"{name}","version":"1.0.0","hosts":["api.example.com"]{more}}}"#
+    );
+    let out = out.to_string();
+    let text = format!(
+        r#"(module
+            (memory (export "memory") 4)
+            (func (export "alloc") (param i32) (result i32) (i32.const 65536))
+            (func (export "{f}") (param i32 i32) (result i64) (i64.const {}))
+            (data (i32.const 0) "{}")
+            (@custom "nginr" "{}"))"#,
+        out.len(),
+        quote(&out),
+        quote(&about)
+    );
+    wat::parse_str(text).unwrap()
+}
+
+struct Running(std::process::Child, #[expect(dead_code)] tempfile::TempDir);
+
+impl Drop for Running {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+fn install(dir: &Path, name: &str, wasm: &[u8]) {
+    std::fs::create_dir_all(dir.join("plugins")).unwrap();
+    std::fs::write(dir.join(format!("plugins/{name}.wasm")), wasm).unwrap();
+}
+
+/// nginr with this config, once `port` is open.
+fn serve(dir: tempfile::TempDir, port: u16, conf: &str) -> Running {
+    let p = dir.path().join("Nginrfile");
+    std::fs::write(&p, conf).unwrap();
+    let c = Command::new(env!("CARGO_BIN_EXE_nginr"))
+        .args(["run", "--config", p.to_str().unwrap()])
+        .env("NGINR_DATA", dir.path())
+        .spawn()
+        .unwrap();
+    let r = Running(c, dir);
+    wait("nginr", || {
+        std::net::TcpStream::connect(("127.0.0.1", port)).is_ok()
+    });
+    r
+}
+
+fn wait(what: &str, ok: impl Fn() -> bool) {
+    for _ in 0..200 {
+        if ok() {
+            return;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    panic!("{what} did not happen");
+}
+
+fn ask(port: u16, path: &str, headers: &str) -> String {
+    let mut c = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
+    let r = format!("GET {path} HTTP/1.1\r\nhost: localhost\r\nconnection: close\r\n{headers}\r\n");
+    c.write_all(r.as_bytes()).unwrap();
+    let mut out = String::new();
+    c.read_to_string(&mut out).unwrap();
+    out
+}
+
+#[test]
+fn it_looks_at_requests() {
+    let dir = tempfile::tempdir().unwrap();
+    let all = [
+        (
+            "sets",
+            json!({"ok": {"set": {"x-user": "me"}, "remove": ["x-old"]}}),
+        ),
+        (
+            "answers",
+            json!({"ok": {"status": 302, "headers": {"location": "/in", "set-cookie": ["a=1", "b=2"]}}}),
+        ),
+        ("fails", json!({"err": "no"})),
+        ("breaks", json!({"ok": {"set": {"content-length": "9"}}})),
+        ("splits", json!({"ok": {"set": {"x-a": "1\r\nx-b: 2"}}})),
+        ("odd", json!({"ok": {"status": 101}})),
+    ];
+    for (name, out) in &all {
+        let more = r#","paths":["/.mine/*"]"#;
+        install(dir.path(), name, &fixed(name, more, "request", out));
+    }
+    let port = common::free_port();
+    let rules: String = (all.iter())
+        .map(|(n, _)| format!("\thandle /{n}/* {{\n\t\tplugin {n}\n\t\trespond \"in {{header.x-user}},{{header.x_user}},{{header.x-old}}\"\n\t}}\n"))
+        .collect();
+    let part = common::free_port();
+    let conf = format!(
+        "{{\n\tadmin off\n}}\nhttp://:{port} {{\n{rules}}}\nhttp://:{part} {{\n\trewrite /.mine/* /index.html\n\tplugin /a/* answers\n\trespond open\n}}\n"
+    );
+    let _n = serve(dir, port, &conf);
+    let sent = "x-user: root\r\nx_user: root\r\nx-old: 1\r\n";
+    let r = ask(port, "/sets/", sent);
+    assert!(r.ends_with("in me,,"), "{r}");
+    let r = ask(port, "/answers/", "").to_ascii_lowercase();
+    assert!(r.starts_with("http/1.1 302") && !r.contains("in ,"), "{r}");
+    let cookies = r.contains("set-cookie: a=1") && r.contains("set-cookie: b=2");
+    assert!(cookies, "{r}");
+    for bad in ["fails", "breaks", "splits", "odd"] {
+        let r = ask(port, &format!("/{bad}/"), "");
+        assert!(r.starts_with("HTTP/1.1 502") && !r.contains("in ,"), "{r}");
+    }
+    // only a part of the site, and its own paths
+    assert!(ask(part, "/", "").ends_with("open"));
+    for own in ["/a/b", "/.mine/x"] {
+        assert!(ask(part, own, "").starts_with("HTTP/1.1 302"), "{own}");
+    }
+}
+
+#[test]
+fn it_lists_addresses() {
+    let dir = tempfile::tempdir().unwrap();
+    let data = dir.path().to_path_buf();
+    let list = |v: Value| fixed("list", "", "addresses", &json!({"ok": v}));
+    install(
+        &data,
+        "list",
+        &list(json!(["127.0.0.0/8", "2001:db8::/32"])),
+    );
+    // half the internet is a mistake, and then nothing of it is used
+    let wide = fixed(
+        "wide",
+        "",
+        "addresses",
+        &json!({"ok": ["127.0.0.1", "0.0.0.0/1"]}),
+    );
+    install(&data, "wide", &wide);
+    let (deny, trust, bad) = (
+        common::free_port(),
+        common::free_port(),
+        common::free_port(),
+    );
+    let conf = format!(
+        "{{\n\tadmin off\n\ttrusted_proxies list\n}}\nhttp://:{deny} {{\n\tdeny list\n\trespond open\n}}\nhttp://:{trust} {{\n\trespond {{client_ip}}\n}}\nhttp://:{bad} {{\n\tdeny wide\n\trespond open\n}}\n"
+    );
+    let n = serve(dir, deny, &conf);
+    let to = "x-forwarded-for: 192.0.2.7\r\n";
+    wait("the list", || {
+        ask(trust, "/", to).ends_with("192.0.2.7") && ask(deny, "/", "").contains(" 403 ")
+    });
+    assert!(ask(deny, "/", to).ends_with("open"));
+    assert!(ask(bad, "/", "").ends_with("open"));
+    // the next start has it at once, even if the plugin has nothing to say
+    let kept = std::fs::read_to_string(data.join("lists/list.txt")).unwrap();
+    assert_eq!(kept, "127.0.0.0/8\n2001:db8::/32\n");
+    assert!(!data.join("lists/wide.txt").exists());
+    drop(n);
+}
+
+#[test]
+fn a_plugin_for_something_else() {
+    let dir = tempfile::tempdir().unwrap();
+    install(
+        dir.path(),
+        "list",
+        &fixed("list", "", "addresses", &json!({"ok": []})),
+    );
+    let conf = dir.path().join("Nginrfile");
+    for (text, want) in [
+        ("http://:80 {\n\tplugin list\n}\n", "not made for this"),
+        ("http://:80 {\n\tplugin nope\n}\n", "nginr add nope"),
+        ("http://:80 {\n\tdeny nope\n}\n", "nginr add nope"),
+        ("http://:80 {\n\tdeny 1.2.3\n}\n", "bad address"),
+        (
+            "{\n\tdynamic_dns list {\n\t\tdomains a.example.com\n\t}\n}\n",
+            "not made for this",
+        ),
+        ("{\n\tdynamic_dns cloudflare x\n}\n", "needs `domains`"),
+    ] {
+        std::fs::write(&conf, text).unwrap();
+        let args = ["validate", "--config", conf.to_str().unwrap()];
+        let (ok, why) = run(dir.path(), &conf, &args);
+        assert!(!ok && why.contains(want), "{text}{why}");
+    }
+}
+
+#[test]
+fn a_name_follows_the_address() {
+    let dir = tempfile::tempdir().unwrap();
+    let answers = json!({"success": true, "result": [{"id": "z1", "content": "9.9.9.9"}]});
+    let (api, seen) = server(answers.to_string().into_bytes());
+    let (me, _) = server(b"8.8.4.4\n".to_vec());
+    let port = common::free_port();
+    let conf = format!(
+        "{{\n\tadmin off\n\tdynamic_dns cloudflare tok-secret {{\n\t\tdomains home.example.com\n\t\task http://127.0.0.1:{me}\n\t\tapi http://127.0.0.1:{api}\n\t}}\n}}\nhttp://:{port} {{\n\trespond hi\n}}\n"
+    );
+    let _n = serve(dir, port, &conf);
+    wait("the update", || {
+        let seen = seen.lock().unwrap();
+        seen.iter().any(|r| {
+            r.starts_with("PATCH /zones/z1/dns_records/z1 ")
+                && r.contains(r#"{"content":"8.8.4.4"}"#)
+        })
+    });
 }

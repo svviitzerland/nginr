@@ -113,15 +113,21 @@ impl Dns {
             },
             ["cloudflare" | "httpreq", ..] | [] => return Err(usage()),
             [name, args @ ..] => {
-                let found = crate::plugins::find(name).map_err(|e| format!("{}: {e}", n.loc()))?;
-                let plugin = found.ok_or_else(|| {
-                    format!(
-                        "{}: '{name}' is not built in. If there is a plugin for it, `nginr add {name}` installs it",
-                        n.loc()
-                    )
-                })?;
+                // `dynamic_dns` looks for its function itself
+                let f = if n.name == "dynamic_dns" {
+                    "address"
+                } else {
+                    "present"
+                };
+                let plugin =
+                    crate::plugins::need(name, f).map_err(|e| format!("{}: {e}", n.loc()))?;
                 if args.len() != plugin.about.args.len() {
-                    return Err(format!("{}: usage: {}", n.loc(), plugin.about.usage()));
+                    return Err(format!(
+                        "{}: usage: {} {}",
+                        n.loc(),
+                        n.name,
+                        plugin.about.usage()
+                    ));
                 }
                 if let Some(w) = plugin.about.wait {
                     wait = wait.or(Some(Duration::from_secs(w.min(3600))));
@@ -168,6 +174,58 @@ impl Dns {
                     zone: String::new(),
                     id: input.to_string(),
                 })
+            }
+        }
+    }
+
+    /// Whether this provider can point a name somewhere.
+    pub fn can_address(&self) -> Result<(), String> {
+        match &self.provider {
+            Provider::HttpReq { .. } => Err("httpreq can only set TXT records".into()),
+            _ => Ok(()),
+        }
+    }
+
+    /// Point `name` to `ip` and nowhere else of that family.
+    pub async fn address(&self, name: &str, ip: std::net::IpAddr) -> Result<(), String> {
+        let kind = if ip.is_ipv4() { "A" } else { "AAAA" };
+        match &self.provider {
+            Provider::Cloudflare { api, token } => {
+                // the name can be a zone itself
+                let zone = zone(api, token, &format!("x.{name}")).await?;
+                let url = format!("{api}/zones/{zone}/dns_records");
+                let find = format!("{url}?type={kind}&name={name}");
+                let have = cloudflare(Method::GET, &find, token, None).await?;
+                let have = have.as_array().map(Vec::as_slice).unwrap_or_default();
+                let ip = ip.to_string();
+                match have {
+                    [] => {
+                        let rec = json!({"type": kind, "name": name, "content": ip, "ttl": 60});
+                        cloudflare(Method::POST, &url, token, Some(rec)).await?;
+                    }
+                    [r] if r["content"] == ip.as_str() => {}
+                    // only the address, so that it stays proxied if it is
+                    [r] => {
+                        let id = r["id"].as_str().ok_or("cloudflare: no record id")?;
+                        let to = format!("{url}/{id}");
+                        let new = json!({"content": ip});
+                        cloudflare(Method::PATCH, &to, token, Some(new)).await?;
+                    }
+                    _ => {
+                        return Err(format!(
+                            "cloudflare: there are {} {kind} records with this name, delete all but one",
+                            have.len()
+                        ));
+                    }
+                }
+                Ok(())
+            }
+            Provider::HttpReq { .. } => self.can_address(),
+            Provider::Plugin { plugin, args, api } => {
+                let mut input = task(name, "", args);
+                input["type"] = json!(kind);
+                input["ip"] = json!(ip.to_string());
+                plugin.call("address", input, api.clone()).await.map(|_| ())
             }
         }
     }
