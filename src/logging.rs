@@ -653,6 +653,32 @@ mod tests {
             .remove(0)
     }
 
+    /// A disk without room must not cost the lines that are already there.
+    #[test]
+    fn lines_that_can_not_be_written_roll_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("a.log");
+        let roll = Roll {
+            size: 10,
+            keep: 2,
+            keep_for: None,
+        };
+        let mut a = LogFile::shared(&p, Some(roll)).unwrap();
+        a.write_all(b"one 111\n").unwrap();
+        // a handle that only reads refuses every line, as a full disk does
+        let good = std::mem::replace(&mut a.file.lock().file, std::fs::File::open(&p).unwrap());
+        a.file.lock().failing = true;
+        for _ in 0..5 {
+            assert!(a.write_all(b"two 222\n").is_err());
+        }
+        assert!(!dir.path().join("a.log.1").exists());
+        assert_eq!(a.file.lock().size, 8);
+        a.file.lock().file = good;
+        a.write_all(b"3\n").unwrap();
+        assert!(!a.file.lock().failing);
+        assert_eq!(std::fs::read_to_string(&p).unwrap(), "one 111\n3\n");
+    }
+
     #[test]
     fn files_roll_and_come_back() {
         let dir = tempfile::tempdir().unwrap();

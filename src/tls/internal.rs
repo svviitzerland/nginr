@@ -355,6 +355,26 @@ fn days_from_now(days: i64) -> time::OffsetDateTime {
 mod tests {
     use super::*;
 
+    /// Made while the clock of the machine stood at the year 2000.
+    #[test]
+    fn an_expired_authority_is_replaced() {
+        crate::init_crypto();
+        let d = tempfile::tempdir().unwrap();
+        let crt = init(d.path()).unwrap();
+        assert!(!expired(&std::fs::read(&crt).unwrap()));
+        let key = std::fs::read_to_string(crt.with_file_name("root.key")).unwrap();
+        let mut p = CertificateParams::new(Vec::<String>::new()).unwrap();
+        p.is_ca = IsCa::Ca(BasicConstraints::Constrained(0));
+        p.not_before = rcgen::date_time_ymd(2000, 1, 1);
+        p.not_after = rcgen::date_time_ymd(2009, 12, 29);
+        let old = p.self_signed(&KeyPair::from_pem(&key).unwrap()).unwrap();
+        std::fs::write(&crt, old.pem()).unwrap();
+        init(d.path()).unwrap();
+        assert!(!expired(&std::fs::read(&crt).unwrap()));
+        let kept = std::fs::read(crt.with_file_name("root.crt.broken")).unwrap();
+        assert_eq!(kept, old.pem().into_bytes());
+    }
+
     #[test]
     fn an_authority_is_replaced_only_if_it_is_broken() {
         crate::init_crypto();
