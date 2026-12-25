@@ -155,8 +155,19 @@ impl SiteStats {
     }
 }
 
+/// Every site with its answers by hundreds, and how long they took together.
+pub fn sites() -> Vec<serde_json::Value> {
+    let all = SITES.lock();
+    all.iter()
+        .map(|s| {
+            let n: Vec<u64> = s.status.iter().map(Counter::get).collect();
+            serde_json::json!({"name": s.name, "status": n, "micros": s.micros.get()})
+        })
+        .collect()
+}
+
 /// A label value as the exposition format wants it.
-fn label(v: &str) -> String {
+pub(crate) fn label(v: &str) -> String {
     v.replace('\\', "\\\\")
         .replace('"', "\\\"")
         .replace('\n', "\\n")
@@ -368,6 +379,7 @@ pub fn render() -> String {
         "gauge",
         &|u| (u.last_latency_ms / 1000.0).to_string(),
     );
+    crate::ai::stats::render(&mut s);
     s
 }
 

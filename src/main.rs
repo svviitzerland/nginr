@@ -2,6 +2,8 @@ use clap::{Parser, Subcommand};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+mod cli;
+
 #[global_allocator]
 static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
@@ -102,6 +104,15 @@ enum Cmd {
         #[arg(long, default_value_t = 12)]
         cost: u32,
     },
+    /// Providers, models and keys of `ai` in a running server (experimental)
+    #[command(subcommand)]
+    Ai(cli::Ai),
+    /// Sites in a running server, without the Nginrfile (experimental)
+    #[command(subcommand)]
+    Site(cli::Site),
+    /// The web interface, a plugin: `nginr add ui` (experimental)
+    #[command(subcommand)]
+    Ui(cli::Ui),
     /// Convert an nginx config into an Nginrfile
     Adapt {
         /// Path to nginx.conf (or a sites-enabled file)
@@ -353,6 +364,9 @@ fn main() {
                 }
             }
         }
+        Cmd::Ai(c) => cli::ai(c),
+        Cmd::Site(c) => cli::site(c),
+        Cmd::Ui(c) => cli::ui(c),
         Cmd::Adapt { nginx, out } => adapt(&nginx, out.as_deref()),
         Cmd::Add { plugins } => plugin_work(async {
             let mut code = 0;
@@ -525,41 +539,15 @@ async fn watch_file(server: std::sync::Arc<nginr::server::Server>, path: PathBuf
     }
 }
 
-/// Minimal blocking HTTP/1.1 client for the admin API (keeps the CLI dependency-free).
 fn admin_call(address: &str, method: &str, path: &str, body: Option<String>) -> i32 {
-    use std::io::{Read, Write};
-    let addr = if address.starts_with("localhost:") {
-        address.replacen("localhost", "127.0.0.1", 1)
-    } else {
-        address.to_string()
-    };
-    let mut s = match std::net::TcpStream::connect(&addr) {
-        Ok(s) => s,
-        Err(e) => {
-            eprintln!("cannot reach admin API at {address}: {e} (is nginr running?)");
-            return 1;
+    match cli::admin(address, method, path, &body.unwrap_or_default()) {
+        Ok(text) => {
+            println!("{text}");
+            0
         }
-    };
-    let _ = s.set_read_timeout(Some(Duration::from_secs(60)));
-    let body = body.unwrap_or_default();
-    let req = format!(
-        "{method} {path} HTTP/1.1\r\nHost: localhost\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-        body.len()
-    );
-    if let Err(e) = s.write_all(req.as_bytes()) {
-        eprintln!("{e}");
-        return 1;
-    }
-    let mut resp = String::new();
-    let _ = s.read_to_string(&mut resp);
-    let (head, payload) = resp.split_once("\r\n\r\n").unwrap_or((&resp, ""));
-    let ok = head.starts_with("HTTP/1.1 2");
-    let text = payload.trim();
-    if ok {
-        println!("{text}");
-        0
-    } else {
-        eprintln!("{text}");
-        1
+        Err(e) => {
+            eprintln!("{e}");
+            1
+        }
     }
 }

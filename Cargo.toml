@@ -1,8 +1,8 @@
 [package]
 name = "nginr"
-version = "0.4.1"
+version = "0.5.0"
 license = "Apache-2.0"
-description = "Fast as nginx. Easy as Caddy. Secure by default."
+description = "Fast as nginx. Easy as Caddy. Secure for web and AI."
 repository = "https://github.com/svviitzerland/nginr"
 edition = "2024"
 
@@ -41,7 +41,7 @@ rcgen = { version = "0.14.12", default-features = false, features = ["aws_lc_rs"
 regex = "1.13.2"
 rustls = { version = "0.23.49", default-features = false, features = ["std", "tls12", "logging", "aws_lc_rs", "prefer-post-quantum"] }
 serde = { version = "1.0.230", features = ["derive"] }
-serde_json = "1.0.157"
+serde_json = { version = "1.0.157", features = ["preserve_order", "raw_value"] }
 socket2 = { version = "0.6.7", features = ["all"] }
 thiserror = "2.0.21"
 time = "0.3.55"

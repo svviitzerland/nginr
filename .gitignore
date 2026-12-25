@@ -2,6 +2,10 @@
 /reference
 .DS_Store
 
+# made by .github/scripts/llms.py
+/site/llms-full.txt
+/site/docs/index.html.md
+
 # design tooling
 PRODUCT.md
 DESIGN.md

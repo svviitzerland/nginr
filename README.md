@@ -6,7 +6,9 @@
   </picture>
 </p>
 
-<h3 align="center">Fast as nginx. Easy as Caddy. Secure by default.</h3>
+<h3 align="center">Fast as nginx. Easy as Caddy. Secure for web and AI.</h3>
+
+<p align="center">A web server, reverse proxy, load balancer and AI gateway in Rust.</p>
 
 <p align="center">
   <a href="https://svviitzerland.github.io/nginr/">Website</a> ·
@@ -27,10 +29,24 @@
 </p>
 
 <p align="center">
-  <a href="https://svviitzerland.github.io/nginr/"><img alt="Visitors pass through nginr to three apps" src="assets/machine.gif" width="830"></a>
+  <a href="https://svviitzerland.github.io/nginr/"><img alt="Visitors and apps that use AI pass through nginr, to three apps in orange and three AI models in blue" src="assets/machine.gif" width="830"></a>
 </p>
 
-nginr (say "engine rust") is a web server, reverse proxy and load balancer written in Rust.
+nginr is said "engine rust". In the picture orange is the web and blue is AI, and both take the same door.
+
+One small file covers both.
+
+```nginr
+app.example.com {
+	reverse_proxy localhost:3000
+}
+
+ai.example.com {
+	ai
+}
+```
+
+The first site puts your app behind HTTPS. The second is one address for Claude, GPT, Ollama and the rest.
 
 It takes the best ideas in web serving and puts them in one small binary.
 
@@ -52,17 +68,16 @@ Try it right away. This serves the folder you are in on `localhost:8080`.
 nginr file-server --root . --browse
 ```
 
-When you have a domain, put an app behind it. That one line is a real HTTPS site.
+For your own sites and your AI, write an `Nginrfile` like the one above and start it with `nginr run`. Docker, systemd and other ways are in the [install guide](docs/install.md). To let an AI write it, give it [llms.txt](https://svviitzerland.github.io/nginr/llms.txt).
 
-```sh
-nginr reverse-proxy --from example.com --to localhost:3000
-```
+## For the web
 
-For more than one site, write an `Nginrfile` and start it with `nginr run`. Docker, systemd and other ways are in the [install guide](docs/install.md).
+The three lines for `app.example.com` are all you write. The certificate, its renewal, the redirect, HTTP/2, WebSockets and the forwarded headers are all there.
 
-## You have written this before
+<details>
+<summary><b>The same app in nginx</b></summary>
 
-One app behind HTTPS, in nginx.
+<br>
 
 ```nginx
 server {
@@ -93,15 +108,53 @@ server {
 
 Then you set up Certbot, and hope the renewal still works in three months.
 
-Here is the same app in nginr.
+</details>
 
-```nginr
-app.example.com {
-	reverse_proxy localhost:3000
-}
+No file at all works too.
+
+```sh
+nginr reverse-proxy --from example.com --to localhost:3000
 ```
 
-The certificate, its renewal, the redirect, HTTP/2, WebSockets and the forwarded headers are all still there. You just stop writing them.
+## For AI (experimental)
+
+The word `ai` is all you write. Then add your models and generate a key for each app.
+
+```sh
+nginr ai add anthropic      # asks for your key and keeps it encrypted
+nginr ai add ollama         # the model on your own machine
+nginr ai key web            # generates a key for your app
+```
+
+Point your app at nginr. It keeps the SDK it has.
+
+```sh
+export OPENAI_BASE_URL=https://ai.example.com/v1
+export OPENAI_API_KEY=nginr-...
+```
+
+The real keys stay on the server, and each app gets its own, with a limit if you want one. An app made for OpenAI can use Claude and the other way round. If one model is down, the next one answers. [How it works](docs/ai.md)
+
+## Rather click than type? (experimental)
+
+There is a web interface for your sites, your AI and who gets in. It is a plugin, so there is no page and no login on your server until you add it.
+
+```sh
+sudo nginr add ui
+nginr ui password
+```
+
+<p align="center">
+  <a href="docs/ui.md">
+    <picture>
+      <source media="(prefers-color-scheme: dark)" srcset="assets/ui-dark.png">
+      <source media="(prefers-color-scheme: light)" srcset="assets/ui-light.png">
+      <img alt="The web interface of nginr with the traffic of three sites" src="assets/ui-light.png" width="830">
+    </picture>
+  </a>
+</p>
+
+Write `ui` into a site of its own and open it. [How it works](docs/ui.md), or [try it on the website](https://svviitzerland.github.io/nginr/#interface).
 
 ## Same traffic, far less CPU
 
@@ -148,6 +201,19 @@ Requests per second unless noted, on a 4 vCPU AWS Graviton3 server.
 nginr compresses a file once and reuses the result, while nginx and Caddy compress on every request. That is the whole gzip gap.
 
 </details>
+
+### The same for AI
+
+We put nginr next to other AI gateways on the same four cores, with a stand-in for the model that answers at once. So this is only the work of the gateway.
+
+| | **nginr** | agentgateway | Bifrost | LiteLLM |
+|---|---:|---:|---:|---:|
+| Requests per second | **58.0k** | 19.1k | 5.3k | 1.7k |
+| CPU per request | **0.06 ms** | 0.20 ms | 0.72 ms | 1.21 ms |
+| Memory | **30 MB** | 39 MB | 780 MB | 4.5 GB |
+| Wait for the first word, 2,000 streams at once, p99 | **2 ms** | 21 ms | 2.6 s | 368 ms |
+
+With very long prompts nginr and agentgateway are level in speed. LiteLLM is measured with its Rust gateway.
 
 How we measured, and what to keep in mind, is in the [benchmarks](docs/benchmarks.md).
 
@@ -208,8 +274,13 @@ nginr is young, so every guide also lists what it can not do yet. If something y
     <td width="33%" valign="top"><b><a href="docs/security.md">Security</a></b><br>What is protected from the start, and how much the firewall catches.</td>
   </tr>
   <tr>
-    <td width="33%" valign="top"><b><a href="docs/plugins.md">Plugins</a></b> <sup>experimental</sup><br>Login with Google, certificates through your DNS provider and more.</td>
+    <td width="33%" valign="top"><b><a href="docs/ai.md">AI</a></b> <sup>experimental</sup><br>Claude, GPT, Ollama and others behind one address, with keys and limits.</td>
+    <td width="33%" valign="top"><b><a href="docs/ui.md">Web interface</a></b> <sup>experimental</sup><br>Sites, AI, safety and users in your browser, only if you add it.</td>
     <td width="33%" valign="top"><b><a href="docs/commands.md">Commands</a></b><br>Check a config, reload it or swap the binary without dropping a connection.</td>
+  </tr>
+  <tr>
+    <td width="33%" valign="top"><b><a href="docs/plugins.md">Plugins</a></b> <sup>experimental</sup><br>Login with Google, certificates through your DNS provider and more.</td>
+    <td width="33%" valign="top"><b><a href="docs/install.md">Install</a></b><br>Docker, systemd and by hand.</td>
     <td width="33%" valign="top"><b><a href="https://svviitzerland.github.io/nginr/docs/">Every directive</a></b><br>The full reference, with a short example for each part.</td>
   </tr>
 </table>

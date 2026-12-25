@@ -1,9 +1,13 @@
 # Guides
 
+nginr serves your websites and is one address for your AI models. Start with [Install](install.md), then pick what you need.
+
 | | |
 |---|---|
 | [Install](install.md) | Script, Docker, systemd, by hand |
 | [Features](features.md) | Everything that is built in |
+| [AI](ai.md) | One address for Claude, GPT, Ollama and others, experimental |
+| [Web interface](ui.md) | Sites, AI and safety in the browser, experimental |
 | [Containers](containers.md) | Sites from container labels |
 | [Security](security.md) | What is on by default, and the firewall with its numbers |
 | [Plugins](plugins.md) | Login, DNS providers and lists of addresses |

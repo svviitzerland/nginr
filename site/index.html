@@ -3,29 +3,33 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>nginr | Fast, easy and secure web server</title>
-<meta name="description" content="nginr is a web server, reverse proxy and load balancer in Rust. Faster than nginx, as easy as Caddy, with automatic HTTPS in one binary.">
+<title>nginr | Web server, reverse proxy and AI gateway in Rust</title>
+<meta name="description" content="nginr is a web server, reverse proxy, load balancer and AI gateway in Rust. Fast as nginx, easy as Caddy, secure for web and AI.">
 <meta name="theme-color" content="#14110f">
-<meta property="og:title" content="nginr | Fast, easy and secure web server">
-<meta property="og:description" content="nginr is a web server, reverse proxy and load balancer in Rust. Faster than nginx, as easy as Caddy, with automatic HTTPS in one binary.">
+<meta property="og:title" content="nginr | Web server, reverse proxy and AI gateway in Rust">
+<meta property="og:description" content="nginr is a web server, reverse proxy, load balancer and AI gateway in Rust. Fast as nginx, easy as Caddy, secure for web and AI.">
 <meta property="og:type" content="website">
 <meta property="og:url" content="https://svviitzerland.github.io/nginr/">
 <meta property="og:image" content="https://svviitzerland.github.io/nginr/assets/og.png">
 <meta property="og:image:width" content="1200">
 <meta property="og:image:height" content="630">
-<meta property="og:image:alt" content="A castle with the nginr sign over its gate guards a small town. Fast as nginx. Easy as Caddy. Secure by default.">
+<meta property="og:image:alt" content="A castle with the nginr sign over its gate guards a small town. Fast as nginx. Easy as Caddy. Secure for web and AI.">
 <meta name="twitter:card" content="summary_large_image">
 <link rel="icon" href="./favicon.svg" type="image/svg+xml">
+<link rel="alternate" type="text/plain" href="./llms.txt" title="For AI">
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
 <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Onest:wght@400..800&amp;display=swap">
 <link rel="stylesheet" href="./assets/style.css">
 <link rel="stylesheet" href="./assets/home.css">
+<link rel="stylesheet" href="./assets/panel.css">
 <script src="./assets/site.js" defer></script>
 <script src="./assets/machine.js" defer></script>
 <script src="./assets/config.js" defer></script>
 <script src="./assets/iso.js" defer></script>
 <script src="./assets/home.js" defer></script>
+<script src="./assets/ai.js" defer></script>
+<script src="./assets/panel.js" defer></script>
 </head>
 <body>
 <a class="skip" href="#main">Skip to content</a>
@@ -34,6 +38,8 @@
     <a class="brand" href="./" aria-label="nginr, home"><img src="./assets/logo.svg" alt="" width="22" height="24">nginr</a>
     <nav aria-label="Main">
       <a href="./architecture/">How it works</a>
+      <a href="#ai">AI</a>
+      <a class="wide mid" href="#interface">Interface</a>
       <a class="wide" href="#benchmarks">Speed</a>
       <a class="wide" href="#security">Security</a>
       <a class="wide mid" href="./plugins/">Plugins</a>
@@ -47,11 +53,11 @@
 </header>
 
 <main id="main">
-<svg class="wire" data-wire aria-hidden="true"><path/><path class="lit"/><circle r="5"/></svg>
+<svg class="wire" data-wire aria-hidden="true"><path/><path class="lit"/></svg><i class="bead" data-bead aria-hidden="true"></i>
 <section class="hero">
   <div class="wrap pitch">
-    <h1><span>Fast as nginx.</span> <span>Easy as Caddy.</span><br><span>Secure by default.</span></h1>
-    <p class="lede">nginr stands between your visitors and your website. It answers fast, keeps every connection private and shares the work between your apps.</p>
+    <h1><span>Fast as nginx.</span> <span>Easy as Caddy.</span><br><span>Secure for <b class="web">web</b> and <b class="ai">AI</b>.</span></h1>
+    <p class="lede">A <b class="web">web server</b>, reverse proxy, load balancer and <b class="ai">AI gateway</b> in Rust.</p>
     <div class="cmd">
       <code>curl -fsSL https://raw.githubusercontent.com/svviitzerland/nginr/main/install.sh | sh</code>
       <button class="copy" type="button">Copy</button>
@@ -59,26 +65,32 @@
     <p class="fine">Free, for Linux and macOS. <a href="./docs/#install">Docker and more</a></p>
   </div>
   <div class="stage" data-stage>
-    <canvas tabindex="0" role="img" aria-label="A 3D model of nginr. Visitors on the left come in through a front door to four workers side by side. Each worker has ready files and its own lines to the apps on the right. Drag or use the arrow keys to turn it."></canvas>
+    <canvas tabindex="0" role="img" aria-label="A 3D model of nginr. Visitors and apps that use AI come in on the left through a front door to four workers side by side. On the right are three apps, in orange, and three AI models, in blue. Drag or use the arrow keys to turn it."></canvas>
   </div>
   <div class="play" data-play>
-    <h2>Be a visitor and follow your request</h2>
-    <div class="keys" role="group" aria-label="What to do">
-      <button class="btn plain" type="button" data-do="file" aria-pressed="false">Open a picture</button>
-      <button class="btn plain" type="button" data-do="proxy" aria-pressed="false">Use an app</button>
-      <button class="btn plain" type="button" data-do="down" aria-pressed="false">Break app 2</button>
+    <h2>Two jobs, one machine</h2>
+    <div class="deck">
+      <div class="side2" role="group" aria-label="Which job"><button type="button" data-job="web" aria-pressed="true">Website</button><button type="button" data-job="ai" aria-pressed="false">AI</button></div>
+      <div class="moves" data-moves="web" role="group" aria-label="What to do on a website">
+        <button type="button" data-do="file" aria-pressed="false">Open a picture</button>
+        <button type="button" data-do="proxy" aria-pressed="false">Use an app</button>
+        <button type="button" data-do="down" data-wide="Break app 2&#10;Repair app 2" aria-pressed="false">Break app 2</button>
+      </div>
+      <div class="moves" data-moves="ai" role="group" aria-label="What to do with AI" hidden>
+        <button type="button" data-do="ask" aria-pressed="false">Ask an AI</button>
+        <button type="button" data-do="hush" data-wide="Take Claude down&#10;Wake Claude up" aria-pressed="false">Take Claude down</button>
+        <span class="flag ai">Experimental</span>
+      </div>
     </div>
-    <div class="card told">
-      <p class="say" aria-live="polite">Press a button. The machine above shows where your request goes.</p>
-      <div class="steps" data-steps aria-hidden="true"></div>
-    </div>
+    <p class="say" aria-live="polite">Pick something and follow it through the machine.</p>
+    <div class="steps" data-steps aria-hidden="true"></div>
   </div>
 </section>
 
 <section class="sec" id="what">
   <div class="wrap">
     <h2>It does the boring work for you</h2>
-    <p class="intro">Everything here is in the one free download. Try each card.</p>
+    <p class="intro">For websites and apps, all in the one free download. Try each card.</p>
     <div class="bento mt">
       <article class="card c4 wide" data-card="share">
         <div class="words"><h3>Shares the work</h3><p data-say>Three copies of your app take turns. Click one to break it and watch where visitors go.</p></div>
@@ -113,31 +125,98 @@
   </div>
 </section>
 
-<section class="sec" id="benchmarks">
+<section class="sec" id="ai">
   <div class="wrap">
-    <h2>Faster than nginx on the same machine</h2>
-    <p class="intro">Three servers, one computer, the same job. The dots move as fast as each server answers.</p>
-    <div class="card race mt" data-race>
-      <div class="race-top">
-        <div class="tabs" role="group" aria-label="Test" data-tests></div>
-        <div class="flip" role="group" aria-label="View">
-          <button type="button" data-show="chart" aria-pressed="true">Chart</button><button type="button" data-show="table" aria-pressed="false">All numbers</button>
+    <h2>One address for every AI <sup class="flag ai">Experimental</sup></h2>
+    <p class="intro">Your apps ask nginr, and nginr asks Claude, GPT or the model on your own machine. Click a model to break it, then ask something.</p>
+    <div class="card desk mt" data-desk>
+      <div class="desk-bar">
+        <div class="speaks"><p id="made-for">Your app was made for</p>
+          <div class="flip" role="group" aria-labelledby="made-for"><button type="button" data-lang="OpenAI" aria-pressed="true">OpenAI</button><button type="button" data-lang="Anthropic" aria-pressed="false">Anthropic</button></div></div>
+        <button class="btn ice" type="button" data-ask>Ask something</button>
+      </div>
+      <svg class="pic" role="group" aria-label="Your app asks nginr, and nginr asks one of three models"></svg>
+      <ol class="trail" data-trail aria-live="polite"></ol>
+    </div>
+    <div class="trio of-ai">
+      <div class="card" data-swap><h3>The real key stays home</h3><p>Each app gets a key of its own. If one gets out, you remove only that one.</p><p class="swap" data-lines aria-live="polite"></p><button class="btn plain" type="button">See what Claude gets</button></div>
+      <div class="card" data-tank><h3>No bad surprise on the bill</h3><p>Give an app a limit for each day. When it is used up, that app has to wait.</p><div class="tank" aria-hidden="true"></div><p data-used aria-live="polite"></p><button class="btn plain" type="button">Ask a long question</button></div>
+      <div class="card"><h3>Three commands and it runs</h3><ol class="three"><li><code>nginr ai add anthropic</code><span>Asks for your key once and encrypts it.</span></li><li><code>nginr ai add ollama</code><span>The model on your own machine.</span></li><li><code>nginr ai key web</code><span>A key for your app. Done.</span></li></ol></div>
+    </div>
+    <p class="mt"><a class="more" href="./docs/#ai">How to set it up</a></p>
+  </div>
+</section>
+
+<section class="sec show" id="interface" data-show>
+  <div class="wrap">
+    <h2>Rather click than type? <sup class="flag">Experimental</sup></h2>
+    <p class="intro">Your sites, your AI and who gets in, all on one page. It is a plugin, so it is only there if you want it.</p>
+    <div class="dock mt">
+      <div class="cmd"><code>sudo nginr add ui</code><button class="copy" type="button">Copy</button></div>
+      <a class="more" href="./docs/#interface">How to set it up</a>
+    </div>
+  </div>
+  <div class="ride" data-ride>
+    <div class="pin">
+      <div class="cap">
+        <div><h3 data-cap>Try it</h3><p data-same-says>The page is a copy with made up data.</p></div>
+        <code data-same></code>
+      </div>
+      <div class="floor">
+        <svg class="socket" data-socket aria-hidden="true"></svg>
+        <div class="win" data-win>
+          <div class="chrome">
+            <span class="url"><svg viewBox="0 0 20 24" width="11" height="14" aria-hidden="true"><path d="M5 10V7a5 5 0 0 1 10 0v3" fill="none" stroke="currentColor" stroke-width="2.4"/><rect x="2" y="10" width="16" height="12" rx="3" fill="currentColor"/></svg>admin.example.com</span>
+            <div class="sizes" role="group" aria-label="Screen"><button type="button" data-size="wide" aria-pressed="true">Laptop</button><button type="button" data-size="phone" aria-pressed="false">Phone</button></div>
+          </div>
+          <div class="ui" data-ui data-theme="dark"><noscript><img src="./assets/ui-dark.webp" alt="The web interface of nginr with traffic and sites" width="1240" height="700"></noscript></div>
         </div>
       </div>
-      <div data-view="chart">
-        <div class="race-head"><h3 data-title></h3><p data-best></p></div>
-        <div class="lanes" data-lanes></div>
-        <p class="race-note" data-about></p>
+    </div>
+  </div>
+  <div class="wrap">
+    <div class="trio">
+      <div class="card"><h3>Closed until you open it</h3><p>There is no first password to guess. You set it on the server, and it works only over a private connection.</p></div>
+      <div class="card"><h3>It can not touch the rest</h3><p>No files, no commands and no new plugins. Even a stolen login can not put code on your server.</p></div>
+      <div class="card"><h3>Some may only look</h3><p>Give everybody a login of their own. A person who only looks sees it all and changes nothing.</p></div>
+    </div>
+  </div>
+</section>
+
+<section class="sec" id="benchmarks">
+  <div class="wrap">
+    <h2><span>Fast for the web.</span> <span>Fast for AI.</span></h2>
+    <p class="intro">Everybody gets the same computer and the same job. The dots move as fast as each one answers.</p>
+    <div class="card race mt" data-race>
+      <div class="sides" role="group" aria-label="Choose a race">
+        <button type="button" class="key web" data-side="web" aria-pressed="true"><span class="face">
+          <span><b>Web server</b><small>against nginx and Caddy</small></span>
+          <span class="go"><span><svg viewBox="0 0 24 24" width="16" height="16" aria-hidden="true"><path fill="currentColor" d="M6 3.5v17L20 12z"/></svg>Start this race</span><span><i></i>Racing now</span></span>
+        </span></button>
+        <button type="button" class="key ai" data-side="ai" aria-pressed="false"><span class="face">
+          <span><b>AI gateway</b><small>against other AI gateways</small></span>
+          <span class="go"><span><svg viewBox="0 0 24 24" width="16" height="16" aria-hidden="true"><path fill="currentColor" d="M6 3.5v17L20 12z"/></svg>Start this race</span><span><i></i>Racing now</span></span>
+        </span></button>
       </div>
-      <div data-view="table" class="scroll" hidden>
-        <table class="bench">
-          <thead><tr><th>Test</th><th class="me">nginr</th><th>nginx</th><th class="cad">Caddy</th><th>vs nginx</th></tr></thead>
-          <tbody data-rows></tbody>
-        </table>
+      <div class="tabs" role="group" aria-label="Choose a test" data-tests></div>
+      <div class="arena">
+        <div class="race-head">
+          <div><h3 data-title></h3><p data-best></p></div>
+          <div class="flip" role="group" aria-label="View">
+            <button type="button" data-show="chart" aria-pressed="true">Race</button><button type="button" data-show="table" aria-pressed="false">All numbers</button>
+          </div>
+        </div>
+        <div data-view="chart">
+          <div class="lanes" data-lanes></div>
+          <p class="race-note" data-about></p>
+        </div>
+        <div data-view="table" class="scroll" hidden>
+          <table class="bench"><thead data-heads></thead><tbody data-rows></tbody></table>
+        </div>
       </div>
       <details class="how">
         <summary>How we tested</summary>
-        <p>All three servers did the same job on the same computer, set up the way their own guides recommend. A second computer played the visitors. Each test ran three times and we show the middle result. We ran the tests ourselves, so <a href="./docs/#benchmarks">read the method</a> and try it on your own machine.</p>
+        <p>In each race all of them did the same job on the same computer, set up the way their own guides recommend. A second computer played the visitors, or the apps and the AI model. Most tests ran three times and we show the middle result. We ran them ourselves, so <a href="./docs/#benchmarks">read the method</a> and try it on your own machine.</p>
       </details>
     </div>
   </div>
@@ -165,6 +244,7 @@
         <label><input type="radio" name="kind" value="files"><span><svg data-glyph="files" aria-hidden="true"></svg><b>A website</b><small>A folder with pages</small></span></label>
         <label><input type="radio" name="kind" value="both"><span><svg data-glyph="both" aria-hidden="true"></svg><b>Both</b><small>Pages and an app at /api</small></span></label>
         <label><input type="radio" name="kind" value="share"><span><svg data-glyph="share" aria-hidden="true"></svg><b>A busy app</b><small>Three copies share it</small></span></label>
+        <label class="of-ai"><input type="radio" name="kind" value="ai"><span><svg data-glyph="ai" aria-hidden="true"></svg><b>AI models</b><small>One address for all</small></span></label>
       </fieldset>
       <div class="ask">
         <label class="input">Your domain<span><em>https://</em><input name="domain" value="example.com" autocomplete="off" spellcheck="false"></span></label>
@@ -172,15 +252,16 @@
         <label class="input" data-for="files both">Folder with the pages<span><input name="root" value="/srv/www" autocomplete="off" spellcheck="false"></span></label>
         <p class="wrong" role="status" data-wrong></p>
         <fieldset class="extras"><legend>What should nginr take care of?</legend>
-          <label><input type="checkbox" value="compress" checked><span><b>Lighter pages</b><small>Compresses them on the way out</small></span></label>
-          <label><input type="checkbox" value="waf"><span><b>Block attacks</b><small>Refuses known tricks</small></span></label>
+          <label data-for="app files both share"><input type="checkbox" value="compress" checked><span><b>Lighter pages</b><small>Compresses them on the way out</small></span></label>
+          <label data-for="app files both share"><input type="checkbox" value="waf"><span><b>Block attacks</b><small>Refuses known tricks</small></span></label>
           <label><input type="checkbox" value="ban"><span><b>Lock out attackers</b><small>10 refusals in a minute, out for an hour</small></span></label>
           <label><input type="checkbox" value="limit"><span><b>Slow down the greedy</b><small>100 requests a second for each visitor</small></span></label>
-          <label><input type="checkbox" value="headers"><span><b>Safer browsing</b><small>Tells browsers to stay on HTTPS</small></span></label>
+          <label data-for="app files both share"><input type="checkbox" value="headers"><span><b>Safer browsing</b><small>Tells browsers to stay on HTTPS</small></span></label>
           <label><input type="checkbox" value="www"><span><b>Catch www</b><small>Sends www visitors to your domain</small></span></label>
           <label><input type="checkbox" value="log"><span><b>Visitor log</b><small>Writes down every request</small></span></label>
           <label><input type="checkbox" value="h3"><span><b>HTTP/3</b><small>The newest way to connect</small></span></label>
           <label data-for="app both share"><input type="checkbox" value="health"><span><b>Check the app</b><small>Asks it regularly if it is well</small></span></label>
+          <label><input type="checkbox" value="ui"><span><b>Manage it by clicking</b><small>A page of its own, with a plugin</small></span></label>
         </fieldset>
       </div>
       <div class="made">
@@ -223,17 +304,17 @@
       <p><a class="more" href="architecture/#trade">All trade offs</a></p>
     </div>
     <div class="notes4">
-      <div class="card"><h3>No client certificates (yet)</h3><p>If visitors log in with a certificate (mTLS), keep the server that does it.</p></div>
+      <div class="card"><h3>No client certificates (yet)</h3><p>If visitors log in with a certificate, keep the server that does it.</p></div>
       <div class="card"><h3>No UDP, Lua or Kubernetes (yet)</h3><p>TCP works, and containers are found by their labels.</p></div>
       <div class="card"><h3>One program</h3><p>If it crashes, all of it stops. Let systemd or Docker start it again.</p></div>
-      <div class="card"><h3>Plugins <sup class="flag">Experimental</sup></h3><p>Extras like a login with Google work today, but the way they plug in may change. <a href="./plugins/">See all plugins</a></p></div>
+      <div class="card"><h3>What says experimental</h3><p>AI, the web interface and plugins work today, but how you set them up may still change.</p></div>
     </div>
   </div>
 </section>
 
 <section class="sec end">
   <div class="wrap">
-    <h2>Try it on your next site</h2>
+    <h2>One server for your web and your AI</h2>
     <p class="intro">One line installs it. Your nginx or Caddy settings can come along.</p>
     <div class="cmd">
       <code>curl -fsSL https://raw.githubusercontent.com/svviitzerland/nginr/main/install.sh | sh</code>
@@ -248,7 +329,7 @@
   <div class="wrap foot">
     <div>
       <a class="brand" href="./"><img src="./assets/logo.svg" alt="" width="28" height="30">nginr</a>
-      <p>Free and open source. Written in Rust, with thanks to nginx, Caddy and Pingora for the ideas.</p>
+      <p>For your web and your AI. Free, open source and written in Rust, with thanks to nginx, Caddy and Pingora for the ideas.</p>
     </div>
     <nav aria-label="Start">
       <h2>Start</h2>
@@ -259,9 +340,12 @@
     <nav aria-label="Learn">
       <h2>Learn</h2>
       <a href="./architecture/">How it works</a>
+      <a href="#ai">AI</a>
+      <a href="#interface">Web interface</a>
       <a href="./docs/">Docs</a>
       <a href="./plugins/">Plugins</a>
       <a href="./docs/#benchmarks">Benchmarks</a>
+      <a href="./llms.txt">For AI assistants</a>
     </nav>
     <nav aria-label="Project">
       <h2>Project</h2>

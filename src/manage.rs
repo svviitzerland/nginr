@@ -1,0 +1,40 @@
+//! What can be changed while the server runs, by the admin API and by the web interface.
+
+use crate::server::Server;
+use http::Method;
+use serde_json::{Value, json};
+use std::sync::Arc;
+
+/// None for a path that is not there. `/ui/people` is not here: it asks for more.
+pub async fn route(
+    server: &Arc<Server>,
+    method: &Method,
+    path: &str,
+    name: Option<&str>,
+    body: &[u8],
+) -> Option<Result<Value, String>> {
+    if path == "/ai" || path.starts_with("/ai/") {
+        return crate::ai::manage::route(server, method, path, name, body).await;
+    }
+    let named = name.ok_or_else(|| "which one? Say ?name=".to_string());
+    Some(match (method.as_str(), path) {
+        ("GET", "/plugins") => {
+            let rt = server.current.load_full();
+            crate::plugins::store::overview(&rt.doc).await
+        }
+        ("GET", "/sites") => crate::sites::show(server),
+        ("POST", "/sites") => crate::sites::put(server, body).await,
+        ("DELETE", "/sites") => match named {
+            Ok(n) => crate::sites::remove(server, n).await,
+            Err(e) => Err(e),
+        },
+        ("DELETE", "/bans") => match name.map(|n| n.parse()).transpose() {
+            Ok(ip) => Ok(json!({"lifted": crate::http::handlers::ban::lift(ip)})),
+            Err(_) => Err("that is not an address".into()),
+        },
+        ("DELETE", "/cache") => {
+            Ok(json!({"purged_zones": crate::http::handlers::cache::purge_all()}))
+        }
+        _ => return None,
+    })
+}

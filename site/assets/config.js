@@ -24,11 +24,13 @@ globalThis.nginrfile = o => {
   };
   if (o.kind === 'app') out.push(...proxy(app));
   if (o.kind === 'share') out.push(...proxy('app1:8080 app2:8080 app3:8080'));
+  if (o.kind === 'ai') out.push('\tai');
   if (o.kind === 'files') out.push(`\troot * ${root}`, '\tfile_server');
   if (o.kind === 'both') {
     out.push('\thandle /api/* {', ...proxy(app, '\t\t'), '\t}', '\thandle {', `\t\troot * ${root}`, '\t\ttry_files {path} /index.html', '\t\tfile_server', '\t}');
   }
   out.push('}');
   if (on('www')) out.push('', `www.${name} {`, `\tredir https://${name}{uri} permanent`, '}');
+  if (on('ui')) out.push('', `admin.${name} {`, '\tui', '}');
   return out.join('\n');
 };

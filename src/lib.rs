@@ -5,6 +5,7 @@
 //! and run it with [`server::Server`], or implement [`http::Handler`] for custom logic.
 
 pub mod admin;
+pub mod ai;
 pub mod config;
 pub mod crowdsec;
 pub mod docker;
@@ -15,13 +16,17 @@ pub mod geoip;
 pub mod http;
 pub mod limits;
 pub mod logging;
+pub mod manage;
 pub mod metrics;
 pub mod nginx_import;
 pub mod otlp;
 pub mod plugins;
 pub mod proxy;
+pub mod saved;
 pub mod server;
+pub mod sites;
 pub mod tls;
+pub mod ui;
 pub mod util;
 
 /// Install the process-wide rustls crypto provider (ring). Safe to call more than once.

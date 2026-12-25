@@ -11,7 +11,7 @@ On by default:
 * **One path, one rule.** `/%61dmin`, `//admin` and `/x/../admin` are all `/admin` to your access rules.
 * **No spoofed client IPs.** `X-Forwarded-For` from clients is replaced unless they are a trusted proxy.
 * **Slowloris resistant.** Time limits on headers, bodies, responses and TLS handshakes.
-* **Locked admin API.** It listens on localhost only and blocks DNS rebinding and cross-site requests.
+* **Locked admin API.** It listens on localhost only and blocks DNS rebinding, cross-site requests and anything that comes through a proxy.
 * **Safe passwords.** Basic auth only accepts bcrypt hashes, checked off the request path.
 
 Releases are built in GitHub Actions with signed build provenance and SHA-256 checksums. The installer verifies the checksum before it installs anything. Found a problem? See [SECURITY.md](../SECURITY.md).

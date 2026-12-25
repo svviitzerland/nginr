@@ -7,7 +7,7 @@ FROM rust:1-alpine AS build
 ARG TARGETARCH
 RUN apk add --no-cache musl-dev gcc g++ make cmake perl linux-headers
 WORKDIR /src
-COPY Cargo.toml Cargo.lock ./
+COPY Cargo.toml Cargo.lock build.rs ./
 COPY src src
 RUN --mount=type=cache,target=/usr/local/cargo/registry \
     --mount=type=cache,target=/src/target \
@@ -21,7 +21,7 @@ COPY --from=build /out /
 FROM scratch
 ARG TARGETARCH
 LABEL org.opencontainers.image.source="https://github.com/svviitzerland/nginr" \
-      org.opencontainers.image.description="Fast as nginx. Easy as Caddy. Secure by default." \
+      org.opencontainers.image.description="Fast as nginx. Easy as Caddy. Secure for web and AI." \
       org.opencontainers.image.licenses="Apache-2.0"
 COPY --from=build-output /$TARGETARCH/nginr /usr/local/bin/nginr
 COPY docker/Nginrfile /etc/nginr/Nginrfile

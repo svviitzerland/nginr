@@ -1,12 +1,12 @@
 //! Plugins: what they can do, what they can not, and how they get here.
 
 mod common;
+use common::Start;
 
 use nginr::plugins::Plugin;
 use serde_json::{Value, json};
 use std::io::{Read, Write};
 use std::path::Path;
-use std::process::Command;
 use std::sync::{Arc, Mutex};
 
 const ABOUT: &str = r#"{"api":1,"name":"demo","version":"1.0.0","about":"A test","hosts":["api.example.com"],"args":["api token"],"wait":5}"#;
@@ -154,7 +154,7 @@ fn what_is_no_plugin_is_refused() {
 }
 
 fn run(data: &Path, list: &Path, args: &[&str]) -> (bool, String) {
-    let o = Command::new(env!("CARGO_BIN_EXE_nginr"))
+    let o = common::nginr()
         .args(args)
         .env("NGINR_DATA", data)
         .env("NGINR_PLUGINS", list)
@@ -282,11 +282,10 @@ fn install(dir: &Path, name: &str, wasm: &[u8]) {
 fn serve(dir: tempfile::TempDir, port: u16, conf: &str) -> Running {
     let p = dir.path().join("Nginrfile");
     std::fs::write(&p, conf).unwrap();
-    let c = Command::new(env!("CARGO_BIN_EXE_nginr"))
+    let c = common::nginr()
         .args(["run", "--config", p.to_str().unwrap()])
         .env("NGINR_DATA", dir.path())
-        .spawn()
-        .unwrap();
+        .start();
     let r = Running(c, dir);
     wait("nginr", || {
         std::net::TcpStream::connect(("127.0.0.1", port)).is_ok()
