@@ -12,6 +12,9 @@ use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::sync::{Arc, LazyLock};
 
+/// Stands for every name that has no certificate of its own.
+pub const ANY: &str = "*";
+
 #[derive(Default, Clone)]
 struct Certs {
     exact: HashMap<String, Arc<CertifiedKey>>,
@@ -120,7 +123,10 @@ pub fn prepare(rt: &Runtime, old: Option<&Runtime>) -> Result<Prepared, String> 
         ready: ready.into_iter().chain(signed).collect(),
         gone,
         internal: certs.internal.clone(),
-        first: names(certs).next().cloned(),
+        first: names(certs)
+            .find(|n| *n == ANY)
+            .or(names(certs).next())
+            .cloned(),
     })
 }
 
@@ -204,7 +210,7 @@ impl CertStore {
 impl ResolvesServerCert for CertStore {
     fn resolve(&self, hello: ClientHello<'_>) -> Option<Arc<CertifiedKey>> {
         match hello.server_name() {
-            Some(n) => self.lookup(n).or_else(|| {
+            Some(n) => self.lookup(n).or_else(|| self.lookup(ANY)).or_else(|| {
                 // Unknown name on an internal-CA host: mint one on the fly (local dev convenience)
                 if internal::allowed_on_demand(n) {
                     internal::on_demand(n)

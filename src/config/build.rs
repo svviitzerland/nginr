@@ -840,8 +840,15 @@ pub fn build(mut doc: Document, source: String) -> Result<Runtime, String> {
                     redirect_hosts.push((host.clone(), port));
                 }
             } else if tls {
-                // TLS without a hostname: serve an internal cert for whatever SNI arrives
-                certs.internal.push("localhost".into());
+                // TLS without a hostname: its certificate, or an internal one, for whatever
+                // name arrives
+                match &mode {
+                    TlsMode::Manual { cert, key } => {
+                        let any = crate::tls::ANY.to_string();
+                        certs.manual.push((vec![any], cert.clone(), key.clone()))
+                    }
+                    _ => certs.internal.push("localhost".into()),
+                }
             }
             let e = per_listener.entry((port, tls)).or_default();
             match has_host {
