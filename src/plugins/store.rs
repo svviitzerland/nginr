@@ -152,7 +152,16 @@ pub async fn add(what: &str) -> Result<String, String> {
     }
     out += &format!(
         "\n  can only talk to {}\n  use it with {}",
-        a.hosts.join(", "),
+        a.hosts
+            .iter()
+            .map(
+                |h| match h.strip_prefix('{').and_then(|h| h.strip_suffix('}')) {
+                    Some(arg) => format!("the {arg} you write in the config"),
+                    None => h.clone(),
+                }
+            )
+            .collect::<Vec<_>>()
+            .join(", "),
         p.places().join("\n           or ")
     );
     Ok(out)

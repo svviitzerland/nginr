@@ -539,7 +539,7 @@ impl Plugin {
             ),
             (
                 "addresses",
-                format!("`trusted_proxies {name}` or `deny {name}`"),
+                format!("`{name}` where an address can be, as in `deny` or `trusted_proxies`"),
             ),
             ("request", format!("`plugin {u}` in a site")),
         ];
