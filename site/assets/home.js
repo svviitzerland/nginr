@@ -587,7 +587,7 @@
     [/^log/, 'Writes a line for every request.'],
     [/lb_policy/, 'A new visitor goes to the copy that is least busy.'],
     [/health_uri/, 'Asks /health on the app every 10 seconds. An app that does not answer gets no visitors.'],
-    [/^ai$/, 'One address for all your models. Add them with nginr ai add anthropic, and make a key with nginr ai key web.'],
+    [/^ai$/, 'One address for all your models. Add them with nginr ai add anthropic, and generate a key with nginr ai key web.'],
     [/^ui$/, 'The page to manage nginr in your browser. It needs the plugin first, with sudo nginr add ui.'],
     [/^admin\./, 'A name of its own for the page where you manage nginr.'],
     [/reverse_proxy app1/, 'Your three copies. Put their real addresses here.'],

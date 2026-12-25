@@ -16,7 +16,7 @@ That is all the config needs. The rest is a few commands, and each one works at 
 nginr ai add anthropic      # asks for your key, checks it and keeps it encrypted
 nginr ai add openai
 nginr ai add openrouter     # hundreds of models with one key
-nginr ai key web            # makes a key for your app and shows how to use it
+nginr ai key web            # generates a key for your app and shows how to use it
 nginr ai list               # what there is and whether it works
 ```
 

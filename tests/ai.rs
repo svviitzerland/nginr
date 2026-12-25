@@ -8,7 +8,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 
 mod common;
-use common::free_port;
+use common::{Start, free_port};
 
 /// A provider that answers with what `f` makes of the head and the body.
 struct Fake {
@@ -318,6 +318,25 @@ async fn only_with_a_key_and_nothing_else_gets_through() {
         404
     );
     assert_eq!(up.count(), before);
+}
+
+/// Ollama speaks the language of Anthropic but can not count, and has no page for it.
+#[tokio::test(flavor = "multi_thread")]
+async fn counts_for_those_who_can_not() {
+    let up = Fake::new(|_, _| {
+        "HTTP/1.1 404 Not Found\r\ncontent-type: text/plain\r\ncontent-length: 18\r\nconnection: close\r\n\r\n404 page not found".into()
+    })
+    .await;
+    let (key, hash) = nginr::ai::keys::create().unwrap();
+    let n = nginr(&format!(
+        "key web {hash}\nmodel own up/little\n\
+         provider up http://127.0.0.1:{} {{\nformat openai anthropic\n}}",
+        up.port
+    ))
+    .await;
+    let (s, v) = n.ask("/v1/messages/count_tokens", &key, hello("own")).await;
+    assert_eq!((s, up.count()), (200, 1), "{v}");
+    assert!(v["input_tokens"].as_u64().unwrap() > 0, "{v}");
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -702,8 +721,7 @@ impl Real {
             .args(["run", "--config"])
             .arg(dir.join("Nginrfile"))
             .stdout(std::fs::File::create(dir.join("log")).unwrap())
-            .spawn()
-            .unwrap()
+            .start()
     }
     async fn up(&self) {
         for _ in 0..200 {
@@ -731,7 +749,7 @@ impl Real {
         c.stderr(std::process::Stdio::piped());
         let input = input.to_string();
         tokio::task::spawn_blocking(move || {
-            let mut p = c.spawn().unwrap();
+            let mut p = c.start();
             let _ = writeln!(p.stdin.take().unwrap(), "{input}");
             let o = p.wait_with_output().unwrap();
             let all = [o.stdout, o.stderr].concat();
@@ -905,8 +923,7 @@ async fn what_was_used_survives_a_restart_and_keys_stay_hidden() {
             .arg(&file)
             .env("AI_TEST_KEY", "sk-hidden-one")
             .stdout(std::process::Stdio::null())
-            .spawn()
-            .unwrap();
+            .start();
         for _ in 0..100 {
             if TcpStream::connect(("127.0.0.1", port)).await.is_ok() {
                 break;

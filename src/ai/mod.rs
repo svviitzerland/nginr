@@ -388,7 +388,7 @@ impl Ai {
             }
             if ai.keys.is_empty() {
                 tracing::warn!(
-                    "{}: ai lets nobody in yet. `nginr ai key <name>` makes a key for an app",
+                    "{}: ai lets nobody in yet. `nginr ai key <name>` generates a key for an app",
                     n.loc()
                 );
             }
@@ -704,6 +704,7 @@ impl Ai {
                     bill.sent = false;
                     if ask.api == Api::Count {
                         // that says nothing about its answers
+                        last = Some(f);
                         continue;
                     }
                     t.rest(place, rest);
