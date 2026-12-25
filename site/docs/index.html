@@ -195,11 +195,12 @@ encode {
 }</code></pre>
 <p>nginr picks the best encoding the client accepts and only compresses text like types. Responses being compressed may use 256 MB together, so slow clients can not fill up the memory. What does not fit is sent as it is.</p>
 </section><section id="redirects"><h2>Redirects and rewrites</h2>
-<pre><code>redir /old /new permanent         # 308
+<pre><code>redir /old /new permanent         # 301
 redir https://new.example.com{uri}  # whole site
 rewrite /app /app/index.html      # internal, the URL stays
 uri strip_prefix /api
 respond /health &quot;ok&quot; 200</code></pre>
+<p>Of several <code>rewrite</code> only the first that fits is used, the longest path first. Use the code <code>308</code> in place of <code>permanent</code> when a form has to be sent on as it is.</p>
 </section><section id="headers"><h2>Headers</h2>
 <pre><code>header {
 	Strict-Transport-Security &quot;max-age=31536000&quot;
