@@ -14,10 +14,8 @@ use std::sync::{Arc, LazyLock};
 use std::task::{Context, Poll};
 use std::time::Duration;
 
-pub type Client = hyper_util::client::legacy::Client<
-    super::watch::Watch<hyper_rustls::HttpsConnector<Dial>>,
-    Body,
->;
+pub type Connector = super::watch::Watch<hyper_rustls::HttpsConnector<Dial>>;
+pub type Client = hyper_util::client::legacy::Client<Connector, Body>;
 
 /// The unix sockets named in a configuration. A URL can not hold a path as its host, so
 /// each gets a host name of its own, and only sockets with such a name can be reached.
@@ -173,7 +171,8 @@ pub fn client(cfg: &TransportCfg) -> Client {
     })
 }
 
-fn build(cfg: &TransportCfg) -> Client {
+/// Dials, and does the TLS handshake.
+pub fn connector(cfg: &TransportCfg) -> Connector {
     let mut http = HttpConnector::new();
     http.enforce_http(false);
     http.set_nodelay(true);
@@ -196,7 +195,14 @@ fn build(cfg: &TransportCfg) -> Client {
         true => builder.enable_http1().wrap_connector(dial),
         false => builder.enable_http1().enable_http2().wrap_connector(dial),
     };
+    super::watch::Watch {
+        inner: conn,
+        // the timeout for TCP, and as much again for TLS
+        limit: cfg.dial_timeout * 2,
+    }
+}
 
+fn build(cfg: &TransportCfg) -> Client {
     let mut b = hyper_util::client::legacy::Client::builder(TokioExecutor::new());
     b.timer(TokioTimer::new())
         .pool_timer(TokioTimer::new())
@@ -209,16 +215,12 @@ fn build(cfg: &TransportCfg) -> Client {
     if cfg.h2c {
         b.http2_only(true);
     }
-    b.build(super::watch::Watch {
-        inner: conn,
-        // the timeout for TCP, and as much again for TLS
-        limit: cfg.dial_timeout * 2,
-    })
+    b.build(connector(cfg))
 }
 
 /// Whether the connection ended before a byte of an answer.
-pub fn hung_up(e: &hyper_util::client::legacy::Error) -> bool {
-    let mut e: Option<&(dyn std::error::Error + 'static)> = std::error::Error::source(e);
+pub fn hung_up(e: &(dyn std::error::Error + 'static)) -> bool {
+    let mut e = Some(e);
     while let Some(s) = e {
         if let Some(h) = s.downcast_ref::<hyper::Error>()
             && h.is_incomplete_message()
@@ -236,8 +238,8 @@ pub fn hung_up(e: &hyper_util::client::legacy::Error) -> bool {
 
 /// Whether an HTTP/2 upstream says that it has not looked at the request: it was refused,
 /// or came after the last one that a connection about to close still takes.
-pub fn untouched(e: &hyper_util::client::legacy::Error) -> bool {
-    let mut e: Option<&(dyn std::error::Error + 'static)> = std::error::Error::source(e);
+pub fn untouched(e: &(dyn std::error::Error + 'static)) -> bool {
+    let mut e = Some(e);
     while let Some(s) = e {
         if let Some(h) = s.downcast_ref::<h2::Error>() {
             let refused = h.is_reset() && h.reason() == Some(h2::Reason::REFUSED_STREAM);

@@ -488,7 +488,9 @@ impl FileServer {
         }
         let load = |m: &Meta| hot(&file_path, m.len, m.mtime, encoding, path);
         let Some(hot) = load(&file_meta).or_else(|| load(&stat(&file_path)?)) else {
-            return Some(error_response(StatusCode::NOT_FOUND));
+            let e = std::fs::File::open(&file_path).err();
+            let status = e.map_or(StatusCode::NOT_FOUND, |e| unreadable(&e));
+            return Some(error_response(status));
         };
         let (size, mtime) = (hot.size, hot.mtime);
         let etag: &str = &hot.etag_str;
@@ -644,7 +646,7 @@ impl FileServer {
             Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => {
                 return Some(error_response(StatusCode::INTERNAL_SERVER_ERROR));
             }
-            Err(_) => return Some(error_response(StatusCode::NOT_FOUND)),
+            Err(e) => return Some(error_response(unreadable(&e))),
         };
         let mut resp = builder;
         *resp.body_mut() = StreamBody::new(rest_of(f, first, len, begin)).boxed_unsync();
@@ -675,6 +677,16 @@ impl Handler for FileServer {
     }
     fn fast(&self) -> Option<crate::http::FastKind<'_>> {
         Some(crate::http::FastKind::Files(self))
+    }
+}
+
+/// What to answer when a file can not be opened. "Not found" is kept by caches and believed
+/// by search engines, so it is only said when it is true.
+fn unreadable(e: &std::io::Error) -> StatusCode {
+    match e.raw_os_error() {
+        Some(libc::EMFILE | libc::ENFILE) => StatusCode::SERVICE_UNAVAILABLE,
+        Some(libc::EIO | libc::ENOMEM) => StatusCode::INTERNAL_SERVER_ERROR,
+        _ => StatusCode::NOT_FOUND,
     }
 }
 

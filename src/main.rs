@@ -192,6 +192,31 @@ fn init_logging(debug: bool, json: bool) {
     }
 }
 
+/// A shell often allows 1024 open files, and each connection is one. The limit up to which a
+/// process may help itself is usually much higher.
+#[cfg(unix)]
+fn raise_file_limit() {
+    const ENOUGH: libc::rlim_t = 1 << 20;
+    let mut l = libc::rlimit {
+        rlim_cur: 0,
+        rlim_max: 0,
+    };
+    // SAFETY: the kernel reads and fills the struct, which lives on this stack frame.
+    unsafe {
+        if libc::getrlimit(libc::RLIMIT_NOFILE, &mut l) != 0 {
+            return;
+        }
+        let had = l.rlim_cur;
+        // macOS says "no limit" and then refuses more than `kern.maxfilesperproc`
+        for want in [ENOUGH, 65_536, 10_240] {
+            l.rlim_cur = want.min(l.rlim_max);
+            if l.rlim_cur <= had || libc::setrlimit(libc::RLIMIT_NOFILE, &l) == 0 {
+                return;
+            }
+        }
+    }
+}
+
 fn main() {
     nginr::init_crypto();
     let cli = Cli::parse();
@@ -208,6 +233,8 @@ fn main() {
                 );
                 std::process::exit(2);
             };
+            #[cfg(unix)]
+            raise_file_limit();
             let starting = &nginr::saved::STARTING;
             starting.store(true, Ordering::Relaxed);
             let rt = nginr::config::build::load_file(&path);

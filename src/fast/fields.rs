@@ -127,7 +127,7 @@ impl<'f> Req<'f> {
         // One name per request. A Host that disagrees with :authority would let routing and
         // the upstream see different sites, and userinfo has no business here.
         if let (Some(a), Some(h)) = (authority, host)
-            && !a.eq_ignore_ascii_case(h)
+            && !crate::http::same_host(a, h)
         {
             return None;
         }

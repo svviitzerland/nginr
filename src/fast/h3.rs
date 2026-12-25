@@ -745,8 +745,13 @@ impl Conn {
             head_only: r.head_only(),
         }));
         // The end of the stream can come on its own, right after the headers. Until then a
-        // request without a length may still have a body.
-        let wait = !end && r.length.is_none_or(|l| l <= HOLD_BODY);
+        // GET without a length may still have a body. A POST without one may be a call that
+        // goes both ways, where the client waits for us.
+        let wait = !end
+            && match r.length {
+                Some(l) => l <= HOLD_BODY,
+                None => matches!(r.method, b"GET" | b"HEAD"),
+            };
         if !wait {
             self.dispatch(id, s);
         }

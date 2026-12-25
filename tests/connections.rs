@@ -631,3 +631,120 @@ async fn what_could_be_read_in_two_ways_goes_no_further() {
         assert!(r.contains(" 200 "), "{r}");
     }
 }
+
+/// An app that speaks only HTTP/2, and says which name and which path it was asked for.
+async fn h2_app() -> u16 {
+    app(|_, s| async move {
+        let mut c = h2::server::handshake(s).await.unwrap();
+        while let Some(Ok((r, mut answer))) = c.accept().await {
+            let field = r.headers().contains_key("host");
+            let said = format!("{} {field}", r.uri());
+            let mut body = answer
+                .send_response(http::Response::new(()), false)
+                .unwrap();
+            body.send_data(said.into(), true).unwrap();
+        }
+    })
+    .await
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_http2_app_is_told_the_name_of_the_site() {
+    let up = h2_app().await;
+    let (port, renamed) = (free_port(), free_port());
+    let _s = start(
+        "",
+        &format!(
+            ":{port} {{\n\treverse_proxy h2c://127.0.0.1:{up}\n}}\n:{renamed} {{\n\treverse_proxy h2c://127.0.0.1:{up} {{\n\t\theader_up Host inner.test\n\t}}\n}}\n"
+        ),
+    )
+    .await;
+    let ask = "GET /a?b HTTP/1.1\r\nHost: shop.test\r\nConnection: close\r\n\r\n";
+    for _ in 0..2 {
+        let r = raw(port, ask).await;
+        assert!(r.contains("http://shop.test/a?b false"), "{r}");
+    }
+    let r = raw(renamed, ask).await;
+    assert!(r.contains("http://inner.test/a?b false"), "{r}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_http2_app_that_restarts_is_found_again() {
+    // closes each connection after one answer
+    let up = app(|_, s| async move {
+        let mut c = h2::server::handshake(s).await.unwrap();
+        if let Some(Ok((_, mut answer))) = c.accept().await {
+            let mut body = answer
+                .send_response(http::Response::new(()), false)
+                .unwrap();
+            body.send_data("ok".into(), true).unwrap();
+        }
+        c.graceful_shutdown();
+        while c.accept().await.is_some() {}
+    })
+    .await;
+    let port = free_port();
+    let _s = start(
+        "",
+        &format!(":{port} {{\n\treverse_proxy h2c://127.0.0.1:{up}\n}}\n"),
+    )
+    .await;
+    for i in 0..20 {
+        let r = get(port, "").await;
+        assert!(r.contains(" 200 ") && r.contains("ok"), "{i}: {r}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_address_of_a_request_counts_more_than_its_host() {
+    let port = free_port();
+    let _s = start(
+        "",
+        &format!("http://a.test:{port} {{\n\trespond \"a {{host}}\"\n}}\nhttp://b.test:{port} {{\n\trespond \"b {{host}}\"\n}}\n"),
+    )
+    .await;
+    let ask = |more: &str| {
+        format!("GET http://a.test:{port}/ HTTP/1.1\r\n{more}Connection: close\r\n\r\n")
+    };
+    let r = raw(port, &ask("Host: b.test\r\n")).await;
+    assert!(r.ends_with("a a.test"), "{r}");
+    let r = raw(port, &ask("Host: a.test\r\nHost: b.test\r\n")).await;
+    assert!(r.starts_with("HTTP/1.1 400"), "{r}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_tls_app_that_is_asked_by_another_name() {
+    let tls = free_port();
+    let _app = start(
+        &format!("\thttp_port {}\n\thttps_port {tls}\n", free_port()),
+        &format!("https://localhost:{tls} {{\n\ttls internal\n\trespond \"outer {{proto}}\"\n}}\nhttps://inner.test:{tls} {{\n\ttls internal\n\trespond \"inner {{host}} {{proto}}\"\n}}\n"),
+    )
+    .await;
+    for (more, says) in [
+        ("", "outer HTTP/2"),
+        (
+            "\t\theader_up Host inner.test\n",
+            "inner inner.test HTTP/1.1",
+        ),
+    ] {
+        let port = free_port();
+        let _s = start(
+            "",
+            &format!(":{port} {{\n\treverse_proxy https://localhost:{tls} {{\n{more}\t\ttransport http {{\n\t\t\ttls_insecure_skip_verify\n\t\t}}\n\t}}\n}}\n"),
+        )
+        .await;
+        for _ in 0..2 {
+            let r = get(port, "").await;
+            assert!(r.contains(says), "{r}");
+        }
+    }
+    // the same for gRPC, which needs HTTP/2
+    let port = free_port();
+    let _s = start(
+        "",
+        &format!(":{port} {{\n\treverse_proxy https://localhost:{tls} {{\n\t\theader_up Host inner.test\n\t\ttransport http {{\n\t\t\ttls_insecure_skip_verify\n\t\t}}\n\t}}\n}}\n"),
+    )
+    .await;
+    let r = raw(port, &plain("/", "Content-Type: application/grpc\r\n")).await;
+    assert!(r.contains("inner inner.test HTTP/2"), "{r}");
+}

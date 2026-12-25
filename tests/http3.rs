@@ -824,3 +824,20 @@ async fn a_matcher_finds_the_host() {
     .unwrap();
     assert_eq!(b, b"seen");
 }
+
+/// Calls that go both ways, as in gRPC: the client says nothing until it has heard something.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_client_that_waits_for_the_answer_before_it_sends() {
+    let port = free_port();
+    let _s = start(port, "\trespond early").await;
+    let (mut c, _ep) = connect(port).await;
+    let r = http::Request::post(format!("https://localhost:{port}/"))
+        .body(())
+        .unwrap();
+    let talk = async {
+        let mut s = c.send_request(r).await.unwrap();
+        s.recv_response().await.unwrap().status()
+    };
+    let status = tokio::time::timeout(Duration::from_secs(5), talk).await;
+    assert_eq!(status.expect("an answer in time"), 200);
+}

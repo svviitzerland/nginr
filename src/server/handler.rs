@@ -43,7 +43,17 @@ where
     if req.version() >= http::Version::HTTP_2 {
         join_cookies(req.headers_mut());
     }
-    let wrong = match unclear(&mut req) {
+    let unclear = unclear(&mut req);
+    // HTTP/2 and HTTP/3 carry the host in the address, as HTTP/1.1 may. That is the one that
+    // counts (RFC 9112 section 3.2.2), and whatever looks for the field, PHP and matchers for
+    // example, should not have to know where it came from.
+    if unclear.is_none()
+        && let Some(a) = req.uri().authority()
+        && let Ok(v) = HeaderValue::from_str(a.as_str())
+    {
+        req.headers_mut().insert(header::HOST, v);
+    }
+    let wrong = match unclear {
         Some(s) => Some(s),
         None if !crate::http::host_ok(&req) || crate::http::hidden_dots(req.uri().path()) => {
             Some(StatusCode::BAD_REQUEST)
@@ -54,14 +64,6 @@ where
         let r = crate::http::error_response(s);
         metrics_observe(&r, &Ctx::new(remote, local, tls, "/".parse().unwrap()));
         return Ok(r);
-    }
-    // HTTP/2 and HTTP/3 carry the host in the address. Whatever looks for the field, PHP and
-    // matchers for example, should not have to know that.
-    if !req.headers().contains_key(header::HOST)
-        && let Some(a) = req.uri().authority()
-        && let Ok(v) = HeaderValue::from_str(a.as_str())
-    {
-        req.headers_mut().insert(header::HOST, v);
     }
     let host = crate::http::request_host(&req);
     let Some(ListenerKind::Http(router)) = listener(&rt, &key, local, tls).map(|l| &l.kind) else {
@@ -238,14 +240,21 @@ where
     Ok(resp)
 }
 
-/// What two readers could take for different requests, RFC 9112 sections 3.2 and 6.1. A
-/// `Host` that differs from `:authority` is not among them: proxies in front send that.
+/// What two readers could take for different requests, RFC 9112 sections 3.2 and 6.1 and
+/// RFC 9113 section 8.3.1.
 fn unclear<B>(req: &mut http::Request<B>) -> Option<StatusCode> {
     let bad = Some(StatusCode::BAD_REQUEST);
-    if req.version() == http::Version::HTTP_11 && !req.headers().contains_key(header::HOST) {
+    let hosts = req.headers().get_all(header::HOST).iter().count();
+    if hosts > 1 || hosts == 0 && req.version() == http::Version::HTTP_11 {
         return bad;
     }
     if req.version() >= http::Version::HTTP_2 {
+        let host = req.headers().get(header::HOST);
+        if let (Some(h), Some(a)) = (host, req.uri().authority())
+            && !crate::http::same_host(h.as_bytes(), a.as_str().as_bytes())
+        {
+            return bad;
+        }
         let mut all = req.headers().get_all(header::CONTENT_LENGTH).iter();
         if let Some(first) = all.next().cloned() {
             if all.any(|l| l != first) {

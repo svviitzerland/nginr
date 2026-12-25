@@ -6,6 +6,7 @@ pub mod dial;
 pub mod fast;
 pub mod fastcgi;
 pub mod h1pool;
+mod h2pool;
 pub mod ketama;
 pub mod stream;
 pub mod transport;
@@ -387,7 +388,12 @@ impl ReverseProxy {
                 .path_and_query()
                 .map(|x| x.as_str())
                 .unwrap_or("/");
-            format!("{}://{}{}", up.scheme.as_str(), up.authority, pq)
+            let to = match up.scheme {
+                // as a browser would write it
+                Scheme::Https => up.authority.strip_suffix(":443").unwrap_or(&up.authority),
+                _ => &up.authority,
+            };
+            format!("{}://{}{}", up.scheme.as_str(), to, pq)
                 .parse()
                 .map_err(|_| StatusCode::BAD_REQUEST)?
         };
@@ -639,23 +645,41 @@ impl Handler for ReverseProxy {
                     let picked =
                         hyper_util::client::legacy::connect::capture_connection(&mut out_req);
                     let h2c = self.h2c && !upgrade;
-                    let client = if bound || upgrade {
-                        transport::client(&TransportCfg {
-                            // no pool, and so no connection that others use
-                            max_idle_per_host: if bound {
-                                0
-                            } else {
-                                self.tcfg.max_idle_per_host
-                            },
-                            // an upgrade does not exist in HTTP/2
-                            h1_only: upgrade,
-                            h2c,
-                            ..self.tcfg.clone()
-                        })
-                    } else {
-                        transport::client(&self.tcfg)
+                    // `header_up Host` asks for a name that is not the one in the address
+                    let renamed = !upgrade
+                        && up.scheme == Scheme::Https
+                        && match out_req.headers().get(header::HOST) {
+                            Some(h) if h.as_bytes() == up.host.as_bytes() => {
+                                // the client says the same, with the port
+                                out_req.headers_mut().remove(header::HOST);
+                                false
+                            }
+                            h => h.is_some(),
+                        };
+                    let grpc = out_req
+                        .headers()
+                        .get(header::CONTENT_TYPE)
+                        .is_some_and(|v| v.as_bytes().starts_with(b"application/grpc"));
+                    let own = h2c || renamed && grpc && !self.tcfg.h1_only;
+                    let h1_only = upgrade || renamed && !own;
+                    let special = (bound || h1_only).then(|| TransportCfg {
+                        // no pool, and so no connection that others use
+                        max_idle_per_host: max_idle,
+                        // an upgrade does not exist in HTTP/2
+                        h1_only: h1_only || self.tcfg.h1_only,
+                        h2c,
+                        ..self.tcfg.clone()
+                    });
+                    let tcfg = special.as_ref().unwrap_or(&self.tcfg);
+                    let dialed = std::sync::atomic::AtomicBool::new(false);
+                    let fut = async {
+                        if own {
+                            let r = h2pool::send(out_req, tcfg, &dialed).await;
+                            return r.map_err(UpErr::H2);
+                        }
+                        let r = transport::client(tcfg).request(out_req).await;
+                        r.map_err(UpErr::Client)
                     };
-                    let fut = client.request(out_req);
                     let wait = HeadWait {
                         hard: self.resp_header_timeout,
                         idle: self.read_idle,
@@ -665,10 +689,11 @@ impl Handler for ReverseProxy {
                         bodyless: replayable,
                         t0: t0_body,
                         probe: || match &*picked.connection_metadata() {
+                            _ if own && dialed.load(Ordering::Relaxed) => Probe::Conn(None),
                             None => Probe::Dialing,
                             // other streams share an HTTP/2 connection: its reads say
                             // nothing about this request
-                            Some(c) if h2c || c.is_negotiated_h2() => Probe::Conn(None),
+                            Some(c) if c.is_negotiated_h2() => Probe::Conn(None),
                             Some(c) => {
                                 let mut e = http::Extensions::new();
                                 c.get_extras(&mut e);
@@ -677,7 +702,7 @@ impl Handler for ReverseProxy {
                         },
                     };
                     match wait.run(fut).await {
-                        Some(r) => r.map_err(|e| Some(UpErr::Client(e))),
+                        Some(r) => r.map_err(Some),
                         None => Err(None),
                     }
                 };
@@ -758,15 +783,17 @@ impl Handler for ReverseProxy {
                     }
                     // The connection was closed just as it was used, or the upstream has not
                     // looked at the request. `h1pool` does the same for plain HTTP/1.1.
-                    Err(Some(UpErr::Client(e)))
+                    Err(Some(e))
                         if again.is_none()
                             && !upgrade
                             && (replayable || sent.unread.lock().is_some())
-                            && (transport::untouched(&e)
-                                || idempotent
-                                    && replayable
-                                    && t0.elapsed() < STALE
-                                    && transport::hung_up(&e)) =>
+                            && e.source().is_some_and(|e| {
+                                transport::untouched(e)
+                                    || idempotent
+                                        && replayable
+                                        && t0.elapsed() < STALE
+                                        && transport::hung_up(e)
+                            }) =>
                     {
                         again = Some(idx);
                         body = sent.unread.lock().take();
@@ -781,7 +808,8 @@ impl Handler for ReverseProxy {
                             Some(UpErr::Client(e)) if e.is_connect() => {
                                 (StatusCode::BAD_GATEWAY, true)
                             }
-                            Some(UpErr::Pool(h1pool::PoolError::Connect(_))) => {
+                            Some(UpErr::H2(h2pool::Error::Connect(_)))
+                            | Some(UpErr::Pool(h1pool::PoolError::Connect(_))) => {
                                 (StatusCode::BAD_GATEWAY, true)
                             }
                             Some(UpErr::Pool(h1pool::PoolError::Timeout)) => {
@@ -791,6 +819,7 @@ impl Handler for ReverseProxy {
                         };
                         let msg = match err {
                             Some(UpErr::Client(e)) => format!("{e:?}"),
+                            Some(UpErr::H2(e)) => e.to_string(),
                             Some(UpErr::Pool(e)) => e.to_string(),
                             None => "response header timeout".into(),
                         };
@@ -830,8 +859,20 @@ impl Handler for ReverseProxy {
 }
 
 enum UpErr {
+    H2(h2pool::Error),
     Client(hyper_util::client::legacy::Error),
     Pool(h1pool::PoolError),
+}
+
+impl UpErr {
+    /// Unless it is from `h1pool`, which tries again by itself.
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            UpErr::Client(e) => Some(e),
+            UpErr::H2(h2pool::Error::Upstream(e)) => Some(e),
+            _ => None,
+        }
+    }
 }
 
 /// A request body that notes when it last moved.
@@ -1131,8 +1172,12 @@ async fn active_health(ups: Arc<Vec<Upstream>>, client: Client, cfg: HealthCfg) 
                 None => up.authority.to_string(),
             };
             let target = format!("{}://{}{}", up.scheme.as_str(), hostport, uri);
-            let req = match Request::get(&target)
-                .header(header::HOST, up.host.as_str())
+            let mut req = Request::get(&target);
+            // with HTTP/2 the name is in the address
+            if up.scheme == Scheme::Http || up.is_unix() {
+                req = req.header(header::HOST, up.host.as_str());
+            }
+            let req = match req
                 .header(header::USER_AGENT, "nginr-health")
                 .body(crate::http::empty_body())
             {

@@ -345,6 +345,15 @@ pub fn valid_host(host: &[u8]) -> bool {
     true
 }
 
+/// Whether two addresses name the same host. The port says nothing about which site is meant,
+/// and proxies in front may leave it out of one of them.
+pub fn same_host(a: &[u8], b: &[u8]) -> bool {
+    fn bare(h: &[u8]) -> &[u8] {
+        std::str::from_utf8(h).map_or(h, |h| strip_port(h).as_bytes())
+    }
+    bare(a).eq_ignore_ascii_case(bare(b))
+}
+
 /// The same for a request: at most one Host field, and a valid one.
 pub fn host_ok<B>(req: &http::Request<B>) -> bool {
     let mut fields = req.headers().get_all(http::header::HOST).iter();
