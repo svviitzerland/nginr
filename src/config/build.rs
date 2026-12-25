@@ -544,7 +544,13 @@ pub fn parse_address(a: &str) -> Result<Address, String> {
         }
         None => (None, a),
     };
-    let rest = rest.split('/').next().unwrap_or("");
+    let (rest, path) = rest.split_once('/').unwrap_or((rest, ""));
+    if !matches!(path, "" | "*") {
+        // served as if the path were not there, the site would show more than was asked for
+        return Err(format!(
+            "site address '{a}' has a path. Leave it out and put `handle /{path} {{ ... }}` into the site"
+        ));
+    }
     let (host, port) = if rest.starts_with('[') {
         match rest.find("]:") {
             Some(i) => (rest[..=i].to_string(), Some(&rest[i + 2..])),
@@ -1015,6 +1021,18 @@ pub fn load_file(path: &std::path::Path) -> Result<Runtime, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_address_has_no_path() {
+        for a in ["a.com", "https://a.com/", "a.com/*", "http://[::1]:80"] {
+            assert!(parse_address(a).is_ok(), "{a}");
+        }
+        assert!(
+            parse_address("a.com/api/*")
+                .unwrap_err()
+                .contains("handle /api/*")
+        );
+    }
 
     #[test]
     fn addresses() {

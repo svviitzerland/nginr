@@ -1540,6 +1540,7 @@ http://site.test:{p} {{
 		END 203
 	@num path_regexp ^/num/(\d+)$
 	respond @num "{{re.1}} {{re.num.1}}"
+	respond /x/* "{{file.base}} {{file.ext}} {{path.1}}"
 	redir /old /new permanent
 	error /err boom 403
 	handle_errors {{
@@ -1574,6 +1575,7 @@ http://site.test:{q} {{
         ("/a%20b", "\r\nspaced"),
         ("/text", "\r\n  <p>"),
         ("/num/42", "\r\n42 42"),
+        ("/x/y/a.tar.gz", "\r\na.tar .gz y"),
         ("/err", "\r\n403 Forbidden boom"),
     ] {
         let r = get(p, path, "").await;

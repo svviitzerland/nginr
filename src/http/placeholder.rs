@@ -39,6 +39,8 @@ enum Var {
     TimeRfc3339,
     User,
     ErrText,
+    FileBase,
+    FileExt,
     /// Known when the config is read.
     Fixed(String),
 }
@@ -156,6 +158,8 @@ fn parse_var(name: &str) -> Option<Var> {
         "path" | "uri.path" => Var::Path,
         "dir" | "uri.path.dir" => Var::Dir,
         "file" | "uri.path.file" => Var::File,
+        "file.base" | "uri.path.file.base" => Var::FileBase,
+        "file.ext" | "uri.path.file.ext" => Var::FileExt,
         "query" | "uri.query" => Var::Query,
         "uri" => Var::Uri,
         "orig_uri" | "http.request.orig_uri" | "request_uri" => Var::OrigUri,
@@ -198,7 +202,7 @@ fn parse_var(name: &str) -> Option<Var> {
             {
                 return l.parse().ok().map(Var::Label);
             }
-            if let Some(l) = n.strip_prefix("uri.path.") {
+            if let Some(l) = n.strip_prefix("uri.path.").or(n.strip_prefix("path.")) {
                 return l.parse().ok().map(Var::PathSeg);
             }
             if let Some(e) = n.strip_prefix("env.") {
@@ -249,6 +253,16 @@ fn render_var(v: &Var, req: &Req, ctx: &Ctx, out: &mut String) {
         Var::File => {
             let p = req.uri().path();
             out.push_str(&p[p.rfind('/').map(|i| i + 1).unwrap_or(0)..]);
+        }
+        Var::FileBase | Var::FileExt => {
+            let p = req.uri().path();
+            let file = &p[p.rfind('/').map_or(0, |i| i + 1)..];
+            let (base, ext) = file.split_at(file.rfind('.').unwrap_or(file.len()));
+            out.push_str(if matches!(v, Var::FileBase) {
+                base
+            } else {
+                ext
+            });
         }
         Var::Query => out.push_str(req.uri().query().unwrap_or("")),
         Var::Uri => out.push_str(
