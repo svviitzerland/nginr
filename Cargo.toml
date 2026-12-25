@@ -50,6 +50,7 @@ tokio-rustls = { version = "0.26.6", default-features = false, features = ["logg
 tokio-util = { version = "0.7.20", features = ["io", "rt"] }
 tracing = "0.1.45"
 tracing-subscriber = { version = "0.3.24", features = ["env-filter", "json"] }
+wasmi = { version = "2.0.6", default-features = false, features = ["stable", "std", "validate", "auto-dispatch"] }
 webpki-roots = "1.0.12"
 x509-parser = "0.18.1"
 
@@ -63,6 +64,7 @@ http-body-util = "0.1.5"
 hyper-util = "0.1.22"
 reqwest = "0.13.5"
 tempfile = "3.27.0"
+wat = "1"
 tokio = { version = "1.54.2", features = ["test-util"] }
 
 [lints.rust]
@@ -86,3 +88,7 @@ lto = "fat"
 codegen-units = 1
 opt-level = 3
 strip = true
+
+# running plugins without this takes the tests half a minute
+[profile.dev.package.wasmi]
+opt-level = 2

@@ -307,7 +307,10 @@ reverse_proxy app:8080</code></pre>
 	}
 	reverse_proxy localhost:3000
 }</code></pre>
-<p>The token needs the permission to edit DNS of that zone and nothing else. <code>acme_dns cloudflare {$CF_TOKEN}</code> in the global options does the same for all sites. For another provider, <code>dns httpreq https://my-service</code> posts the record to a service of your own at <code>/present</code> and <code>/cleanup</code>, as lego does. A record gets 20 seconds to spread, change that with <code>wait 1m</code>.</p>
+<p>The token needs the permission to edit DNS of that zone and nothing else. <code>acme_dns cloudflare {$CF_TOKEN}</code> in the global options does the same for all sites. For Hetzner, netcup, Amazon Route 53 and DuckDNS, add a plugin first. Plugins are experimental and may still change.</p>
+<pre><code>sudo nginr add hetzner       # then write: dns hetzner {$HETZNER_TOKEN}
+nginr plugins                # all there are</code></pre>
+<p>A plugin runs in a sandbox and can only reach the API of its provider. <a href="https://github.com/svviitzerland/nginr/blob/main/docs/plugins.md">More about plugins</a> and how to write one. For any other provider, <code>dns httpreq https://my-service</code> posts the record to a service of your own at <code>/present</code> and <code>/cleanup</code>, as lego does. A record gets 20 seconds to spread, change that with <code>wait 1m</code>.</p>
 <p><code>acme_ca</code> and <code>acme_ca_root</code> point to a CA of your own.</p>
 <p>Run <code>nginr trust</code> once to make your machine trust the local CA.</p>
 <h3>HTTP/3</h3>
@@ -349,8 +352,8 @@ request_body {
 	max_size 10MB
 }</code></pre>
 <p>Rate limits answer <code>429</code> with a <code>Retry-After</code> header. Bcrypt checks run off the request threads and successful logins are remembered for five minutes.</p>
-<p><code>allow</code> and <code>deny</code> are read in order and the first match decides, as in nginx. A nested block can add rules but not lift the ones around it. <code>deny file /etc/nginr/blocked.txt</code> reads a list with one address or network per line.</p>
-<p>Behind a CDN or load balancer, list its addresses in <code>trusted_proxies</code>. Without it every visitor looks like the proxy and shares one limit. <code>max_connections_per_ip</code> always counts the connecting address, so leave it off behind a proxy.</p>
+<p><code>allow</code> and <code>deny</code> are read in order and the first match decides, as in nginx. A nested block can add rules but not lift the ones around it. <code>deny file /etc/nginr/blocked.txt</code> reads a list with one address or network per line. <code>deny spamhaus-drop</code> uses a list that a <a href="https://github.com/svviitzerland/nginr/blob/main/docs/plugins.md">plugin</a> keeps up to date.</p>
+<p>Behind a CDN or load balancer, list its addresses in <code>trusted_proxies</code>. For Cloudflare, run <code>nginr add cloudflare-ips</code> and write <code>trusted_proxies cloudflare-ips</code>. Without it every visitor looks like the proxy and shares one limit. <code>max_connections_per_ip</code> always counts the connecting address, so leave it off behind a proxy.</p>
 <h3 id="countries">Countries</h3>
 <pre><code>{
 	geoip
@@ -383,6 +386,16 @@ reverse_proxy app:8080 {
 	reverse_proxy localhost:3000
 }</code></pre>
 <p>The service is asked before every request. If it answers with 2xx the request goes on, with the headers in <code>copy_headers</code> added. Any other answer goes to the browser, usually a redirect to the login page. Headers with those names that a client sends itself are removed. If the service is down nobody gets in.</p>
+<h3 id="login">Login with Google, Keycloak and others</h3>
+<p>Without a service of your own, the plugin <code>oidc</code> does the login. Plugins are experimental.</p>
+<pre><code>sudo nginr add oidc</code></pre>
+<pre><code>app.example.com {
+	plugin oidc https://accounts.google.com {$ID} {$SECRET} {
+		allow *@example.com
+	}
+	reverse_proxy localhost:3000
+}</code></pre>
+<p>Register <code>https://app.example.com/.auth/callback</code> as the redirect address at the provider. The app gets who it is in <code>X-Auth-Email</code>.</p>
 </section><section id="waf"><h2>Firewall and bans</h2>
 <pre><code>example.com {
 	waf

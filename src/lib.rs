@@ -18,6 +18,7 @@ pub mod logging;
 pub mod metrics;
 pub mod nginx_import;
 pub mod otlp;
+pub mod plugins;
 pub mod proxy;
 pub mod server;
 pub mod tls;

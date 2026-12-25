@@ -36,6 +36,7 @@ pub const ORDER: &[&str] = &[
     "rate_limit",
     "basic_auth",
     "forward_auth",
+    "plugin",
     "request_header",
     "encode",
     "cache",
@@ -219,6 +220,13 @@ pub fn compile_block(nodes: &[Node], b: &mut BuildCtx, sorted: bool) -> Result<V
                 _ => {
                     let (m, rest) = take_matcher(n, b)?;
                     let h = crate::http::handlers::build(&rest, b)?;
+                    if n.name == "plugin" && m.is_some() {
+                        let own = crate::plugins::paths(&rest)?;
+                        out.push(Entry {
+                            matcher: None,
+                            handler: Arc::new(crate::http::handlers::plugin::Own::new(&own, &h)),
+                        });
+                    }
                     out.push(Entry {
                         matcher: m,
                         handler: h,

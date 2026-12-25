@@ -185,7 +185,7 @@ impl Server {
         Ok(())
     }
 
-    fn start_tasks(&self, rt: &Runtime) {
+    fn start_tasks(self: &Arc<Self>, rt: &Runtime) {
         let token = CancellationToken::new();
         let old = std::mem::replace(&mut *self.generation.lock(), token.clone());
         old.cancel();
@@ -214,6 +214,27 @@ impl Server {
         }
         if let Some(g) = &rt.global.geoip {
             let work = g.clone().follow(rt.global.storage.clone());
+            let tok = token.clone();
+            tokio::spawn(async move {
+                tokio::select! {
+                    _ = tok.cancelled() => {}
+                    _ = work => {}
+                }
+            });
+        }
+        if let Some(c) = &rt.global.dynamic_dns {
+            let work = c.clone().follow();
+            let tok = token.clone();
+            tokio::spawn(async move {
+                tokio::select! {
+                    _ = tok.cancelled() => {}
+                    _ = work => {}
+                }
+            });
+        }
+        {
+            let work = crate::plugins::lists::follow(self.clone(), rt.doc.clone());
+            let work: std::pin::Pin<Box<dyn Future<Output = ()> + Send>> = Box::pin(work);
             let tok = token.clone();
             tokio::spawn(async move {
                 tokio::select! {
