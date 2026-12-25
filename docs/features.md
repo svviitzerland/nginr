@@ -30,6 +30,7 @@ What nginr has built in. How to configure each part is in the [docs](https://svv
 ## Security
 
 * Automatic HTTPS with ACME, plus a local CA for `localhost` and `*.test`
+* Client certificates (mTLS), for visitors and towards your apps
 * Wildcard certificates through DNS, with Cloudflare, a service of your own or a [plugin](plugins.md) for Route 53, Hetzner, netcup and DuckDNS
 * Web application firewall, automatic bans and block lists from CrowdSec
 * `challenge`, a small puzzle for browsers that keeps scrapers out
