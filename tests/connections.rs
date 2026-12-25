@@ -394,9 +394,13 @@ fn cert(dir: &Path, name: &str) -> Vec<u8> {
 }
 
 async fn shown(port: u16) -> Vec<u8> {
+    shown_for(port, "moves.test").await
+}
+
+async fn shown_for(port: u16, name: &'static str) -> Vec<u8> {
     let cfg = nginr::proxy::transport::tls_client_config(true);
     let tcp = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
-    let name = rustls::pki_types::ServerName::try_from("moves.test").unwrap();
+    let name = rustls::pki_types::ServerName::try_from(name).unwrap();
     let s = tokio_rustls::TlsConnector::from(Arc::new(cfg))
         .connect(name, tcp)
         .await
@@ -806,7 +810,8 @@ async fn a_certificate_for_a_site_without_a_name() {
         ),
     )
     .await;
-    assert!(shown(port).await == own);
+    // not a name of another test here, they share the certificates
+    assert!(shown_for(port, "nobody.test").await == own);
 }
 
 /// Many apps end TLS without a word. An answer without a length is complete then, and one
