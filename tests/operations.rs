@@ -384,13 +384,14 @@ async fn events_arrive_while_the_stream_is_open() {
 async fn a_large_file_is_replaced_as_a_whole() {
     let dir = tempfile::tempdir().unwrap();
     let file = dir.path().join("app.js");
-    let p = free_port();
     std::fs::write(&file, "A".repeat(2_000_000)).unwrap();
-    let src = format!(
-        ":{p} {{\n\troot * {}\n\tfile_server\n}}\n",
-        dir.path().display()
-    );
     for lane in LANES {
+        // a port of its own, the system may still hold the last one for a moment
+        let p = free_port();
+        let src = format!(
+            ":{p} {{\n\troot * {}\n\tfile_server\n}}\n",
+            dir.path().display()
+        );
         std::fs::write(&file, "A".repeat(2_000_000)).unwrap();
         let s = start(lane, &src).await;
         // one connection, and so one worker with what it remembers of the file
