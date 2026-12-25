@@ -1585,3 +1585,30 @@ http://site.test:{q} {{
     assert!(get(with, "/", "").await.ends_with("near"));
     assert!(get(q, "/app/x", "").await.contains(" 200 "));
 }
+
+/// `example.com, :80` answers to every name, and what is sent to HTTPS keeps its method.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_name_and_all_others() {
+    let (p, http, https) = (free_port(), free_port(), free_port());
+    start(
+        &format!("http_port {http}\nhttps_port {https}\n"),
+        &format!(
+            "http://one.test:{p}, http://:{p} {{\n\trespond one\n}}
+http://two.test:{p} {{\n\trespond two\n}}
+site.test {{\n\ttls internal\n\trespond ok\n}}\n"
+        ),
+    )
+    .await;
+    let ask = async |host: &str| {
+        let r = format!("GET / HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n\r\n");
+        raw(p, r.as_bytes()).await
+    };
+    assert!(ask("one.test").await.ends_with("one"));
+    assert!(ask("two.test").await.ends_with("two"));
+    assert!(ask("other.test").await.ends_with("one"));
+    let r = get(http, "/x", "").await;
+    assert!(
+        r.contains(" 308 ") && r.contains(&format!("https://site.test:{https}/x")),
+        "{r}"
+    );
+}

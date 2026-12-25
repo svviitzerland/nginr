@@ -451,13 +451,12 @@ pub struct HostRouter {
 }
 
 impl HostRouter {
-    pub fn add(&mut self, site: Arc<Site>) {
+    /// `any`: one of its addresses here has no name, so it answers to all that no other
+    /// site has.
+    pub fn add(&mut self, site: Arc<Site>, any: bool) {
         self.fast |= site.fast.is_some();
-        if site.hosts.is_empty() {
-            if self.catch_all.is_none() {
-                self.catch_all = Some(site);
-            }
-            return;
+        if any && self.catch_all.is_none() {
+            self.catch_all = Some(site.clone());
         }
         for h in &site.hosts {
             match h {
@@ -749,7 +748,7 @@ pub fn build(mut doc: Document, source: String) -> Result<Runtime, String> {
         };
 
         // Group addresses into (port, tls) listeners.
-        let mut per_listener: BTreeMap<(u16, bool), Vec<HostPattern>> = BTreeMap::new();
+        let mut per_listener: BTreeMap<(u16, bool), (Vec<HostPattern>, bool)> = BTreeMap::new();
         for a in &addrs {
             let host = a.host.clone();
             let has_host = !host.is_empty() && host != "*";
@@ -837,8 +836,9 @@ pub fn build(mut doc: Document, source: String) -> Result<Runtime, String> {
                 certs.internal.push("localhost".into());
             }
             let e = per_listener.entry((port, tls)).or_default();
-            if has_host {
-                e.push(HostPattern::parse(&host));
+            match has_host {
+                true => e.0.push(HostPattern::parse(&host)),
+                false => e.1 = true,
             }
         }
 
@@ -883,7 +883,7 @@ pub fn build(mut doc: Document, source: String) -> Result<Runtime, String> {
         // One Site object per listener so host lists match what each listener serves.
         let entries = Arc::new(entries);
         let errors = errors.map(Arc::new);
-        for ((port, tls), hosts) in per_listener {
+        for ((port, tls), (hosts, any)) in per_listener {
             let site_obj = Arc::new(Site {
                 fast: (global.fast_lane && global.tracing.is_none())
                     .then(|| crate::fast::plan(&entries, errors.is_some()))
@@ -912,7 +912,7 @@ pub fn build(mut doc: Document, source: String) -> Result<Runtime, String> {
                     ));
                 }
                 match &mut l.kind {
-                    ListenerKind::Http(r) => r.add(site_obj.clone()),
+                    ListenerKind::Http(r) => r.add(site_obj.clone(), any),
                     ListenerKind::Tcp(_) => {
                         return Err(format!(
                             "{}:{}: port {port} already used by a tcp server",
@@ -942,7 +942,7 @@ pub fn build(mut doc: Document, source: String) -> Result<Runtime, String> {
                 } else {
                     format!("https://{{host}}:{port}{{uri}}")
                 };
-                let src = format!("redir {target} permanent\n");
+                let src = format!("redir {target} 308\n");
                 let doc = super::parser::parse_str(
                     &format!("x {{\n{src}}}"),
                     "<auto-https>",
@@ -950,7 +950,7 @@ pub fn build(mut doc: Document, source: String) -> Result<Runtime, String> {
                 )
                 .map_err(|e| e.0)?;
                 let entries = compile_block(&doc.sites[0].directives, &mut b, true)?;
-                r.add(Arc::new(Site {
+                let site = Site {
                     hosts: vec![HostPattern::parse(host)],
                     entries,
                     errors: None,
@@ -958,7 +958,8 @@ pub fn build(mut doc: Document, source: String) -> Result<Runtime, String> {
                     fast: None,
                     stats: crate::metrics::site(&format!("redirect {host}")),
                     label: format!("redirect {host}"),
-                }));
+                };
+                r.add(Arc::new(site), false);
             }
         }
     }
