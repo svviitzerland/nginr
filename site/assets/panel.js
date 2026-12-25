@@ -71,7 +71,7 @@
   // a window with a form: [kind, name, label, value, hint or choices]
   const form = (title, save, fields, done, remove) => {
     const val = {};
-    const from = byHand ? document.activeElement : null;
+    const from = document.activeElement;
     const close = () => { veil.remove(); roll.inert = false; shut = null; if (from?.isConnected) from.focus({ preventScroll: true }); };
     const box = h('form', { class: 'form3', role: 'dialog', 'aria-label': title, novalidate: true, onsubmit: e => {
       e.preventDefault();
@@ -105,8 +105,7 @@
     roll.inert = true;
     ui.append(veil);
     shut = close;
-    // the story must not pull the page to itself
-    if (byHand) $('input:not(:disabled), button', box)?.focus({ preventScroll: true });
+    $('input:not(:disabled), button', box)?.focus({ preventScroll: true });
   };
 
   const siteForm = s => form(s ? s.address : 'Add a site', s ? 'Save' : 'Add site', [
@@ -275,12 +274,12 @@
   }).observe(win);
 
   /* ---------- light and dark, wide and narrow ---------- */
-  function look(to, now) {
+  function look(to) {
     const set = () => {
       ui.dataset.theme = to;
       turn.replaceChildren(icon(to === 'dark' ? 'moon' : 'sun'));
     };
-    if (now || calm || !document.startViewTransition || ui.dataset.theme === to) set(); else document.startViewTransition(set);
+    if (calm || !document.startViewTransition || ui.dataset.theme === to) set(); else document.startViewTransition(set);
   }
   look('dark');
   const size = to => {
@@ -289,17 +288,16 @@
   };
   $$('[data-size]', show).forEach(b => b.addEventListener('click', () => size(b.dataset.size)));
 
-  /* ---------- the ride: the page stands still and scrolling plays the story ---------- */
+  /* ---------- the ride: the page stands still until scrolling has plugged it in ---------- */
   const ride = $('[data-ride]', show);
   const cap = $('[data-cap]', show);
-  let byHand = true;
   open('overview');
   cap.textContent = 'Try it';
   same('nginr site list', 'Click around. The data is made up. This is the same in a terminal.');
 
   // the wheel moves the page, not what is in the window, until somebody clicks into it
   addEventListener('pointerdown', e => win.classList.toggle('held', win.contains(e.target)));
-  win.addEventListener('focusin', () => { if (byHand) win.classList.add('held'); });
+  win.addEventListener('focusin', () => win.classList.add('held'));
   // no room for it on a phone that lies on its side
   if (calm || innerHeight < 560) return;
   show.classList.add('rides');
@@ -319,159 +317,41 @@
   const [x, y, w, t] = socket.getAttribute('viewBox').split(' ').map(Number);
   socket.setAttribute('viewBox', `${x} ${y - 110} ${w} ${t + 110}`);
 
-  const hand = h('div', { class: 'hand', 'aria-hidden': 'true' });
-  hand.innerHTML = '<svg viewBox="0 0 26 30" width="26" height="30"><path d="M3 2.500v20l5.300-4.600 3.600 8.300 3.800-1.700-3.600-8.100 7-.6Z"/></svg>';
-  win.append(hand);
-
-  // where each part begins, where its button leads, and its words
-  const END = 5.9;
   const CMD = 'sudo nginr add ui';
-  const PARTS = [
-    [-9, 1, 'Plug it in', 'One command, and nginr has a page of its own.', CMD],
-    [1.45, 2.2, 'Add a site', 'Say where your app runs. The certificate comes by itself.', 'nginr site add app.example.com localhost:5000'],
-    [2.95, 3.5, 'Use your AI', 'Each app gets its own key, with a limit if you like.', 'nginr ai key phone --limit 200k/day'],
-    [4.1, 4.4, 'Stay safe', 'See who was kept out, and let a friend back in.', ''],
-    [4.85, END, 'Your turn', 'Light or dark, click around. The data is made up.', ''],
-  ];
-  // what is on the screen from a moment on. The hand goes to what is pressed next.
-  const SITE = { page: 'sites', form: siteForm };
-  const KEY = { page: 'ai', site: 2, form: keyForm };
-  const KEYS = [
-    [-9, { page: 'overview' }],
-    [1.45, { page: 'overview', hand: '[data-page="sites"]' }],
-    [1.7, { page: 'sites', hand: '[data-id="add-site"]' }],
-    [1.9, { ...SITE, hand: '[name="address"]' }],
-    [2.25, { ...SITE, hand: '[name="to"]' }],
-    [2.5, { ...SITE, hand: '[type="submit"]' }],
-    [2.62, { page: 'sites', site: 1 }],
-    [2.82, { page: 'sites', site: 2, hand: '[data-page="ai"]' }],
-    [3.05, { page: 'ai', site: 2, hand: '[data-id="add-key"]' }],
-    [3.25, { ...KEY, hand: '[name="name"]' }],
-    [3.45, { ...KEY, hand: '[name="limit"]' }],
-    [3.68, { ...KEY, hand: '[type="submit"]' }],
-    [3.8, { page: 'ai', site: 2, key: true }],
-    [4.1, { page: 'ai', site: 2, key: true, hand: '[data-page="safety"]' }],
-    [4.3, { page: 'safety', site: 2, key: true }],
-    [4.7, { page: 'safety', site: 2, key: true, hand: '[data-page="overview"]' }],
-    [4.88, { page: 'overview', site: 2, key: true, hand: '.turn3' }],
-    [5.6, { page: 'overview', site: 2, key: true, light: true }],
-  ];
-  const TYPED = [['address', 'app.example.com', 1.95, 2.22], ['to', 'localhost:5000', 2.28, 2.48], ['name', 'phone', 3.28, 3.43], ['limit', '200k/day', 3.48, 3.66]];
   const part = (p, a, b) => Math.min(1, Math.max(0, (p - a) / (b - a)));
-  const last = (list, p) => list.reduce((n, k, i) => (p >= k[0] ? i : n), 0);
-
-  const rail = $('[data-rail]', show);
-  const bars = PARTS.map(([, to, name]) => h('button', { type: 'button', onclick: () => {
-    scrollTo({ top: scrollY + ride.getBoundingClientRect().top + to / END * room(), behavior: 'smooth' });
-  } }, h('i'), name));
-  rail.append(...bars);
-  const room = () => ride.offsetHeight - ride.firstElementChild.offsetHeight;
-
-  const newSite = { address: 'app.example.com', kind: 'proxy', to: 'localhost:5000', all: 0, bad: 0, ms: 0 };
-  const newKey = { name: 'phone', models: 'All models', used: 0, limit: '200k/day', max: 200 };
-  const put = (list, o, on, id) => {
-    const i = list.indexOf(o);
-    if (on && i < 0 && !list.some(e => e[id] === o[id])) { list.push(o); fresh = o; }
-    if (!on && i >= 0) list.splice(i, 1);
-  };
-  let key = 0;
-  let form3 = null;
-  let theme = false;
-  const enter = k => {
-    byHand = false;
-    win.classList.remove('held');
-    if (form3 !== k.form || (k.form && !shut)) {
-      shut?.();
-      form3 = k.form;
-      if (!k.form) form3 = undefined;
-    }
-    newSite.waits = k.site === 1;
-    put(sites, newSite, k.site, 'address');
-    put(keys, newKey, k.key, 'name');
-    page = k.page;
-    paint();
-    roll.scrollTop = 0;
-    // what was just added has to be on the screen
-    const news = (k.key && page === 'ai' && keys.indexOf(newKey)) || (k.site && page === 'sites' && sites.indexOf(newSite));
-    const li = news > 0 && $$('.rows', body)[page === 'ai' ? 1 : 0].children[news];
-    if (li) roll.scrollTop = li.offsetTop + li.offsetHeight + 110 - roll.clientHeight;
-    if (k.form && !shut) k.form();
-    if (theme !== !!k.light) { theme = !!k.light; ui.dataset.theme = ''; look(theme ? 'light' : 'dark', true); }
-    byHand = true;
-  };
-  const point = k => {
-    const e = k.hand && ($(`.form3 ${k.hand}`, ui) || $(k.hand, ui));
-    hand.classList.toggle('on', !!e);
-    if (!e) return;
-    // where it is without the tilt of the window
-    let [left, top] = [0, 0];
-    for (let n = e; n && n !== win; n = n.offsetParent) { left += n.offsetLeft - n.scrollLeft; top += n.offsetTop - n.scrollTop; }
-    hand.style.transform = `translate(${left + Math.min(e.offsetWidth / 2, 120)}px, ${top + e.offsetHeight / 2}px)`;
-  };
-  // the light page, a picture that grows out of the switch
-  let sun = null;
-  const dawn = q => {
-    if (!q || q === 1) { sun?.remove(); sun = null; return; }
-    if (!sun) {
-      sun = ui.cloneNode(true);
-      sun.dataset.theme = 'light';
-      sun.classList.add('sun');
-      sun.inert = true;
-      sun.setAttribute('aria-hidden', 'true');
-      $('.turn3', sun).replaceChildren(icon('sun'));
-      hand.before(sun);
-    }
-    const [r, w] = [turn.getBoundingClientRect(), ui.getBoundingClientRect()];
-    sun.style.clipPath = `circle(${q * 125}% at ${r.left - w.left + 20}px ${r.top - w.top + 20}px)`;
-  };
-
   let at = null;
   let going = 0;
-  let chapter = -1;
+  let open3 = null;
+  // from 0, when the page stands still, to a little after 1, when the window is open
   const play = () => {
-    const goal = Math.min(END, -ride.getBoundingClientRect().top / room() * END);
-    // far away there is nothing to see, so nothing has to glide
-    if (at === null || goal < -2.5) at = goal;
-    at += (goal - at) * 0.13;
+    const room = ride.offsetHeight - ride.firstElementChild.offsetHeight;
+    const goal = Math.max(-1, Math.min(1.12, -ride.getBoundingClientRect().top / room * 1.12));
+    if (at === null) at = goal;
+    at += (goal - at) * 0.16;
     if (Math.abs(goal - at) < 0.002) at = goal;
-    const p = at;
 
-    const k = last(KEYS, p);
-    if (k !== key) { key = k; enter(KEYS[k][1]); point(KEYS[k][1]); say(); }
-    if (form3 && shut) {
-      TYPED.forEach(([name, text, a, b]) => {
-        const e = $(`.form3 [name="${name}"]`, ui);
-        const now = text.slice(0, Math.round(text.length * part(p, a, b)));
-        if (!e || e.value === now || win.classList.contains('held')) return;
-        e.value = now;
-        e.dispatchEvent(new Event('input'));
-      });
+    const isOpen = at > 0.8;
+    if (isOpen !== open3) {
+      open3 = isOpen;
+      ui.inert = !isOpen;
+      cap.textContent = isOpen ? 'Your turn' : 'Plug it in';
+      if (isOpen) same(PAGES[page][1], 'Click around. The data is made up. This is the same in a terminal.');
+      else same(CMD, 'One command, and nginr has a page of its own.');
     }
-    const c = last(PARTS, p);
-    if (c !== chapter) { chapter = c; say(); bars.forEach((b, i) => b.toggleAttribute('aria-current', i === c)); }
-    if (!c) $('[data-same]', show).textContent = CMD.slice(0, Math.round(CMD.length * part(p, -0.6, 0.05))) || ' ';
-    bars.forEach((b, i) => b.style.setProperty('--full', part(p, Math.max(-0.6, PARTS[i][0]), PARTS[i + 1]?.[0] ?? END)));
+    if (!isOpen) $('[data-same]', show).textContent = CMD.slice(0, Math.round(CMD.length * part(at, -0.55, 0.05))) || ' ';
 
     // the card falls into its place, then the window grows out of it
-    const drop = part(p, 0, 0.42) ** 2;
+    const drop = part(at, 0, 0.42) ** 2;
     card.style.transform = `translate(${-104 * (1 - drop)}px, ${-112 * (1 - drop)}px)`;
-    const up = 1 - (1 - part(p, 0.45, 1)) ** 3;
-    socket.style.opacity = 1 - part(p, 0.45, 0.62);
+    const up = 1 - (1 - part(at, 0.45, 1)) ** 3;
+    socket.style.opacity = 1 - part(at, 0.45, 0.62);
     win.style.transform = up < 1 ? `translateY(${(1 - up) * 14}%) rotateX(${(1 - up) * 66}deg) scale(${0.6 + up * 0.4})` : '';
-    win.style.opacity = part(p, 0.45, 0.6);
+    win.style.opacity = part(at, 0.45, 0.6);
     win.style.visibility = up ? '' : 'hidden';
-    dawn(part(p, 4.98, 5.6));
     going = at === goal ? 0 : requestAnimationFrame(play);
-  };
-  const say = () => {
-    const [, , name, text, code] = PARTS[Math.max(0, chapter)];
-    cap.textContent = name;
-    same(code, text);
   };
   const wake = () => { if (!going) going = requestAnimationFrame(play); };
   addEventListener('scroll', wake, { passive: true });
-  addEventListener('resize', () => { wake(); point(KEYS[key][1]); });
-  // whoever takes over does not need the hand
-  win.addEventListener('pointerdown', () => hand.classList.remove('on'));
+  addEventListener('resize', wake);
   play();
 })();

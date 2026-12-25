@@ -752,7 +752,7 @@
   const wire = $('[data-wire]');
   const main = $('main');
   const [base, lit] = $$('path', wire);
-  const bead = $('circle', wire);
+  const bead = $('[data-bead]');
   let len = 0;
   let ys = [];
   const lay = () => {
@@ -778,27 +778,36 @@
     base.setAttribute('d', d);
     lit.setAttribute('d', d);
     len = lit.getTotalLength();
+    was = null;
     lit.style.strokeDasharray = len;
     // the length at which the wire has reached a height
     ys = [];
     for (let i = 0; i <= 400; i++) ys.push(lit.getPointAtLength(len * i / 400).y);
     glow();
   };
-  let shown = 0;
   let moving = 0;
+  let was = null;
+  let gap = 0;
+  // Going down, the bead stands still on the screen while the page moves behind it. Where the
+  // wire runs sideways it has more way to go than the page, and glides after it.
   const glow = () => {
     if (!len) return;
-    const want = innerHeight * 0.62 - main.getBoundingClientRect().top;
+    const top = main.getBoundingClientRect().top;
+    const want = innerHeight * 0.62 - top;
     let i = ys.findIndex(y => y > want);
     if (i < 0) i = 400;
     const to = i ? len * (i - (i < 400 ? (ys[i] - want) / (ys[i] - ys[i - 1] || 1) : 0)) / 400 : 0;
-    shown += (to - shown) * (calm ? 1 : 0.14);
-    if (Math.abs(to - shown) < 0.5) shown = to;
+    if (was) gap += (to - was[0]) - (want - was[1]);
+    was = [to, want];
+    gap = calm || !i || i === 400 ? 0 : gap * 0.86;
+    if (Math.abs(gap) < 0.5) gap = 0;
+    const shown = Math.min(len, Math.max(0, to - gap));
     lit.style.strokeDashoffset = len - shown;
     const p = lit.getPointAtLength(shown);
-    bead.setAttribute('cx', p.x);
-    bead.setAttribute('cy', p.y);
-    moving = shown === to ? 0 : requestAnimationFrame(glow);
+    const near = Math.abs(p.y - want) < 3;
+    bead.style.transform = `translate(${p.x}px, ${near ? innerHeight * 0.62 : p.y + top}px)`;
+    bead.classList.toggle('down', near && [-80, 80].every(d => Math.abs(lit.getPointAtLength(shown + d).x - p.x) < 0.1 && shown + d > 0 && shown + d < len));
+    moving = gap ? requestAnimationFrame(glow) : 0;
   };
   addEventListener('scroll', () => { if (!moving) moving = requestAnimationFrame(glow); }, { passive: true });
   new ResizeObserver(lay).observe(main);

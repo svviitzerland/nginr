@@ -5,7 +5,10 @@ main { position: relative; }
 .wire { position: absolute; left: 0; top: 0; width: 100%; height: 100%; overflow: visible; pointer-events: none; }
 .wire path { fill: none; stroke: #2e2621; stroke-width: 2.5; stroke-linecap: round; }
 .wire .lit { stroke: var(--rust); }
-.wire circle { fill: #ffe4d0; stroke: rgba(255, 122, 61, 0.35); stroke-width: 9; }
+.bead { position: fixed; left: -9.5px; top: -9.5px; width: 19px; height: 19px; pointer-events: none; }
+.bead::after { content: ""; position: absolute; inset: 0; border: 4.5px solid rgba(255, 122, 61, 0.35); border-radius: 50%; background: #ffe4d0 padding-box; }
+/* on the way down it brings the end of the wire along, a page that scrolls can be a frame ahead */
+.bead.down::before { content: ""; position: absolute; left: 8.25px; top: -70px; width: 2.5px; height: 160px; background: linear-gradient(var(--rust) 50%, #2e2621 50%); }
 
 /* hero */
 .hero { padding-top: calc(var(--nav-h) + clamp(20px, 5vh, 56px)); text-align: center; }
