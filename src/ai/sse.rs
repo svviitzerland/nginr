@@ -32,7 +32,12 @@ impl Reader {
 
     pub fn next(&mut self) -> Option<Event> {
         loop {
-            let end = self.seen + self.buf[self.seen..].iter().position(|b| *b == b'\n')?;
+            let Some(n) = self.buf[self.seen..].iter().position(|b| *b == b'\n') else {
+                // a long event comes in many pieces: do not look at the first ones again
+                self.seen = self.buf.len();
+                return None;
+            };
+            let end = self.seen + n;
             let blank = matches!(&self.buf[self.line..end], b"" | b"\r");
             self.line = end + 1;
             self.seen = end + 1;
