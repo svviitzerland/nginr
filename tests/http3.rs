@@ -741,3 +741,67 @@ async fn the_shortcut_carries_trailers_reuses_connections_and_lets_go() {
     let end = tokio::time::timeout(Duration::from_secs(5), up.read_buf(&mut buf)).await;
     assert!(matches!(end, Ok(Ok(0)) | Ok(Err(_))), "{end:?}");
 }
+
+/// Whoever leaves in the middle of an answer still had it: `ban` counts it and the log
+/// tells of it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_client_that_leaves_early_is_counted_and_logged() {
+    let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let app = l.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        loop {
+            let (mut s, _) = l.accept().await.unwrap();
+            tokio::spawn(async move {
+                let mut buf = Vec::new();
+                while !buf.ends_with(b"\r\n\r\n") {
+                    if s.read_buf(&mut buf).await.unwrap_or(0) == 0 {
+                        return;
+                    }
+                }
+                // the rest never comes
+                let head = b"HTTP/1.1 401 No\r\nContent-Length: 9\r\n\r\nno";
+                let _ = s.write_all(head).await;
+                let _ = s.read_buf(&mut buf).await;
+            });
+        }
+    });
+    for h3 in [true, false] {
+        let port = free_port();
+        let dir = tempfile::tempdir().unwrap();
+        let log = dir.path().join("access.log");
+        let site = format!(
+            "\tban 2 in 1m for 1h\n\tlog {{\n\t\toutput file {}\n\t}}\n\treverse_proxy 127.0.0.1:{app}",
+            log.display()
+        );
+        start(port, &site).await;
+        let url = format!("https://localhost:{port}/");
+        let mut got = Vec::new();
+        for _ in 0..3 {
+            // the answer is dropped with its body unread, and the connection with it
+            got.push(if h3 {
+                let (mut c, _q) = connect(port).await;
+                let r = http::Request::get(&url).body(()).unwrap();
+                let mut s = c.send_request(r).await.unwrap();
+                s.finish().await.unwrap();
+                s.recv_response().await.unwrap().status().as_u16()
+            } else {
+                let c = reqwest::Client::builder()
+                    .danger_accept_invalid_certs(true)
+                    .no_proxy()
+                    .build()
+                    .unwrap();
+                c.get(&url).send().await.unwrap().status().as_u16()
+            });
+        }
+        assert_eq!(got, [401, 401, 403], "HTTP/3: {h3}");
+        let mut text = String::new();
+        for _ in 0..100 {
+            text = std::fs::read_to_string(&log).unwrap_or_default();
+            if text.matches("401").count() >= 2 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert!(text.matches("401").count() >= 2, "HTTP/3: {h3}\n{text}");
+    }
+}

@@ -41,8 +41,8 @@ pub(crate) struct Relay {
     pub kept: Option<Kept>,
 }
 
-/// The largest buffer that is handed on as it is. Smaller pieces are copied out of it,
-/// or a few bytes would keep all of it in memory.
+/// Take `n` bytes out of a buffer. A large piece is handed on as it is. A small one is
+/// copied, or a few bytes would keep the whole buffer in memory.
 fn piece(buf: &mut BytesMut, n: usize) -> Bytes {
     if n >= 16 * 1024 && n * 2 >= buf.capacity() {
         return buf.split_to(n).freeze();
@@ -64,30 +64,45 @@ impl Relay {
         let Some(FastKind::Proxy(rp)) = h.fast() else {
             return out.reset();
         };
-        let mut seen = Seen::default();
-        rp.relay(&self, extra, &mut out, &mut seen).await;
-        self.done(rp, gate, &seen);
+        let mut end = End {
+            r: &self,
+            rp,
+            seen: Seen::default(),
+        };
+        rp.relay(&self, gate, extra, &mut out, &mut end.seen).await;
     }
+}
 
-    fn done(&self, rp: &ReverseProxy, gate: &Gate, seen: &Seen) {
+/// Counts and logs a request once it is over. A client that leaves aborts the task, and
+/// that must not keep its request out of the log.
+struct End<'a> {
+    r: &'a Relay,
+    rp: &'a ReverseProxy,
+    seen: Seen,
+}
+
+impl Drop for End<'_> {
+    fn drop(&mut self) {
+        let (r, seen) = (self.r, &self.seen);
         if seen.status == 0 {
             return;
         }
-        gate.count(self.client, seen.status);
-        if let (Some(l), Some(k)) = (&self.site.log, &self.kept) {
+        let took = r.started.elapsed().as_secs_f64();
+        r.site.stats.observe(seen.status, took);
+        if let (Some(l), Some(k)) = (&r.site.log, &r.kept) {
             let line = Line {
-                remote: self.remote,
-                client: self.client,
+                remote: r.remote,
+                client: r.client,
                 method: k.text(0),
                 host: k.text(1),
                 uri: k.text(2),
-                proto: self.proto,
+                proto: r.proto,
                 status: seen.status,
                 size: seen.size,
-                started: self.started,
+                started: r.started,
                 user_agent: k.get(3),
                 referer: k.get(4),
-                upstream: seen.upstream.map(|i| rp.fast_upstream(i)),
+                upstream: seen.upstream.map(|i| self.rp.fast_upstream(i)),
             };
             crate::fast::log(l, line);
         }
@@ -98,11 +113,12 @@ impl ReverseProxy {
     async fn relay<O: Out>(
         &self,
         r: &Relay,
+        gate: &Gate,
         extra: &crate::fast::Extra,
         out: &mut O,
         seen: &mut Seen,
     ) {
-        let (started, stats) = (r.started, &r.site.stats);
+        let started = r.started;
         let mut tried = Tried::default();
         let failed = loop {
             let Some(idx) = self.policy.pick(&self.ups, &tried.now, |_| String::new()) else {
@@ -115,7 +131,7 @@ impl ReverseProxy {
             crate::metrics::UPSTREAM_REQUESTS.inc();
             seen.upstream = Some(idx);
             let first = tried.count == 0;
-            let got = self.relay_once(r, extra, out, up, seen, first).await;
+            let got = self.relay_once(r, gate, extra, out, up, seen, first).await;
             drop(busy);
             match got {
                 Ok(done) => {
@@ -125,23 +141,15 @@ impl ReverseProxy {
                         st.last_latency_us
                             .store(took.as_micros() as u64, Ordering::Relaxed);
                     }
-                    if !self.unhealthy_status.is_empty()
-                        && let Ok(s) = StatusCode::from_u16(seen.status)
-                        && self.unhealthy_status.iter().any(|p| status_matches(p, s))
-                    {
-                        st.record_failure(self.max_fails, self.fail_duration);
-                    }
-                    return stats.observe(seen.status, took.as_secs_f64());
+                    return;
                 }
-                Err(Fail::Client) => {
-                    return stats.observe(seen.status, started.elapsed().as_secs_f64());
-                }
+                Err(Fail::Client) => return,
                 Err(Fail::Late) => {
                     out.reset();
                     st.record_failure(self.max_fails, self.fail_duration);
                     crate::metrics::UPSTREAM_ERRORS.inc();
                     tracing::warn!(upstream = %up.hostport, "upstream failed mid response");
-                    return stats.observe(seen.status, started.elapsed().as_secs_f64());
+                    return;
                 }
                 Err(Fail::Upstream { connect, status }) => {
                     // there is no body, and GET and HEAD may be sent twice
@@ -162,13 +170,15 @@ impl ReverseProxy {
         O::Form::extra(&mut b, extra);
         out.whole(b, b"");
         (seen.status, seen.size) = (failed, Some(0));
-        stats.observe(failed, started.elapsed().as_secs_f64());
+        gate.count(r.client, failed);
     }
 
     /// One try against one upstream. The time at its end.
+    #[allow(clippy::too_many_arguments)]
     async fn relay_once<O: Out>(
         &self,
         r: &Relay,
+        gate: &Gate,
         extra: &crate::fast::Extra,
         out: &mut O,
         up: &Upstream,
@@ -201,8 +211,16 @@ impl ReverseProxy {
             }
         };
         conn.buf.advance(head.len);
-        // from here on the response is counted and logged, even if the rest of it fails
+        // From here on the response counts, even if the rest of it fails or the client does
+        // not wait for it. Else a `ban` would never see who leaves early.
         (seen.status, seen.size) = (head.status, head.length);
+        gate.count(r.client, head.status);
+        if !self.unhealthy_status.is_empty()
+            && let Ok(s) = StatusCode::from_u16(head.status)
+            && self.unhealthy_status.iter().any(|p| status_matches(p, s))
+        {
+            up.state.record_failure(self.max_fails, self.fail_duration);
+        }
         match head.framing {
             Framing::None => out.whole(block, b""),
             Framing::Len(n) if n <= conn.buf.len() as u64 => {
@@ -249,6 +267,10 @@ impl ReverseProxy {
                     conn.buf.advance(n?);
                     if trailers.len() > MAX_RESP_HEAD {
                         return Err(Fail::Late);
+                    }
+                    // what waits for the client is counted by its length
+                    if data.len() < data.capacity() / 2 {
+                        data.shrink_to_fit();
                     }
                     if !data.is_empty() && !out.data(data.into()).await {
                         return Err(Fail::Client);
