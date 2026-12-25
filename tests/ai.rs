@@ -320,6 +320,25 @@ async fn only_with_a_key_and_nothing_else_gets_through() {
     assert_eq!(up.count(), before);
 }
 
+/// Ollama speaks the language of Anthropic but can not count, and has no page for it.
+#[tokio::test(flavor = "multi_thread")]
+async fn counts_for_those_who_can_not() {
+    let up = Fake::new(|_, _| {
+        "HTTP/1.1 404 Not Found\r\ncontent-type: text/plain\r\ncontent-length: 18\r\nconnection: close\r\n\r\n404 page not found".into()
+    })
+    .await;
+    let (key, hash) = nginr::ai::keys::create().unwrap();
+    let n = nginr(&format!(
+        "key web {hash}\nmodel own up/little\n\
+         provider up http://127.0.0.1:{} {{\nformat openai anthropic\n}}",
+        up.port
+    ))
+    .await;
+    let (s, v) = n.ask("/v1/messages/count_tokens", &key, hello("own")).await;
+    assert_eq!((s, up.count()), (200, 1), "{v}");
+    assert!(v["input_tokens"].as_u64().unwrap() > 0, "{v}");
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn the_next_one_takes_over() {
     let down = free_port();
