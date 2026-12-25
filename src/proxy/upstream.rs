@@ -303,6 +303,45 @@ pub enum Policy {
     First,
     /// consistent hash on a key template (ip_hash, uri_hash, header, cookie, ketama)
     Hash(Template, Continuum),
+    /// By a cookie of our own that names the upstream.
+    Sticky(Sticky),
+}
+
+pub struct Sticky {
+    cookie: Template,
+    name: String,
+    /// What stands for each upstream. It does not tell its address.
+    marks: Vec<String>,
+}
+
+impl Sticky {
+    /// `sticky [name [secret]]`
+    fn new(args: &[String], ups: &[Upstream]) -> Result<Sticky, String> {
+        let (name, secret) = match args {
+            [] => ("lb", ""),
+            [n] => (n.as_str(), ""),
+            [n, s] => (n.as_str(), s.as_str()),
+            _ => return Err("usage: lb_policy sticky [cookie] [secret]".into()),
+        };
+        let fine = |b: u8| b.is_ascii_alphanumeric() || b"_-.".contains(&b);
+        if name.is_empty() || !name.bytes().all(fine) {
+            return Err(format!("'{name}' can not be the name of a cookie"));
+        }
+        use aws_lc_rs::hmac;
+        let key = hmac::Key::new(hmac::HMAC_SHA256, secret.as_bytes());
+        let mark = |u: &Upstream| {
+            let m = hmac::sign(&key, u.hostport.as_bytes());
+            m.as_ref()[..12]
+                .iter()
+                .map(|b| format!("{b:02x}"))
+                .collect()
+        };
+        Ok(Sticky {
+            cookie: Template::parse(&format!("{{cookie.{name}}}")),
+            name: name.into(),
+            marks: ups.iter().map(mark).collect(),
+        })
+    }
 }
 
 impl Policy {
@@ -336,6 +375,9 @@ impl Policy {
             Some("ip_hash") | Some("client_ip_hash") => {
                 Policy::Hash(Template::parse("{client_ip}"), ring())
             }
+            Some("sticky") => Policy::Sticky(Sticky::new(&args[1..], ups)?),
+            // as Caddy does it: without a name the cookie is ours
+            Some("cookie") if args.len() == 1 => Policy::Sticky(Sticky::new(&[], ups)?),
             Some("uri_hash") => Policy::Hash(Template::parse("{uri}"), ring()),
             Some("header") => {
                 let h = args.get(1).ok_or("lb_policy header needs a header name")?;
@@ -366,6 +408,25 @@ impl Policy {
         exclude: &[usize],
     ) -> Option<usize> {
         self.pick(ups, exclude, |t| t.render(req, ctx))
+    }
+
+    /// Whether it needs to know the request.
+    pub fn needs_request(&self) -> bool {
+        matches!(self, Policy::Hash(..) | Policy::Sticky(_))
+    }
+
+    /// The cookie that keeps a client at upstream `i`, unless it has it already.
+    pub fn cookie(&self, i: usize, req: &Req, ctx: &Ctx) -> Option<http::HeaderValue> {
+        let Policy::Sticky(s) = self else {
+            return None;
+        };
+        let mark = &s.marks[i];
+        if s.cookie.render(req, ctx) == *mark {
+            return None;
+        }
+        let secure = if ctx.tls { "; Secure" } else { "" };
+        let v = format!("{}={mark}; Path=/; HttpOnly; SameSite=Lax{secure}", s.name);
+        http::HeaderValue::from_str(&v).ok()
     }
 
     /// `select` with the hash key supplied lazily, so callers without a full request
@@ -449,7 +510,21 @@ impl Policy {
             }
             Policy::Hash(t, ring) => {
                 let key = key(t);
+                if key.is_empty() {
+                    // Nothing to go by, such as a first visit without the cookie. One key
+                    // for all of them would send them all to the same upstream.
+                    let c: Vec<usize> = (0..ups.len()).filter(|&i| cand(i)).collect();
+                    return weighted_random(&c, ups);
+                }
                 ring.iter(key.as_bytes()).find(|&i| cand(i))
+            }
+            Policy::Sticky(s) => {
+                let mark = key(&s.cookie);
+                let known = s.marks.iter().position(|m| *m == mark);
+                known.filter(|&i| cand(i)).or_else(|| {
+                    let c: Vec<usize> = (0..ups.len()).filter(|&i| cand(i)).collect();
+                    weighted_random(&c, ups)
+                })
             }
         }
     }

@@ -1,6 +1,7 @@
 //! TLS: SNI certificate store, local CA for internal names, and ACME automation.
 
 pub mod acme;
+pub mod client_auth;
 pub mod dns;
 pub mod internal;
 
@@ -223,8 +224,10 @@ impl ResolvesServerCert for CertStore {
     }
 }
 
-static TLS_H2: LazyLock<Arc<rustls::ServerConfig>> = LazyLock::new(|| build_server_config(true));
-static TLS_H1: LazyLock<Arc<rustls::ServerConfig>> = LazyLock::new(|| build_server_config(false));
+static TLS_H2: LazyLock<Arc<rustls::ServerConfig>> =
+    LazyLock::new(|| build_server_config(true, None));
+static TLS_H1: LazyLock<Arc<rustls::ServerConfig>> =
+    LazyLock::new(|| build_server_config(false, None));
 
 /// Shared server config (one session cache for resumption across all connections).
 pub fn server_config(h2: bool) -> Arc<rustls::ServerConfig> {
@@ -241,7 +244,10 @@ pub fn quic_config() -> Arc<rustls::ServerConfig> {
     QUIC.clone()
 }
 
-fn build_server_config(h2: bool) -> Arc<rustls::ServerConfig> {
+fn build_server_config(
+    h2: bool,
+    clients: Option<Arc<dyn rustls::server::danger::ClientCertVerifier>>,
+) -> Arc<rustls::ServerConfig> {
     let mut provider = rustls::crypto::aws_lc_rs::default_provider();
     // Post-quantum hybrid first, then X25519 and P-256. rustls ranks secp384r1 above
     // X25519 no matter the provider order, so a client without ML-KEM would get a
@@ -252,17 +258,28 @@ fn build_server_config(h2: bool) -> Arc<rustls::ServerConfig> {
         provider.kx_groups = vec![kx::X25519MLKEM768, kx::X25519, kx::SECP256R1];
     }
     let provider = Arc::new(provider);
-    let mut cfg = rustls::ServerConfig::builder_with_provider(provider)
+    let builder = rustls::ServerConfig::builder_with_provider(provider)
         .with_safe_default_protocol_versions()
-        .expect("default TLS versions")
-        .with_no_client_auth()
-        .with_cert_resolver(STORE.clone());
+        .expect("default TLS versions");
+    let checked = clients.is_some();
+    let mut cfg = match clients {
+        Some(v) => builder.with_client_cert_verifier(v),
+        None => builder.with_no_client_auth(),
+    }
+    .with_cert_resolver(STORE.clone());
     cfg.alpn_protocols = if h2 {
         vec![b"h2".to_vec(), b"http/1.1".to_vec()]
     } else {
         vec![b"http/1.1".to_vec()]
     };
     cfg.max_early_data_size = 0;
+    if checked {
+        // Every connection shows its certificate again, so that one that has expired or
+        // whose authority is gone does not go on with an old session.
+        cfg.session_storage = Arc::new(rustls::server::NoServerSessionStorage {});
+        cfg.send_tls13_tickets = 0;
+        return Arc::new(cfg);
+    }
     cfg.session_storage = rustls::server::ServerSessionMemoryCache::new(64 * 1024);
     // Stateless resumption with rotating ticket keys: resumed handshakes skip the key
     // exchange and touch no shared cache.

@@ -197,6 +197,7 @@ impl ReverseProxy {
         let mut policy_args: Vec<String> = vec![];
         let mut retries: Option<usize> = None;
         let mut try_duration = Duration::ZERO;
+        let mut upstream_tls = transport::UpstreamTls::default();
         let mut try_interval = Duration::from_millis(250);
         let mut max_fails = 1u32;
         let mut fail_duration = Duration::from_secs(10);
@@ -306,6 +307,13 @@ impl ReverseProxy {
                                 tls_upstream = true;
                                 tcfg.insecure = true;
                             }
+                            "tls_client_auth"
+                            | "tls_server_name"
+                            | "tls_trust_pool"
+                            | "tls_trusted_ca_certs" => {
+                                tls_upstream = true;
+                                upstream_tls.option(t)?;
+                            }
                             "versions" => {
                                 let known = |v: &String| ["1.1", "2", "h2c"].contains(&&**v);
                                 if t.args.is_empty() || !t.args.iter().all(known) {
@@ -359,6 +367,8 @@ impl ReverseProxy {
         }
         let h2c = tcfg.h2c || ups.iter().any(|u| u.scheme == Scheme::H2c);
         tcfg.h2c = h2c;
+        tcfg.tls = upstream_tls.done();
+        transport::tls_client_config(&tcfg).map_err(|m| e(m.to_string()))?;
         let policy = Policy::parse(&policy_args, &ups).map_err(e)?;
         let ups = Arc::new(ups);
         if health.uri.is_some() {
@@ -382,7 +392,7 @@ impl ReverseProxy {
         // Retry on connect failure by default when there is somewhere else to go.
         let retries = retries.unwrap_or(if ups.len() > 1 { 1 } else { 0 });
         let needs_request =
-            matches!(policy, Policy::Hash(..)) || !header_up.is_empty() || !header_down.is_empty();
+            policy.needs_request() || !header_up.is_empty() || !header_down.is_empty();
         Ok(ReverseProxy {
             needs_request,
             ups,
@@ -770,6 +780,7 @@ impl Handler for ReverseProxy {
                 };
                 match res {
                     Ok(mut resp) => {
+                        let stay = self.policy.cookie(idx, &snapshot, ctx);
                         st.last_latency_us
                             .store(t0.elapsed().as_micros() as u64, Ordering::Relaxed);
                         if self
@@ -781,7 +792,10 @@ impl Handler for ReverseProxy {
                         }
                         if upgrade && resp.status() == StatusCode::SWITCHING_PROTOCOLS {
                             let up_upgrade = hyper::upgrade::on(&mut resp);
-                            let (rparts, _) = resp.into_parts();
+                            let (mut rparts, _) = resp.into_parts();
+                            if let Some(c) = stay {
+                                rparts.headers.append(header::SET_COOKIE, c);
+                            }
                             if let Some(su) = server_upgrade {
                                 let slot = slot.clone();
                                 let stall = self.read_idle;
@@ -816,6 +830,9 @@ impl Handler for ReverseProxy {
                             announced_idle(&rparts.headers),
                         );
                         strip_hop(&mut rparts.headers, false);
+                        if let Some(c) = stay {
+                            rparts.headers.append(header::SET_COOKIE, c);
+                        }
                         if !self.header_down.is_empty() {
                             apply(&self.header_down, &mut rparts.headers, &snapshot, ctx);
                         }

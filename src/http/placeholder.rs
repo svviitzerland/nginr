@@ -38,6 +38,8 @@ enum Var {
     TimeUnix,
     TimeRfc3339,
     User,
+    /// Of the certificate the client has shown.
+    Client(crate::tls::client_auth::Field),
     ErrText,
     FileBase,
     FileExt,
@@ -183,6 +185,12 @@ fn parse_var(name: &str) -> Option<Var> {
         "time.now" | "time.now.rfc3339" => Var::TimeRfc3339,
         "user" | "http.auth.user.id" => Var::User,
         _ => {
+            if let Some(f) = n
+                .strip_prefix("tls_client_")
+                .or_else(|| n.strip_prefix("tls.client."))
+            {
+                return crate::tls::client_auth::Field::parse(f).map(Var::Client);
+            }
             if let Some(h) = n.strip_prefix("header.").or_else(|| n.strip_prefix(">")) {
                 return HeaderName::from_bytes(h.as_bytes()).ok().map(Var::Header);
             }
@@ -374,6 +382,11 @@ fn render_var(v: &Var, req: &Req, ctx: &Ctx, out: &mut String) {
             );
         }
         Var::User => out.push_str(ctx.user.as_deref().unwrap_or("")),
+        Var::Client(f) => {
+            if let Some(p) = &ctx.peer {
+                out.push_str(&p.field(*f));
+            }
+        }
     }
 }
 

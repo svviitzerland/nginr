@@ -103,6 +103,12 @@ impl StreamProxy {
             return Err(format!("{}: proxy needs at least one upstream", n.loc()));
         }
         let policy = Policy::parse(&policy_args, &ups).map_err(|e| format!("{}: {e}", n.loc()))?;
+        if matches!(policy, Policy::Sticky(_)) {
+            return Err(format!(
+                "{}: there are no cookies in tcp, use lb_policy ip_hash",
+                n.loc()
+            ));
+        }
         Ok(StreamProxy {
             ups,
             policy,

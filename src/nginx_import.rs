@@ -22,6 +22,8 @@ const INHERITED: &[&str] = &[
     "client_max_body_size",
     "ssl_certificate",
     "ssl_certificate_key",
+    "ssl_client_certificate",
+    "ssl_verify_client",
     "root",
     "index",
     "autoindex",
@@ -468,6 +470,8 @@ fn var(ctx: &mut Ctx, name: &str) -> String {
         "remote_addr" | "binary_remote_addr" => "{remote_host}".into(),
         "scheme" => "{scheme}".into(),
         "request_method" => "{method}".into(),
+        "ssl_client_s_dn" => "{tls_client_subject}".into(),
+        "ssl_client_i_dn" => "{tls_client_issuer}".into(),
         n if n.starts_with("http_") => format!("{{header.{}}}", title(&n[5..])),
         n if n.starts_with("arg_") => format!("{{query.{}}}", &n[4..]),
         n if n.starts_with("cookie_") => format!("{{cookie.{}}}", &n[7..]),
@@ -478,6 +482,42 @@ fn var(ctx: &mut Ctx, name: &str) -> String {
             format!("${n}")
         }
     }
+}
+
+/// `ssl_verify_client` with its authority, as the block of `tls`.
+fn client_auth(dirs: &[Dir]) -> (String, Option<String>) {
+    let of = |n: &str| dirs.iter().find(|d| d.name == n);
+    let first = |d: &Dir| d.args.first().cloned().unwrap_or_default();
+    let Some(d) = of("ssl_verify_client") else {
+        return (String::new(), None);
+    };
+    let ca = of("ssl_client_certificate").map(first);
+    let mode = match first(d).as_str() {
+        "off" => return (String::new(), None),
+        "optional" => "verify_if_given",
+        // also what nginr has no word for: better too strict than open
+        _ => "require_and_verify",
+    };
+    let problem = (first(d) == "optional_no_ca").then(|| {
+        format!(
+            "line {}: ssl_verify_client optional_no_ca lets any certificate in, nginr only those of the authority",
+            d.line
+        )
+    });
+    let problem = problem.or_else(|| {
+        ca.is_none().then(|| {
+            format!(
+                "line {}: ssl_verify_client without ssl_client_certificate, write the file of the authority into trust_pool",
+                d.line
+            )
+        })
+    });
+    let ca = ca.unwrap_or_default();
+    let block = format!(
+        " {{\n\t\tclient_auth {{\n\t\t\tmode {mode}\n\t\t\ttrust_pool file {}\n\t\t}}\n\t}}",
+        q(&ca)
+    );
+    (block, problem)
 }
 
 /// Replace nginx `$variables` with nginr placeholders.
@@ -1104,6 +1144,7 @@ fn emit_block(
             | "index"
             | "autoindex"
             | "ssl_certificate_key"
+            | "ssl_client_certificate"
             | "proxy_set_header"
             | "proxy_hide_header"
             | "proxy_connect_timeout"
@@ -1318,12 +1359,20 @@ fn emit_block(
                     ctx.warn(format!("line {}: access_log format `{f}` not converted (nginr default format used)", d.line));
                 }
             }
+            // a part of `tls`, see `client_auth`
+            "ssl_verify_client" if dirs.iter().any(|x| x.name == "ssl_certificate") => {}
             "ssl_certificate" => match dirs
                 .iter()
                 .find(|x| x.name == "ssl_certificate_key")
                 .and_then(|x| x.args.first())
             {
-                Some(k) => out.push(ind(n, &format!("tls {} {}", q(a0), q(k)))),
+                Some(k) => {
+                    let (auth, problem) = client_auth(dirs);
+                    if let Some(p) = problem {
+                        ctx.warn(p);
+                    }
+                    out.push(ind(n, &format!("tls {} {}{auth}", q(a0), q(k))));
+                }
                 None => ctx.warn(format!(
                     "line {}: ssl_certificate without ssl_certificate_key ignored",
                     d.line

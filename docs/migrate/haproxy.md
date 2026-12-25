@@ -56,6 +56,8 @@ tcp/:5432 {
 | HAProxy | nginr |
 |---|---|
 | `balance roundrobin`, `leastconn`, `source`, `uri` | `lb_policy round_robin`, `least_conn`, `ip_hash`, `uri_hash` |
+| `cookie SRV insert indirect nocache` | `lb_policy sticky SRV` |
+| `bind … ssl ca-file ca.pem verify required` | `tls { client_auth { trust_pool file ca.pem } }` |
 | `option httpchk`, `check inter 5s` | `health_uri /health`, `health_interval 5s` |
 | `retries 3`, `option redispatch` | `lb_retries 3` |
 | `server … maxconn 100` | `max_conns=100` after the address |
@@ -82,6 +84,4 @@ tcp/:5432 {
 * ACLs over response data, maps, Lua, SPOE
 * Agent checks, health checks for databases
 * TCP routing by host name (SNI), UDP, QUIC
-* Sticky sessions with a cookie that nginr sets. `lb_policy cookie <name>` follows a cookie your app sets
 * Sharing its state between two servers
-* Client certificates (mTLS)

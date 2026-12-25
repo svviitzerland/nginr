@@ -71,6 +71,19 @@ where
     };
 
     let mut ctx = Ctx::new(remote, local, tls, req.uri().clone());
+    if let Some(auth) = &site.client_auth {
+        // The name of the handshake may have been that of another site, or the rules are new.
+        ctx.peer = req.extensions_mut().remove();
+        if !auth.admits(ctx.peer.as_ref()) {
+            let mut r = crate::http::error_response(StatusCode::MISDIRECTED_REQUEST);
+            if req.version() < http::Version::HTTP_2 {
+                r.headers_mut()
+                    .insert(header::CONNECTION, HeaderValue::from_static("close"));
+            }
+            site.stats.observe(421, ctx.start.elapsed().as_secs_f64());
+            return Ok(r);
+        }
+    }
     if !rt.global.trusted_proxies.is_empty() {
         ctx.client = crate::util::client_ip(
             &rt.global.trusted_proxies,

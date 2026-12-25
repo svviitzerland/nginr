@@ -226,6 +226,15 @@ reverse_proxy unix//run/app.sock</code></pre>
 	}
 }</code></pre>
 <p>An upstream that sends nothing for <code>read_idle_timeout</code> (5 minutes by default) is given up on, so a hung backend can not pile up connections. If the response had not started the client gets a 504. If it had, the response is cut off there. If the upstream announces its own idle limit with <code>Keep-Alive: timeout=</code>, pooled connections are retired just before it. That removes the random 502 you get when a proxy reuses a connection the backend is closing.</p>
+<h3>Apps with HTTPS</h3>
+<pre><code>reverse_proxy https://10.0.0.5:8443 {
+	transport http {
+		tls_trust_pool file /etc/nginr/my-ca.pem    # instead of the public CAs
+		tls_server_name app.internal                # the name in its certificate
+		tls_client_auth nginr.pem nginr.key         # if the app asks who calls
+	}
+}</code></pre>
+<p>With these there is no need for <code>tls_insecure_skip_verify</code>, which accepts any certificate.</p>
 <p><code>response_header_timeout</code> starts when the request has been sent in full, so a slow upload does not count against the upstream.</p>
 </section><section id="load-balancing"><h2>Load balancing</h2>
 <pre><code>reverse_proxy app1:8080 app2:8080 app3:8080 {
@@ -239,9 +248,11 @@ reverse_proxy unix//run/app.sock</code></pre>
 <tr><td><code>p2c</code></td><td>The less busy of two random picks</td></tr>
 <tr><td><code>first</code></td><td>The first healthy one, for failover</td></tr>
 <tr><td><code>ip_hash</code>, <code>uri_hash</code></td><td>Sticky by client IP or by URI</td></tr>
-<tr><td><code>header X</code>, <code>cookie X</code></td><td>Sticky by a header or cookie value</td></tr>
+<tr><td><code>sticky</code></td><td>The one from the last visit, remembered in a cookie that nginr sets</td></tr>
+<tr><td><code>header X</code>, <code>cookie X</code></td><td>Sticky by a header or by a cookie of your app. Without one it is random</td></tr>
 <tr><td><code>ketama {key}</code></td><td>Sticky by any placeholder</td></tr>
 </table></div>
+<p>The cookie of <code>sticky</code> is called <code>lb</code>, change that with <code>sticky my_cookie</code>. If the upstream is down the client gets another one and stays there.</p>
 <p>Hash policies use Ketama consistent hashing, so adding a server moves as few clients as possible.</p>
 <p>Retries also work with a single upstream. <code>lb_try_duration 5s</code> keeps trying for that long, which covers the restart of an app.</p>
 </section><section id="health-checks"><h2>Health checks</h2>
@@ -363,6 +374,18 @@ nginr plugins                # all there are</code></pre>
 <p>A plugin runs in a sandbox and can only reach the API of its provider. <a href="#plugins">More about plugins</a> and how to write one. For any other provider, <code>dns httpreq https://my-service</code> posts the record to a service of your own at <code>/present</code> and <code>/cleanup</code>, as lego does. A record gets 20 seconds to spread, change that with <code>wait 1m</code>.</p>
 <p><code>acme_ca</code> and <code>acme_ca_root</code> point to a CA of your own.</p>
 <p>Run <code>nginr trust</code> once to make your machine trust the local CA.</p>
+<h3 id="mtls">Client certificates (mTLS)</h3>
+<pre><code>internal.example.com {
+	tls {
+		client_auth {
+			trust_pool file /etc/nginr/staff-ca.pem
+		}
+	}
+	reverse_proxy localhost:3000 {
+		header_up X-Client {tls_client_subject}
+	}
+}</code></pre>
+<p>Only clients with a certificate from that CA get in. With <code>mode verify_if_given</code> the others get in too, and <code>{tls_client_subject}</code> is empty for them. There is also <code>{tls_client_issuer}</code>, <code>{tls_client_serial}</code> and <code>{tls_client_fingerprint}</code>. Such a site works over HTTP/1.1 and HTTP/2, not over HTTP/3 (yet). Lists of revoked certificates are not read (yet).</p>
 <h3>HTTP/3</h3>
 <pre><code>{
 	servers {

@@ -18,6 +18,7 @@ pub mod workers;
 
 use crate::config::build::{ListenerKind, Runtime};
 use crate::metrics;
+use crate::tls::client_auth::Peer;
 use arc_swap::ArcSwap;
 use hyper_util::rt::{TokioExecutor, TokioIo, TokioTimer};
 use hyper_util::server::conn::auto;
@@ -496,8 +497,7 @@ impl Server {
                 let fast = router.fast;
                 if lcfg.tls {
                     let server = me.clone();
-                    Box::pin(server.tls_connection(stream, key, remote, local, rt, slot, fast))
-                        .await;
+                    Box::pin(server.tls_connection(stream, key, remote, local, rt, slot)).await;
                     return;
                 }
                 let pre = if fast {
@@ -509,7 +509,8 @@ impl Server {
                     bytes::Bytes::new()
                 };
                 let server = me.clone();
-                Box::pin(server.pipeline(stream, pre, key, remote, local, rt, slot, false)).await;
+                Box::pin(server.pipeline(stream, pre, key, remote, local, rt, slot, false, None))
+                    .await;
             }
         }
     }
@@ -523,22 +524,44 @@ impl Server {
         local: SocketAddr,
         rt: LocalRt,
         slot: ConnSlot,
-        fast: bool,
     ) {
-        let acceptor = tokio_rustls::TlsAcceptor::from(crate::tls::server_config(rt.global.h2));
-        let mut s =
-            match tokio::time::timeout(Duration::from_secs(10), acceptor.accept(stream)).await {
-                Ok(Ok(s)) => s,
-                Ok(Err(e)) => {
-                    metrics::TLS_HANDSHAKE_ERRORS.inc();
-                    tracing::debug!(%remote, "TLS handshake failed: {e}");
-                    return;
-                }
-                Err(_) => {
-                    metrics::TLS_HANDSHAKE_ERRORS.inc();
-                    return;
-                }
+        let Some(ListenerKind::Http(router)) = rt.listeners.get(&key).map(|l| &l.kind) else {
+            return;
+        };
+        let accept = async {
+            let h2 = rt.global.h2;
+            if !router.client_auth {
+                let a = tokio_rustls::TlsAcceptor::from(crate::tls::server_config(h2));
+                return Ok((a.accept(stream).await?, None));
+            }
+            // the name decides whether the client is asked for a certificate
+            let hello = tokio_rustls::LazyConfigAcceptor::new(Default::default(), stream).await?;
+            let site = match hello.client_hello().server_name() {
+                Some(n) => crate::http::host_name(n).and_then(|n| router.route(&n)),
+                // a client sends none for an address
+                None => router.route(&local.ip().to_canonical().to_string()),
             };
+            let Some(auth) = site.and_then(|s| s.client_auth.as_ref()) else {
+                let s = hello.into_stream(crate::tls::server_config(h2)).await?;
+                return Ok((s, None));
+            };
+            let s = hello.into_stream(auth.config(h2)).await?;
+            let peer = auth.peer(s.get_ref().1);
+            Ok::<_, std::io::Error>((s, Some(peer)))
+        };
+        let (mut s, peer) = match tokio::time::timeout(Duration::from_secs(10), accept).await {
+            Ok(Ok(r)) => r,
+            Ok(Err(e)) => {
+                metrics::TLS_HANDSHAKE_ERRORS.inc();
+                tracing::debug!(%remote, "TLS handshake failed: {e}");
+                return;
+            }
+            Err(_) => {
+                metrics::TLS_HANDSHAKE_ERRORS.inc();
+                return;
+            }
+        };
+        let fast = router.fast;
         let h2 = s.get_ref().1.alpn_protocol() == Some(b"h2");
         // This one also has all that the full pipeline needs. hyper would not tell a client
         // that waits for `100 Continue` to go on.
@@ -550,6 +573,7 @@ impl Server {
                 key,
                 remote,
                 tls: true,
+                peer,
                 w: crate::fast::Wr::new(true, &rt.global, &pace),
                 st: &st,
             };
@@ -566,7 +590,7 @@ impl Server {
         } else {
             bytes::Bytes::new()
         };
-        Box::pin(self.pipeline(s, pre, key, remote, local, rt, slot, true)).await;
+        Box::pin(self.pipeline(s, pre, key, remote, local, rt, slot, true, peer)).await;
     }
 
     /// The full pipeline on hyper, for a connection the fast lane does not serve.
@@ -581,6 +605,7 @@ impl Server {
         rt: LocalRt,
         slot: ConnSlot,
         tls: bool,
+        peer: Option<Arc<Peer>>,
     ) where
         S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
     {
@@ -597,6 +622,9 @@ impl Server {
                 if req.headers().contains_key(hyper::header::UPGRADE) {
                     // a tunnel outlives this function: it keeps the slot
                     req.extensions_mut().insert(slot.clone());
+                }
+                if let Some(p) = &peer {
+                    req.extensions_mut().insert(p.clone());
                 }
                 let me = me.clone();
                 let h1 = req.version() < hyper::Version::HTTP_2;
@@ -687,6 +715,8 @@ impl Server {
             key,
             remote,
             tls,
+            // sites that ask for one do not use this lane
+            peer: None,
             w: crate::fast::Wr::new(tls, &rt.global, &pace),
             st: &st,
         };

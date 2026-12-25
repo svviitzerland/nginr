@@ -914,7 +914,7 @@ impl<'a> Conn<'a> {
     }
 
     /// Start the handler task for a bridged request.
-    fn dispatch(&mut self, id: u32, h: Held) {
+    fn dispatch(&mut self, id: u32, mut h: Held) {
         let Some(s) = self.streams.get_mut(&id) else {
             return;
         };
@@ -923,6 +923,9 @@ impl<'a> Conn<'a> {
         self.bridged += 1;
         let (key, remote, local) = (self.cx.key, self.cx.remote, self.local);
         let ev = self.ev_tx.clone();
+        if let Some(p) = &self.cx.peer {
+            h.req.extensions_mut().insert(p.clone());
+        }
         let task = tokio::spawn(async move {
             let resp = crate::server::handler::handle(h.req, h.rt, key, remote, local, true).await;
             respond(resp, id, ev, shared, h.head_only).await;

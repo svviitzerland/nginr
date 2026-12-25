@@ -45,6 +45,8 @@ There is no `xcaddy`. The parts above are in the binary, or an experimental [plu
 | HTTP/3 is on by itself | turn it on with `servers { protocols h1 h2 h3 }` |
 | `php_fastcgi` with `split`, `try_files` or `capture_stderr` | drop them, the rest works |
 | `reverse_proxy … { transport fastcgi }` | `php_fastcgi` |
+| `lb_policy cookie <name>` sets a cookie | `lb_policy sticky <name>`. With `cookie <name>` nginr follows a cookie of your app |
+| `client_auth` with `mode request` or `require` | only `require_and_verify` and `verify_if_given`, the others let any certificate in |
 | `@m expression …` | the matching named matchers: `path`, `method`, `header`, `query`, `not` |
 | `servers { client_ip_headers … }` | `X-Forwarded-For` is always the one that is read |
 | `log { output file x }` rolls at 100 MiB by itself | add `roll_size 100MiB`, old files are `x.1`, `x.2` and so on, not compressed |
@@ -82,7 +84,7 @@ For another DNS provider, `dns httpreq https://my-service` calls a service of yo
 
 ## What nginr can not do (yet)
 
-* On demand TLS, client certificates (mTLS), ACME external account binding
+* On demand TLS, ACME external account binding
 * The JSON config and its API. `POST /load` takes an Nginrfile
 * `templates`, `map`, `intercept`, `handle_response`, `tracing`, `invoke`
 * Dynamic upstreams from DNS records

@@ -254,7 +254,7 @@ fn targets(sites: &[crate::config::parser::SiteBlock]) -> Vec<(String, bool)> {
             let transport = n.children().iter().filter(|c| c.name == "transport");
             let tls = transport
                 .flat_map(|t| t.children())
-                .any(|o| matches!(o.name.as_str(), "tls" | "tls_insecure_skip_verify"));
+                .any(|o| o.name.starts_with("tls"));
             // `weight=2` says something about the one before it
             for a in own.chain(to.flat_map(|t| &t.args)) {
                 let up = (a.clone(), tls);

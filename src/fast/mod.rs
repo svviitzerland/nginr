@@ -752,6 +752,8 @@ pub struct ConnCx<'a> {
     pub key: SocketAddr,
     pub remote: SocketAddr,
     pub tls: bool,
+    /// The certificate of the client, if a site asked for one.
+    pub peer: Option<Arc<crate::tls::client_auth::Peer>>,
     pub w: Wr<'a>,
     pub st: &'a ConnState,
 }
@@ -1790,6 +1792,7 @@ pub async fn fuzz_conn(
         key,
         remote: SocketAddr::from(([127, 0, 0, 1], 9)),
         tls: h2,
+        peer: None,
         w: Wr::new(h2, &rt.global, &pace),
         st: &st,
     };

@@ -2,9 +2,11 @@
 //! connection pool — across every proxy, site and worker thread.
 
 use crate::http::Body;
+use hyper_rustls::FixedServerNameResolver;
 use hyper_util::client::legacy::connect::{Connected, Connection, HttpConnector};
 use hyper_util::rt::TokioIo;
 use hyper_util::rt::{TokioExecutor, TokioTimer};
+use rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName};
 use std::collections::HashMap;
 use std::future::Future;
 use std::io;
@@ -146,6 +148,86 @@ pub struct TransportCfg {
     pub h2c: bool,
     /// Never HTTP/2, also when the upstream offers it.
     pub h1_only: bool,
+    pub tls: Option<Arc<UpstreamTls>>,
+}
+
+/// How an upstream proves who it is, and how nginr does.
+#[derive(Default)]
+pub struct UpstreamTls {
+    /// Of all that is below: two that are the same share their connections.
+    id: [u8; 32],
+    /// In place of the public authorities.
+    roots: Vec<CertificateDer<'static>>,
+    client: Option<(Vec<CertificateDer<'static>>, PrivateKeyDer<'static>)>,
+    /// The name to ask for, if it is not that of the address.
+    name: Option<ServerName<'static>>,
+}
+
+impl PartialEq for UpstreamTls {
+    fn eq(&self, o: &Self) -> bool {
+        self.id == o.id
+    }
+}
+impl Eq for UpstreamTls {}
+impl std::hash::Hash for UpstreamTls {
+    fn hash<H: std::hash::Hasher>(&self, h: &mut H) {
+        self.id.hash(h);
+    }
+}
+impl std::fmt::Debug for UpstreamTls {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // there is a private key in it
+        f.write_str("UpstreamTls")
+    }
+}
+
+impl UpstreamTls {
+    pub fn option(&mut self, n: &crate::config::parser::Node) -> Result<(), String> {
+        use crate::tls::client_auth::{pool, read_certs, read_key};
+        let at = |e: String| format!("{}: {e}", n.loc());
+        match (n.name.as_str(), n.args.as_slice()) {
+            ("tls_client_auth", [cert, key]) => {
+                self.client = Some((read_certs(cert).map_err(at)?, read_key(key).map_err(at)?));
+            }
+            ("tls_client_auth", _) => {
+                return Err(at("usage: tls_client_auth <cert.pem> <key.pem>".into()));
+            }
+            ("tls_server_name", [name]) => {
+                let name = ServerName::try_from(name.clone());
+                self.name = Some(name.map_err(|e| at(e.to_string()))?);
+            }
+            ("tls_server_name", _) => return Err(at("usage: tls_server_name <name>".into())),
+            _ => self.roots.extend(pool(n)?),
+        }
+        Ok(())
+    }
+
+    /// Nothing, if there was no option.
+    pub fn done(mut self) -> Option<Arc<UpstreamTls>> {
+        if self.roots.is_empty() && self.client.is_none() && self.name.is_none() {
+            return None;
+        }
+        use aws_lc_rs::digest;
+        let mut c = digest::Context::new(&digest::SHA256);
+        let mut add = |b: &[u8]| {
+            c.update(&(b.len() as u64).to_be_bytes());
+            c.update(b);
+        };
+        add(&[self.roots.len() as u8]);
+        self.roots.iter().for_each(|r| add(r));
+        if let Some((certs, key)) = &self.client {
+            add(b"client");
+            certs.iter().for_each(|r| add(r));
+            add(key.secret_der());
+        }
+        add(self
+            .name
+            .as_ref()
+            .map_or("".into(), |n| n.to_str())
+            .as_bytes());
+        self.id = c.finish().as_ref().try_into().expect("32 bytes");
+        Some(Arc::new(self))
+    }
 }
 
 impl Default for TransportCfg {
@@ -157,6 +239,7 @@ impl Default for TransportCfg {
             insecure: false,
             h2c: false,
             h1_only: false,
+            tls: None,
         }
     }
 }
@@ -191,10 +274,14 @@ pub fn connector(cfg: &TransportCfg) -> Connector {
     http.set_keepalive_retries(Some(PROBES));
     http.set_happy_eyeballs_timeout(Some(Duration::from_millis(300)));
 
-    let tls = tls_client_config(cfg.insecure);
+    let tls = tls_client_config(cfg).expect("checked with the config");
     let builder = hyper_rustls::HttpsConnectorBuilder::new()
         .with_tls_config(tls)
         .https_or_http();
+    let builder = match cfg.tls.as_ref().and_then(|t| t.name.clone()) {
+        Some(n) => builder.with_server_name_resolver(FixedServerNameResolver::new(n)),
+        None => builder,
+    };
     let dial = Dial {
         tcp: http,
         timeout: cfg.dial_timeout,
@@ -259,23 +346,33 @@ pub fn untouched(e: &(dyn std::error::Error + 'static)) -> bool {
     false
 }
 
-pub fn tls_client_config(insecure: bool) -> rustls::ClientConfig {
+pub fn tls_client_config(cfg: &TransportCfg) -> Result<rustls::ClientConfig, rustls::Error> {
     let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+    let own = cfg.tls.as_deref();
     let builder = rustls::ClientConfig::builder_with_provider(provider.clone())
         .with_safe_default_protocol_versions()
         .expect("ring supports default TLS versions");
-    let cfg = if insecure {
+    let builder = if cfg.insecure {
         builder
             .dangerous()
             .with_custom_certificate_verifier(Arc::new(NoVerify(provider)))
-            .with_no_client_auth()
     } else {
         let mut roots = rustls::RootCertStore::empty();
-        roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
-        builder.with_root_certificates(roots).with_no_client_auth()
+        match own.filter(|t| !t.roots.is_empty()) {
+            Some(t) => {
+                for c in &t.roots {
+                    roots.add(c.clone())?;
+                }
+            }
+            None => roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned()),
+        }
+        builder.with_root_certificates(roots)
     };
     // ALPN is filled in by hyper-rustls from the enabled HTTP versions.
-    cfg
+    match own.and_then(|t| t.client.as_ref()) {
+        Some((certs, key)) => builder.with_client_auth_cert(certs.clone(), key.clone_key()),
+        None => Ok(builder.with_no_client_auth()),
+    }
 }
 
 #[derive(Debug)]

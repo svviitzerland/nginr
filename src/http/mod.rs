@@ -85,6 +85,8 @@ pub struct Ctx {
     pub upstream: Option<std::sync::Arc<str>>,
     pub cache_status: Option<&'static str>,
     pub user: Option<String>,
+    /// The certificate of the client, if the site asks for one.
+    pub peer: Option<std::sync::Arc<crate::tls::client_auth::Peer>>,
     /// The answer depends on who asks: a `cache` around the handler that said so must not
     /// keep it.
     pub private: bool,
@@ -114,6 +116,7 @@ impl Ctx {
             upstream: None,
             cache_status: None,
             user: None,
+            peer: None,
             private: false,
             location: None,
             moved: None,
