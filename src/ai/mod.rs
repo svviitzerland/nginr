@@ -34,7 +34,7 @@ mod sse;
 pub mod stats;
 
 use crate::config::parser::Node;
-use crate::http::{BoxFut, Ctx, Handler, HandlerResult, Next, Req, Resp, full_body};
+use crate::http::{BoxFut, Ctx, Handler, HandlerResult, Next, Req, Resp, full_body, pieces_body};
 use bytes::Bytes;
 use http::{HeaderValue, Method, StatusCode, header};
 use http_body_util::{BodyExt, StreamBody};
@@ -200,19 +200,22 @@ fn answer(status: StatusCode, body: impl Into<Bytes>) -> Resp {
 }
 
 /// The fields of a request, each as it was written. What is not changed goes on byte by
-/// byte. A field that is there twice is refused: two readers might not take the same one.
-struct Fields(Vec<(String, Box<RawValue>)>);
+/// byte and is not copied: a request can be megabytes long. A field that is there twice is
+/// refused: two readers might not take the same one.
+struct Fields(Vec<(String, Bytes)>);
 
-impl<'de> Deserialize<'de> for Fields {
+struct Found<'a>(Vec<(String, &'a RawValue)>);
+
+impl<'de> Deserialize<'de> for Found<'de> {
     fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
         struct V;
         impl<'de> Visitor<'de> for V {
-            type Value = Fields;
+            type Value = Found<'de>;
             fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
                 f.write_str("an object")
             }
-            fn visit_map<A: MapAccess<'de>>(self, mut m: A) -> Result<Fields, A::Error> {
-                let mut out: Vec<(String, Box<RawValue>)> = Vec::new();
+            fn visit_map<A: MapAccess<'de>>(self, mut m: A) -> Result<Found<'de>, A::Error> {
+                let mut out: Vec<(String, &RawValue)> = Vec::new();
                 while let Some((k, v)) = m.next_entry()? {
                     if out.iter().any(|(o, _)| *o == k) {
                         return Err(serde::de::Error::custom(format!("'{k}' is there twice")));
@@ -222,7 +225,7 @@ impl<'de> Deserialize<'de> for Fields {
                     }
                     out.push((k, v));
                 }
-                Ok(Fields(out))
+                Ok(Found(out))
             }
         }
         d.deserialize_map(V)
@@ -230,35 +233,61 @@ impl<'de> Deserialize<'de> for Fields {
 }
 
 impl Fields {
-    fn get<T: serde::de::DeserializeOwned>(&self, k: &str) -> Option<T> {
-        let (_, v) = self.0.iter().find(|(n, _)| n == k)?;
-        serde_json::from_str(v.get()).ok()
+    fn read(body: &Bytes) -> serde_json::Result<Fields> {
+        let Found(all) = serde_json::from_slice(body)?;
+        let part = |(k, v): (String, &RawValue)| (k, body.slice_ref(v.get().as_bytes()));
+        Ok(Fields(all.into_iter().map(part).collect()))
     }
 
-    /// The request again, with other values for some fields.
-    fn with(&self, new: &[(&str, Value)]) -> String {
-        let mut out = String::from("{");
-        let mut add = |k: &str, v: &str| {
-            if out.len() > 1 {
-                out.push(',');
+    fn get<T: serde::de::DeserializeOwned>(&self, k: &str) -> Option<T> {
+        let (_, v) = self.0.iter().find(|(n, _)| n == k)?;
+        serde_json::from_slice(v).ok()
+    }
+
+    /// The request again, with other values for some fields. Together the pieces are the text.
+    fn with(&self, new: &[(&str, Value)]) -> VecDeque<Bytes> {
+        /// What is shorter is cheaper to copy than to send on its own.
+        const LONG: usize = 16 << 10;
+        let mut pieces = VecDeque::new();
+        let mut out = vec![b'{'];
+        let mut first = true;
+        let mut key = |out: &mut Vec<u8>, k: &str| {
+            if !std::mem::take(&mut first) {
+                out.push(b',');
             }
-            out += &Value::from(k).to_string();
-            out.push(':');
-            out += v;
+            out.extend_from_slice(Value::from(k).to_string().as_bytes());
+            out.push(b':');
         };
         for (k, v) in &self.0 {
+            key(&mut out, k);
             match new.iter().find(|(n, _)| n == k) {
-                Some((_, v)) => add(k, &v.to_string()),
-                None => add(k, v.get()),
+                Some((_, v)) => out.extend_from_slice(v.to_string().as_bytes()),
+                None if v.len() < LONG => out.extend_from_slice(v),
+                None => {
+                    pieces.push_back(std::mem::take(&mut out).into());
+                    pieces.push_back(v.clone());
+                }
             }
         }
         for (k, v) in new {
             if !self.0.iter().any(|(n, _)| n == k) {
-                add(k, &v.to_string());
+                key(&mut out, k);
+                out.extend_from_slice(v.to_string().as_bytes());
             }
         }
-        out.push('}');
-        out
+        out.push(b'}');
+        pieces.push_back(out.into());
+        pieces
+    }
+
+    /// The request as a value, to translate it.
+    fn value(&self, model: Value) -> serde_json::Result<Value> {
+        let mut all = serde_json::Map::new();
+        for (k, v) in &self.0 {
+            all.insert(k.clone(), serde_json::from_slice(v)?);
+        }
+        all.insert("model".into(), model);
+        Ok(all.into())
     }
 }
 
@@ -560,8 +589,8 @@ impl Ai {
             Err(e) if e.is::<http_body_util::LengthLimitError>() => return Err(too_large()),
             Err(_) => return Err(bad("The request could not be read.".into())),
         };
-        let fields: Fields = serde_json::from_slice(&body)
-            .map_err(|e| bad(format!("The request is not valid JSON: {e}")))?;
+        let fields =
+            Fields::read(&body).map_err(|e| bad(format!("The request is not valid JSON: {e}")))?;
         let name: String = fields
             .get("model")
             .ok_or_else(|| bad("The request names no model.".into()))?;
@@ -767,7 +796,7 @@ struct Ask<'a> {
 
 impl Ask<'_> {
     /// The body for a target that is asked in `to`.
-    fn body(&self, t: &Target, to: Api) -> Result<String, Fail> {
+    fn body(&self, t: &Target, to: Api) -> Result<VecDeque<Bytes>, Fail> {
         let model: Value = t.model.replace('*', self.fills).into();
         if to == self.api {
             let mut new = vec![("model", model)];
@@ -781,13 +810,12 @@ impl Ask<'_> {
             return Ok(self.fields.with(&new));
         }
         let bad = |e: String| Fail::new(StatusCode::BAD_REQUEST, e);
-        let v: Value = serde_json::from_str(&self.fields.with(&[("model", model)]))
-            .map_err(|e| bad(e.to_string()))?;
+        let v = self.fields.value(model).map_err(|e| bad(e.to_string()))?;
         let v = match to {
             Api::Messages => convert::chat_to_messages(&v),
             _ => convert::messages_to_chat(&v, t.provider.is("openai")),
         };
-        Ok(v.map_err(bad)?.to_string())
+        Ok([v.map_err(bad)?.to_string().into()].into())
     }
 }
 
@@ -841,7 +869,9 @@ async fn attempt(
         let f = Fail::new(StatusCode::BAD_GATEWAY, "The model can not be reached.");
         Trouble::Next(f, REST, why)
     };
-    let req = b.body(full_body(body)).map_err(|e| nobody(e.to_string()))?;
+    let req = b
+        .body(pieces_body(body))
+        .map_err(|e| nobody(e.to_string()))?;
     let busy = Busy::new(p, place);
     bill.sent = true;
     let r = crate::proxy::transport::client(&Default::default())
@@ -1265,12 +1295,17 @@ impl Handler for Ai {
 mod tests {
     use super::*;
 
+    fn read(s: &str) -> serde_json::Result<Fields> {
+        Fields::read(&Bytes::copy_from_slice(s.as_bytes()))
+    }
+
     #[test]
     fn fields_go_on_as_they_are() {
+        let text = |p: VecDeque<Bytes>| String::from_utf8(Vec::from(p).concat()).unwrap();
         let src = r#"{"model": "a", "x": {"b":1.0,  "a":[1e2]}, "n":null}"#;
-        let f: Fields = serde_json::from_str(src).unwrap();
+        let new = [("model", json!("b\"")), ("new", json!(true))];
         assert_eq!(
-            f.with(&[("model", json!("b\"")), ("new", json!(true))]),
+            text(read(src).unwrap().with(&new)),
             r#"{"model":"b\"","x":{"b":1.0,  "a":[1e2]},"n":null,"new":true}"#
         );
         for bad in [
@@ -1278,8 +1313,20 @@ mod tests {
             r#"{"model":"a","\u006dodel":"b"}"#,
             "[]",
         ] {
-            assert!(serde_json::from_str::<Fields>(bad).is_err(), "{bad}");
+            assert!(read(bad).is_err(), "{bad}");
         }
+        // long ones are not copied, wherever they are
+        let long = format!("[\"{}\"]", "é ".repeat(20_000));
+        let src = Bytes::from(format!(
+            r#"{{"a":{long},"b":{long},"model":"a","c":1,"d":{long}}}"#
+        ));
+        let p = Fields::read(&src).unwrap().with(&new);
+        let inside = |b: &&Bytes| src.as_ptr_range().contains(&b.as_ptr());
+        assert_eq!(p.iter().filter(inside).count(), 3);
+        assert_eq!(
+            text(p),
+            format!(r#"{{"a":{long},"b":{long},"model":"b\"","c":1,"d":{long},"new":true}}"#)
+        );
     }
 
     #[test]
@@ -1299,7 +1346,7 @@ mod tests {
     #[test]
     fn ways_to_another_model() {
         let other = |s: &str| {
-            let f: Fields = serde_json::from_str(s).unwrap();
+            let f = read(s).unwrap();
             other_models(&f, &f.get::<String>("model").unwrap())
         };
         assert_eq!(

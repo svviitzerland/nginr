@@ -11,14 +11,16 @@ pub mod route;
 
 use bytes::Bytes;
 use http::{HeaderValue, Request, Response, StatusCode};
+use http_body::{Body as _, Frame, SizeHint};
 use http_body_util::{BodyExt, Empty, Full, combinators::UnsyncBoxBody};
 use std::borrow::Cow;
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::future::Future;
 use std::net::{IpAddr, SocketAddr};
 use std::path::PathBuf;
 use std::pin::Pin;
 use std::sync::Arc;
+use std::task::{Context, Poll};
 use std::time::Instant;
 
 pub type BoxError = Box<dyn std::error::Error + Send + Sync>;
@@ -231,18 +233,61 @@ pub fn full_body(b: impl Into<Bytes>) -> Body {
         .boxed_unsync()
 }
 
+/// A body of several pieces that are sent as they are, one after the other.
+pub fn pieces_body(mut pieces: VecDeque<Bytes>) -> Body {
+    if pieces.len() < 2 {
+        return full_body(pieces.pop_front().unwrap_or_default());
+    }
+    Pieces(pieces).boxed_unsync()
+}
+
+struct Pieces(VecDeque<Bytes>);
+
+impl http_body::Body for Pieces {
+    type Data = Bytes;
+    type Error = BoxError;
+
+    fn poll_frame(
+        mut self: Pin<&mut Self>,
+        _: &mut Context<'_>,
+    ) -> Poll<Option<Result<Frame<Bytes>, BoxError>>> {
+        Poll::Ready(self.0.pop_front().map(|b| Ok(Frame::data(b))))
+    }
+
+    fn is_end_stream(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    fn size_hint(&self) -> SizeHint {
+        SizeHint::with_exact(self.0.iter().map(|b| b.len() as u64).sum())
+    }
+}
+
 /// Collect a body. None: it is longer than `max`.
 pub async fn read_body(mut body: Body, max: usize) -> Result<Option<Bytes>, BoxError> {
+    // The length comes from the other side, so only so much is believed before it is here.
+    const BELIEVED: usize = 4 << 20;
+    let mut first = Bytes::new();
     let mut out = bytes::BytesMut::new();
     while let Some(f) = body.frame().await {
-        if let Ok(d) = f?.into_data() {
-            if out.len() + d.len() > max {
-                return Ok(None);
-            }
-            out.extend_from_slice(&d);
+        let Ok(d) = f?.into_data() else { continue };
+        let have = first.len() + out.len();
+        if d.len() > max - have {
+            return Ok(None);
         }
+        if have == 0 {
+            // most are here at once and need no copy
+            first = d;
+            continue;
+        }
+        if out.is_empty() {
+            let left = usize::try_from(body.size_hint().lower()).unwrap_or(max);
+            out.reserve(have + d.len() + left.min(max - have).min(BELIEVED));
+            out.extend_from_slice(&std::mem::take(&mut first));
+        }
+        out.extend_from_slice(&d);
     }
-    Ok(Some(out.freeze()))
+    Ok(Some(if out.is_empty() { first } else { out.freeze() }))
 }
 
 pub fn text_response(status: StatusCode, body: impl Into<Bytes>) -> Resp {
