@@ -83,6 +83,19 @@ pub enum HostPattern {
 }
 
 impl HostPattern {
+    /// As it is written in a config.
+    pub fn name(&self) -> String {
+        match self {
+            HostPattern::Exact(e) => e.clone(),
+            HostPattern::Wildcard(w) => format!("*{w}"),
+        }
+    }
+    /// Whether there can be a host like that.
+    pub fn fits(h: &str) -> bool {
+        let rest = h.strip_prefix("*.").unwrap_or(h);
+        let port = !h.contains('[') && h.matches(':').count() == 1;
+        h == "*" || !port && !rest.contains(['*', '/', ' '])
+    }
     pub fn parse(h: &str) -> HostPattern {
         let h = h.to_ascii_lowercase();
         match h.strip_prefix('*') {
@@ -215,6 +228,12 @@ fn parse_cond(name: &str, args: &[String], n: &Node) -> Result<Cond, String> {
     Ok(match name {
         "path" => {
             need(1)?;
+            if let Some(a) = args.iter().find(|a| !a.starts_with(['/', '*'])) {
+                return Err(format!(
+                    "{}: no path is like '{a}', they all start with /",
+                    n.loc()
+                ));
+            }
             Cond::Path(args.iter().map(|a| PathPattern::parse(a)).collect())
         }
         "path_regexp" => {
@@ -231,6 +250,12 @@ fn parse_cond(name: &str, args: &[String], n: &Node) -> Result<Cond, String> {
         }
         "host" => {
             need(1)?;
+            if let Some(a) = args.iter().find(|a| !HostPattern::fits(a)) {
+                return Err(format!(
+                    "{}: no host is like '{a}'. It is a name without port and path, and only its first part can be *",
+                    n.loc()
+                ));
+            }
             Cond::Host(args.iter().map(|a| HostPattern::parse(a)).collect())
         }
         "method" => {

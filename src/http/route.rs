@@ -209,6 +209,17 @@ pub fn compile_block(nodes: &[Node], b: &mut BuildCtx, sorted: bool) -> Result<V
     // Named matchers are scoped to the block they are defined in (and children).
     let saved = b.matchers.clone();
     for n in nodes.iter().filter(|n| n.name.starts_with('@')) {
+        // a snippet may well come in twice, but of two different ones only one would count
+        let before = nodes.iter().take_while(|o| !std::ptr::eq(*o, n));
+        if let Some(o) = before.into_iter().find(|o| o.name == n.name && !o.same(n)) {
+            b.matchers = saved;
+            return Err(format!(
+                "{}: {} is something else in line {} already",
+                n.loc(),
+                n.name,
+                o.line
+            ));
+        }
         let set = MatcherSet::from_def(n)?;
         b.matchers.insert(n.name[1..].to_string(), Arc::new(set));
     }
@@ -275,7 +286,7 @@ pub fn compile_block(nodes: &[Node], b: &mut BuildCtx, sorted: bool) -> Result<V
                         .iter()
                         .copied()
                         .filter(rule)
-                        .map(|n| take_matcher(n, b))
+                        .map(|n| n.no_block().and_then(|()| take_matcher(n, b)))
                         .collect::<Result<Vec<_>, _>>()?;
                     let by_path = rules.iter().any(|(m, _)| m.is_some());
                     let handler: SharedHandler = Arc::new(Access::build(
@@ -292,6 +303,11 @@ pub fn compile_block(nodes: &[Node], b: &mut BuildCtx, sorted: bool) -> Result<V
                 }
                 "route" => {
                     let (m, rest) = take_matcher(n, b)?;
+                    Node {
+                        block: None,
+                        ..rest.clone()
+                    }
+                    .at_most(0)?;
                     let entries = compile_block(rest.children(), b, false)?;
                     out.push(Entry {
                         matcher: m,

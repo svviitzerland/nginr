@@ -154,12 +154,16 @@ pub struct RequestBody {
 impl RequestBody {
     pub fn build(n: &Node) -> Result<RequestBody, String> {
         let mut max = None;
-        if let Some(a) = n.args.first() {
-            max = crate::util::parse_size(a);
+        if !n.args.is_empty() {
+            let own = Node {
+                block: None,
+                ..n.clone()
+            };
+            max = Some(own.size()?);
         }
         for c in n.children() {
             if c.name == "max_size" {
-                max = c.args.first().and_then(|v| crate::util::parse_size(v));
+                max = Some(c.size()?);
             } else {
                 return Err(format!(
                     "{}: unknown request_body option '{}'",
@@ -221,6 +225,9 @@ pub fn client_key(ip: IpAddr) -> u128 {
 pub fn parse_rate(s: &str) -> Option<(f64, Duration)> {
     let (n, per) = s.split_once('/')?;
     let n: f64 = n.trim_end_matches('r').parse().ok()?;
+    if !n.is_finite() || n <= 0.0 {
+        return None;
+    }
     let window = match per {
         "s" | "sec" | "second" => Duration::from_secs(1),
         "m" | "min" | "minute" => Duration::from_secs(60),

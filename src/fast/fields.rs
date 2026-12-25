@@ -118,7 +118,8 @@ impl<'f> Req<'f> {
             }
         }
         (r.method, r.scheme, r.path) = (method?, scheme?, path?);
-        if r.path.first() != Some(&b'/')
+        // `*` asks about the server as a whole
+        if r.path.first() != Some(&b'/') && (r.path, r.method) != (b"*", b"OPTIONS")
             || r.method == b"CONNECT"
             || (end && r.length.is_some_and(|l| l != 0))
         {
@@ -330,10 +331,18 @@ impl<'f> Req<'f> {
             uri.extend_from_slice(b"://");
             uri.extend_from_slice(authority);
         }
-        uri.extend_from_slice(path);
+        // `*` does not fit behind a name in one text, only as a part of its own
+        let star = path == b"*";
+        uri.extend_from_slice(if star { b"/" } else { path });
+        let mut uri = http::Uri::try_from(uri.as_slice()).ok()?;
+        if star {
+            let mut parts = uri.into_parts();
+            parts.path_and_query = Some(http::uri::PathAndQuery::from_static("*"));
+            uri = http::Uri::from_parts(parts).ok()?;
+        }
         let mut b = http::Request::builder()
             .method(self.method)
-            .uri(uri.as_slice())
+            .uri(uri)
             .version(version);
         // Cookie may be split into one field per pair. HTTP/1 backends expect one line.
         let mut cookie: Vec<u8> = Vec::new();

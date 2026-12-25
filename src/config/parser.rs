@@ -28,7 +28,40 @@ impl Node {
         self.block.as_deref().unwrap_or(&[])
     }
 
+    /// An error for words and blocks that nobody would look at. Mostly they are a matcher
+    /// without its `/` or `@`, and what was meant for one path would hold for all of them.
+    pub fn at_most(&self, args: usize) -> Result<(), String> {
+        if let Some(a) = self.args.get(args) {
+            return Err(format!(
+                "{}: '{a}' is too much for {}. A path starts with /, a named matcher with @",
+                self.loc(),
+                self.name
+            ));
+        }
+        self.no_block()
+    }
+    pub fn no_block(&self) -> Result<(), String> {
+        match self.children().first() {
+            Some(c) => Err(format!(
+                "{}: {} has no options, so '{}' would do nothing",
+                c.loc(),
+                self.name,
+                c.name
+            )),
+            None => Ok(()),
+        }
+    }
+    /// Whether both say the same, wherever they are written.
+    pub fn same(&self, o: &Node) -> bool {
+        let (a, b) = (self.children(), o.children());
+        self.name == o.name
+            && self.args == o.args
+            && a.len() == b.len()
+            && a.iter().zip(b).all(|(a, b)| a.same(b))
+    }
+
     fn first<T>(&self, what: &str, read: impl Fn(&str) -> Option<T>) -> Result<T, String> {
+        self.at_most(1)?;
         let v = self.args.first().map(String::as_str).unwrap_or("");
         read(v).ok_or_else(|| match v {
             "" => format!("{}: {} needs a {what}", self.loc(), self.name),
