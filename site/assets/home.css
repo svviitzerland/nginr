@@ -12,8 +12,9 @@ main { position: relative; }
 
 /* hero */
 .hero { padding-top: calc(var(--nav-h) + clamp(20px, 5vh, 56px)); text-align: center; }
-.hero h1 { font-size: clamp(2.5rem, 6vw, 4.6rem); font-weight: 750; letter-spacing: -0.045em; line-height: 1.02; margin: 0 auto; }
+.hero h1 { font-size: clamp(1.6rem, min(8.7vw, 1.4rem + 3.4vw), 4.6rem); font-weight: 750; letter-spacing: -0.045em; line-height: 1.02; margin: 0 auto; }
 .hero h1 span { white-space: nowrap; }
+.hero h1 b { font-weight: inherit; }
 .lede { max-width: 35em; margin: 20px auto 0; font-size: clamp(1.05rem, 1.6vw, 1.22rem); color: var(--soft); text-wrap: balance; }
 .hero .cmd, .end .cmd { max-width: 600px; margin: 26px auto 0; text-align: left; }
 .fine { margin-top: 12px; font-size: 15px; color: var(--muted); }
@@ -262,7 +263,7 @@ input[type="range"]::-moz-range-thumb { width: 28px; height: 28px; border: 0; bo
 
 /* orange is the web, pale blue is AI, here and in the machine */
 .lede b { font-weight: 650; }
-.lede .web { color: var(--rust-deep); }
+.lede .web, .hero h1 .web { color: var(--rust-deep); }
 .lede .ai, .hero h1 .ai { color: var(--ice); }
 .play h2 { font-weight: 700; }
 .deck { --on: var(--rust); --wash: #57301b; display: flex; align-items: center; gap: 10px; width: fit-content; max-width: 100%; margin: 18px auto 0; padding: 6px; border-radius: 99px; background: var(--panel); }

@@ -6,7 +6,7 @@
   </picture>
 </p>
 
-<h3 align="center">Fast as nginx. Easy as Caddy. Secure by default. Fluent in AI.</h3>
+<h3 align="center">Fast as nginx. Easy as Caddy. Secure for web and AI.</h3>
 
 <p align="center">One server for your websites and your AI.</p>
 

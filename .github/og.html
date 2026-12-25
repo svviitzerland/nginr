@@ -9,16 +9,16 @@
 body { margin: 0; width: 1200px; height: 630px; overflow: hidden; position: relative; background: #14110f radial-gradient(760px 520px at 850px 320px, #4a2210, #14110f 78%); }
 svg.scene { position: absolute; inset: 0; width: 1200px; height: 630px; }
 .brand { position: absolute; left: 64px; top: 52px; display: flex; align-items: center; gap: 16px; font: 750 42px/1 var(--sans); letter-spacing: -0.03em; }
-h1 { position: absolute; left: 64px; top: 326px; margin: 0; font: 750 57px/1.08 var(--sans); letter-spacing: -0.035em; color: var(--ink); }
+h1 { position: absolute; left: 64px; top: 404px; margin: 0; font: 750 52px/1.08 var(--sans); letter-spacing: -0.035em; color: var(--ink); }
 .brand img { width: 48px; height: 53px; }
 .halo { fill: var(--rust); opacity: 0.3; }
 .cable { fill: #ff7a3d; opacity: 0.55; }
 * { animation: none !important; transition: none !important; }
-h1 span { color: var(--ice); }
+h1 b { font-weight: inherit; color: var(--rust-deep); } h1 i { font-style: normal; color: var(--ice); }
 </style>
 <svg class="scene" viewBox="-775 -318 1200 630"></svg>
 <div class="brand"><img src="../site/assets/logo.svg" width="48" height="53" alt="">nginr</div>
-<h1>Fast as nginx.<br>Easy as Caddy.<br>Secure by default.<br><span>Fluent in AI.</span></h1>
+<h1>Fast as nginx.<br>Easy as Caddy.<br>Secure for <b>web</b> and <i>AI</i>.</h1>
 <script src="../site/assets/iso.js"></script>
 <script>
 const svg = document.querySelector('.scene');
