@@ -202,6 +202,19 @@ nginr compresses a file once and reuses the result, while nginx and Caddy compre
 
 </details>
 
+### The same for AI
+
+We put nginr next to other AI gateways on the same four cores, with a stand-in for the model that answers at once. So this is only the work of the gateway.
+
+| | **nginr** | agentgateway | Bifrost | LiteLLM |
+|---|---:|---:|---:|---:|
+| Requests per second | **58.0k** | 19.1k | 5.3k | 1.7k |
+| CPU per request | **0.06 ms** | 0.20 ms | 0.72 ms | 1.21 ms |
+| Memory | **30 MB** | 39 MB | 780 MB | 4.5 GB |
+| Wait for the first word, 2,000 streams at once, p99 | **2 ms** | 21 ms | 2.6 s | 368 ms |
+
+With very long prompts nginr and agentgateway are level in speed. LiteLLM is measured with its Rust gateway.
+
 How we measured, and what to keep in mind, is in the [benchmarks](docs/benchmarks.md).
 
 ## Safe on the first day

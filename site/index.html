@@ -185,31 +185,54 @@
 
 <section class="sec" id="benchmarks">
   <div class="wrap">
-    <h2>Faster than nginx on the same machine</h2>
-    <p class="intro">Three servers, one computer, the same job. The dots move as fast as each server answers.</p>
-    <div class="card race mt" data-race>
-      <div class="race-top">
-        <div class="tabs" role="group" aria-label="Test" data-tests></div>
-        <div class="flip" role="group" aria-label="View">
-          <button type="button" data-show="chart" aria-pressed="true">Chart</button><button type="button" data-show="table" aria-pressed="false">All numbers</button>
+    <h2><span>Fast for the web.</span> <span>Fast for AI.</span></h2>
+    <p class="intro">Everybody gets the same computer and the same job. The dots move as fast as each one answers.</p>
+    <div class="races mt">
+      <div class="card race" data-race="web">
+        <div class="race-top">
+          <h3>Web server</h3>
+          <div class="flip" role="group" aria-label="View of Web server">
+            <button type="button" data-show="chart" aria-pressed="true">Race</button><button type="button" data-show="table" aria-pressed="false">Numbers</button>
+          </div>
+        </div>
+        <div class="tabs" role="group" aria-label="Test of Web server" data-tests></div>
+        <div class="race-view" data-view="chart">
+          <div class="race-head"><h4 data-title></h4><p data-best></p></div>
+          <div class="lanes" data-lanes></div>
+          <p class="race-note" data-about></p>
+        </div>
+        <div data-view="table" class="race-view scroll" hidden>
+          <table class="bench">
+            <thead><tr><th>Test</th><th class="me">nginr</th><th>nginx</th><th>Caddy</th></tr></thead>
+            <tbody data-rows></tbody>
+          </table>
         </div>
       </div>
-      <div data-view="chart">
-        <div class="race-head"><h3 data-title></h3><p data-best></p></div>
-        <div class="lanes" data-lanes></div>
-        <p class="race-note" data-about></p>
+      <div class="card race of-ai" data-race="ai">
+        <div class="race-top">
+          <h3>AI gateway <sup class="flag ai">Experimental</sup></h3>
+          <div class="flip" role="group" aria-label="View of AI gateway">
+            <button type="button" data-show="chart" aria-pressed="true">Race</button><button type="button" data-show="table" aria-pressed="false">Numbers</button>
+          </div>
+        </div>
+        <div class="tabs" role="group" aria-label="Test of AI gateway" data-tests></div>
+        <div class="race-view" data-view="chart">
+          <div class="race-head"><h4 data-title></h4><p data-best></p></div>
+          <div class="lanes" data-lanes></div>
+          <p class="race-note" data-about></p>
+        </div>
+        <div data-view="table" class="race-view scroll" hidden>
+          <table class="bench">
+            <thead><tr><th>Test</th><th class="me">nginr</th><th>agent&shy;gateway</th><th>Bifrost</th><th>LiteLLM</th></tr></thead>
+            <tbody data-rows></tbody>
+          </table>
+        </div>
       </div>
-      <div data-view="table" class="scroll" hidden>
-        <table class="bench">
-          <thead><tr><th>Test</th><th class="me">nginr</th><th>nginx</th><th class="cad">Caddy</th><th>vs nginx</th></tr></thead>
-          <tbody data-rows></tbody>
-        </table>
-      </div>
-      <details class="how">
-        <summary>How we tested</summary>
-        <p>All three servers did the same job on the same computer, set up the way their own guides recommend. A second computer played the visitors. Each test ran three times and we show the middle result. We ran the tests ourselves, so <a href="./docs/#benchmarks">read the method</a> and try it on your own machine.</p>
-      </details>
     </div>
+    <details class="how">
+      <summary>How we tested</summary>
+      <p>In each race all of them did the same job on the same computer, set up the way their own guides recommend. A second computer played the visitors, or the apps and the AI model. Most tests ran three times and we show the middle result. We ran them ourselves, so <a href="./docs/#benchmarks">read the method</a> and try it on your own machine.</p>
+    </details>
   </div>
 </section>
 
