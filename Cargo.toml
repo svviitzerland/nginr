@@ -1,6 +1,6 @@
 [package]
 name = "nginr"
-version = "0.5.0"
+version = "0.6.0"
 license = "Apache-2.0"
 description = "Fast as nginx. Easy as Caddy. Secure for web and AI."
 repository = "https://github.com/svviitzerland/nginr"
