@@ -572,6 +572,9 @@ impl ToChat {
 /// The chunks of a Chat Completions stream as the events of a Messages stream.
 #[derive(Default)]
 pub struct ToMessages {
+    /// Calls that came while another one was open, with their index, id, name and arguments.
+    /// The pieces of parallel calls can be mixed, and here one has to end before the next.
+    later: Vec<(u64, String, String, String)>,
     started: bool,
     /// The block that is open: None, text, or the tool call with this index.
     open: Option<Option<u64>>,
@@ -607,6 +610,21 @@ impl ToMessages {
         })));
     }
 
+    fn tool(&mut self, i: u64, id: &str, name: &str, out: &mut Vec<Bytes>) {
+        self.block(
+            Some(i),
+            json!({"type": "tool_use", "id": id, "name": name, "input": {}}),
+            out,
+        );
+    }
+
+    fn args(&self, args: &str, out: &mut Vec<Bytes>) {
+        self.delta(
+            json!({"type": "input_json_delta", "partial_json": args}),
+            out,
+        );
+    }
+
     pub fn event(&mut self, v: &Value, out: &mut Vec<Bytes>) {
         if !self.started {
             self.started = true;
@@ -637,20 +655,24 @@ impl ToMessages {
             let f = &t["function"];
             // some servers give every call the index 0, others repeat the id with each piece
             let id = text(&t["id"]);
-            if self.open != Some(Some(i)) || !id.is_empty() && id != self.call {
-                self.call = id.into();
-                self.block(
-                    Some(i),
-                    json!({"type": "tool_use", "id": t["id"], "name": f["name"], "input": {}}),
-                    out,
-                );
-            }
             let args = text(&f["arguments"]);
+            let same = |i2: u64, id2: &str| i2 == i && (id.is_empty() || id == id2);
+            let ours = matches!(self.open, Some(Some(o)) if same(o, &self.call));
+            if !ours {
+                if let Some(l) = self.later.iter_mut().rev().find(|l| same(l.0, &l.1)) {
+                    l.3 += args;
+                    continue;
+                }
+                let name = text(&f["name"]).to_string();
+                if let Some(Some(_)) = self.open {
+                    self.later.push((i, id.into(), name, args.into()));
+                    continue;
+                }
+                self.call = id.into();
+                self.tool(i, id, &name, out);
+            }
             if !args.is_empty() {
-                self.delta(
-                    json!({"type": "input_json_delta", "partial_json": args}),
-                    out,
-                );
+                self.args(args, out);
             }
         }
         if let Some(f) = c["finish_reason"].as_str() {
@@ -667,6 +689,12 @@ impl ToMessages {
             return false;
         };
         self.done = true;
+        for (i, id, name, args) in std::mem::take(&mut self.later) {
+            self.tool(i, &id, &name, out);
+            if !args.is_empty() {
+                self.args(&args, out);
+            }
+        }
         self.close(out);
         let mut u = std::mem::take(&mut self.usage);
         if u.is_null() {
@@ -693,6 +721,39 @@ pub fn read(e: &Event) -> Option<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn mixed_pieces_of_parallel_calls() {
+        let mut m = ToMessages::default();
+        let mut out = Vec::new();
+        let mut piece = |i: u64, id: Value, name: Value, args: &str, stop: Value| {
+            let v = json!({"id": "c", "model": "m", "choices": [{"finish_reason": stop, "delta":
+                {"tool_calls": [{"index": i, "id": id, "function": {"name": name, "arguments": args}}]}}]});
+            m.event(&v, &mut out);
+        };
+        let no = Value::Null;
+        piece(0, json!("x"), json!("f"), "", no.clone());
+        piece(1, json!("y"), json!("g"), "", no.clone());
+        piece(0, no.clone(), no.clone(), "{\"a\":", no.clone());
+        piece(1, no.clone(), no.clone(), "{\"b\":", no.clone());
+        piece(0, no.clone(), no.clone(), "1}", no.clone());
+        piece(1, no.clone(), no, "2}", json!("tool_calls"));
+        assert!(m.end(&mut out));
+        let mut calls: Vec<(String, String)> = Vec::new();
+        for e in &out {
+            let e = String::from_utf8(e.to_vec()).unwrap();
+            let v: Value = serde_json::from_str(e.split_once("data: ").unwrap().1).unwrap();
+            if v["type"] == "content_block_start" {
+                calls.push((text(&v["content_block"]["id"]).into(), String::new()));
+            }
+            if v["type"] == "content_block_delta" {
+                assert_eq!(v["index"], calls.len() as u64 - 1);
+                calls.last_mut().unwrap().1 += text(&v["delta"]["partial_json"]);
+            }
+        }
+        let want = [("x", "{\"a\":1}"), ("y", "{\"b\":2}")];
+        assert_eq!(calls, want.map(|(a, b)| (a.to_string(), b.to_string())));
+    }
 
     #[test]
     fn a_chat_request_for_claude() {

@@ -150,7 +150,7 @@ ai.example.com {
 | `model <name> <provider>/<model>…` | | A name for models. `claude-*` with `anthropic/claude-*` takes all that fit |
 | `provider <name> [<known one>] [<url>…]` | | Takes `key {$NAME}`, `key_file <path>` and `format openai anthropic` in braces |
 | `public` | off | Everybody may use it without a key |
-| `timeout` | `2m`, without a stream `10m` | How long to wait for an answer to begin |
+| `timeout` | `2m`, without a stream `10m` | How long to wait for an answer to begin. A provider that says it is still busy gets up to five times as long |
 | `max_body` | `32MB` | The largest request |
 
 [Metrics](features.md) has the requests, tokens and failures by key and model.

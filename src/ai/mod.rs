@@ -901,7 +901,7 @@ async fn attempt(
     let mut r = client.request(req).await;
     if let Err(e) = &r
         && t0.elapsed() < STALE
-        && hung_up(e)
+        && crate::proxy::transport::hung_up(e)
         && let Ok(again) = make(body)
     {
         r = client.request(again).await;
@@ -1065,24 +1065,6 @@ fn is_about_us(said: &str) -> bool {
         "your credit balance",
     ];
     all.iter().any(|a| said.starts_with(a))
-}
-
-/// Whether the connection ended before a byte of an answer.
-fn hung_up(e: &hyper_util::client::legacy::Error) -> bool {
-    let mut e: Option<&(dyn std::error::Error + 'static)> = std::error::Error::source(e);
-    while let Some(s) = e {
-        if let Some(h) = s.downcast_ref::<hyper::Error>()
-            && h.is_incomplete_message()
-        {
-            return true;
-        }
-        if let Some(i) = s.downcast_ref::<std::io::Error>() {
-            use std::io::ErrorKind::{BrokenPipe, ConnectionReset};
-            return matches!(i.kind(), ConnectionReset | BrokenPipe);
-        }
-        e = s.source();
-    }
-    false
 }
 
 /// Whether an event is the last one of an answer or tells how it ended. Without reading it
