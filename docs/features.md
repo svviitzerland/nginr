@@ -1,0 +1,37 @@
+# Features
+
+What nginr has built in. How to configure each part is in the [docs](https://svviitzerland.github.io/nginr/docs/).
+
+## Serving
+
+* Static files with ETag, ranges, precompressed `.br` `.zst` `.gz` files and directory listings
+* zstd, Brotli and gzip compression on the fly
+* `try_files` for single page apps
+* PHP through PHP-FPM with `php_fastcgi`, for WordPress, Laravel and others
+
+## Proxying
+
+* HTTP/1.1, HTTP/2, h2c and WebSocket, over TCP or a unix socket, and HTTP/3 towards clients
+* Round robin, weighted, least connections, power of two choices, IP hash, URI hash, header hash, cookie hash and Ketama consistent hashing
+* Active and passive health checks, retries and failover
+* Response cache with a cache lock, so a burst of misses hits your app once
+* TCP proxy with `tcp/` site addresses
+* PROXY protocol, in both directions
+* Sites from container labels
+
+## Security
+
+* Automatic HTTPS with ACME, plus a local CA for `localhost` and `*.test`
+* Wildcard certificates through DNS, with Cloudflare, a service of your own or a [plugin](plugins.md) for Route 53, Hetzner, netcup and DuckDNS
+* Web application firewall, automatic bans and block lists from CrowdSec
+* `challenge`, a small puzzle for browsers that keeps scrapers out
+* `forward_auth` for Authelia, Authentik, oauth2-proxy and others
+* Experimental [plugins](plugins.md), such as login with Google or Keycloak and the addresses of Cloudflare
+* Basic auth, allow and deny lists for addresses and countries, rate limiting and request size limits
+
+## Operations
+
+* Hot reload with `nginr reload`, applied to open connections at once
+* Binary upgrade with `nginr upgrade`, no dropped connections
+* Admin API, Prometheus metrics, OpenTelemetry traces and a status page
+* JSON access logs written off the request path, with rotation
