@@ -1030,7 +1030,15 @@ impl HttpBody for GuardedBody {
                 Poll::Ready(None)
             }
             Poll::Ready(Some(Err(e))) => Poll::Ready(Some(Err(Box::new(e)))),
-            Poll::Ready(Some(Ok(f))) => Poll::Ready(Some(Ok(f))),
+            Poll::Ready(Some(Ok(mut f))) => {
+                if let Some(t) = f.trailers_mut() {
+                    // what is about the connection or the framing makes a response over
+                    // HTTP/2 and HTTP/3 invalid as a whole
+                    strip_hop(t, false);
+                    t.remove(header::CONTENT_LENGTH);
+                }
+                Poll::Ready(Some(Ok(f)))
+            }
             Poll::Pending => Poll::Pending,
         }
     }
