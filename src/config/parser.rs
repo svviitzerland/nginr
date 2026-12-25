@@ -1,10 +1,12 @@
 //! Parses tokens into a generic directive tree, expanding snippets and imports.
 
 use super::lexer::{Kind, Token, tokenize};
+use crate::util::Cidr;
 use serde::Serialize;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::Duration;
 
 #[derive(Debug, Clone, Serialize)]
 pub struct Node {
@@ -25,6 +27,41 @@ impl Node {
     pub fn children(&self) -> &[Node] {
         self.block.as_deref().unwrap_or(&[])
     }
+
+    fn first<T>(&self, what: &str, read: impl Fn(&str) -> Option<T>) -> Result<T, String> {
+        let v = self.args.first().map(String::as_str).unwrap_or("");
+        read(v).ok_or_else(|| match v {
+            "" => format!("{}: {} needs a {what}", self.loc(), self.name),
+            _ => format!("{}: {} needs a {what}, not '{v}'", self.loc(), self.name),
+        })
+    }
+    /// The value of an option such as `max_fails 3`.
+    pub fn number<T: std::str::FromStr>(&self) -> Result<T, String> {
+        self.first("number", |v| v.parse().ok())
+    }
+    pub fn duration(&self) -> Result<Duration, String> {
+        self.first("duration such as 10s", crate::util::parse_duration)
+    }
+    pub fn size(&self) -> Result<u64, String> {
+        self.first("size such as 10MB", crate::util::parse_size)
+    }
+    /// Networks, with `private_ranges` for all private ones.
+    pub fn networks(&self) -> Result<Vec<Cidr>, String> {
+        if self.args.is_empty() {
+            return Err(format!("{}: {} needs an address", self.loc(), self.name));
+        }
+        let mut out = Vec::new();
+        for a in &self.args {
+            match a.as_str() {
+                "static" => {} // Caddy's word for a list that does not change
+                "private_ranges" => out.extend(Cidr::private_ranges()),
+                _ => out.push(
+                    Cidr::parse(a).ok_or_else(|| format!("{}: bad address '{a}'", self.loc()))?,
+                ),
+            }
+        }
+        Ok(out)
+    }
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -41,6 +78,9 @@ pub struct SiteBlock {
 pub struct Document {
     pub global: Vec<Node>,
     pub sites: Vec<SiteBlock>,
+    /// What `import` can name.
+    #[serde(skip)]
+    pub snippets: HashMap<String, Vec<Node>>,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -77,7 +117,9 @@ pub fn parse_file(path: &Path) -> Result<Document, ParseError> {
 
 pub fn parse_str(src: &str, file: &str, base_dir: &Path) -> Result<Document, ParseError> {
     let mut snippets = HashMap::new();
-    parse_with(src, file, base_dir, &mut snippets, 0)
+    let mut doc = parse_with(src, file, base_dir, &mut snippets, 0)?;
+    doc.snippets = snippets;
+    Ok(doc)
 }
 
 fn parse_with(
@@ -418,61 +460,6 @@ fn substitute_args(n: &Node, params: &[String]) -> Node {
     }
 }
 
-/// Re-emit a document in canonical formatting (`nginr fmt`).
-pub fn format_document(doc: &Document) -> String {
-    let mut out = String::new();
-    if !doc.global.is_empty() {
-        out.push_str("{\n");
-        for n in &doc.global {
-            fmt_node(n, 1, &mut out);
-        }
-        out.push_str("}\n\n");
-    }
-    for (i, s) in doc.sites.iter().enumerate() {
-        if i > 0 {
-            out.push('\n');
-        }
-        out.push_str(&s.addresses.join(", "));
-        out.push_str(" {\n");
-        for n in &s.directives {
-            fmt_node(n, 1, &mut out);
-        }
-        out.push_str("}\n");
-    }
-    out
-}
-
-fn quote(s: &str) -> String {
-    if s.is_empty()
-        || s.chars().any(|c| c.is_whitespace() || c == '"' || c == '#')
-        || s == "{"
-        || s == "}"
-    {
-        format!("\"{}\"", s.replace('\\', "\\\\").replace('"', "\\\""))
-    } else {
-        s.to_string()
-    }
-}
-
-fn fmt_node(n: &Node, depth: usize, out: &mut String) {
-    let ind = "\t".repeat(depth);
-    out.push_str(&ind);
-    out.push_str(&quote(&n.name));
-    for a in &n.args {
-        out.push(' ');
-        out.push_str(&quote(a));
-    }
-    if let Some(b) = &n.block {
-        out.push_str(" {\n");
-        for c in b {
-            fmt_node(c, depth + 1, out);
-        }
-        out.push_str(&ind);
-        out.push('}');
-    }
-    out.push('\n');
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -512,14 +499,5 @@ mod tests {
     fn errors_have_location() {
         let e = parse_str("a.com {\n respond x\n", "f.conf", Path::new(".")).unwrap_err();
         assert!(e.0.starts_with("f.conf:"), "{}", e.0);
-    }
-
-    #[test]
-    fn fmt_roundtrip() {
-        let d = parse_str("a.com {\nrespond \"hi there\" 200\n}", "t", Path::new(".")).unwrap();
-        let s = format_document(&d);
-        assert_eq!(s, "a.com {\n\trespond \"hi there\" 200\n}\n");
-        let d2 = parse_str(&s, "t", Path::new(".")).unwrap();
-        assert_eq!(format_document(&d2), s);
     }
 }

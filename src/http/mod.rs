@@ -86,6 +86,8 @@ pub struct Ctx {
     /// The answer depends on who asks: a `cache` around the handler that said so must not
     /// keep it.
     pub private: bool,
+    /// Where to look up countries.
+    pub geo: Option<std::sync::Arc<crate::geoip::Geo>>,
 }
 
 impl Ctx {
@@ -105,6 +107,14 @@ impl Ctx {
             cache_status: None,
             user: None,
             private: false,
+            geo: None,
+        }
+    }
+    /// Where the client is.
+    pub fn place(&self) -> crate::geoip::Place {
+        match &self.geo {
+            Some(g) => g.place(self.client),
+            None => crate::geoip::Place::Nowhere,
         }
     }
     pub fn scheme(&self) -> &'static str {
@@ -221,6 +231,20 @@ pub fn full_body(b: impl Into<Bytes>) -> Body {
         .boxed_unsync()
 }
 
+/// Collect a body. None: it is longer than `max`.
+pub async fn read_body(mut body: Body, max: usize) -> Result<Option<Bytes>, BoxError> {
+    let mut out = bytes::BytesMut::new();
+    while let Some(f) = body.frame().await {
+        if let Ok(d) = f?.into_data() {
+            if out.len() + d.len() > max {
+                return Ok(None);
+            }
+            out.extend_from_slice(&d);
+        }
+    }
+    Ok(Some(out.freeze()))
+}
+
 pub fn text_response(status: StatusCode, body: impl Into<Bytes>) -> Resp {
     let mut r = Response::new(full_body(body));
     *r.status_mut() = status;
@@ -244,19 +268,12 @@ pub fn not_found() -> Resp {
 
 /// Host of the request, lowercased, without port.
 pub fn request_host(req: &Req) -> String {
-    let raw = req
-        .headers()
-        .get(http::header::HOST)
-        .and_then(|h| h.to_str().ok())
-        .map(|s| s.to_string())
-        .or_else(|| req.uri().authority().map(|a| a.as_str().to_string()))
-        .unwrap_or_default();
-    let host = strip_port(&raw).to_ascii_lowercase();
+    let raw = req.headers().get(http::header::HOST);
+    let raw = raw.and_then(|h| h.to_str().ok());
+    let raw = raw.or_else(|| req.uri().authority().map(|a| a.as_str()));
+    let host = strip_port(raw.unwrap_or_default());
     // `example.com.` is the same name written in full
-    match host.strip_suffix('.') {
-        Some(h) => h.to_string(),
-        None => host,
-    }
+    host.strip_suffix('.').unwrap_or(host).to_ascii_lowercase()
 }
 
 /// Whether a host name (without port) is one a client may send. It ends up in file paths,
@@ -265,7 +282,8 @@ pub fn valid_host(host: &[u8]) -> bool {
     if let Some(v6) = host.strip_prefix(b"[") {
         return v6
             .strip_suffix(b"]")
-            .is_some_and(|a| a.iter().all(|b| b.is_ascii_hexdigit() || b":.".contains(b)));
+            .and_then(|a| std::str::from_utf8(a).ok())
+            .is_some_and(|a| a.parse::<std::net::Ipv6Addr>().is_ok());
     }
     let mut prev = b'.';
     for &b in host {
@@ -293,6 +311,27 @@ pub fn host_ok<B>(req: &http::Request<B>) -> bool {
         None => req.uri().authority().map_or("", |a| a.as_str()),
     };
     fields.next().is_none() && valid_host(strip_port(raw).as_bytes())
+}
+
+/// Whether one line of `If-Match` or, with `weak`, of `If-None-Match` names this entity
+/// tag. A comma or a `*` inside quotes is part of a tag.
+pub fn names_etag(line: &[u8], etag: &[u8], weak: bool) -> bool {
+    fn bare(t: &[u8]) -> &[u8] {
+        t.strip_prefix(b"W/").unwrap_or(t)
+    }
+    let mut quoted = false;
+    line.split(|b| {
+        quoted ^= *b == b'"';
+        *b == b',' && !quoted
+    })
+    .map(<[u8]>::trim_ascii)
+    .any(|t| {
+        t == b"*"
+            || match weak {
+                true => bare(t) == bare(etag),
+                false => t == etag && !t.starts_with(b"W/"),
+            }
+    })
 }
 
 pub fn strip_port(hostport: &str) -> &str {
@@ -343,6 +382,20 @@ pub fn canonical_path(raw: &str) -> Cow<'_, str> {
         out.push('/');
     }
     Cow::Owned(out)
+}
+
+/// Whether a path has a dot segment with parameters, as in `/public/..;/admin`. Tomcat and
+/// other Java servers read that as `..`, everyone else as a name. So there is no path that
+/// access rules could judge which is right for every backend, and nothing honest sends it.
+pub fn hidden_dots(raw: &str) -> bool {
+    if !raw.contains(';') && !raw.contains("%3") {
+        return false;
+    }
+    let decoded = percent_encoding::percent_decode_str(raw).decode_utf8_lossy();
+    decoded.split('/').any(|seg| {
+        seg.split_once(';')
+            .is_some_and(|(name, _)| matches!(name, "." | ".."))
+    })
 }
 
 /// Encode a decoded path so it can go back into a URI.

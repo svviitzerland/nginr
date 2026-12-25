@@ -5,6 +5,7 @@ use crate::http::matcher::{HostPattern, MatcherSet};
 use crate::http::route::{Entry, compile_block};
 use crate::logging::AccessLog;
 use crate::proxy::stream::StreamProxy;
+use crate::tls::dns::Dns;
 use crate::util::{Cidr, parse_duration};
 use parking_lot::Mutex;
 use std::collections::{BTreeMap, HashMap};
@@ -27,12 +28,22 @@ pub struct GlobalOptions {
     pub admin: Option<String>,
     pub email: Option<String>,
     pub acme_ca: String,
+    /// Root certificate of a private ACME CA (step-ca, Pebble).
+    pub acme_ca_root: Option<PathBuf>,
+    /// DNS provider for every site that has none of its own.
+    pub acme_dns: Option<Arc<Dns>>,
     pub storage: PathBuf,
     pub http_port: u16,
     pub https_port: u16,
     pub auto_https: AutoHttps,
     pub grace_period: Duration,
     pub trusted_proxies: Vec<Cidr>,
+    /// Balancers that start each connection with a PROXY header.
+    pub proxy_protocol: Vec<Cidr>,
+    pub docker: Option<crate::docker::Cfg>,
+    pub crowdsec: Option<crate::crowdsec::Cfg>,
+    pub geoip: Option<Arc<crate::geoip::Geo>>,
+    pub tracing: Option<crate::otlp::Cfg>,
     pub debug: bool,
     pub max_connections: usize,
     /// Connections one client address may hold at once (0: no limit). IPv6 clients are
@@ -50,6 +61,8 @@ pub struct GlobalOptions {
     /// HTTP/2 over cleartext on plain listeners (`protocols h1 h2c`). Off by default, so
     /// plain HTTP skips protocol sniffing.
     pub h2c: bool,
+    /// HTTP/3 next to every HTTPS listener (`protocols h1 h2 h3`).
+    pub h3: bool,
     pub server_header: bool,
     /// Serve simple sites with nginr's own HTTP engines (`fast_lane off` disables it).
     pub fast_lane: bool,
@@ -82,12 +95,19 @@ impl Default for GlobalOptions {
             admin: Some("localhost:2019".into()),
             email: None,
             acme_ca: LETS_ENCRYPT.into(),
+            acme_ca_root: None,
+            acme_dns: None,
             storage: default_storage(),
             http_port: 80,
             https_port: 443,
             auto_https: AutoHttps::On,
             grace_period: Duration::from_secs(10),
             trusted_proxies: vec![],
+            proxy_protocol: vec![],
+            docker: None,
+            crowdsec: None,
+            geoip: None,
+            tracing: None,
             debug: false,
             max_connections: 0,
             max_connections_per_ip: 0,
@@ -99,6 +119,7 @@ impl Default for GlobalOptions {
             default_bind: None,
             h2: true,
             h2c: false,
+            h3: false,
             server_header: true,
             fast_lane: true,
             cpu_affinity: true,
@@ -121,6 +142,8 @@ fn parse_global(nodes: &[Node]) -> Result<GlobalOptions, String> {
             }
             "email" => g.email = Some(need()?.to_string()),
             "acme_ca" => g.acme_ca = need()?.to_string(),
+            "acme_ca_root" => g.acme_ca_root = Some(need()?.into()),
+            "acme_dns" => g.acme_dns = Some(Arc::new(Dns::build(n)?)),
             "acme_staging" => g.acme_ca = LETS_ENCRYPT_STAGING.into(),
             "storage" => g.storage = need()?.into(),
             "http_port" => {
@@ -145,20 +168,10 @@ fn parse_global(nodes: &[Node]) -> Result<GlobalOptions, String> {
                 g.grace_period =
                     parse_duration(need()?).ok_or_else(|| format!("{}: bad duration", n.loc()))?
             }
-            "trusted_proxies" => {
-                for a in &n.args {
-                    if a == "static" {
-                        continue;
-                    }
-                    if a == "private_ranges" {
-                        g.trusted_proxies.extend(Cidr::private_ranges());
-                    } else {
-                        g.trusted_proxies.push(
-                            Cidr::parse(a).ok_or_else(|| format!("{}: bad CIDR {a}", n.loc()))?,
-                        );
-                    }
-                }
-            }
+            "trusted_proxies" => g.trusted_proxies.extend(n.networks()?),
+            "proxy_protocol" => g.proxy_protocol.extend(n.networks()?),
+            "docker" => g.docker = Some(crate::docker::Cfg::build(n)?),
+            "crowdsec" => g.crowdsec = Some(crate::crowdsec::Cfg::build(n)?),
             "debug" => g.debug = true,
             "workers" => {
                 g.workers = Some(
@@ -174,37 +187,25 @@ fn parse_global(nodes: &[Node]) -> Result<GlobalOptions, String> {
                         .map_err(|_| format!("{}: bad bind address", n.loc()))?,
                 )
             }
-            "max_connections" => {
-                g.max_connections = need()?
-                    .parse()
-                    .map_err(|_| format!("{}: bad number", n.loc()))?
-            }
-            "max_connections_per_ip" => {
-                g.max_connections_per_ip = need()?
-                    .parse()
-                    .map_err(|_| format!("{}: bad number", n.loc()))?
-            }
+            "max_connections" => g.max_connections = n.number()?,
+            "max_connections_per_ip" => g.max_connections_per_ip = n.number()?,
             "server_header" => g.server_header = a0 != Some("off"),
+            "geoip" => g.geoip = Some(Arc::new(crate::geoip::Geo::build(n)?)),
+            "tracing" => g.tracing = Some(crate::otlp::Cfg::parse(n)?),
             "fast_lane" => g.fast_lane = a0 != Some("off"),
             "cpu_affinity" => g.cpu_affinity = a0 != Some("off"),
             "servers" => {
                 for c in n.children() {
                     match c.name.as_str() {
-                        "max_connections" => {
-                            g.max_connections =
-                                c.args.first().and_then(|v| v.parse().ok()).unwrap_or(0)
-                        }
+                        "max_connections" => g.max_connections = c.number()?,
                         "protocols" => {
                             g.h2 = c.args.iter().any(|p| p == "h2");
                             g.h2c = c.args.iter().any(|p| p == "h2c");
+                            g.h3 = c.args.iter().any(|p| p == "h3");
                         }
                         "timeouts" => {
                             for t in c.children() {
-                                let d = t
-                                    .args
-                                    .first()
-                                    .and_then(|v| parse_duration(v))
-                                    .ok_or_else(|| format!("{}: bad duration", t.loc()))?;
+                                let d = t.duration()?;
                                 match t.name.as_str() {
                                     "read_header" => g.read_header_timeout = d,
                                     "idle" => g.idle_timeout = d,
@@ -214,27 +215,54 @@ fn parse_global(nodes: &[Node]) -> Result<GlobalOptions, String> {
                                 }
                             }
                         }
-                        "trusted_proxies" => {
-                            for a in &c.args {
-                                if let Some(ci) = Cidr::parse(a) {
-                                    g.trusted_proxies.push(ci);
-                                } else if a == "private_ranges" {
-                                    g.trusted_proxies.extend(Cidr::private_ranges());
-                                }
-                            }
-                        }
+                        "trusted_proxies" => g.trusted_proxies.extend(c.networks()?),
                         o => return Err(format!("{}: unknown servers option '{o}'", c.loc())),
                     }
                 }
             }
-            "log" | "order" => {} // accepted for Caddyfile compatibility
+            // accepted so that a Caddyfile loads
+            "log" | "order" => tracing::warn!(
+                "{}: '{}' has no effect in the global options, {}",
+                n.loc(),
+                n.name,
+                match n.name.as_str() {
+                    "log" => "put it into the sites",
+                    _ => "directives run in the order of nginr",
+                }
+            ),
             o => return Err(format!("{}: unknown global option '{o}'", n.loc())),
         }
+    }
+    if let Some(geo) = &g.geoip {
+        geo.load(&g.storage); // which may come after `geoip`
     }
     Ok(g)
 }
 
+/// The first directive that asks where a client is.
+fn by_country(n: &Node) -> Option<&Node> {
+    let is = |a: &String| a == "country";
+    let matcher = n.name.starts_with('@') || n.name == "not";
+    let asks = match n.name.as_str() {
+        "allow" | "deny" => n.args.iter().any(is),
+        _ if matcher => n.args.iter().find(|a| *a != "not").is_some_and(is),
+        _ => false,
+    };
+    let names = |a: &String| crate::http::placeholder::Template::parse(a).uses_country();
+    if asks || n.args.iter().any(names) {
+        return Some(n);
+    }
+    let kids = n.children();
+    let kid = kids.iter().find(|c| matcher && c.name == "country");
+    kid.or_else(|| kids.iter().find_map(by_country))
+}
+
 type Task = Pin<Box<dyn Future<Output = ()> + Send>>;
+
+/// Directives that remember something from one request to the next.
+const STATEFUL: [&str; 2] = ["cache", "rate_limit"];
+
+type Places = HashMap<String, Option<String>>;
 
 pub struct BuildCtx {
     pub global: GlobalOptions,
@@ -242,6 +270,13 @@ pub struct BuildCtx {
     pub tasks: Vec<Task>,
     /// The addresses of the site being built.
     pub site: String,
+    /// What keeps state in this site: how many there are of a kind, and by their place in
+    /// the file the text of the outermost block. None when a snippet puts one place into
+    /// several. Then the names that are given away. See [`BuildCtx::name`].
+    state: HashMap<String, (usize, Places)>,
+    names: std::collections::HashSet<String>,
+    /// The caches of this configuration by zone.
+    pub zones: HashMap<String, Arc<crate::http::handlers::cache::Store>>,
 }
 
 impl BuildCtx {
@@ -251,10 +286,55 @@ impl BuildCtx {
             matchers: HashMap::new(),
             tasks: vec![],
             site: String::new(),
+            state: HashMap::new(),
+            names: Default::default(),
+            zones: HashMap::new(),
         }
     }
-    pub fn detached() -> Self {
-        Self::new(GlobalOptions::default())
+    /// Start with a site: who it is, and all its directives.
+    fn enter(&mut self, site: String, all: &[Node]) {
+        self.site = site;
+        self.names.clear();
+        self.state.clear();
+        for top in all {
+            self.find_state(top, top);
+        }
+    }
+    fn find_state(&mut self, d: &Node, top: &Node) {
+        if STATEFUL.contains(&d.name.as_str()) {
+            let (n, places) = self.state.entry(d.name.clone()).or_default();
+            *n += 1;
+            let text = serde_json::to_string(top).unwrap_or_default();
+            places
+                .entry(d.loc())
+                .and_modify(|t| *t = t.take().filter(|t| *t == text))
+                .or_insert(Some(text.clone()));
+        }
+        for c in d.children() {
+            self.find_state(c, top);
+        }
+    }
+    /// A name for a directive that keeps state, so that a reload finds what was there. The
+    /// only one of its kind keeps it wherever it moves and whatever changes in it. One of
+    /// several is known by the text of the block it is in. Where even that does not tell
+    /// them apart the name is a new one: better to start empty than with another's pages.
+    pub fn name(&mut self, d: &Node) -> String {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static NEW: AtomicU64 = AtomicU64::new(0);
+        let mut name = format!("{} {}", self.site, d.name);
+        if let Some((n, places)) = self.state.get(&d.name)
+            && *n > 1
+        {
+            match places.get(&d.loc()) {
+                Some(Some(text)) => name += text,
+                _ => name += &format!(" new {}", NEW.fetch_add(1, Ordering::Relaxed)),
+            }
+        }
+        // more than one in the same block
+        while !self.names.insert(name.clone()) {
+            name.push('+');
+        }
+        name
     }
     /// Register a background task owned by this configuration generation.
     pub fn spawn(&mut self, f: impl Future<Output = ()> + Send + 'static) {
@@ -393,6 +473,8 @@ impl HostRouter {
 pub struct CertPlan {
     pub acme: Vec<String>,
     pub internal: Vec<String>,
+    /// Names in `acme` that are validated through DNS.
+    pub dns: HashMap<String, Arc<Dns>>,
     pub manual: Vec<(Vec<String>, PathBuf, PathBuf)>,
 }
 
@@ -402,6 +484,8 @@ pub struct Runtime {
     pub certs: CertPlan,
     pub tasks: Mutex<Vec<Task>>,
     pub source: String,
+    /// The state of the containers this was built with.
+    pub containers: u64,
     pub doc: Document,
 }
 
@@ -479,6 +563,7 @@ fn is_local_name(h: &str) -> bool {
 
 struct SiteTls {
     mode: TlsMode,
+    dns: Option<Arc<Dns>>,
 }
 
 fn site_tls(site: &SiteBlock) -> Result<Option<SiteTls>, String> {
@@ -486,6 +571,22 @@ fn site_tls(site: &SiteBlock) -> Result<Option<SiteTls>, String> {
         if d.name != "tls" {
             continue;
         }
+        // An option that is skipped in silence can be the one that keeps people out.
+        if let Some(c) = d
+            .children()
+            .iter()
+            .find(|c| !matches!(c.name.as_str(), "dns" | "issuer"))
+        {
+            return Err(format!(
+                "{}: nginr has no tls option '{}'. It knows dns and issuer",
+                c.loc(),
+                c.name
+            ));
+        }
+        let dns = match d.children().iter().find(|c| c.name == "dns") {
+            Some(c) => Some(Arc::new(Dns::build(c)?)),
+            None => None,
+        };
         let mode = match d.args.as_slice() {
             [m] if m == "internal" => TlsMode::Internal,
             [m] if m == "off" => TlsMode::None,
@@ -511,13 +612,19 @@ fn site_tls(site: &SiteBlock) -> Result<Option<SiteTls>, String> {
                 ));
             }
         };
-        return Ok(Some(SiteTls { mode }));
+        return Ok(Some(SiteTls { mode, dns }));
     }
     Ok(None)
 }
 
-pub fn build(doc: Document, source: String) -> Result<Runtime, String> {
+pub fn build(mut doc: Document, source: String) -> Result<Runtime, String> {
     let global = parse_global(&doc.global)?;
+    let containers = crate::docker::version();
+    if global.docker.is_some() {
+        // last: a host the file serves stays with the file
+        let found = crate::docker::sites(&doc.snippets);
+        doc.sites.extend(found);
+    }
     let mut b = BuildCtx::new(global.clone());
     let mut listeners: BTreeMap<SocketAddr, ListenerCfg> = BTreeMap::new();
     let mut certs = CertPlan::default();
@@ -527,6 +634,14 @@ pub fn build(doc: Document, source: String) -> Result<Runtime, String> {
         |g: &GlobalOptions| g.default_bind.unwrap_or(IpAddr::V6(Ipv6Addr::UNSPECIFIED));
 
     for site in &doc.sites {
+        if global.geoip.is_none()
+            && let Some(n) = site.directives.iter().find_map(by_country)
+        {
+            return Err(format!(
+                "{}: countries need a database. Put `geoip` into the global options at the top of the file, and nginr downloads one",
+                n.loc()
+            ));
+        }
         if site.addresses.is_empty() {
             return Err(format!(
                 "{}:{}: site block without an address",
@@ -549,7 +664,7 @@ pub fn build(doc: Document, source: String) -> Result<Runtime, String> {
                 ));
             }
             let sp = Arc::new(
-                StreamProxy::build(&site.directives)
+                StreamProxy::build(&site.directives, global.geoip.clone())
                     .map_err(|e| format!("{}:{}: {e}", site.file, site.line))?,
             );
             for a in &addrs {
@@ -598,24 +713,6 @@ pub fn build(doc: Document, source: String) -> Result<Runtime, String> {
             v
         };
 
-        // Compile the route once per site block.
-        b.matchers.clear();
-        b.site = site.addresses.join(",");
-        let entries = compile_block(&site.directives, &mut b, true)?;
-        let mut errors = Vec::new();
-        for d in &site.directives {
-            if d.name == "handle_errors" {
-                errors.push(ErrorRoute::build(d, &mut b)?);
-            } else if let Some(n) = d.children().iter().find_map(nested_errors) {
-                return Err(format!(
-                    "{}: handle_errors belongs to the site, not into another block",
-                    n.loc()
-                ));
-            }
-        }
-        // the ones for chosen codes come before the one for the rest
-        errors.sort_by_key(|e| e.codes.is_empty());
-        let errors = (!errors.is_empty()).then_some(errors);
         let log = match site.directives.iter().find(|d| d.name == "log") {
             Some(d) => Some(Arc::new(AccessLog::build(d)?)),
             None => None,
@@ -645,7 +742,8 @@ pub fn build(doc: Document, source: String) -> Result<Runtime, String> {
                 } else {
                     TlsMode::None
                 }
-            } else if is_local_name(&host) || host.starts_with("*.") {
+            } else if is_local_name(&host) || (host.starts_with("*.") && global.acme_dns.is_none())
+            {
                 TlsMode::Internal
             } else {
                 TlsMode::Acme
@@ -664,6 +762,19 @@ pub fn build(doc: Document, source: String) -> Result<Runtime, String> {
             if has_host {
                 match &mode {
                     TlsMode::Acme => {
+                        let dns = tls_dir.as_ref().and_then(|t| t.dns.clone());
+                        match dns.or_else(|| global.acme_dns.clone()) {
+                            Some(d) => {
+                                certs.dns.insert(host.clone(), d);
+                            }
+                            None if host.starts_with("*.") => {
+                                return Err(format!(
+                                    "{}:{}: a public certificate for {host} needs a DNS provider: tls {{ dns cloudflare <token> }}",
+                                    site.file, site.line
+                                ));
+                            }
+                            None => {}
+                        }
                         if !certs.acme.contains(&host) {
                             certs.acme.push(host.clone());
                         }
@@ -697,13 +808,50 @@ pub fn build(doc: Document, source: String) -> Result<Runtime, String> {
             }
         }
 
+        // Browsers only try HTTP/3 where they are told about it.
+        let ports: Vec<String> = per_listener
+            .keys()
+            .filter(|(_, tls)| *tls)
+            .map(|(p, _)| format!("h3=\":{p}\"; ma=86400"))
+            .collect();
+        let mut directives = std::borrow::Cow::Borrowed(&site.directives);
+        if global.h3 && !ports.is_empty() {
+            // The last `header` acts first, so that one of the site can change or remove it.
+            directives.to_mut().push(Node {
+                name: "header".into(),
+                args: vec!["Alt-Svc".into(), ports.join(", ")],
+                block: None,
+                line: site.line,
+                file: site.file.clone(),
+            });
+        }
+        // Compile the route once per site block.
+        b.matchers.clear();
+        let ips: Vec<String> = bind_ips.iter().map(IpAddr::to_string).collect();
+        let who = format!("{} on {}", site.addresses.join(","), ips.join(","));
+        b.enter(who, &site.directives);
+        let entries = compile_block(&directives, &mut b, true)?;
+        let mut errors = Vec::new();
+        for d in &site.directives {
+            if d.name == "handle_errors" {
+                errors.push(ErrorRoute::build(d, &mut b)?);
+            } else if let Some(n) = d.children().iter().find_map(nested_errors) {
+                return Err(format!(
+                    "{}: handle_errors belongs to the site, not into another block",
+                    n.loc()
+                ));
+            }
+        }
+        // the ones for chosen codes come before the one for the rest
+        errors.sort_by_key(|e| e.codes.is_empty());
+        let errors = (!errors.is_empty()).then_some(errors);
+
         // One Site object per listener so host lists match what each listener serves.
         let entries = Arc::new(entries);
         let errors = errors.map(Arc::new);
         for ((port, tls), hosts) in per_listener {
             let site_obj = Arc::new(Site {
-                fast: global
-                    .fast_lane
+                fast: (global.fast_lane && global.tracing.is_none())
                     .then(|| crate::fast::plan(&entries, errors.is_some()))
                     .flatten(),
                 hosts: hosts.clone(),
@@ -787,6 +935,7 @@ pub fn build(doc: Document, source: String) -> Result<Runtime, String> {
         certs,
         tasks: Mutex::new(std::mem::take(&mut b.tasks)),
         source,
+        containers,
         doc,
     })
 }
@@ -856,6 +1005,56 @@ mod tests {
         assert_eq!(rt.certs.internal, vec!["localhost"]);
         let ports: Vec<u16> = rt.listeners.keys().map(|a| a.port()).collect();
         assert!(ports.contains(&443) && ports.contains(&80) && ports.contains(&8080));
+    }
+
+    #[test]
+    fn tls_options_are_not_skipped() {
+        let site = |o: &str| {
+            load_str(
+                &format!("a.com {{\n tls {{\n  {o}\n }}\n respond x\n}}\n"),
+                "t",
+            )
+        };
+        let e = site("client_auth {\n   mode require\n  }").err().unwrap();
+        assert!(e.contains("client_auth"), "{e}");
+        assert!(site("dns cloudflare tok").is_ok());
+        assert!(site("issuer internal").is_ok());
+        assert!(site("dns cloudflare \"\"").is_err());
+        let wild = load_str("*.a.com {\n tls a@b.c\n respond x\n}\n", "t")
+            .err()
+            .unwrap();
+        assert!(wild.contains("DNS provider"), "{wild}");
+    }
+
+    #[test]
+    fn bad_values_are_not_skipped() {
+        for bad in [
+            "{\n servers {\n  trusted_proxies 10.0.0.0/99\n }\n}\n:80 {\n respond x\n}",
+            "{\n servers {\n  max_connections many\n }\n}\n:80 {\n respond x\n}",
+            ":80 {\n encode {\n  level fast\n }\n}",
+            ":80 {\n rate_limit 1r/s {\n  burst x\n }\n}",
+            ":80 {\n reverse_proxy localhost:99999\n}",
+            ":80 {\n reverse_proxy localhost:80 {\n  lb_retries x\n }\n}",
+            ":80 {\n reverse_proxy localhost:80 {\n  health_port x\n }\n}",
+            "tcp/:80 {\n proxy a:1 {\n  max_fails x\n }\n}",
+            "tcp/:80 {\n proxy a:1 weight=x\n}",
+        ] {
+            assert!(load_str(bad, "t").is_err(), "{bad}");
+        }
+        let caddy =
+            "{\n servers {\n  trusted_proxies static private_ranges\n }\n}\n:80 {\n respond x\n}";
+        assert_eq!(
+            load_str(caddy, "t").unwrap().global.trusted_proxies.len(),
+            6
+        );
+    }
+
+    #[test]
+    fn a_typo_gets_a_hint() {
+        let e = |d: &str| load_str(&format!(":80 {{\n {d}\n}}"), "t").err().unwrap();
+        assert!(e("reverse_prxy a:1").contains("Did you mean 'reverse_proxy'?"));
+        assert!(e("file_sever").contains("Did you mean 'file_server'?"));
+        assert!(!e("lua_block").contains("Did you mean"));
     }
 
     #[test]

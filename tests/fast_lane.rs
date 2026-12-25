@@ -518,11 +518,15 @@ async fn h1_slow_second_request_times_out() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn client_that_stops_reading_is_cut_off() {
+    tokio::join!(stops_reading(""), stops_reading("\tfast_lane off\n"));
+}
+
+async fn stops_reading(lane: &str) {
     let dir = tempfile::tempdir().unwrap();
     std::fs::write(dir.path().join("big.bin"), vec![b'x'; 1_000_000]).unwrap();
     let p = free_port();
     let _s = start_with(
-        "\tservers {\n\t\ttimeouts {\n\t\t\twrite 1s\n\t\t}\n\t}\n",
+        &format!("{lane}\tservers {{\n\t\ttimeouts {{\n\t\t\twrite 1s\n\t\t}}\n\t}}\n"),
         &format!(
             ":{p} {{\n\troot * {}\n\tfile_server\n}}\n",
             dir.path().display()
@@ -543,8 +547,8 @@ async fn client_that_stops_reading_is_cut_off() {
             Err(_) => break false,
         }
     };
-    assert!(closed, "the stalled connection is still open");
-    assert!(total < 40_000_000, "everything was sent: {total}");
+    assert!(closed, "{lane:?}: the stalled connection is still open");
+    assert!(total < 40_000_000, "{lane:?}: everything was sent: {total}");
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -825,35 +829,4 @@ async fn a_tunnel_keeps_its_connection_slot() {
         got.starts_with("HTTP/1.1"),
         "no answer after the tunnel closed"
     );
-}
-
-/// The write timeout also holds on the full pipeline.
-#[tokio::test(flavor = "multi_thread")]
-async fn client_that_stops_reading_is_cut_off_on_the_full_pipeline() {
-    let dir = tempfile::tempdir().unwrap();
-    std::fs::write(dir.path().join("big.bin"), vec![b'x'; 1_000_000]).unwrap();
-    let p = free_port();
-    let _s = start_with(
-        "\tfast_lane off\n\tservers {\n\t\ttimeouts {\n\t\t\twrite 1s\n\t\t}\n\t}\n",
-        &format!(
-            ":{p} {{\n\troot * {}\n\tfile_server\n}}\n",
-            dir.path().display()
-        ),
-    )
-    .await;
-    let mut s = TcpStream::connect(("127.0.0.1", p)).await.unwrap();
-    let req = b"GET /big.bin HTTP/1.1\r\nHost: x\r\n\r\n".repeat(40);
-    s.write_all(&req).await.unwrap();
-    tokio::time::sleep(Duration::from_secs(4)).await;
-    let mut total = 0usize;
-    let mut buf = vec![0u8; 1 << 16];
-    let closed = loop {
-        match tokio::time::timeout(Duration::from_secs(3), s.read(&mut buf)).await {
-            Ok(Ok(0)) | Ok(Err(_)) => break true,
-            Ok(Ok(n)) => total += n,
-            Err(_) => break false,
-        }
-    };
-    assert!(closed, "the stalled connection is still open");
-    assert!(total < 40_000_000, "everything was sent: {total}");
 }

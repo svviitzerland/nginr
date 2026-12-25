@@ -60,6 +60,20 @@ impl Cidr {
     }
 }
 
+/// How many letters have to change to get from one word to the other.
+pub fn distance(a: &str, b: &str) -> usize {
+    let mut row: Vec<usize> = (0..=b.len()).collect();
+    for (i, x) in a.bytes().enumerate() {
+        let mut corner = std::mem::replace(&mut row[0], i + 1);
+        for (j, y) in b.bytes().enumerate() {
+            let change = corner + (x != y) as usize;
+            corner = row[j + 1];
+            row[j + 1] = change.min(corner + 1).min(row[j] + 1);
+        }
+    }
+    row[b.len()]
+}
+
 /// A set of addresses that stays fast with a hundred thousand entries: sorted ranges that
 /// do not overlap, found by binary search. IPv4 and IPv6 are kept apart.
 #[derive(Debug, Default, Clone)]
@@ -146,10 +160,14 @@ pub fn client_ip<'a>(
     client
 }
 
-/// Parse durations like `500ms`, `30s`, `5m`, `1h`, `1d`, `1h30m`, or a bare number of seconds.
+/// Longer than any timeout means anything, and short enough to add to a clock.
+const MAX_DURATION: Duration = Duration::from_secs(100 * 365 * 86400);
+
+/// Parse durations like `500ms`, `30s`, `5m`, `1h`, `1d`, `1h30m`, or a bare number of
+/// seconds. More than a hundred years is refused.
 pub fn parse_duration(s: &str) -> Option<Duration> {
     if let Ok(n) = s.parse::<u64>() {
-        return Some(Duration::from_secs(n));
+        return Some(Duration::from_secs(n)).filter(|d| *d <= MAX_DURATION);
     }
     let mut total = Duration::ZERO;
     let mut num = String::new();
@@ -181,7 +199,9 @@ pub fn parse_duration(s: &str) -> Option<Duration> {
             "d" => v * 86400.0,
             _ => return None,
         };
-        total += Duration::from_secs_f64(secs);
+        total = total
+            .checked_add(Duration::try_from_secs_f64(secs).ok()?)
+            .filter(|d| *d <= MAX_DURATION)?;
         any = true;
     }
     if !num.is_empty() {
@@ -278,6 +298,8 @@ mod tests {
         assert_eq!(parse_duration("250ms"), Some(Duration::from_millis(250)));
         assert_eq!(parse_duration("10"), Some(Duration::from_secs(10)));
         assert_eq!(parse_duration("x"), None);
+        assert_eq!(parse_duration("99999999999999999999999s"), None);
+        assert_eq!(parse_duration("18446744073709551615"), None);
         assert_eq!(parse_size("10MB"), Some(10 * 1024 * 1024));
         assert_eq!(parse_size("512k"), Some(512 * 1024));
     }

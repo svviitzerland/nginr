@@ -5,18 +5,21 @@
 use crate::config::parser::Node;
 use crate::http::{BoxFut, Ctx, Handler, HandlerResult, Next, Req, Resp, error_response};
 use bytes::Bytes;
-use futures_util::TryStreamExt;
 use http::{HeaderValue, Method, Response, StatusCode, header};
 use http_body_util::{BodyExt, StreamBody};
 use std::cell::RefCell;
 use std::collections::HashMap;
+use std::fs::File;
+use std::io::{Read, Seek};
 use std::path::{Component, Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime};
-use tokio::io::{AsyncReadExt, AsyncSeekExt};
 
 /// Files up to this size are served from memory once read (open file cache).
 const SMALL_FILE: u64 = 1024 * 1024;
+/// How much of a file is read at once, at most and to begin with where one connection can
+/// ask for many.
 const CHUNK: usize = 128 * 1024;
+const FIRST: usize = 16 * 1024;
 
 #[derive(Clone)]
 pub struct Meta {
@@ -90,6 +93,10 @@ pub fn stat(p: &Path) -> Option<Meta> {
     m
 }
 
+fn forget(p: &Path) {
+    TL.with(|c| c.borrow_mut().meta.remove(p));
+}
+
 fn hot(
     path: &Path,
     size: u64,
@@ -110,13 +117,13 @@ fn hot(
     if found.is_some() {
         return found;
     }
-    let etag = etag_for(mtime, size, encoding);
+    let etag = etag_for(ctype_path, mtime, size, encoding);
     let data = if size <= SMALL_FILE {
         // a cold read of a small file is cheap; avoid the blocking-pool hop
         let d = std::fs::read(path).ok()?;
         if d.len() as u64 != size {
             // it changed since `stat` last looked
-            TL.with(|c| c.borrow_mut().meta.remove(path));
+            forget(path);
             return None;
         }
         Some(Bytes::from(d))
@@ -199,9 +206,13 @@ pub struct FileServer {
     hide: Vec<String>,
     precompressed: Vec<(&'static str, &'static str)>, // (encoding, extension)
     pass_thru: bool,
+    /// Directories are for the next handler as well.
+    pass_dirs: bool,
     status: Option<StatusCode>,
     /// Serve names that start with a dot.
     dotfiles: bool,
+    /// `page.md` instead of `page.html` for clients that prefer Markdown, as AI agents do.
+    markdown: bool,
 }
 
 impl FileServer {
@@ -213,8 +224,10 @@ impl FileServer {
             hide: vec![],
             precompressed: vec![],
             pass_thru: false,
+            pass_dirs: false,
             status: None,
             dotfiles: false,
+            markdown: false,
         };
         for a in &n.args {
             match a.as_str() {
@@ -240,7 +253,17 @@ impl FileServer {
                 "index" => fs.index = c.args.clone(),
                 "browse" => fs.browse = true,
                 "hide" => fs.hide = c.args.clone(),
-                "pass_thru" => fs.pass_thru = true,
+                "pass_thru" => {
+                    fs.pass_thru = true;
+                    fs.pass_dirs = match c.args.first().map(String::as_str) {
+                        None => false,
+                        Some("dirs") => true,
+                        Some(o) => {
+                            return Err(format!("{}: pass_thru takes `dirs`, not `{o}`", c.loc()));
+                        }
+                    };
+                }
+                "markdown" => fs.markdown = true,
                 "dotfiles" => fs.dotfiles = true,
                 "status" => {
                     fs.status = Some(super::parse_status(
@@ -274,19 +297,6 @@ impl FileServer {
         Ok(fs)
     }
 
-    pub fn simple(root: PathBuf, browse: bool) -> FileServer {
-        FileServer {
-            root: Some(root),
-            index: vec!["index.html".into(), "index.htm".into()],
-            browse,
-            hide: vec![],
-            precompressed: vec![("br", "br"), ("zstd", "zst"), ("gzip", "gz")],
-            pass_thru: false,
-            status: None,
-            dotfiles: false,
-        }
-    }
-
     /// The fast lane serves plain file hits itself. Options that change what a hit looks
     /// like keep the site on the full pipeline.
     pub fn fast_plan(
@@ -294,7 +304,11 @@ impl FileServer {
         outer_root: Option<PathBuf>,
         enc: Option<crate::fast::files::EncPlan>,
     ) -> Option<crate::fast::files::FilesPlan> {
-        if !self.hide.is_empty() || !self.precompressed.is_empty() || self.status.is_some() {
+        if self.markdown
+            || !self.hide.is_empty()
+            || !self.precompressed.is_empty()
+            || self.status.is_some()
+        {
             return None;
         }
         let root = self
@@ -335,6 +349,10 @@ impl FileServer {
 
     async fn serve(&self, req: &http::request::Parts, ctx: &mut Ctx) -> Option<Resp> {
         if req.method != Method::GET && req.method != Method::HEAD {
+            if self.pass_thru {
+                // for the app that comes after the files
+                return None;
+            }
             let mut r = error_response(StatusCode::METHOD_NOT_ALLOWED);
             r.headers_mut()
                 .insert(header::ALLOW, HeaderValue::from_static("GET, HEAD"));
@@ -353,6 +371,9 @@ impl FileServer {
             return None;
         }
         let mut meta = stat(&path)?;
+        if meta.is_dir && self.pass_dirs {
+            return None;
+        }
         if meta.is_dir {
             if !url_path.ends_with('/') {
                 // canonical directory URL
@@ -403,10 +424,41 @@ impl FileServer {
         if !meta.is_file || self.hidden(&root, &path) {
             return None;
         }
-        Some(self.serve_file(req, &path, meta).await)
+        let page = path.extension().is_some_and(|e| e == "html" || e == "htm");
+        if !self.markdown || !page {
+            return Some(self.serve_file(req, &path, meta).await);
+        }
+        let md = path.with_extension("md");
+        let twin = stat(&md).filter(|m| m.is_file && !self.hidden(&root, &md));
+        let mut r = match twin {
+            Some(m) if prefers_markdown(&req.headers) => self.serve_file(req, &md, m).await,
+            _ => self.serve_file(req, &path, meta).await,
+        };
+        r.headers_mut()
+            .append(header::VARY, HeaderValue::from_static("Accept"));
+        Some(r)
     }
 
     async fn serve_file(&self, req: &http::request::Parts, path: &Path, meta: Meta) -> Resp {
+        match self.try_file(req, path, meta, true).await {
+            Some(r) => r,
+            // it was replaced since `stat` last looked, which has forgotten it now
+            None => match stat(path) {
+                Some(m) => self.try_file(req, path, m, false).await,
+                None => None,
+            }
+            .unwrap_or_else(|| error_response(StatusCode::NOT_FOUND)),
+        }
+    }
+
+    /// None if the file is not the one that `meta` describes and `strict` asks for that.
+    async fn try_file(
+        &self,
+        req: &http::request::Parts,
+        path: &Path,
+        meta: Meta,
+        strict: bool,
+    ) -> Option<Resp> {
         // Precompressed sidecar?
         let mut encoding = None;
         let mut file_path = path.to_path_buf();
@@ -436,7 +488,7 @@ impl FileServer {
         }
         let load = |m: &Meta| hot(&file_path, m.len, m.mtime, encoding, path);
         let Some(hot) = load(&file_meta).or_else(|| load(&stat(&file_path)?)) else {
-            return error_response(StatusCode::NOT_FOUND);
+            return Some(error_response(StatusCode::NOT_FOUND));
         };
         let (size, mtime) = (hot.size, hot.mtime);
         let etag: &str = &hot.etag_str;
@@ -461,35 +513,36 @@ impl FileServer {
             r
         };
 
-        // Conditional requests (RFC 9110 precedence: If-None-Match over If-Modified-Since)
-        if let Some(inm) = req
-            .headers
-            .get(header::IF_NONE_MATCH)
-            .and_then(|v| v.to_str().ok())
-        {
-            if inm.split(',').any(|t| {
-                let t = t.trim();
-                t == "*" || t.trim_start_matches("W/") == etag
-            }) {
-                return not_modified(resp);
+        // Conditional requests in the order of RFC 9110 section 13.2.2. First the ones that
+        // ask for the file only if it is still the one the client knows.
+        let field = |n| req.headers.get(n).and_then(|v| v.to_str().ok());
+        let named = |n, weak| {
+            let lines = req.headers.get_all(n);
+            lines.iter().next()?;
+            let hit =
+                |v: &HeaderValue| crate::http::names_etag(v.as_bytes(), etag.as_bytes(), weak);
+            Some(lines.iter().any(hit))
+        };
+        let changed = match (
+            named(header::IF_MATCH, false),
+            field(header::IF_UNMODIFIED_SINCE).map(httpdate::parse_http_date),
+        ) {
+            (Some(hit), _) => !hit,
+            (None, Some(Ok(t))) => unix_secs(mtime) > unix_secs(t),
+            _ => false,
+        };
+        if changed {
+            return Some(error_response(StatusCode::PRECONDITION_FAILED));
+        }
+        // then If-None-Match, and If-Modified-Since only without it
+        if let Some(hit) = named(header::IF_NONE_MATCH, true) {
+            if hit {
+                return Some(not_modified(resp));
             }
-        } else if let Some(ims) = req
-            .headers
-            .get(header::IF_MODIFIED_SINCE)
-            .and_then(|v| v.to_str().ok())
-            && let Ok(t) = httpdate::parse_http_date(ims)
+        } else if let Some(Ok(t)) = field(header::IF_MODIFIED_SINCE).map(httpdate::parse_http_date)
+            && unix_secs(mtime) <= unix_secs(t)
         {
-            let mt = mtime
-                .duration_since(SystemTime::UNIX_EPOCH)
-                .map(|d| d.as_secs())
-                .unwrap_or(0);
-            let it = t
-                .duration_since(SystemTime::UNIX_EPOCH)
-                .map(|d| d.as_secs())
-                .unwrap_or(0);
-            if mt <= it {
-                return not_modified(resp);
-            }
+            return Some(not_modified(resp));
         }
 
         // Range (single range only; multi-range falls back to full content)
@@ -512,7 +565,7 @@ impl FileServer {
                             header::CONTENT_RANGE,
                             HeaderValue::from_str(&format!("bytes */{size}")).unwrap(),
                         );
-                        return resp;
+                        return Some(resp);
                     }
                     RangeResult::Ignore => {}
                 }
@@ -539,7 +592,7 @@ impl FileServer {
         }
 
         if req.method == Method::HEAD || len == 0 {
-            return resp;
+            return Some(resp);
         }
 
         // Small files: serve from memory (open file cache).
@@ -550,24 +603,47 @@ impl FileServer {
                 data.clone()
             };
             *resp.body_mut() = crate::http::full_body(body);
-            return resp;
+            return Some(resp);
         }
         let builder = resp;
 
-        let mut f = match tokio::fs::File::open(&file_path).await {
-            Ok(f) => f,
-            Err(_) => return error_response(StatusCode::NOT_FOUND),
+        // Open, check and read the start in one go: each trip to another thread takes time.
+        let at = file_path.clone();
+        let begin = match req.version {
+            http::Version::HTTP_2 | http::Version::HTTP_3 => FIRST,
+            _ => CHUNK,
         };
-        if start > 0 && f.seek(std::io::SeekFrom::Start(start)).await.is_err() {
-            return error_response(StatusCode::INTERNAL_SERVER_ERROR);
-        }
-        let reader = f.take(len);
-        let stream = tokio_util::io::ReaderStream::with_capacity(reader, CHUNK)
-            .map_ok(http_body::Frame::data)
-            .map_err(|e| Box::new(e) as crate::http::BoxError);
+        let buf = room(len, begin);
+        let open = move || {
+            let mut f = std::fs::File::open(&at)?;
+            // A file that only grew is served as far as it was. Anything else would be the
+            // name and the length of one file with the bytes of another.
+            if strict
+                && let Ok(m) = f.metadata()
+                && (m.len() < size || m.modified().is_ok_and(|t| t != mtime))
+            {
+                return Ok(None);
+            }
+            if start > 0 {
+                f.seek(std::io::SeekFrom::Start(start))?;
+            }
+            read_part(f, buf).map(Some)
+        };
+        let (f, first) = match blocking(open).await {
+            Ok(Some(x)) => x,
+            Ok(None) => {
+                forget(&file_path);
+                forget(path);
+                return None;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => {
+                return Some(error_response(StatusCode::INTERNAL_SERVER_ERROR));
+            }
+            Err(_) => return Some(error_response(StatusCode::NOT_FOUND)),
+        };
         let mut resp = builder;
-        *resp.body_mut() = StreamBody::new(stream).boxed_unsync();
-        resp
+        *resp.body_mut() = StreamBody::new(rest_of(f, first, len, begin)).boxed_unsync();
+        Some(resp)
     }
 }
 
@@ -597,6 +673,98 @@ impl Handler for FileServer {
     }
 }
 
+async fn blocking<T: Send + 'static>(
+    f: impl FnOnce() -> std::io::Result<T> + Send + 'static,
+) -> std::io::Result<T> {
+    let r = tokio::task::spawn_blocking(f).await;
+    r.unwrap_or_else(|e| Err(std::io::Error::other(e)))
+}
+
+/// Room for the next `size` bytes, or for `left` if that is less. To be called by the
+/// worker and not by the thread that reads: there are hundreds of those, and the allocator
+/// would keep some memory for each.
+fn room(left: u64, size: usize) -> Room {
+    let n = left.min(size as u64) as usize;
+    (Vec::with_capacity(n), n)
+}
+type Room = (Vec<u8>, usize);
+
+/// Fill `b` with the next bytes of a file.
+fn read_part(f: File, (mut b, n): Room) -> std::io::Result<(File, Bytes)> {
+    let n = n as u64;
+    if (&f).take(n).read_to_end(&mut b)? == 0 {
+        // it got shorter: the length that was promised cannot be kept
+        return Err(std::io::ErrorKind::UnexpectedEof.into());
+    }
+    Ok((f, b.into()))
+}
+
+/// A file from its first part on, `left` bytes in all. The parts begin small and grow, so
+/// that a client that asks for many files and takes none of them costs little.
+fn rest_of(
+    f: File,
+    first: Bytes,
+    left: u64,
+    size: usize,
+) -> impl futures_util::Stream<Item = Result<http_body::Frame<Bytes>, crate::http::BoxError>> {
+    let start = (Some(f), Some(first), left, size);
+    futures_util::stream::try_unfold(start, |(mut f, first, left, size)| async move {
+        if left == 0 {
+            return Ok(None);
+        }
+        let (part, size) = match first {
+            Some(p) => (p, size),
+            None => {
+                let Some(file) = f.take() else {
+                    return Ok(None);
+                };
+                let size = (size * 2).min(CHUNK);
+                let buf = room(left, size);
+                let (file, p) = blocking(move || read_part(file, buf)).await?;
+                f = Some(file);
+                (p, size)
+            }
+        };
+        let left = left - part.len() as u64;
+        Ok(Some((http_body::Frame::data(part), (f, None, left, size))))
+    })
+}
+
+/// File times are finer than the seconds HTTP dates have.
+fn unix_secs(t: SystemTime) -> u64 {
+    t.duration_since(SystemTime::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs())
+}
+
+/// Whether `Accept` names Markdown, and likes it at least as much as HTML.
+fn prefers_markdown(h: &http::HeaderMap) -> bool {
+    // how closely a range names HTML, and what it says then
+    let (mut md, mut html) = (0.0, (0, 0.0));
+    for v in h.get_all(header::ACCEPT) {
+        for part in v.to_str().unwrap_or("").split(',') {
+            let mut it = part.split(';').map(str::trim);
+            let kind = it.next().unwrap_or("").to_ascii_lowercase();
+            let q = it
+                .find_map(|p| p.strip_prefix("q="))
+                .map_or(1.0, |q| q.parse::<f32>().unwrap_or(0.0));
+            let near = match kind.as_str() {
+                "text/markdown" => {
+                    md = q;
+                    continue;
+                }
+                "text/html" => 3,
+                "text/*" => 2,
+                "*/*" => 1,
+                _ => continue,
+            };
+            if near >= html.0 {
+                html = (near, q);
+            }
+        }
+    }
+    md > 0.0 && md >= html.1
+}
+
 pub fn accepts(accept_encoding: &str, enc: &str) -> bool {
     // a name that is listed counts, `*` stands for the ones that are not
     let mut any = false;
@@ -615,14 +783,19 @@ pub fn accepts(accept_encoding: &str, enc: &str) -> bool {
     any
 }
 
-pub(crate) fn etag_for(mtime: SystemTime, size: u64, enc: Option<&str>) -> String {
+pub(crate) fn etag_for(path: &Path, mtime: SystemTime, size: u64, enc: Option<&str>) -> String {
+    // `page.md` can be the answer for `page.html`, and they may be equally old and long
+    let md = match path.extension() {
+        Some(e) if e == "md" => "-md",
+        _ => "",
+    };
     let secs = mtime
         .duration_since(SystemTime::UNIX_EPOCH)
         .map(|d| d.as_nanos())
         .unwrap_or(0);
     match enc {
-        Some(e) => format!("\"{secs:x}-{size:x}-{e}\""),
-        None => format!("\"{secs:x}-{size:x}\""),
+        Some(e) => format!("\"{secs:x}-{size:x}{md}-{e}\""),
+        None => format!("\"{secs:x}-{size:x}{md}\""),
     }
 }
 
@@ -798,6 +971,24 @@ fn human_size(n: u64) -> String {
     }
 }
 
+/// Whatever a URL says, the file is below the root, and a range is inside the file.
+#[cfg(fuzzing)]
+pub fn fuzz(text: &str) {
+    let root = Path::new("/srv/root");
+    for path in [text, &crate::http::canonical_path(text)] {
+        if let Some(p) = safe_join(root, path) {
+            assert!(p.starts_with(root));
+            assert!(!p.components().any(|c| c == Component::ParentDir));
+        }
+    }
+    for size in [0, 1, 1000, u64::MAX] {
+        if let RangeResult::Ok(a, b) = parse_range(text, size) {
+            assert!(a <= b && b < size);
+        }
+    }
+    accepts(text, "gzip");
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -843,5 +1034,28 @@ mod tests {
         assert!(accepts("gzip, br;q=0.9", "br"));
         assert!(!accepts("gzip, br;q=0", "br"));
         assert!(accepts("*", "zstd"));
+    }
+
+    /// A file comes whole and in small parts first. One that got shorter is an error and not
+    /// a shorter answer.
+    #[tokio::test]
+    async fn a_file_is_read_in_growing_parts() {
+        use futures_util::StreamExt;
+        let dir = tempfile::tempdir().unwrap();
+        let at = dir.path().join("f");
+        let data: Vec<u8> = (0..700_001u32).map(|i| (i % 251) as u8).collect();
+        std::fs::write(&at, &data).unwrap();
+        let read = async |left: u64| {
+            let (f, first) = read_part(File::open(&at).unwrap(), room(left, FIRST)).unwrap();
+            let parts = rest_of(f, first, left, FIRST).collect::<Vec<_>>().await;
+            let bytes = |p: Result<http_body::Frame<Bytes>, _>| p.ok()?.into_data().ok();
+            parts.into_iter().map(bytes).collect::<Vec<_>>()
+        };
+        let parts: Vec<Bytes> = read(700_001).await.into_iter().flatten().collect();
+        let sizes: Vec<usize> = parts.iter().map(|p| p.len() / 1024).collect();
+        assert_eq!(sizes, [16, 32, 64, 128, 128, 128, 128, 59]);
+        assert_eq!(parts.concat(), data);
+        assert_eq!(read(10).await, [Some(Bytes::copy_from_slice(&data[..10]))]);
+        assert_eq!(read(700_002).await.last(), Some(&None));
     }
 }

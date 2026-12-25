@@ -15,6 +15,18 @@ use tokio_util::sync::CancellationToken;
 static RUNNING: LazyLock<Mutex<Option<(String, CancellationToken)>>> =
     LazyLock::new(|| Mutex::new(None));
 
+/// The server that `status` in a site shows.
+static SERVER: LazyLock<Mutex<std::sync::Weak<Server>>> = LazyLock::new(Default::default);
+
+pub fn serve_status(s: &Arc<Server>) {
+    *SERVER.lock() = Arc::downgrade(s);
+}
+
+pub fn status() -> Option<String> {
+    let s = SERVER.lock().upgrade()?;
+    Some(status_page(&s))
+}
+
 /// (Re)start the admin listener if its address changed. Returns a boxed future to break the
 /// async type cycle start → route → Server::apply → start.
 pub fn start(
@@ -306,7 +318,11 @@ fn status_page(server: &Server) -> String {
         };
         sites.push_str(&format!(
             "<tr><td>{kind}://{addr}</td><td>{}</td></tr>",
-            esc(&labels.join("<br>"))
+            labels
+                .iter()
+                .map(|l| esc(l))
+                .collect::<Vec<_>>()
+                .join("<br>")
         ));
     }
     let mut ups = String::new();
@@ -345,6 +361,9 @@ td,th{{text-align:left;padding:.3rem .6rem;border-bottom:1px solid #e5e5e5;verti
 <div class=card>Upstream errors<b>{uerr}</b></div>
 <div class=card>Cache hit / miss<b>{ch} / {cm}</b></div>
 <div class=card>Rate limited<b>{rl}</b></div>
+<div class=card>Banned now<b>{bans}</b></div>
+<div class=card>CrowdSec list<b>{cs}</b></div>
+<div class=card>Challenged<b>{chal}</b></div>
 <div class=card>Reloads<b>{rel}</b></div>
 </div>
 <p>{status}</p>
@@ -359,6 +378,9 @@ td,th{{text-align:left;padding:.3rem .6rem;border-bottom:1px solid #e5e5e5;verti
         ch = CACHE_HITS.get(),
         cm = CACHE_MISSES.get(),
         rl = RATE_LIMITED.get(),
+        bans = crate::http::handlers::ban::list().len(),
+        cs = crate::crowdsec::size(),
+        chal = CHALLENGED.get(),
         rel = CONFIG_RELOADS.get(),
         status = status.join(" · "),
         certs = esc(&crate::tls::STORE.names().join(", ")),

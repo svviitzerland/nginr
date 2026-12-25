@@ -1,0 +1,31 @@
+# Runs nginr as a service. Put your config in /etc/nginr/Nginrfile, then:
+#
+#   sudo cp nginr.service /etc/systemd/system/
+#   sudo systemctl daemon-reload
+#   sudo systemctl enable --now nginr
+#
+# After a change of the config: sudo systemctl reload nginr
+# After a new version:          sudo systemctl restart nginr
+[Unit]
+Description=nginr web server
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+ExecStart=/usr/local/bin/nginr run --config /etc/nginr/Nginrfile
+ExecReload=/usr/local/bin/nginr reload --config /etc/nginr/Nginrfile
+Restart=on-failure
+LimitNOFILE=1048576
+
+# a user of its own that may use ports 80 and 443 and nothing else
+DynamicUser=yes
+AmbientCapabilities=CAP_NET_BIND_SERVICE
+CapabilityBoundingSet=CAP_NET_BIND_SERVICE
+NoNewPrivileges=yes
+
+# certificates
+StateDirectory=nginr
+Environment=NGINR_DATA=/var/lib/nginr
+
+[Install]
+WantedBy=multi-user.target

@@ -24,6 +24,8 @@ pub struct Token {
     pub quoted: bool,
     pub line: usize,
     pub file: Arc<str>,
+    /// Where the token is in the source, in characters.
+    pub at: std::ops::Range<usize>,
 }
 
 impl Token {
@@ -40,6 +42,12 @@ pub struct LexError {
     pub msg: String,
 }
 
+/// Whether nothing but spaces is left of the line.
+fn ends_line(rest: &[char]) -> bool {
+    let end = rest.iter().find(|c| **c == '\n' || !c.is_whitespace());
+    end.is_none_or(|c| *c == '\n')
+}
+
 pub fn tokenize(src: &str, file: &str) -> Result<Vec<Token>, LexError> {
     let file: Arc<str> = Arc::from(file);
     let mut out = Vec::new();
@@ -54,6 +62,7 @@ pub fn tokenize(src: &str, file: &str) -> Result<Vec<Token>, LexError> {
 
     while i < chars.len() {
         let c = chars[i];
+        let from = i;
         match c {
             '\n' => {
                 out.push(Token {
@@ -62,20 +71,20 @@ pub fn tokenize(src: &str, file: &str) -> Result<Vec<Token>, LexError> {
                     quoted: false,
                     line,
                     file: file.clone(),
+                    at: i..i + 1,
                 });
                 line += 1;
                 i += 1;
             }
-            ' ' | '\t' | '\r' => i += 1,
-            '\\' if matches!(chars.get(i + 1), Some('\n')) => {
-                // line continuation
-                i += 2;
-                line += 1;
-            }
-            '\\' if matches!(chars.get(i + 1), Some('\r'))
-                && matches!(chars.get(i + 2), Some('\n')) =>
-            {
-                i += 3;
+            // every kind of space ends a word, so every kind has to be skipped here:
+            // a no-break space comes along when text is copied from a web page
+            c if c.is_whitespace() => i += 1,
+            // the next line goes on with this one, also when spaces follow the backslash
+            '\\' if ends_line(&chars[i + 1..]) => {
+                while i < chars.len() && chars[i] != '\n' {
+                    i += 1;
+                }
+                i += 1;
                 line += 1;
             }
             '#' => {
@@ -113,6 +122,7 @@ pub fn tokenize(src: &str, file: &str) -> Result<Vec<Token>, LexError> {
                     quoted: true,
                     line: start_line,
                     file: file.clone(),
+                    at: from..i,
                 });
             }
             '`' => {
@@ -141,6 +151,7 @@ pub fn tokenize(src: &str, file: &str) -> Result<Vec<Token>, LexError> {
                     quoted: true,
                     line: start_line,
                     file: file.clone(),
+                    at: from..i,
                 });
             }
             _ => {
@@ -176,6 +187,7 @@ pub fn tokenize(src: &str, file: &str) -> Result<Vec<Token>, LexError> {
                     quoted: false,
                     line,
                     file: file.clone(),
+                    at: from..i,
                 });
             }
         }
@@ -186,7 +198,77 @@ pub fn tokenize(src: &str, file: &str) -> Result<Vec<Token>, LexError> {
         quoted: false,
         line,
         file,
+        at: chars.len()..chars.len(),
     });
+    Ok(out)
+}
+
+/// Lay a config out again (`nginr fmt`): one tab per open block, one space between words, no
+/// repeated blank lines. Works on the source text, so comments, snippets, imports, quotes and
+/// `{$ENV}` stay as they were written.
+pub fn format_source(src: &str, file: &str) -> Result<String, LexError> {
+    let toks = tokenize(src, file)?;
+    let chars: Vec<char> = src.chars().collect();
+    // each piece with the depth its line would have if it starts one
+    let mut lines: Vec<(usize, Vec<String>)> = vec![(0, Vec::new())];
+    let add = |lines: &mut Vec<(usize, Vec<String>)>, depth: usize, text: String| {
+        if let Some(l) = lines.last_mut() {
+            if l.1.is_empty() {
+                l.0 += depth;
+            }
+            l.1.push(text);
+        }
+    };
+    let mut depth = 0usize;
+    let mut end = 0;
+    for t in &toks {
+        // between two tokens there are only spaces, line continuations and a comment
+        let mut i = end;
+        while i < t.at.start {
+            match chars[i] {
+                '#' => {
+                    let text: String = chars[i..t.at.start].iter().collect();
+                    add(&mut lines, depth, text.trim_end().to_string());
+                    break;
+                }
+                '\\' => {
+                    add(&mut lines, depth, "\\".to_string());
+                    // what continues a line is set in by one more
+                    lines.push((1, Vec::new()));
+                }
+                _ => {}
+            }
+            i += 1;
+        }
+        end = t.at.end;
+        match t.kind {
+            Kind::Eof => {}
+            Kind::Newline => lines.push((0, Vec::new())),
+            Kind::Word => {
+                if t.is("}") {
+                    depth = depth.saturating_sub(1);
+                }
+                add(&mut lines, depth, chars[t.at.clone()].iter().collect());
+                if t.is("{") {
+                    depth += 1;
+                }
+            }
+        }
+    }
+    let mut out = String::with_capacity(src.len());
+    let mut blank = false;
+    for (depth, words) in lines {
+        if words.is_empty() {
+            blank = !out.is_empty();
+            continue;
+        }
+        if std::mem::take(&mut blank) {
+            out.push('\n');
+        }
+        out.extend(std::iter::repeat_n('\t', depth));
+        out.push_str(&words.join(" "));
+        out.push('\n');
+    }
     Ok(out)
 }
 
@@ -275,5 +357,19 @@ mod tests {
             words("a \\\n b :{$NGINR_LEX_T} {$NOPE_X:z}"),
             vec!["a", "b", ":8080", "z", "EOF"]
         );
+        assert_eq!(words("a \\ \r\n b \\"), vec!["a", "b", "EOF"]);
+    }
+
+    #[test]
+    fn formatting_keeps_what_was_written() {
+        let src = "# top\n\n\n(common) {\nencode # why\n  }\na.com   {\n  import common\n\tdns x {$TOKEN}\n   respond \"a  b\" \\\n200\n  `raw\n  text`\n # end\n}";
+        let want = "# top\n\n(common) {\n\tencode # why\n}\na.com {\n\timport common\n\tdns x {$TOKEN}\n\trespond \"a  b\" \\\n\t\t200\n\t`raw\n  text`\n\t# end\n}\n";
+        assert_eq!(format_source(src, "t").unwrap(), want);
+        assert_eq!(format_source(want, "t").unwrap(), want);
+    }
+
+    #[test]
+    fn every_space_separates() {
+        assert_eq!(words("a\u{a0}b\u{3000}\u{c}c"), vec!["a", "b", "c", "EOF"]);
     }
 }

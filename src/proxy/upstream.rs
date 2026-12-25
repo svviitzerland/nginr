@@ -175,10 +175,15 @@ pub fn status_all() -> Vec<UpstreamStatus> {
     v
 }
 
+/// What the address of an upstream on a unix socket starts with, before the path.
+pub const UNIX: &str = "unix/";
+
 pub struct Upstream {
     pub scheme: Scheme,
-    /// host:port as dialed
+    /// host:port as dialed, or `unix//path`
     pub hostport: Arc<str>,
+    /// The same as it stands in a URL.
+    pub authority: Arc<str>,
     pub host: String,
     pub weight: u32,
     pub max_conns: usize,
@@ -205,6 +210,25 @@ impl Upstream {
                 s,
             )
         };
+        // `unix//run/app.sock` (Caddy) or `unix:/run/app.sock` (nginx)
+        if let Some(path) = rest.strip_prefix(UNIX).or(rest.strip_prefix("unix:")) {
+            if !path.starts_with('/') {
+                return Err(format!("the socket in upstream '{s}' needs its full path"));
+            }
+            if scheme == Scheme::Https {
+                return Err(format!("upstream '{s}': no TLS over a unix socket"));
+            }
+            let hostport = format!("{UNIX}{path}");
+            return Ok(Upstream {
+                scheme,
+                authority: super::transport::socket_name(path).into(),
+                state: UpstreamState::get(&format!("{}://{hostport}", scheme.as_str())),
+                hostport: hostport.into(),
+                host: "localhost".into(),
+                weight: 1,
+                max_conns: 0,
+            });
+        }
         let rest = rest.trim_end_matches('/');
         if rest.contains('/') {
             return Err(format!(
@@ -230,18 +254,27 @@ impl Upstream {
             .trim_start_matches('[')
             .trim_end_matches(']')
             .to_string();
+        let port = hostport.rsplit(':').next().unwrap_or("");
+        if !port.contains('{') && port.parse::<u16>().is_err() {
+            return Err(format!("'{port}' in upstream '{s}' is not a port"));
+        }
         if host.is_empty() {
             return Err(format!("invalid upstream '{s}'"));
         }
         let state = UpstreamState::get(&format!("{}://{hostport}", scheme.as_str()));
         Ok(Upstream {
             scheme,
+            authority: hostport.as_str().into(),
             hostport: hostport.into(),
             host,
             weight: 1,
             max_conns: 0,
             state,
         })
+    }
+
+    pub fn is_unix(&self) -> bool {
+        self.hostport.starts_with(UNIX)
     }
 
     pub fn saturated(&self) -> bool {
@@ -285,7 +318,16 @@ impl Policy {
             None | Some("random") => Policy::Random,
             Some("round_robin") | Some("weighted_round_robin") => Policy::RoundRobin(
                 (0..RR_SHARDS)
-                    .map(|_| RrState(Mutex::new(vec![0; ups.len()])))
+                    .map(|shard| {
+                        // each starts at another turn, or a few requests spread over many
+                        // workers would all go to the first upstream
+                        let mut cw = vec![0; ups.len()];
+                        let round: usize = ups.iter().map(|u| u.weight as usize).sum();
+                        for _ in 0..shard % round.max(1) {
+                            turn(&mut cw, ups, |_| true);
+                        }
+                        RrState(Mutex::new(cw))
+                    })
                     .collect(),
             ),
             Some("least_conn") => Policy::LeastConn,
@@ -389,25 +431,11 @@ impl Policy {
                 (!best.is_empty()).then(|| best[fastrand::usize(..best.len())])
             }
             Policy::RoundRobin(cw) => {
-                // smooth weighted round-robin (nginx ngx_http_upstream_get_peer)
                 let mut cw = cw[crate::metrics::shard() % RR_SHARDS].0.lock();
                 if cw.len() != ups.len() {
                     *cw = vec![0; ups.len()];
                 }
-                let mut total = 0i64;
-                let mut best: Option<usize> = None;
-                for i in (0..ups.len()).filter(|&i| cand(i)) {
-                    let w = ups[i].weight as i64;
-                    cw[i] += w;
-                    total += w;
-                    if best.is_none_or(|b| cw[i] > cw[b]) {
-                        best = Some(i);
-                    }
-                }
-                if let Some(b) = best {
-                    cw[b] -= total;
-                }
-                best
+                turn(&mut cw, ups, cand)
             }
             Policy::Hash(t, ring) => {
                 let key = key(t);
@@ -415,6 +443,24 @@ impl Policy {
             }
         }
     }
+}
+
+/// Smooth weighted round robin, as in nginx: whose turn it is.
+fn turn(cw: &mut [i64], ups: &[Upstream], cand: impl Fn(usize) -> bool) -> Option<usize> {
+    let mut total = 0i64;
+    let mut best: Option<usize> = None;
+    for i in (0..ups.len()).filter(|&i| cand(i)) {
+        let w = ups[i].weight as i64;
+        cw[i] += w;
+        total += w;
+        if best.is_none_or(|b| cw[i] > cw[b]) {
+            best = Some(i);
+        }
+    }
+    if let Some(b) = best {
+        cw[b] -= total;
+    }
+    best
 }
 
 fn weighted_random(c: &[usize], ups: &[Upstream]) -> Option<usize> {
@@ -462,6 +508,16 @@ mod tests {
             "localhost:3000"
         );
         assert!(Upstream::parse("http://a/b", false).is_err());
+        for s in [
+            "unix//run/a.sock",
+            "unix:/run/a.sock",
+            "http://unix:/run/a.sock",
+        ] {
+            let u = Upstream::parse(s, false).unwrap();
+            assert_eq!(&*u.hostport, "unix//run/a.sock");
+            assert!(u.is_unix());
+        }
+        assert!(Upstream::parse("unix/a.sock", false).is_err());
     }
 
     #[test]
@@ -479,6 +535,8 @@ mod tests {
             .map(|_| p.select(&u, &req, &ctx, &[]).unwrap())
             .collect();
         // nginx sequence for 5,1,1: a a b a c a a
-        assert_eq!(seq, vec![0, 0, 1, 0, 2, 0, 0]);
+        // each worker starts somewhere else in the same round
+        let round = [0, 0, 1, 0, 2, 0, 0].repeat(2);
+        assert!(round.windows(7).any(|w| w == seq), "{seq:?}");
     }
 }

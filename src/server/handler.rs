@@ -40,7 +40,10 @@ where
             crate::http::IdleBody::new(b.map_err(Into::into).boxed_unsync(), limit).boxed_unsync()
         }
     });
-    if !crate::http::host_ok(&req) {
+    if req.version() >= http::Version::HTTP_2 {
+        join_cookies(req.headers_mut());
+    }
+    if !crate::http::host_ok(&req) || crate::http::hidden_dots(req.uri().path()) {
         let r = crate::http::error_response(StatusCode::BAD_REQUEST);
         metrics_observe(&r, &Ctx::new(remote, local, tls, "/".parse().unwrap()));
         return Ok(r);
@@ -70,7 +73,20 @@ where
                 .map(|v| v.as_bytes()),
         );
     }
+    ctx.geo = rt.global.geoip.clone();
+    if crate::crowdsec::blocks(ctx.client) {
+        let r = crate::http::error_response(StatusCode::FORBIDDEN);
+        crate::metrics::CROWDSEC_BLOCKED.inc();
+        site.stats.observe(403, ctx.start.elapsed().as_secs_f64());
+        return Ok(r);
+    }
     drop_listed(req.headers_mut());
+    let span = rt.global.tracing.as_ref().map(|c| {
+        let trusted = &rt.global.trusted_proxies;
+        let trusted = trusted.iter().any(|t| t.contains(remote.ip()));
+        let s = crate::otlp::begin(req.headers_mut(), c, trusted);
+        (s, c, req.method().clone(), proto_str(req.version()))
+    });
     // Request facts kept for logging and for handle_errors (which needs a request to route).
     let need_snapshot = site.log.is_some() || site.errors.is_some();
     let snapshot = need_snapshot.then(|| crate::http::handlers::headers::snapshot(&req));
@@ -152,6 +168,9 @@ where
 
     site.stats
         .observe(resp.status().as_u16(), ctx.start.elapsed().as_secs_f64());
+    if let Some((s, cfg, method, proto)) = &span {
+        crate::otlp::end(s, cfg, method, &host, proto, &resp, &ctx);
+    }
     if let (Some(log), Some(s)) = (&site.log, &snapshot) {
         let hdr = |h: header::HeaderName| {
             s.headers()
@@ -192,9 +211,26 @@ where
             cache: ctx.cache_status,
             user: ctx.user.as_deref(),
             request_id: crate::logging::RequestId(ctx.request_id),
+            trace_id: span.as_ref().map(|s| format!("{:032x}", s.0.trace)),
         });
     }
     Ok(resp)
+}
+
+/// HTTP/2 clients may send one Cookie field per pair. Everything behind this point, HTTP/1
+/// upstreams first of all, expects a single one (RFC 9113 section 8.2.3).
+fn join_cookies(h: &mut http::HeaderMap) {
+    if h.get_all(header::COOKIE).iter().nth(1).is_none() {
+        return;
+    }
+    let all: Vec<&[u8]> = h
+        .get_all(header::COOKIE)
+        .iter()
+        .map(|v| v.as_bytes())
+        .collect();
+    if let Ok(v) = HeaderValue::from_bytes(&all.join(&b"; "[..])) {
+        h.insert(header::COOKIE, v);
+    }
 }
 
 /// Remove the fields a client's `Connection` names, before anything else runs. Later on the

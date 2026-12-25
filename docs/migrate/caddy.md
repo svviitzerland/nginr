@@ -1,0 +1,86 @@
+# From Caddy
+
+nginr reads the Caddyfile syntax. Try yours as it is.
+
+```sh
+nginr validate --config /etc/caddy/Caddyfile
+```
+
+Site addresses, automatic HTTPS, matchers, snippets, `import`, placeholders, `{$ENV}` and the order of directives work the way you know them. What nginr does not know it refuses, with the file and the line. It does not skip options in silence.
+
+In a folder without a `Nginrfile`, `nginr run` picks up the `Caddyfile`.
+
+## Side by side
+
+| Caddy | nginr |
+|---|---|
+| `caddy run` | `nginr run` |
+| `caddy reload` | `nginr reload` |
+| `caddy validate` | `nginr validate` |
+| `caddy fmt --overwrite` | `nginr fmt --overwrite` |
+| `caddy trust` | `nginr trust` |
+| `caddy hash-password` | `nginr hash-password` |
+| `caddy file-server --root .` | `nginr file-server --root .` |
+| `caddy upgrade` | `nginr upgrade`, which swaps the running process for the installed binary |
+| plugin `caddy-ratelimit` | `rate_limit 100r/s`, built in |
+| plugin `cache-handler` | `cache`, built in |
+| plugin `coraza-caddy` | `waf`, built in, with its own rules and not the OWASP Core Rule Set |
+| plugin `caddy-l4` | `tcp/:5432 { proxy db:5432 }`, built in, TCP only |
+| plugin `caddy-docker-proxy` | `docker` in the global options, see [Traefik](traefik.md) |
+| plugin `caddy-dns/cloudflare` | `tls { dns cloudflare {$CF_TOKEN} }`, built in |
+| plugin `caddy-crowdsec-bouncer` | `crowdsec` in the global options, built in |
+| plugin `caddy-maxmind-geolocation` | `geoip` in the global options and `deny country RU` or `@m country ID`, built in, countries only |
+| plugin `caddy-geo-ip` | the same, `{geoip.country_code}` works and is empty instead of `--` |
+
+There is no `xcaddy`. The parts above are in the binary.
+
+## Things that need a change
+
+| Caddyfile | Nginrfile |
+|---|---|
+| HTTP/3 is on by itself | turn it on with `servers { protocols h1 h2 h3 }` |
+| `php_fastcgi` with `split`, `try_files` or `capture_stderr` | drop them, the rest works |
+| `reverse_proxy … { transport fastcgi }` | `php_fastcgi` |
+| `@m expression …` | the matching named matchers: `path`, `method`, `header`, `query`, `not` |
+| `servers { client_ip_headers … }` | `X-Forwarded-For` is always the one that is read |
+| `log { output file x }` rolls at 100 MiB by itself | add `roll_size 100MiB`, old files are `x.1`, `x.2` and so on, not compressed |
+
+## Certificates
+
+nginr gets its own certificates the first time it starts. To keep the ones Caddy has, for instance because you move many sites at once, point to them.
+
+```nginr
+example.com {
+	tls /var/lib/caddy/cert/example.com.crt /var/lib/caddy/cert/example.com.key
+	reverse_proxy localhost:3000
+}
+```
+
+## A wildcard
+
+```nginr
+*.example.com {
+	tls {
+		dns cloudflare {$CF_TOKEN}
+	}
+
+	@app host app.example.com
+	handle @app {
+		reverse_proxy localhost:3000
+	}
+	handle {
+		respond "Nothing here" 404
+	}
+}
+```
+
+For another DNS provider, `dns httpreq https://my-service` calls a service of your own with the record to set. The protocol is the one that lego calls `httpreq`.
+
+## What nginr can not do (yet)
+
+* On demand TLS, client certificates (mTLS), ACME external account binding
+* The JSON config and its API. `POST /load` takes an Nginrfile
+* `templates`, `map`, `intercept`, `handle_response`, `tracing`, `invoke`
+* Dynamic upstreams from DNS records
+* Plugins
+* DNS providers other than Cloudflare and `httpreq`

@@ -1,0 +1,236 @@
+//! Requests as HTTP/2 and HTTP/3 carry them: a list of fields. The checks are the same for
+//! both, and they matter for the HTTP/1 server behind us.
+
+use super::{files, hpack::Fields};
+use crate::config::build::{ListenerKind, Runtime};
+use std::net::{IpAddr, SocketAddr};
+use std::time::Instant;
+
+pub struct Req<'f> {
+    fields: &'f Fields,
+    pub method: &'f [u8],
+    pub scheme: &'f [u8],
+    /// `:authority`, or else `Host`. Can be empty.
+    pub authority: &'f [u8],
+    pub path: &'f [u8],
+    pub length: Option<u64>,
+    /// There is no body.
+    end: bool,
+    /// Asks for a whole file, without conditions that only the full pipeline checks.
+    plain: bool,
+    if_none_match: Option<&'f [u8]>,
+    if_modified_since: Option<&'f [u8]>,
+    accept_encoding: Option<&'f [u8]>,
+    user_agent: &'f [u8],
+    referer: &'f [u8],
+}
+
+impl<'f> Req<'f> {
+    /// None if the request is malformed (RFC 9113 section 8, RFC 9114 section 4).
+    pub fn read(fields: &'f Fields, end: bool) -> Option<Req<'f>> {
+        let mut method: Option<&[u8]> = None;
+        let mut scheme: Option<&[u8]> = None;
+        let mut authority: Option<&[u8]> = None;
+        let mut path: Option<&[u8]> = None;
+        let mut host: Option<&[u8]> = None;
+        let mut r = Req {
+            fields,
+            method: b"",
+            scheme: b"",
+            authority: b"",
+            path: b"",
+            length: None,
+            end,
+            plain: true,
+            if_none_match: None,
+            if_modified_since: None,
+            accept_encoding: None,
+            user_agent: b"",
+            referer: b"",
+        };
+        let mut regular = false;
+        for (n, v) in fields.iter() {
+            if v.iter().any(|b| matches!(b, b'\r' | b'\n' | 0)) {
+                return None;
+            }
+            if n.first() == Some(&b':') {
+                let slot = match n {
+                    b":method" => &mut method,
+                    b":scheme" => &mut scheme,
+                    b":authority" => &mut authority,
+                    b":path" => &mut path,
+                    _ => return None,
+                };
+                if regular || slot.is_some() {
+                    return None;
+                }
+                *slot = Some(v);
+                continue;
+            }
+            regular = true;
+            if n.is_empty() || n.iter().any(|b| b.is_ascii_uppercase()) {
+                return None;
+            }
+            match n {
+                b"host" => {
+                    if host.replace(v).is_some() {
+                        return None;
+                    }
+                }
+                b"connection" | b"keep-alive" | b"proxy-connection" | b"transfer-encoding"
+                | b"upgrade" => return None,
+                b"te" if v != b"trailers" => return None,
+                b"if-none-match" => {
+                    // a list over more than one line is for the full handler
+                    if r.if_none_match.replace(v).is_some() {
+                        r.plain = false;
+                    }
+                }
+                b"if-modified-since" => r.if_modified_since = Some(v),
+                b"accept-encoding" => r.accept_encoding = Some(v),
+                b"range" | b"if-range" | b"if-match" | b"if-unmodified-since" => r.plain = false,
+                b"user-agent" => r.user_agent = v,
+                b"referer" => r.referer = v,
+                b"content-length" => {
+                    // digits only: `parse` alone would take `+5`, which others read differently
+                    let n = std::str::from_utf8(v)
+                        .ok()
+                        .filter(|s| s.bytes().all(|b| b.is_ascii_digit()))
+                        .and_then(|s| s.parse::<u64>().ok())?;
+                    if r.length.is_some_and(|l| l != n) {
+                        return None;
+                    }
+                    r.length = Some(n);
+                }
+                _ => {}
+            }
+        }
+        (r.method, r.scheme, r.path) = (method?, scheme?, path?);
+        if r.path.first() != Some(&b'/')
+            || r.method == b"CONNECT"
+            || (end && r.length.is_some_and(|l| l != 0))
+        {
+            return None;
+        }
+        // One name per request. A Host that disagrees with :authority would let routing and
+        // the upstream see different sites, and userinfo has no business here.
+        if let (Some(a), Some(h)) = (authority, host)
+            && !a.eq_ignore_ascii_case(h)
+        {
+            return None;
+        }
+        r.authority = authority.or(host).unwrap_or(b"");
+        if r.authority.iter().any(|b| b"@/?#\\".contains(b)) {
+            return None;
+        }
+        Some(r)
+    }
+
+    pub fn head_only(&self) -> bool {
+        self.method == b"HEAD"
+    }
+
+    /// Answer from the file cache with `f`, and count and log the request. Returns the
+    /// clock as read afterwards, or None if the full pipeline should answer.
+    pub fn from_cache(
+        &self,
+        rt: &Runtime,
+        key: &SocketAddr,
+        remote: IpAddr,
+        proto: &'static str,
+        now: Instant,
+        f: impl FnOnce(files::Hit, bool),
+    ) -> Option<Instant> {
+        let head_only = self.head_only();
+        if !self.plain || !self.end || !(head_only || self.method == b"GET") {
+            return None;
+        }
+        let uri = std::str::from_utf8(self.path).ok()?;
+        let mut lower = [0u8; 255];
+        let host = super::route_host(self.authority, &mut lower)?;
+        let ListenerKind::Http(router) = &rt.listeners.get(key)?.kind else {
+            return None;
+        };
+        let site = router.route(host)?;
+        let plan = site.fast.as_ref()?;
+        let super::Serve::Files(files) = &plan.serve else {
+            return None;
+        };
+        let client = super::client_of(rt, remote, self.fields.iter());
+        let gate = &plan.gate;
+        if !gate.passes(uri, self.user_agent, client, false, self.fields.iter()) {
+            return None;
+        }
+        let q = files::Query {
+            path: uri.split('?').next().unwrap_or("/"),
+            head_only,
+            if_none_match: self.if_none_match,
+            if_modified_since: self.if_modified_since,
+            accept_encoding: self.accept_encoding,
+        };
+        let (status, size) = files::lookup(files, &q, now, |hit| {
+            let seen = (hit.status, hit.length);
+            f(hit, rt.global.server_header);
+            seen
+        })?;
+        let after = Instant::now();
+        site.stats
+            .observe(status, after.duration_since(now).as_secs_f64());
+        gate.count(client, status);
+        if let Some(l) = &site.log {
+            let line = super::Line {
+                remote,
+                client,
+                method: if head_only { "HEAD" } else { "GET" },
+                host,
+                uri,
+                proto,
+                status,
+                size,
+                started: now,
+                user_agent: self.user_agent,
+                referer: self.referer,
+                upstream: None,
+            };
+            super::log(l, line);
+        }
+        Some(after)
+    }
+
+    /// The request for the full pipeline.
+    pub fn build<B>(&self, version: http::Version, body: B) -> Option<http::Request<B>> {
+        let (scheme, authority, path) = (self.scheme, self.authority, self.path);
+        let mut uri = Vec::with_capacity(scheme.len() + authority.len() + path.len() + 3);
+        if !authority.is_empty() {
+            uri.extend_from_slice(scheme);
+            uri.extend_from_slice(b"://");
+            uri.extend_from_slice(authority);
+        }
+        uri.extend_from_slice(path);
+        let mut b = http::Request::builder()
+            .method(self.method)
+            .uri(uri.as_slice())
+            .version(version);
+        // Cookie may be split into one field per pair. HTTP/1 backends expect one line.
+        let mut cookie: Vec<u8> = Vec::new();
+        let mut sized = false;
+        for (n, v) in self.fields.iter().filter(|(n, _)| n.first() != Some(&b':')) {
+            if n == b"cookie" {
+                if !cookie.is_empty() {
+                    cookie.extend_from_slice(b"; ");
+                }
+                cookie.extend_from_slice(v);
+                continue;
+            }
+            // repeated with the same value: one is enough
+            if n == b"content-length" && std::mem::replace(&mut sized, true) {
+                continue;
+            }
+            b = b.header(n, v);
+        }
+        if !cookie.is_empty() {
+            b = b.header(http::header::COOKIE, cookie.as_slice());
+        }
+        b.body(body).ok()
+    }
+}

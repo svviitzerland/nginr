@@ -22,6 +22,7 @@ enum Var {
     Proto,
     RemoteHost,
     ClientIp,
+    Country,
     RemotePort,
     RemoteAddr,
     Header(HeaderName),
@@ -29,7 +30,8 @@ enum Var {
     Cookie(String),
     Label(usize),
     PathSeg(usize),
-    Var(String),
+    /// Set by `vars` or a regular expression.
+    Named(String),
     RequestId,
     UpstreamHostPort,
     ErrStatus,
@@ -111,6 +113,13 @@ impl Template {
         self.parts.iter().all(|p| matches!(p, Part::Lit(_)))
     }
 
+    /// Whether this asks where the client is.
+    pub fn uses_country(&self) -> bool {
+        self.parts
+            .iter()
+            .any(|p| matches!(p, Part::Var(Var::Country)))
+    }
+
     /// Whether this names the logged in user, which only exists after `basic_auth`.
     pub fn uses_user(&self) -> bool {
         self.parts.iter().any(|p| matches!(p, Part::Var(Var::User)))
@@ -153,6 +162,7 @@ fn parse_var(name: &str) -> Option<Var> {
         "proto" => Var::Proto,
         "remote_host" | "remote.host" => Var::RemoteHost,
         "client_ip" => Var::ClientIp,
+        "country" | "geoip.country_code" => Var::Country,
         "remote_port" | "remote.port" => Var::RemotePort,
         "remote" | "remote_addr" => Var::RemoteAddr,
         "request_id" | "uuid" => Var::RequestId,
@@ -185,11 +195,11 @@ fn parse_var(name: &str) -> Option<Var> {
                 return l.parse().ok().map(Var::PathSeg);
             }
             if let Some(l) = n.strip_prefix("vars.") {
-                return Some(Var::Var(l.to_string()));
+                return Some(Var::Named(l.to_string()));
             }
             if n.starts_with("re.") || n.starts_with("http.regexp.") {
                 // regex captures from path_regexp matchers: {re.name.1}
-                return Some(Var::Var(n.replacen("http.regexp.", "re.", 1)));
+                return Some(Var::Named(n.replacen("http.regexp.", "re.", 1)));
             }
             return None;
         }
@@ -245,6 +255,11 @@ fn render_var(v: &Var, req: &Req, ctx: &Ctx, out: &mut String) {
         Var::ClientIp => {
             let _ = write!(out, "{}", ctx.client);
         }
+        Var::Country => {
+            if let crate::geoip::Place::Country(c) = ctx.place() {
+                out.extend(c.map(char::from));
+            }
+        }
         Var::RemotePort => {
             let _ = write!(out, "{}", ctx.remote.port());
         }
@@ -288,7 +303,7 @@ fn render_var(v: &Var, req: &Req, ctx: &Ctx, out: &mut String) {
                 out.push_str(s);
             }
         }
-        Var::Var(name) => {
+        Var::Named(name) => {
             if let Some(v) = ctx.vars.get(name) {
                 out.push_str(v);
             }

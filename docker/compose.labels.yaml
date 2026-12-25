@@ -1,0 +1,47 @@
+# Sites from container labels. Put this next to a folder `config` with an Nginrfile:
+#
+#   {
+#       email you@example.com
+#       docker tcp://docker:2375
+#   }
+#
+# docker compose -f compose.labels.yaml up -d
+services:
+  nginr:
+    image: nginrhq/nginr:latest
+    restart: unless-stopped
+    ports:
+      - "80:80"
+      - "443:443"
+      - "443:443/udp" # HTTP/3
+    volumes:
+      - ./config:/etc/nginr:ro
+      - data:/data
+    networks: [default, docker]
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+
+  # Lets nginr list containers and nothing else. Whoever has the Docker socket itself
+  # controls the whole machine.
+  docker:
+    image: tecnativa/docker-socket-proxy
+    restart: unless-stopped
+    environment:
+      CONTAINERS: 1
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock:ro
+    networks: [docker]
+
+  app:
+    image: traefik/whoami
+    labels:
+      nginr: app.example.com
+      nginr.port: 80
+
+networks:
+  docker:
+    internal: true
+
+volumes:
+  data:

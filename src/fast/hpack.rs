@@ -114,7 +114,7 @@ fn build_huffman() -> Box<[Step]> {
     table.into_boxed_slice()
 }
 
-fn huffman_decode(src: &[u8], out: &mut Vec<u8>) -> Result<(), ()> {
+pub(super) fn huffman_decode(src: &[u8], out: &mut Vec<u8>) -> Result<(), Damaged> {
     let table = &**HUFF;
     let mut state = 0usize;
     let mut ok = true;
@@ -122,7 +122,7 @@ fn huffman_decode(src: &[u8], out: &mut Vec<u8>) -> Result<(), ()> {
         for nibble in [b >> 4, b & 15] {
             let s = table[state * 16 + nibble as usize];
             if s.flags & FAIL != 0 {
-                return Err(());
+                return Err(Damaged);
             }
             if s.flags & EMIT != 0 {
                 out.push(s.byte);
@@ -131,7 +131,7 @@ fn huffman_decode(src: &[u8], out: &mut Vec<u8>) -> Result<(), ()> {
             ok = s.flags & ACCEPT != 0;
         }
     }
-    if ok { Ok(()) } else { Err(()) }
+    if ok { Ok(()) } else { Err(Damaged) }
 }
 
 #[rustfmt::skip]
@@ -175,7 +175,7 @@ impl Fields {
         self.buf.clear();
         self.idx.clear();
     }
-    fn push(&mut self, name: &[u8], value: &[u8]) {
+    pub(super) fn push(&mut self, name: &[u8], value: &[u8]) {
         let start = self.buf.len() as u32;
         self.buf.extend_from_slice(name);
         let mid = self.buf.len() as u32;
@@ -190,13 +190,33 @@ impl Fields {
             )
         })
     }
-    fn size(&self) -> usize {
+    /// A field whose parts are written in place.
+    pub(super) fn add(
+        &mut self,
+        name: impl FnOnce(&mut Vec<u8>) -> Result<(), Damaged>,
+        value: impl FnOnce(&mut Vec<u8>) -> Result<(), Damaged>,
+    ) -> Result<(), Damaged> {
+        let start = self.buf.len() as u32;
+        name(&mut self.buf)?;
+        let mid = self.buf.len() as u32;
+        value(&mut self.buf)?;
+        self.idx.push((start, mid, self.buf.len() as u32));
+        Ok(())
+    }
+    pub(super) fn size(&self) -> usize {
         self.buf.len() + self.idx.len() * 32
     }
 }
 
+/// The header block can not be decoded.
+#[derive(Debug)]
+pub struct Damaged;
+
+/// Name and value.
+type Field = (Box<[u8]>, Box<[u8]>);
+
 pub struct Decoder {
-    table: VecDeque<(Box<[u8]>, Box<[u8]>)>,
+    table: VecDeque<Field>,
     size: usize,
     max: usize,
     /// The limit we advertised in SETTINGS: the peer may not raise the table above it.
@@ -205,16 +225,16 @@ pub struct Decoder {
     scratch: Vec<u8>,
 }
 
-fn int(src: &[u8], pos: &mut usize, prefix: u8) -> Result<usize, ()> {
+pub(super) fn int(src: &[u8], pos: &mut usize, prefix: u8) -> Result<usize, Damaged> {
     let mask = (1u16 << prefix) as usize - 1;
-    let mut v = *src.get(*pos).ok_or(())? as usize & mask;
+    let mut v = *src.get(*pos).ok_or(Damaged)? as usize & mask;
     *pos += 1;
     if v < mask {
         return Ok(v);
     }
     let mut shift = 0;
     loop {
-        let b = *src.get(*pos).ok_or(())?;
+        let b = *src.get(*pos).ok_or(Damaged)?;
         *pos += 1;
         v += ((b & 0x7f) as usize) << shift;
         if b & 0x80 == 0 {
@@ -222,7 +242,7 @@ fn int(src: &[u8], pos: &mut usize, prefix: u8) -> Result<usize, ()> {
         }
         shift += 7;
         if shift > 21 {
-            return Err(());
+            return Err(Damaged);
         }
     }
 }
@@ -262,14 +282,17 @@ impl Decoder {
     }
 
     /// Read a string into `scratch[from..]`, returning its end.
-    fn string(&mut self, src: &[u8], pos: &mut usize) -> Result<(), ()> {
-        let huff = *src.get(*pos).ok_or(())? & 0x80 != 0;
+    fn string(&mut self, src: &[u8], pos: &mut usize) -> Result<(), Damaged> {
+        let huff = *src.get(*pos).ok_or(Damaged)? & 0x80 != 0;
         let len = int(src, pos, 7)?;
-        let end = pos.checked_add(len).filter(|e| *e <= src.len()).ok_or(())?;
+        let end = pos
+            .checked_add(len)
+            .filter(|e| *e <= src.len())
+            .ok_or(Damaged)?;
         let raw = &src[*pos..end];
         *pos = end;
         if self.scratch.len() + len * 2 > self.max_list * 2 {
-            return Err(());
+            return Err(Damaged);
         }
         if huff {
             huffman_decode(raw, &mut self.scratch)
@@ -279,23 +302,23 @@ impl Decoder {
         }
     }
 
-    fn lookup(&self, i: usize, out: &mut Fields, name_only: bool) -> Result<(), ()> {
+    fn lookup(&self, i: usize, out: &mut Fields, name_only: bool) -> Result<(), Damaged> {
         if i == 0 {
-            return Err(());
+            return Err(Damaged);
         }
         if i <= STATIC.len() {
             let (n, v) = STATIC[i - 1];
             out.push(n.as_bytes(), if name_only { b"" } else { v.as_bytes() });
             return Ok(());
         }
-        let (n, v) = self.table.get(i - STATIC.len() - 1).ok_or(())?;
+        let (n, v) = self.table.get(i - STATIC.len() - 1).ok_or(Damaged)?;
         out.push(n, if name_only { b"" } else { v });
         Ok(())
     }
 
     /// Decode one complete header block, appending to `out`. An error is fatal for the
     /// connection (the tables are out of sync).
-    pub fn decode(&mut self, src: &[u8], out: &mut Fields) -> Result<(), ()> {
+    pub fn decode(&mut self, src: &[u8], out: &mut Fields) -> Result<(), Damaged> {
         let mut pos = 0;
         let mut fields_seen = false;
         while pos < src.len() {
@@ -308,7 +331,7 @@ impl Decoder {
                 // dynamic table size update: only before the first field
                 let n = int(src, &mut pos, 5)?;
                 if fields_seen || n > self.cap {
-                    return Err(());
+                    return Err(Damaged);
                 }
                 self.max = n;
                 self.evict();
@@ -335,7 +358,7 @@ impl Decoder {
                     out.idx[last].2 = out.buf.len() as u32;
                 }
                 if indexing {
-                    let &(s, m, e) = out.idx.last().ok_or(())?;
+                    let &(s, m, e) = out.idx.last().ok_or(Damaged)?;
                     let (name, value) = (
                         out.buf[s as usize..m as usize].to_vec(),
                         out.buf[m as usize..e as usize].to_vec(),
@@ -345,14 +368,14 @@ impl Decoder {
             }
             fields_seen = true;
             if out.size() > self.max_list {
-                return Err(());
+                return Err(Damaged);
             }
         }
         Ok(())
     }
 }
 
-fn put_int(out: &mut Vec<u8>, first: u8, prefix: u8, mut v: usize) {
+pub(super) fn put_int(out: &mut Vec<u8>, first: u8, prefix: u8, mut v: usize) {
     let mask = (1u16 << prefix) as usize - 1;
     if v < mask {
         out.push(first | v as u8);
@@ -415,6 +438,36 @@ pub fn put_status(out: &mut Vec<u8>, status: u16) {
 
 pub const DATE: usize = 33;
 pub const SERVER: usize = 54;
+
+/// Decode header blocks one after the other on one connection, then check that what this
+/// server writes reads back the same.
+#[cfg(fuzzing)]
+pub fn fuzz(data: &[u8]) {
+    const LIST: usize = 16 * 1024;
+    let mut d = Decoder::new(4096, LIST);
+    for block in data.split(|b| *b == 0xff) {
+        let mut f = Fields::default();
+        if d.decode(block, &mut f).is_err() {
+            return;
+        }
+        assert!(f.size() <= LIST);
+        let held: usize = d.table.iter().map(|(n, v)| n.len() + v.len() + 32).sum();
+        assert_eq!(held, d.size);
+        assert!(held <= 4096);
+        let mut out = Vec::new();
+        let mut want = Vec::new();
+        for (n, v) in f.iter() {
+            if let Ok(n) = std::str::from_utf8(n) {
+                put_field(&mut out, n, v);
+                want.push((n.as_bytes().to_vec(), v.to_vec()));
+            }
+        }
+        let mut back = Fields::default();
+        assert!(Decoder::new(4096, LIST).decode(&out, &mut back).is_ok());
+        let got: Vec<_> = back.iter().map(|(n, v)| (n.to_vec(), v.to_vec())).collect();
+        assert_eq!(got, want);
+    }
+}
 
 #[cfg(test)]
 mod tests {

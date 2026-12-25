@@ -1,0 +1,31 @@
+<!DOCTYPE html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width"><meta name="robots" content="noindex"><title>One moment</title>
+<style>body{font:16px/1.5 system-ui,sans-serif;display:grid;place-items:center;min-height:90vh;margin:0 1rem;color:#1a1a1a}@media(prefers-color-scheme:dark){body{background:#121212;color:#e6e6e6}}</style></head>
+<body><main><h1>One moment</h1><p id="m">Your browser is being checked. This takes about a second.</p><noscript><p>This page needs JavaScript to let you through.</p></noscript></main>
+<script>(()=>{
+const P="{PUZZLE}",BITS={BITS},say=t=>document.getElementById("m").textContent=t;
+const K=[],I=[];
+for(let n=2;K.length<64;n++){let p=true;for(let i=2;i*i<=n;i++)if(n%i===0){p=false;break}
+if(p){const f=x=>(x-Math.floor(x))*4294967296|0;if(I.length<8)I.push(f(Math.sqrt(n)));K.push(f(Math.cbrt(n)))}}
+const W=new Int32Array(64),r=(x,n)=>x>>>n|x<<32-n;
+function first(s){const l=s.length,B=((l+8)>>6)+1,M=new Int32Array(B*16);
+for(let i=0;i<l;i++)M[i>>2]|=s.charCodeAt(i)<<24-i%4*8;
+M[l>>2]|=128<<24-l%4*8;M[B*16-1]=l*8;
+const H=I.slice();
+for(let b=0;b<B;b++){let[a,c,d,e,f,g,h,k]=H;
+for(let i=0;i<64;i++){
+if(i<16)W[i]=M[b*16+i];else{const x=W[i-15],y=W[i-2];W[i]=W[i-16]+(r(x,7)^r(x,18)^x>>>3)+W[i-7]+(r(y,17)^r(y,19)^y>>>10)|0}
+const t=k+(r(f,6)^r(f,11)^r(f,25))+(f&g^~f&h)+K[i]+W[i]|0,u=(r(a,2)^r(a,13)^r(a,22))+(a&c^a&d^c&d)|0;
+k=h;h=g;g=f;f=e+t|0;e=d;d=c;c=a;a=t+u|0}
+[a,c,d,e,f,g,h,k].forEach((v,i)=>H[i]=H[i]+v|0)}
+return H[0]}
+let n=0;
+function done(){
+document.cookie="nginr_pass="+P+"."+n+"; path=/; max-age={AGE}; samesite=lax"+(location.protocol==="https:"?"; secure":"");
+if(!document.cookie.includes("nginr_pass="))return say("This page needs cookies to let you through.");
+let t=1;try{t=+(sessionStorage.nginrTries||0)+1;sessionStorage.nginrTries=t;setTimeout(()=>sessionStorage.nginrTries=0,20000)}catch(e){}
+if(t>4)return say("The check did not work. Please reload the page in a moment.");
+location.replace(location.href.split("#")[0]);if(location.hash)location.reload()}
+(function run(){const end=Date.now()+40;
+while(Date.now()<end)for(let i=0;i<200;i++,n++)if(Math.clz32(first(P+"."+n))>=BITS)return done();
+setTimeout(run)})()
+})()</script></body></html>

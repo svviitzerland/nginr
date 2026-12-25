@@ -14,7 +14,7 @@
 use super::upstream::{Policy, Upstream};
 use crate::config::parser::Node;
 use crate::http::Ctx;
-use crate::util::Cidr;
+use crate::http::handlers::limits::Access;
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -27,8 +27,11 @@ pub struct StreamProxy {
     dial_timeout: Duration,
     max_fails: u32,
     fail_duration: Duration,
-    rules: Vec<(bool, Vec<Cidr>, bool)>, // (allow, nets, all)
+    rules: Access,
+    geo: Option<Arc<crate::geoip::Geo>>,
     idle_timeout: Option<Duration>,
+    /// Tell the upstream who the client is: Some(true) with version 2 of the protocol.
+    send_proxy: Option<bool>,
 }
 
 /// How long one side may stay silent after the other has finished sending.
@@ -85,27 +88,16 @@ async fn relay(a: &mut TcpStream, b: &mut TcpStream) -> std::io::Result<(u64, u6
 }
 
 impl StreamProxy {
-    pub fn build(directives: &[Node]) -> Result<StreamProxy, String> {
+    pub fn build(
+        directives: &[Node],
+        geo: Option<Arc<crate::geoip::Geo>>,
+    ) -> Result<StreamProxy, String> {
         let mut proxy: Option<&Node> = None;
         let mut rules = Vec::new();
         for d in directives {
             match d.name.as_str() {
                 "proxy" | "reverse_proxy" => proxy = Some(d),
-                "allow" | "deny" => {
-                    let mut nets = Vec::new();
-                    let mut all = false;
-                    for a in &d.args {
-                        if a == "all" {
-                            all = true;
-                        } else {
-                            nets.push(
-                                Cidr::parse(a)
-                                    .ok_or_else(|| format!("{}: bad address {a}", d.loc()))?,
-                            );
-                        }
-                    }
-                    rules.push((d.name == "allow", nets, all));
-                }
+                "allow" | "deny" => rules.push((None, d.clone())),
                 other => {
                     return Err(format!(
                         "{}: unknown tcp directive '{other}' (expected proxy/allow/deny)",
@@ -121,20 +113,22 @@ impl StreamProxy {
         let mut max_fails = 1;
         let mut fail_duration = Duration::from_secs(10);
         let mut idle_timeout = None;
+        let mut send_proxy = None;
         for c in n.children() {
-            let dur = || {
-                c.args
-                    .first()
-                    .and_then(|v| crate::util::parse_duration(v))
-                    .ok_or_else(|| format!("{}: needs a duration", c.loc()))
-            };
             match c.name.as_str() {
                 "to" => specs.extend(c.args.iter().cloned()),
                 "lb_policy" => policy_args = c.args.clone(),
-                "dial_timeout" => dial_timeout = dur()?,
-                "max_duration" => idle_timeout = Some(dur()?),
-                "max_fails" => max_fails = c.args.first().and_then(|v| v.parse().ok()).unwrap_or(1),
-                "fail_duration" | "fail_timeout" => fail_duration = dur()?,
+                "dial_timeout" => dial_timeout = c.duration()?,
+                "max_duration" => idle_timeout = Some(c.duration()?),
+                "max_fails" => max_fails = c.number()?,
+                "fail_duration" | "fail_timeout" => fail_duration = c.duration()?,
+                "proxy_protocol" => {
+                    send_proxy = match c.args.first().map(String::as_str) {
+                        Some("v1") => Some(false),
+                        None | Some("v2") => Some(true),
+                        _ => return Err(format!("{}: proxy_protocol is v1 or v2", c.loc())),
+                    }
+                }
                 other => return Err(format!("{}: unknown proxy option '{other}'", c.loc())),
             }
         }
@@ -143,11 +137,19 @@ impl StreamProxy {
             if let Some(w) = s.strip_prefix("weight=") {
                 if let Some(last) = ups.last_mut() {
                     let last: &mut Upstream = last;
-                    last.weight = w.parse().unwrap_or(1);
+                    last.weight = w
+                        .parse()
+                        .map_err(|_| format!("{}: bad value in '{s}'", n.loc()))?;
                 }
                 continue;
             }
             let mut u = Upstream::parse(s, false).map_err(|e| format!("{}: {e}", n.loc()))?;
+            if u.is_unix() {
+                return Err(format!(
+                    "{}: a tcp proxy can not use a unix socket",
+                    n.loc()
+                ));
+            }
             u.state = super::upstream::UpstreamState::get(&format!("tcp://{}", u.hostport));
             ups.push(u);
         }
@@ -161,18 +163,11 @@ impl StreamProxy {
             dial_timeout,
             max_fails,
             fail_duration,
-            rules,
+            rules: Access::build(&rules)?,
+            geo,
             idle_timeout,
+            send_proxy,
         })
-    }
-
-    fn permitted(&self, ip: std::net::IpAddr) -> bool {
-        for (allow, nets, all) in &self.rules {
-            if *all || nets.iter().any(|c| c.contains(ip)) {
-                return *allow;
-            }
-        }
-        true
     }
 
     pub async fn serve(
@@ -181,7 +176,12 @@ impl StreamProxy {
         remote: SocketAddr,
         local: SocketAddr,
     ) {
-        if !self.permitted(remote.ip()) {
+        let ip = remote.ip();
+        if !self.rules.admits(ip, self.geo.as_deref(), |_| true) {
+            return;
+        }
+        if crate::crowdsec::blocks(remote.ip()) {
+            crate::metrics::CROWDSEC_BLOCKED.inc();
             return;
         }
         // Hash policies key on the client address.
@@ -204,6 +204,13 @@ impl StreamProxy {
                     let ka = socket2::TcpKeepalive::new().with_time(Duration::from_secs(60));
                     let _ = socket2::SockRef::from(&inbound).set_tcp_keepalive(&ka);
                     let _ = socket2::SockRef::from(&out).set_tcp_keepalive(&ka);
+                    if let Some(v2) = self.send_proxy {
+                        use tokio::io::AsyncWriteExt;
+                        let h = crate::server::proxy_protocol::header(v2, remote, local);
+                        if out.write_all(&h).await.is_err() {
+                            return;
+                        }
+                    }
                     let copy = relay(&mut inbound, &mut out);
                     let _ = match self.idle_timeout {
                         Some(t) => tokio::time::timeout(t, copy).await.unwrap_or(Ok((0, 0))),

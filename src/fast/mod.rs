@@ -8,9 +8,12 @@
 //! bytes already read, and that connection stays there. Strictness is the security model:
 //! the fast lane never guesses at ambiguous framing, it declines.
 
+pub mod fields;
 pub mod files;
 pub mod h2;
+pub mod h3;
 pub mod hpack;
+pub mod qpack;
 
 use crate::config::build::{ListenerKind, Runtime};
 use crate::http::route::Entry;
@@ -24,7 +27,7 @@ use std::mem::MaybeUninit;
 use std::net::{IpAddr, SocketAddr};
 use std::pin::Pin;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant, SystemTime};
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
@@ -63,6 +66,14 @@ impl Gate {
         body: bool,
         headers: impl Iterator<Item = (&'h [u8], &'h [u8])>,
     ) -> bool {
+        if crate::crowdsec::blocks(client) {
+            return false;
+        }
+        if target.bytes().any(|b| b == b';' || b == b'%')
+            && crate::http::hidden_dots(target.split('?').next().unwrap_or(""))
+        {
+            return false;
+        }
         if let Some(h) = &self.ban
             && let Some(FastKind::Ban(b)) = h.fast()
             && b.banned(client).is_some()
@@ -119,6 +130,8 @@ pub struct Extra {
     pub h1: Box<[u8]>,
     /// The same fields as an HPACK fragment.
     pub h2: Box<[u8]>,
+    /// And as a QPACK fragment.
+    pub h3: Box<[u8]>,
     /// Fields of a proxied response that these replace (lowercase).
     pub strip: Box<[Box<str>]>,
 }
@@ -146,7 +159,7 @@ const OWN_FIELDS: [&str; 16] = [
 fn extra(kinds: &[FastKind], proxied: bool) -> Option<Extra> {
     use crate::http::handlers::headers::FixedMode;
     let mut seen: Vec<&str> = Vec::new();
-    let mut e = (Vec::new(), Vec::new(), Vec::new());
+    let mut e = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
     for k in kinds {
         let FastKind::Header(h) = k else { continue };
         for (name, value, mode) in h.fixed_fields()? {
@@ -168,12 +181,14 @@ fn extra(kinds: &[FastKind], proxied: bool) -> Option<Extra> {
             e.0.extend_from_slice(value.as_bytes());
             e.0.extend_from_slice(b"\r\n");
             hpack::put_field(&mut e.1, name, value.as_bytes());
+            qpack::put_field(&mut e.3, name, value.as_bytes());
         }
     }
     Some(Extra {
         h1: e.0.into(),
         h2: e.1.into(),
         strip: e.2.into(),
+        h3: e.3.into(),
     })
 }
 
@@ -236,6 +251,7 @@ pub struct Head<'b> {
     pub if_none_match: Option<&'b [u8]>,
     pub if_modified_since: Option<&'b [u8]>,
     pub accept_encoding: Option<&'b [u8]>,
+    /// Asks for a part of a file or names a condition only the full pipeline checks.
     pub range: bool,
     pub user_agent: &'b [u8],
     pub referer: &'b [u8],
@@ -298,7 +314,10 @@ fn parse<'b>(buf: &'b [u8], slots: &'b mut [MaybeUninit<httparse::Header<'b>>]) 
             }
             7 if n.eq_ignore_ascii_case(b"referer") => h.referer = v,
             10 if n.eq_ignore_ascii_case(b"user-agent") => h.user_agent = v,
-            8 if n.eq_ignore_ascii_case(b"if-range") => h.range = true,
+            8 if n.eq_ignore_ascii_case(b"if-range") || n.eq_ignore_ascii_case(b"if-match") => {
+                h.range = true
+            }
+            19 if n.eq_ignore_ascii_case(b"if-unmodified-since") => h.range = true,
             10 if n.eq_ignore_ascii_case(b"connection") => {
                 for tok in v.split(|b| *b == b',') {
                     let tok = tok.trim_ascii();
@@ -309,7 +328,10 @@ fn parse<'b>(buf: &'b [u8], slots: &'b mut [MaybeUninit<httparse::Header<'b>>]) 
                     }
                 }
             }
-            13 if n.eq_ignore_ascii_case(b"if-none-match") => h.if_none_match = Some(v),
+            13 if n.eq_ignore_ascii_case(b"if-none-match") => {
+                // a list over more than one line is for the full handler
+                h.range |= h.if_none_match.replace(v).is_some();
+            }
             14 if n.eq_ignore_ascii_case(b"content-length") => {
                 if seen_len || v.is_empty() || v.len() > 18 {
                     return Parsed::Decline;
@@ -605,6 +627,94 @@ pub fn date_at(now: Instant) -> [u8; 29] {
     })
 }
 
+/// What a response task has produced and the client has not taken yet, for back-pressure and
+/// cancellation. Shared between the task and its connection (HTTP/2 and HTTP/3).
+pub(crate) struct Queue {
+    queued: AtomicUsize,
+    /// The same for all streams of the connection together.
+    all: Arc<AtomicUsize>,
+    closed: AtomicBool,
+    notify: tokio::sync::Notify,
+}
+
+/// A response task pauses while this much of its stream is waiting for the client.
+const STREAM_BUFFER: usize = 256 * 1024;
+/// Once this much waits on one connection, every stream gets by with `STREAM_LEAST`. A
+/// client may ask for a hundred answers at once and then read none of them.
+const CONN_BUFFER: usize = 2 << 20;
+const STREAM_LEAST: usize = 16 * 1024;
+
+impl Queue {
+    pub fn new(all: &Arc<AtomicUsize>) -> Arc<Queue> {
+        Arc::new(Queue {
+            queued: AtomicUsize::new(0),
+            all: all.clone(),
+            closed: AtomicBool::new(false),
+            notify: tokio::sync::Notify::new(),
+        })
+    }
+    pub fn add(&self, n: usize) {
+        self.queued.fetch_add(n, Ordering::Relaxed);
+        self.all.fetch_add(n, Ordering::Relaxed);
+    }
+    /// The client took `n` bytes.
+    pub fn sub(&self, n: usize) {
+        self.queued.fetch_sub(n, Ordering::Relaxed);
+        self.all.fetch_sub(n, Ordering::Relaxed);
+        if !self.full() {
+            self.notify.notify_one();
+        }
+    }
+    fn full(&self) -> bool {
+        let most = match self.all.load(Ordering::Relaxed) < CONN_BUFFER {
+            true => STREAM_BUFFER,
+            false => STREAM_LEAST,
+        };
+        self.queued.load(Ordering::Relaxed) >= most
+    }
+    pub fn close(&self) {
+        self.closed.store(true, Ordering::Relaxed);
+        self.notify.notify_one();
+    }
+    pub fn is_closed(&self) -> bool {
+        self.closed.load(Ordering::Relaxed)
+    }
+    /// Wait while the client is slower than the handler. Whoever waits has bytes of its own
+    /// in the queue, and is woken when those leave.
+    pub async fn room(&self) {
+        while self.full() && !self.is_closed() {
+            self.notify.notified().await;
+        }
+    }
+}
+
+impl Drop for Queue {
+    fn drop(&mut self) {
+        // what was never sent
+        self.all
+            .fetch_sub(*self.queued.get_mut(), Ordering::Relaxed);
+    }
+}
+
+/// The first piece of a response body if it is there, or one turn of the scheduler away: the
+/// task that reads from an upstream passes it on when it is asked. None: not yet.
+pub(crate) async fn at_hand(
+    body: &mut crate::http::Body,
+) -> Option<Option<Result<http_body::Frame<Bytes>, crate::http::BoxError>>> {
+    let mut asked = false;
+    std::future::poll_fn(|cx| {
+        if let Poll::Ready(f) = http_body::Body::poll_frame(Pin::new(&mut *body), cx) {
+            return Poll::Ready(Some(f));
+        }
+        if std::mem::replace(&mut asked, true) {
+            return Poll::Ready(None);
+        }
+        cx.waker().wake_by_ref();
+        Poll::Pending
+    })
+    .await
+}
+
 /// The current HTTP date.
 pub fn date_bytes() -> [u8; 29] {
     date_at(Instant::now())
@@ -783,6 +893,7 @@ pub(crate) fn log(log: &crate::logging::AccessLog, l: Line) {
         cache: None,
         user: None,
         request_id: crate::logging::RequestId(fastrand::u64(..)),
+        trace_id: None,
     });
 }
 
@@ -1500,6 +1611,92 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for Rewind<S> {
     fn is_write_vectored(&self) -> bool {
         self.io.is_write_vectored()
     }
+}
+
+#[cfg(fuzzing)]
+impl FastIo for tokio::io::DuplexStream {}
+
+/// What the fast lane takes for a request must be framed the one way every parser agrees on.
+#[cfg(fuzzing)]
+pub fn fuzz_head(data: &[u8]) {
+    let mut slots = [MaybeUninit::<httparse::Header>::uninit(); MAX_HEADERS];
+    let Parsed::Head(h) = parse(data, &mut slots) else {
+        return;
+    };
+    assert!(h.len <= data.len() && h.target.starts_with('/'));
+    let count = |n: &str| {
+        let same = |x: &&httparse::Header| x.name.eq_ignore_ascii_case(n);
+        h.headers.iter().filter(same).count()
+    };
+    assert_eq!(count("host"), 1);
+    assert_eq!(count("transfer-encoding"), 0);
+    assert!(count("content-length") <= 1);
+    assert!(count("content-length") == 1 || h.body == 0);
+    for x in h.headers {
+        assert!(!x.value.iter().any(|b| matches!(b, b'\r' | b'\n' | 0)));
+    }
+    // a request cut short is never taken for a whole one
+    for cut in [h.len - 1, h.len / 2] {
+        let mut slots = [MaybeUninit::<httparse::Header>::uninit(); MAX_HEADERS];
+        assert!(!matches!(parse(&data[..cut], &mut slots), Parsed::Head(_)));
+    }
+}
+
+/// Send `data` over one connection in pieces of `piece` bytes and collect the answer. None
+/// when the engine did not let go of the connection.
+#[cfg(fuzzing)]
+pub async fn fuzz_conn(
+    server: &Arc<Server>,
+    key: SocketAddr,
+    data: &[u8],
+    piece: usize,
+    h2: bool,
+) -> Option<(Vec<u8>, Option<Bytes>)> {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let (client, mut io) = tokio::io::duplex(1 << 16);
+    let rt = server.local_runtime();
+    let st = ConnState::new(Duration::from_secs(60));
+    let pace = Pace::default();
+    let cx = ConnCx {
+        server,
+        key,
+        remote: SocketAddr::from(([127, 0, 0, 1], 9)),
+        tls: h2,
+        w: Wr::new(h2, &rt.global, &pace),
+        st: &st,
+    };
+    let engine = async move {
+        if h2 {
+            h2::serve(&mut io, cx, key).await;
+            None
+        } else {
+            match serve(&mut io, &cx).await {
+                Outcome::Handoff(b) => {
+                    // with what the full pipeline would read next
+                    let mut all = b.to_vec();
+                    let _ = io.read_to_end(&mut all).await;
+                    Some(all.into())
+                }
+                Outcome::Closed => None,
+            }
+        }
+    };
+    let (mut r, mut w) = tokio::io::split(client);
+    let send = async {
+        for p in data.chunks(piece.max(1)) {
+            if w.write_all(p).await.is_err() {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+        let _ = w.shutdown().await;
+    };
+    let mut got = Vec::new();
+    let all = async { tokio::join!(engine, send, r.read_to_end(&mut got)).0 };
+    let left = tokio::time::timeout(Duration::from_secs(8), all)
+        .await
+        .ok()?;
+    Some((got, left))
 }
 
 #[cfg(test)]

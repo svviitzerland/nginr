@@ -1,0 +1,127 @@
+# From nginx
+
+```sh
+nginr adapt --nginx /etc/nginx/nginx.conf --out Nginrfile
+nginr validate --config Nginrfile
+```
+
+The converter follows `include`, prints a warning for everything that needs a look and keeps what it can not convert as a `# TODO nginx:` comment. Nothing disappears without a trace.
+
+## Before and after
+
+nginx:
+
+```nginx
+server {
+    listen 80;
+    server_name example.com;
+    return 301 https://$host$request_uri;
+}
+server {
+    listen 443 ssl http2;
+    server_name example.com;
+    ssl_certificate     /etc/letsencrypt/live/example.com/fullchain.pem;
+    ssl_certificate_key /etc/letsencrypt/live/example.com/privkey.pem;
+    gzip on;
+    location / {
+        proxy_pass http://localhost:3000;
+        proxy_http_version 1.1;
+        proxy_set_header Host $host;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto $scheme;
+        proxy_set_header Upgrade $http_upgrade;
+        proxy_set_header Connection "upgrade";
+    }
+}
+```
+
+nginr:
+
+```nginr
+example.com {
+	encode
+	reverse_proxy localhost:3000
+}
+```
+
+The redirect, the certificate and its renewal, HTTP/2, the forwarded headers and WebSocket are all part of the default.
+
+## Side by side
+
+| nginx | nginr |
+|---|---|
+| `server_name a.com www.a.com;` | `a.com, www.a.com { }` |
+| `root /srv/www;` | `root * /srv/www` and `file_server` |
+| `try_files $uri /index.html;` | `try_files {path} /index.html` |
+| `proxy_pass http://unix:/run/app.sock;` | `reverse_proxy unix//run/app.sock` |
+| `location /api/ { proxy_pass http://app; }` | `reverse_proxy /api/* app:80` |
+| `location /api/ { proxy_pass http://app/; }` | `handle_path /api/* { reverse_proxy app:80 }` |
+| `upstream app { least_conn; server a; server b; }` | `reverse_proxy a:80 b:80 { lb_policy least_conn }` |
+| `return 301 https://new.com$request_uri;` | `redir https://new.com{uri} permanent` |
+| `rewrite ^/old/(.*)$ /new/$1;` | `@old path_regexp r ^/old/(.*)$` and `rewrite @old /new/{re.r.1}` |
+| `add_header X-Frame-Options DENY;` | `header X-Frame-Options DENY` |
+| `client_max_body_size 10m;` | `request_body { max_size 10MB }` |
+| `limit_req_zone` and `limit_req` | `rate_limit 10r/s burst 20` |
+| `limit_conn` | `max_connections_per_ip 50` in the global options |
+| `auth_basic` | `basic_auth { alice <hash> }`, hash from `nginr hash-password` |
+| `auth_request /auth;` | `forward_auth auth:4180 { uri /auth }` |
+| `allow 10.0.0.0/8; deny all;` | `allow 10.0.0.0/8` and `deny all` |
+| `geoip2` module and a `map` over countries | `geoip` in the global options and `deny country RU` |
+| `proxy_cache` | `cache { ttl 10m }` |
+| `fastcgi_pass unix:/run/php/php-fpm.sock;` | `php_fastcgi unix//run/php/php-fpm.sock` |
+| `set_real_ip_from 10.0.0.0/8;` | `trusted_proxies 10.0.0.0/8` in the global options |
+| `listen 443 quic;` and the `Alt-Svc` header | `servers { protocols h1 h2 h3 }` in the global options |
+| `listen 443 proxy_protocol;` | `proxy_protocol 10.0.0.0/8` in the global options |
+| `stream { server { listen 5432; proxy_pass db:5432; } }` | `tcp/:5432 { proxy db:5432 }` |
+| `stub_status;` | `metrics` or `status` |
+| certbot and its timer | nothing, it is built in |
+| `nginx -t` | `nginr validate` |
+| `nginx -s reload` | `nginr reload` |
+
+Files first and the app for the rest, `location / { try_files $uri @app; }` in nginx:
+
+```nginr
+example.com {
+	root * /srv/www
+	route {
+		file_server {
+			pass_thru dirs
+		}
+		reverse_proxy app:80
+	}
+}
+```
+
+`dirs` sends directories to the app as well. Leave it out for `try_files $uri $uri/ @app`.
+
+## A PHP site
+
+```nginr
+example.com {
+	root * /var/www/html
+	encode
+	php_fastcgi unix//run/php/php-fpm.sock
+	file_server
+}
+```
+
+This covers WordPress, Laravel and most others. A `.php` file runs only if it exists, everything that is not a file goes to `index.php`, and names that start with a dot are never served.
+
+## What behaves differently
+
+* nginx answers a name it does not know with the first server of that port. nginr only answers the names in the file. Add a `:80 { }` site if you need a default.
+* `allow` and `deny` in a location add to the outer ones. In nginx they replace them. The converter warns when your config depends on that.
+* `header` adds to the outer ones too. In nginx one `add_header` in a location drops all the outer ones.
+* Files that start with a dot, like `.git` and `.env`, are not served.
+* `X-Forwarded-*` from a client is replaced unless the client is in `trusted_proxies`.
+* An upstream connection that carried an NTLM or Kerberos login is closed afterwards. NTLM needs one connection for the whole login, so it does not work through nginr.
+
+## What nginr can not do (yet)
+
+* `if`, `map`, `set` and the other parts of the rewrite module, except what matchers cover
+* Lua, njs, Perl and dynamic modules
+* `sub_filter`, server side includes, image filter, secure links, WebDAV
+* Mail proxy, UDP proxy
+* uWSGI and SCGI. Run the app with an HTTP port instead
+* Client certificates (mTLS)

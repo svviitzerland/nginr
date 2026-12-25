@@ -147,7 +147,7 @@
       <figcaption>A machine with four cores. A connection enters on one core and stays there.</figcaption>
     </figure>
     <dl class="list a-facts">
-      <div><dt>Nothing to wait for</dt><dd>Workers share no queue, no cache and no connection pool. A busy core never holds up another.</dd></div>
+      <div><dt>Nothing to wait for</dt><dd>Workers share no queue, no cache and no connection pool. A busy core never holds up another. The exception is an HTTP/3 client that changes its address: the worker that gets its packets hands them to the one that knows it.</dd></div>
       <div><dt>Warm memory</dt><dd>Everything a connection needs sits in the cache of the core that serves it.</dd></div>
       <div><dt>Nothing blocks</dt><dd>A worker is an event loop. It serves thousands of connections by doing a little work for whichever one is ready.</dd></div>
       <div><dt>Linux does the steering</dt><dd>Pinning and steering need Linux on x86_64, ARM64 or RISC-V. On macOS the kernel spreads connections its own way.</dd></div>
@@ -437,7 +437,7 @@
       <div><dt>Listeners persist</dt><dd>Only addresses you added or removed are bound or closed.</dd></div>
       <div><dt>Long connections survive</dt><dd>A WebSocket opened before a reload is still open after it.</dd></div>
       <div><dt>Tested under load</dt><dd>A test reloads 150 times while clients keep connecting and sending. Not one request may fail.</dd></div>
-      <div><dt>Replacing the binary</dt><dd><code>nginr upgrade</code> starts the new binary and passes it the listening sockets. The running process finishes its connections and exits.</dd></div>
+      <div><dt>Replacing the binary</dt><dd><code>nginr upgrade</code> starts the new binary and passes it the listening sockets. The running process finishes its connections and exits. HTTP/3 clients connect again.</dd></div>
     </dl>
   </div>
 </section>
@@ -470,7 +470,7 @@
 
     <h3 class="a-sub">What it does not do</h3>
     <dl class="list a-facts">
-      <div><dt>No HTTP/3</dt><dd>nginr speaks HTTP/1.1 and HTTP/2.</dd></div>
+      <div><dt>HTTP/3 is off by default</dt><dd>It has an engine of its own, and cached files skip the full pipeline there too. Encryption happens per packet, so HTTP/2 still needs less CPU, and proxied requests over HTTP/3 are slower than in nginx.</dd></div>
       <div><dt>No <code>sendfile</code> and no <code>io_uring</code></dt><dd>Files over 1 MB are read and written in user space by the full pipeline.</dd></div>
       <div><dt>A cache miss reads the disk on the worker</dt><dd>Cached files are at most 1 MB so the pause is short. On a slow disk it is real.</dd></div>
       <div><dt>The response cache is in memory only</dt><dd>It is empty after a restart.</dd></div>

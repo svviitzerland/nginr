@@ -52,14 +52,8 @@ impl Encode {
         let mut level = None;
         for c in n.children() {
             match c.name.as_str() {
-                "minimum_length" => {
-                    min_len = c
-                        .args
-                        .first()
-                        .and_then(|v| crate::util::parse_size(v))
-                        .ok_or_else(|| format!("{}: bad minimum_length", c.loc()))?
-                }
-                "level" => level = c.args.first().and_then(|v| v.parse().ok()),
+                "minimum_length" => min_len = c.size()?,
+                "level" => level = Some(c.number()?),
                 "zstd" | "br" | "gzip" => encs.push(parse(&c.name)?),
                 other => return Err(format!("{}: unknown encode option '{other}'", c.loc())),
             }
@@ -72,14 +66,6 @@ impl Encode {
             min_len,
             level,
         })
-    }
-
-    pub fn default_set() -> Encode {
-        Encode {
-            encs: vec![Enc::Zstd, Enc::Br, Enc::Gzip],
-            min_len: 512,
-            level: None,
-        }
     }
 
     pub fn fast_plan(&self) -> crate::fast::files::EncPlan {
@@ -194,7 +180,32 @@ pub fn compress_bytes(data: &[u8], enc: Enc, level: Option<i32>) -> Option<Vec<u
     matches!(done, Some(Ok(_))).then_some(out)
 }
 
+/// What all running encoders may hold together, in units of half a megabyte: 256 MB. An
+/// encoder keeps its memory for as long as its client takes to read, so slow clients could
+/// use up the machine. Whoever comes on top of that gets the plain response.
+const BUDGET: usize = 512;
+static ENCODERS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(BUDGET);
+
+/// Units an encoder takes, measured and rounded up.
+fn weight(enc: Enc, level: Option<i32>) -> u32 {
+    match (enc, level) {
+        (Enc::Gzip, _) => 1,
+        (Enc::Zstd, None | Some(..=3)) => 2,
+        (Enc::Zstd, _) => 6,
+        (Enc::Br, None | Some(..=4)) => 5,
+        (Enc::Br, Some(..=9)) => 8,
+        (Enc::Br, _) => 32,
+    }
+}
+
+/// How far back a stream may refer: 128 KB. Larger windows cost memory and gain next to
+/// nothing on the size of a web page.
+const WINDOW_LOG: u32 = 17;
+
 pub fn compress(resp: Resp, enc: Enc, level: Option<i32>) -> Resp {
+    let Ok(turn) = ENCODERS.try_acquire_many(weight(enc, level)) else {
+        return vary(resp);
+    };
     let (mut parts, body) = resp.into_parts();
     parts.headers.remove(header::CONTENT_LENGTH);
     parts.headers.remove(header::ACCEPT_RANGES);
@@ -228,27 +239,55 @@ pub fn compress(resp: Resp, enc: Enc, level: Option<i32>) -> Resp {
     let body = match enc {
         Enc::Gzip => {
             let lvl = quality(enc, level);
-            boxed(ReaderStream::new(GzipEncoder::with_quality(reader, lvl)))
+            boxed(
+                ReaderStream::new(GzipEncoder::with_quality(reader, lvl)),
+                turn,
+            )
         }
         Enc::Br => {
-            let lvl = quality(enc, level);
-            boxed(ReaderStream::new(BrotliEncoder::with_quality(reader, lvl)))
+            use async_compression::brotli::EncoderParams;
+            let p = EncoderParams::default()
+                .quality(quality(enc, level))
+                .window_size(WINDOW_LOG as i32)
+                .block_size(16);
+            boxed(
+                ReaderStream::new(BrotliEncoder::with_params(reader, p)),
+                turn,
+            )
         }
         Enc::Zstd => {
             let lvl = quality(enc, level);
-            boxed(ReaderStream::new(ZstdEncoder::with_quality(reader, lvl)))
+            use async_compression::zstd::CParameter as P;
+            let mut params = vec![P::window_log(WINDOW_LOG)];
+            if level.is_none_or(|l| l <= 3) {
+                params.extend([P::hash_log(15), P::chain_log(15)]);
+            }
+            boxed(
+                ReaderStream::new(ZstdEncoder::with_quality_and_params(reader, lvl, &params)),
+                turn,
+            )
         }
     };
     http::Response::from_parts(parts, body)
 }
 
-fn boxed<S>(s: S) -> crate::http::Body
+fn vary(mut resp: Resp) -> Resp {
+    resp.headers_mut()
+        .append(header::VARY, HeaderValue::from_static("Accept-Encoding"));
+    resp
+}
+
+fn boxed<S>(s: S, turn: tokio::sync::SemaphorePermit<'static>) -> crate::http::Body
 where
     S: futures_util::Stream<Item = std::io::Result<Bytes>> + Send + 'static,
 {
     StreamBody::new(
-        s.map_ok(http_body::Frame::data)
-            .map_err(|e| Box::new(e) as crate::http::BoxError),
+        s.map_ok(move |b| {
+            // held until the body is gone
+            let _turn = &turn;
+            http_body::Frame::data(b)
+        })
+        .map_err(|e| Box::new(e) as crate::http::BoxError),
     )
     .boxed_unsync()
 }
@@ -282,8 +321,7 @@ impl Handler for Encode {
                 .and_then(|v| v.to_str().ok())
                 .is_some_and(|ct| compressible(ct) && !ct.starts_with("text/event-stream"));
             if varies && !resp.headers().contains_key(header::CONTENT_ENCODING) {
-                resp.headers_mut()
-                    .append(header::VARY, HeaderValue::from_static("Accept-Encoding"));
+                resp = vary(resp);
             }
             Ok(resp)
         })

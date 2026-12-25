@@ -31,7 +31,7 @@ COPY --chown=65532:65532 docker/data /data
 ENV NGINR_CONFIG=/etc/nginr/Nginrfile NGINR_DATA=/data
 WORKDIR /srv
 USER 65532:65532
-EXPOSE 80 443
+EXPOSE 80 443 443/udp
 VOLUME /data
 HEALTHCHECK --interval=30s --timeout=3s --start-period=5s CMD ["/usr/local/bin/nginr", "health"]
 ENTRYPOINT ["/usr/local/bin/nginr"]
