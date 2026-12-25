@@ -1,6 +1,6 @@
 # Benchmarks
 
-Same 4 vCPU AWS Graviton3 server, same files, same backend. nginx and Caddy tuned as their own docs suggest. Requests per second unless noted, median of three runs. This is the nginr build that follows 0.4.0, against nginx 1.31.11 and Caddy 2.11.9, all with HTTP/3 switched on.
+Same 4 vCPU AWS Graviton3 server, same files, same backend. nginx and Caddy tuned as their own docs suggest. Requests per second unless noted, median of three runs. This is nginr 0.4.1 against nginx 1.31.11 and Caddy 2.11.9, all with HTTP/3 switched on.
 
 | Test | **nginr** | nginx 1.31 | Caddy 2 | vs nginx |
 |---|---:|---:|---:|---:|
