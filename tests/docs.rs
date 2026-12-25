@@ -28,8 +28,10 @@ fn configs_in_the_docs_load() {
     nginr::init_crypto();
     let root = Path::new(env!("CARGO_MANIFEST_DIR"));
     let mut files = vec![root.join("README.md")];
-    for e in std::fs::read_dir(root.join("docs/migrate")).unwrap() {
-        files.push(e.unwrap().path());
+    for dir in ["docs", "docs/migrate"] {
+        let all = std::fs::read_dir(root.join(dir)).unwrap();
+        let all = all.map(|e| e.unwrap().path());
+        files.extend(all.filter(|p| p.extension().is_some_and(|e| e == "md")));
     }
     let mut n = 0;
     for f in files {
@@ -42,6 +44,47 @@ fn configs_in_the_docs_load() {
         }
     }
     assert!(n >= 14, "only {n} configs found");
+}
+
+/// A link to a file of this repository leads somewhere.
+#[test]
+fn links_in_the_docs_work() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let link = regex::Regex::new(r#"\]\(([^)\s]+)\)|(?:href|src)="([^"]+)""#).unwrap();
+    let mut n = 0;
+    for dir in ["", "docs", "docs/migrate"] {
+        for e in std::fs::read_dir(root.join(dir)).unwrap() {
+            let f = e.unwrap().path();
+            if f.extension().is_none_or(|e| e != "md") {
+                continue;
+            }
+            let text = std::fs::read_to_string(&f).unwrap();
+            for c in link.captures_iter(&text) {
+                let to = c.get(1).or(c.get(2)).unwrap().as_str();
+                if to.contains("://") || to.starts_with("mailto:") {
+                    continue;
+                }
+                let (file, part) = to.split_once('#').unwrap_or((to, ""));
+                let target = match file {
+                    "" => f.clone(),
+                    file => f.parent().unwrap().join(file),
+                };
+                assert!(target.exists(), "{}: {to}", f.display());
+                if !part.is_empty() {
+                    let text = std::fs::read_to_string(&target).unwrap();
+                    let heads = text.lines().filter(|l| l.starts_with('#'));
+                    let mut ids = heads.map(|h| {
+                        let h = h.trim_start_matches('#').trim().to_lowercase();
+                        let keep = |c: &char| c.is_alphanumeric() || " -_".contains(*c);
+                        h.chars().filter(keep).collect::<String>().replace(' ', "-")
+                    });
+                    assert!(ids.any(|i| i == part), "{}: {to}", f.display());
+                }
+                n += 1;
+            }
+        }
+    }
+    assert!(n >= 30, "only {n} links found");
 }
 
 /// The one-liners in the tables, each put into a site of its own.
