@@ -249,7 +249,7 @@
       </div>
     </figure>
     <dl class="list a-facts">
-      <div><dt>10,000 open connections</dt><dd>61 MB for the whole process while they are being served. nginx used 141 MB and Caddy 513 MB in the same test.</dd></div>
+      <div><dt>10,000 open connections</dt><dd>66 MB for the whole process while they are being served. nginx used 120 MB and Caddy 507 MB in the same test.</dd></div>
       <div><dt>Proxy state is per request</dt><dd>What a proxied request needs is set up when the request starts and released when it ends.</dd></div>
       <div><dt>One timer, rarely touched</dt><dd>The write and backend limits of a connection share one timer. It is armed only while the connection is waiting on its peer.</dd></div>
       <div><dt>Buffers stay on their core</dt><dd>A buffer that comes back is handed to the next connection on the same worker.</dd></div>

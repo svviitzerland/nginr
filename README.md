@@ -103,13 +103,17 @@ The certificate, its renewal, the redirect, HTTP/2, WebSockets and the forwarded
 
 Easy usually costs speed. So we gave three identical machines with a single CPU the same traffic at the same moment, and kept turning it up.
 
-**At 100,000 requests per second, nginx uses 90% of its CPU. nginr uses 51%.** Caddy stopped keeping up at 17,000 and nginx at 116,000. nginr still answered 199,000.
+**At 100,000 requests per second, nginx uses 88% of its CPU. nginr uses 55%.** Caddy stopped keeping up at 17,000 and nginx at 117,000. nginr still answered 193,000.
 
 ![Requests answered, p99 latency, CPU and memory over HTTP](assets/bench-static.png)
 
-With HTTPS it is the same story. nginx stopped keeping up at 82,000 and nginr still answered 138,000.
+With HTTPS it is the same story. nginx stopped keeping up at 83,000 and nginr still answered 131,000.
 
 ![Requests answered, p99 latency, CPU and memory over HTTPS](assets/bench-tls.png)
+
+And with HTTP/3. nginx stopped at 111,000 and nginr answered 181,000.
+
+![Requests answered, p99 latency, CPU and memory over HTTP/3](assets/bench-h3.png)
 
 You can use that headroom for a smaller server, or for the day your site is on the front page.
 
@@ -122,17 +126,20 @@ Requests per second unless noted, on a 4 vCPU AWS Graviton3 server.
 
 | Test | **nginr** | nginx 1.31 | Caddy 2 | vs nginx |
 |---|---:|---:|---:|---:|
-| Static file, 1 KB | **732k** | 399k | 60k | 1.8x |
-| Static file with access log | **610k** | 380k | 42k | 1.6x |
-| Static file, 10k connections | **536k** | 321k | 51k | 1.7x |
-| HTTPS, HTTP/1.1 | **529k** | 294k | 63k | 1.8x |
-| HTTPS, HTTP/2 | **1.30M** | 461k | 30k | 2.8x |
-| New TLS connections | **18.4k** | 9.4k | 7.5k | 2.0x |
-| Reverse proxy | **309k** | 245k | 32k | 1.3x |
-| gzip JSON | **702k** | 48k | 30k | 15x |
-| Memory, idle | **27 MB** | 134 MB | 48 MB | 5x less |
-| Memory, HTTPS load | **43 MB** | 153 MB | 100 MB | 3.6x less |
-| Memory, 10k connections | **61 MB** | 141 MB | 513 MB | 2.3x less |
+| Static file, 1 KB | **714k** | 398k | 56k | 1.8x |
+| Static file with access log | **610k** | 382k | 41k | 1.6x |
+| Static file, 10k connections | **552k** | 316k | 48k | 1.7x |
+| HTTPS, HTTP/1.1 | **528k** | 295k | 61k | 1.8x |
+| HTTPS, HTTP/2 | **1.27M** | 459k | 29k | 2.8x |
+| HTTPS, HTTP/3 | **741k** | 430k | 32k | 1.7x |
+| New TLS connections | **18.0k** | 9.3k | 7.5k | 1.9x |
+| Reverse proxy | **280k** | 244k | 31k | 1.15x |
+| Reverse proxy, HTTP/3 | **271k** | 235k | 17k | 1.15x |
+| gzip JSON | **693k** | 47k | 29k | 15x |
+| Memory, idle | **42 MB** | 115 MB | 45 MB | 2.8x less |
+| Memory, HTTPS load | **46 MB** | 123 MB | 68 MB | 2.7x less |
+| Memory, 10k connections | **66 MB** | 120 MB | 507 MB | 1.8x less |
+| Memory, HTTP/3 load | **79 MB** | 190 MB | 142 MB | 2.4x less |
 
 nginr compresses a file once and reuses the result, while nginx and Caddy compress on every request. That is the whole gzip gap.
 
