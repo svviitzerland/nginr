@@ -169,6 +169,17 @@ nginr ai key web            # a key for your app
 
 The real keys stay on the server, and each app gets its own with a limit if you want one. [How it works](docs/ai.md)
 
+## Or in the browser (experimental)
+
+Add sites, AI providers and keys with a few clicks. It is not there until you install it.
+
+```sh
+sudo nginr add ui
+nginr ui password
+```
+
+Then write `ui` into a site of its own. [How it works](docs/ui.md)
+
 ## Safe on the first day
 
 Break-ins are often not clever. Somebody left `.git` readable, or a rule for `/admin` that `//admin` walks around. In nginr both are closed before you write a line of config.

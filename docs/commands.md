@@ -14,6 +14,8 @@
 | `nginr health` | Check that a server is up, for containers |
 | `nginr adapt` | Convert an nginx config |
 | `nginr hash-password` | Make a bcrypt hash for basic auth |
+| `nginr site add <address> <app>`, `remove`, `list` | Sites without the Nginrfile, live at once |
+| `nginr ui password [user]`, `list`, `remove` | Users of the [web interface](ui.md), `--look` for one who changes nothing |
 | `nginr ai add`, `remove`, `model`, `key`, `list` | Providers, models and keys of [`ai`](ai.md), while nginr runs |
 | `nginr trust` | Trust the local CA |
 | `nginr file-server` | Serve a folder without a config |

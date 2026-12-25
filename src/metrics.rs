@@ -155,6 +155,17 @@ impl SiteStats {
     }
 }
 
+/// Every site with its answers by hundreds, and how long they took together.
+pub fn sites() -> Vec<serde_json::Value> {
+    let all = SITES.lock();
+    all.iter()
+        .map(|s| {
+            let n: Vec<u64> = s.status.iter().map(Counter::get).collect();
+            serde_json::json!({"name": s.name, "status": n, "micros": s.micros.get()})
+        })
+        .collect()
+}
+
 /// A label value as the exposition format wants it.
 pub(crate) fn label(v: &str) -> String {
     v.replace('\\', "\\\\")

@@ -77,6 +77,10 @@ example.com {
 
 nginr fetches a list twice a day and keeps the last one if that fails. On the very first start a list is empty for a few seconds. Networks wider than a /8, or a /16 with IPv6, are taken for a mistake and the list is not used.
 
+## Web interface
+
+`ui` is a plugin that has only pages for a browser. nginr runs nothing of it. See [web interface](ui.md).
+
 ## What a plugin can do
 
 It can compute, and ask nginr for HTTPS requests to the hosts it names. `nginr add` shows them. It has no files, no environment, no clock and no other network. A call gets 32 MB of memory, 40 requests and two minutes.

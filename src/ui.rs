@@ -1,0 +1,624 @@
+//! `ui`: a site with the web interface.
+//!
+//! ```text
+//! nginr add ui
+//! admin.example.com {
+//!     ui
+//! }
+//! ```
+//!
+//! The pages come with the plugin `ui`. It has only files: what a browser runs, and nothing
+//! that runs here. Without `ui` in the config nothing of this can be reached.
+//!
+//! What keeps it safe:
+//! - There is no password to begin with and no page that takes the first one. It is set on
+//!   the server, with `nginr ui password`.
+//! - Everybody has a login of their own, and some may only look. The log says who changed what.
+//! - Only over HTTPS, or on the machine itself.
+//! - Whoever is in can do what the forms do and no more. The config, files and commands are
+//!   out of reach, and no saved key can be read again.
+//! - A browser that is signed in does nothing for another page: the cookie is
+//!   `SameSite=Strict`, and a change needs a header that other pages can not send.
+//! - Guessing is slow, and stops after a few times.
+//!
+//! Experimental.
+
+use crate::config::parser::Node;
+use crate::http::{BoxFut, Ctx, Handler, HandlerResult, Next, Req, Resp, full_body};
+use crate::saved::{Person, Saved};
+use crate::server::Server;
+use aws_lc_rs::digest;
+use base64::Engine;
+use bytes::Bytes;
+use http::{HeaderValue, Method, StatusCode, header};
+use parking_lot::Mutex;
+use serde_json::{Value, json};
+use std::collections::HashMap;
+use std::net::IpAddr;
+use std::sync::{Arc, LazyLock};
+use std::time::{Duration, Instant};
+
+/// A session ends this long after it was last used, and after this long in any case.
+const IDLE: Duration = Duration::from_secs(2 * 3600);
+const LONGEST: Duration = Duration::from_secs(24 * 3600);
+const SESSIONS: usize = 100;
+/// Wrong passwords from one address, and how long they count.
+const GUESSES: u32 = 5;
+const WINDOW: Duration = Duration::from_secs(15 * 60);
+const SHORTEST: usize = 12;
+
+struct Session {
+    name: String,
+    made: Instant,
+    used: Instant,
+}
+
+/// By the hash of the token. They are in memory only: a restart signs everybody out.
+static SESSIONS_NOW: LazyLock<Mutex<HashMap<[u8; 32], Session>>> = LazyLock::new(Default::default);
+static WRONG: LazyLock<Mutex<HashMap<IpAddr, (Instant, u32)>>> = LazyLock::new(Default::default);
+/// Each check takes a CPU for a while.
+static CHECKS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(2);
+
+fn sha(b: &[u8]) -> [u8; 32] {
+    let d = digest::digest(&digest::SHA256, b);
+    d.as_ref().try_into().expect("SHA-256 has 32 bytes")
+}
+
+fn begin(name: &str) -> Result<String, String> {
+    let mut b = [0u8; 32];
+    aws_lc_rs::rand::fill(&mut b).map_err(|_| "no random numbers")?;
+    let token = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(b);
+    let now = Instant::now();
+    let mut all = SESSIONS_NOW.lock();
+    all.retain(|_, s| alive(s, now));
+    if all.len() >= SESSIONS {
+        let oldest = all.iter().min_by_key(|(_, s)| s.used).map(|(k, _)| *k);
+        oldest.map(|k| all.remove(&k));
+    }
+    all.insert(
+        sha(token.as_bytes()),
+        Session {
+            name: name.into(),
+            made: now,
+            used: now,
+        },
+    );
+    Ok(token)
+}
+
+fn alive(s: &Session, now: Instant) -> bool {
+    now - s.used < IDLE && now - s.made < LONGEST
+}
+
+/// The one who signed in with this.
+fn known(token: &str) -> Option<String> {
+    let now = Instant::now();
+    let mut all = SESSIONS_NOW.lock();
+    match all.get_mut(&sha(token.as_bytes())) {
+        Some(s) if alive(s, now) => {
+            s.used = now;
+            Some(s.name.clone())
+        }
+        _ => None,
+    }
+}
+
+/// An IPv6 client has a whole /64.
+fn network(ip: IpAddr) -> IpAddr {
+    match ip.to_canonical() {
+        IpAddr::V6(v) => {
+            let mut s = v.segments();
+            s[4..].fill(0);
+            IpAddr::V6(s.into())
+        }
+        v => v,
+    }
+}
+
+/// Count a try. Or how long to wait until the next one.
+fn may_try(ip: IpAddr) -> Result<(), Duration> {
+    let now = Instant::now();
+    let mut all = WRONG.lock();
+    if all.len() > 10_000 {
+        all.retain(|_, (at, _)| now - *at < WINDOW);
+    }
+    let e = all.entry(network(ip)).or_insert((now, 0));
+    if now - e.0 >= WINDOW {
+        *e = (now, 0);
+    }
+    if e.1 >= GUESSES {
+        return Err(WINDOW - (now - e.0));
+    }
+    e.1 += 1;
+    Ok(())
+}
+
+/// Where this one is signed in, that ends.
+fn sign_out(name: &str) {
+    SESSIONS_NOW.lock().retain(|_, s| !same(&s.name, name));
+}
+
+/// What the admin API and those who may change things have under `/people`.
+pub async fn people(
+    server: &Arc<Server>,
+    method: &Method,
+    name: Option<&str>,
+    body: &[u8],
+) -> Option<Result<Value, String>> {
+    Some(match (method.as_str(), name) {
+        ("GET", _) => all_people(server),
+        ("POST", _) => put_person(server, body).await,
+        ("DELETE", Some(n)) => remove_person(server, n).await,
+        ("DELETE", None) => Err("which one? Say ?name=".into()),
+        _ => return None,
+    })
+}
+
+fn all_people(server: &Server) -> Result<Value, String> {
+    let s = Saved::load(&server.current.load().global.storage)?;
+    let all = s.people.iter();
+    let all: Vec<_> = all
+        .map(|p| json!({"name": p.name, "look": p.look}))
+        .collect();
+    Ok(json!({"people": all, "urls": urls(server)}))
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct NewPerson {
+    name: String,
+    /// Empty: as it was.
+    #[serde(default)]
+    password: String,
+    /// Left out: as it was, and for a new one everything.
+    #[serde(default)]
+    look: Option<bool>,
+    /// It must not be there yet.
+    #[serde(default)]
+    new: bool,
+}
+
+/// Somebody who can change things has to stay.
+fn somebody_left(s: &Saved) -> Result<(), String> {
+    match s.people.iter().any(|p| !p.look) {
+        true => Ok(()),
+        false => Err("somebody who can change things has to stay".into()),
+    }
+}
+
+async fn put_person(server: &Arc<Server>, body: &[u8]) -> Result<Value, String> {
+    let n: NewPerson = serde_json::from_slice(body)
+        .map_err(|e| format!("the request is not valid, at column {}", e.column()))?;
+    crate::sites::good_user(&n.name)?;
+    let hash = match n.password.as_str() {
+        "" => None,
+        p if p.chars().count() < SHORTEST => {
+            return Err(format!("the password needs at least {SHORTEST} letters"));
+        }
+        p => Some(crate::sites::hash(p.to_string()).await?),
+    };
+    let name = n.name.clone();
+    crate::saved::change(server, |s, _| {
+        let full = s.people.len() >= 200;
+        let old = s.people.iter_mut().find(|p| same(&p.name, &n.name));
+        match (old, hash) {
+            (Some(_), _) if n.new => return Err(format!("there is a {} already", n.name)),
+            (Some(p), hash) => {
+                p.hash = hash.unwrap_or(std::mem::take(&mut p.hash));
+                p.look = n.look.unwrap_or(p.look);
+            }
+            (None, None) => return Err("a password is needed".into()),
+            (None, Some(_)) if full => return Err("that are too many".into()),
+            (None, Some(hash)) => s.people.push(Person {
+                name: n.name,
+                hash,
+                look: n.look.unwrap_or(false),
+            }),
+        }
+        somebody_left(s)
+    })
+    .await?;
+    sign_out(&name);
+    WRONG.lock().clear();
+    Ok(json!({"urls": urls(server)}))
+}
+
+async fn remove_person(server: &Arc<Server>, name: &str) -> Result<Value, String> {
+    crate::saved::change(server, |s, _| {
+        let n = s.people.len();
+        s.people.retain(|p| p.name != name);
+        if n == s.people.len() {
+            return Err(format!("there is nobody called {}", name.escape_debug()));
+        }
+        somebody_left(s)
+    })
+    .await?;
+    sign_out(name);
+    Ok(json!({"removed": name}))
+}
+
+fn same(a: &str, b: &str) -> bool {
+    a.to_lowercase() == b.to_lowercase()
+}
+
+/// Where the interface is.
+fn urls(server: &Server) -> Vec<String> {
+    let rt = server.current.load();
+    let has = |n: &Node| n.name == "ui";
+    let with = rt.doc.sites.iter();
+    let with = with.filter(|s| s.directives.iter().any(has));
+    with.flat_map(|s| s.addresses.iter().map(|a| crate::ai::manage::url(&rt, a)))
+        .collect()
+}
+
+pub struct Ui {
+    files: HashMap<String, (Bytes, &'static str)>,
+    version: String,
+}
+
+impl Ui {
+    pub fn build(n: &Node) -> Result<Ui, String> {
+        if let Some(a) = n.args.first() {
+            return Err(format!("{}: ui takes nothing, not '{a}'", n.loc()));
+        }
+        if let Some(c) = n.children().first() {
+            return Err(format!("{}: unknown ui option '{}'", c.loc(), c.name));
+        }
+        let (version, files) =
+            crate::plugins::pages("ui").map_err(|e| format!("{}: {e}", n.loc()))?;
+        let mut all = HashMap::new();
+        for (name, b) in files {
+            let kind = match name.rsplit('.').next() {
+                Some("html") => "text/html; charset=utf-8",
+                Some("js") => "text/javascript; charset=utf-8",
+                Some("css") => "text/css; charset=utf-8",
+                Some("svg") => "image/svg+xml",
+                Some("woff2") => "font/woff2",
+                _ => continue,
+            };
+            all.insert(format!("/{name}"), (Bytes::from(b), kind));
+        }
+        let Some(index) = all.remove("/index.html") else {
+            return Err(format!("{}: the plugin ui has no page", n.loc()));
+        };
+        all.insert("/".into(), index);
+        Ok(Ui {
+            files: all,
+            version,
+        })
+    }
+
+    fn file(&self, path: &str) -> Resp {
+        let Some((b, kind)) = self.files.get(path) else {
+            return say(StatusCode::NOT_FOUND, json!({"error": "not found"}));
+        };
+        let mut r = http::Response::new(full_body(b.clone()));
+        let h = r.headers_mut();
+        h.insert(header::CONTENT_TYPE, HeaderValue::from_static(kind));
+        h.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-cache"));
+        r
+    }
+
+    async fn api(&self, req: Req, ctx: &mut Ctx) -> Resp {
+        let no = |s: StatusCode, m: &str| say(s, json!({"error": m}));
+        let host = host(&req);
+        // Without HTTPS the password could be read on the way. On this machine there is none.
+        let name = crate::http::strip_port(&host).to_ascii_lowercase();
+        let here = matches!(name.as_str(), "localhost" | "127.0.0.1" | "[::1]");
+        if !ctx.tls && !here {
+            return no(StatusCode::FORBIDDEN, "This page needs https.");
+        }
+        if !own_page(&req, &host) {
+            return no(StatusCode::FORBIDDEN, "This came from another page.");
+        }
+        let Some((server, control)) = crate::admin::server() else {
+            return no(StatusCode::SERVICE_UNAVAILABLE, "nginr is stopping.");
+        };
+        let cookie = if ctx.tls { "__Host-nginr" } else { "nginr" };
+        let token = crate::http::placeholder::cookie(&req, cookie).unwrap_or_default();
+        let (head, body) = req.into_parts();
+        let path = head
+            .uri
+            .path()
+            .strip_prefix("/api")
+            .unwrap_or("")
+            .to_string();
+        let get = head.method == Method::GET;
+        let storage = server.current.load().global.storage.clone();
+        let all = Saved::load(&storage).map(|s| s.people).unwrap_or_default();
+        // what somebody may do is looked up each time, so taking it away counts at once
+        let me = known(&token).and_then(|n| all.iter().find(|p| p.name == n).cloned());
+        if get && path == "/session" {
+            let v = json!({"in": me.is_some(), "ready": !all.is_empty(),
+                "name": me.as_ref().map(|p| &p.name), "look": me.as_ref().map(|p| p.look)});
+            return say(StatusCode::OK, v);
+        }
+        let login = head.method == Method::POST && path == "/login";
+        // nothing of a stranger is read but a password
+        if me.is_none() && !login {
+            return no(StatusCode::UNAUTHORIZED, "Sign in first.");
+        }
+        let may = match &me {
+            // asking a provider whether it is there changes nothing
+            Some(p) if p.look => get || matches!(&*path, "/logout" | "/password" | "/ai/check"),
+            _ => true,
+        };
+        if !may || (path == "/people" && me.as_ref().is_some_and(|p| p.look)) {
+            return no(StatusCode::FORBIDDEN, "You may look, but not change this.");
+        }
+        let max = if login { 4096 } else { 1 << 20 };
+        let body = match crate::http::read_body(body, max).await {
+            Ok(Some(b)) => b,
+            _ => return no(StatusCode::BAD_REQUEST, "The request could not be read."),
+        };
+        let field = |k: &str| {
+            let v: Value = serde_json::from_slice(&body).unwrap_or_default();
+            v[k].as_str().unwrap_or("").to_string()
+        };
+        match (head.method.as_str(), path.as_str()) {
+            ("POST", "/login") => {
+                if all.is_empty() {
+                    return no(
+                        StatusCode::BAD_REQUEST,
+                        "There is no password yet. Run `nginr ui password` on the server.",
+                    );
+                }
+                let name = field("user");
+                let p = all.into_iter().find(|p| same(&p.name, name.trim()));
+                // the log does not say which name: people type a password there by mistake
+                match check(ctx.client, p.as_ref(), field("password")).await {
+                    Ok(true) => {}
+                    Ok(false) => {
+                        tracing::warn!("ui: a wrong password from {}", ctx.client);
+                        return no(
+                            StatusCode::UNAUTHORIZED,
+                            "The name or the password is wrong.",
+                        );
+                    }
+                    Err(r) => return r,
+                }
+                let name = p.map(|p| p.name).unwrap_or_default();
+                let Ok(token) = begin(&name) else {
+                    return no(StatusCode::INTERNAL_SERVER_ERROR, "Something went wrong.");
+                };
+                tracing::info!("ui: {name} signed in from {}", ctx.client);
+                with_cookie(cookie, &token, ctx.tls)
+            }
+            ("POST", "/logout") => {
+                SESSIONS_NOW.lock().remove(&sha(token.as_bytes()));
+                with_cookie(cookie, "", ctx.tls)
+            }
+            ("POST", "/password") => {
+                match check(ctx.client, me.as_ref(), field("old")).await {
+                    Ok(true) => {}
+                    Ok(false) => {
+                        return no(StatusCode::BAD_REQUEST, "That is not the old password.");
+                    }
+                    Err(r) => return r,
+                }
+                let name = me.map(|p| p.name).unwrap_or_default();
+                let new = json!({"name": name, "password": field("new")}).to_string();
+                if field("new").is_empty() {
+                    return no(StatusCode::BAD_REQUEST, "A new password is needed.");
+                }
+                let work = async move { put_person(&server, new.as_bytes()).await };
+                match control.spawn(work).await {
+                    // elsewhere it is over, here it goes on
+                    Ok(Ok(_)) => match begin(&name) {
+                        Ok(t) => {
+                            tracing::info!("ui: {name} has a new password");
+                            with_cookie(cookie, &t, ctx.tls)
+                        }
+                        Err(e) => no(StatusCode::INTERNAL_SERVER_ERROR, &e),
+                    },
+                    Ok(Err(e)) => no(StatusCode::BAD_REQUEST, &e),
+                    Err(_) => no(StatusCode::INTERNAL_SERVER_ERROR, "Something went wrong."),
+                }
+            }
+            ("GET", "/state") => {
+                let mut v = state(&server);
+                v["ui"] = self.version.as_str().into();
+                say(StatusCode::OK, v)
+            }
+            _ => {
+                let q = head.uri.query().unwrap_or("");
+                let name = crate::http::placeholder::query_param(q, "name");
+                let me = me.map(|p| p.name).unwrap_or_default();
+                if path == "/people" && name.as_deref() == Some(&me) {
+                    return no(StatusCode::BAD_REQUEST, "You can not remove yourself.");
+                }
+                let from = ctx.client;
+                // a change starts listeners and tasks, which belong to the control threads and
+                // not to the one that serves this
+                let work = async move {
+                    let name = name.as_deref();
+                    let r = match path.as_str() {
+                        "/people" => people(&server, &head.method, name, &body).await,
+                        _ => crate::manage::route(&server, &head.method, &path, name, &body).await,
+                    };
+                    // what was sent can have a key in it and is not for the log
+                    if !get && path != "/ai/check" && matches!(r, Some(Ok(_))) {
+                        let v: Value = serde_json::from_slice(&body).unwrap_or_default();
+                        let what = name.or(v["name"].as_str()).or(v["address"].as_str());
+                        let what = what.unwrap_or("").escape_debug();
+                        tracing::info!("ui: {me} from {from}: {} {path} {what}", head.method);
+                    }
+                    r
+                };
+                match control.spawn(work).await {
+                    Ok(Some(Ok(v))) => say(StatusCode::OK, v),
+                    Ok(Some(Err(e))) => no(StatusCode::BAD_REQUEST, &e),
+                    Ok(None) => no(StatusCode::NOT_FOUND, "not found"),
+                    Err(_) => no(StatusCode::INTERNAL_SERVER_ERROR, "Something went wrong."),
+                }
+            }
+        }
+    }
+}
+
+fn host(req: &Req) -> String {
+    let h = req.uri().authority().map(|a| a.as_str());
+    let h = h.or_else(|| req.headers().get(header::HOST)?.to_str().ok());
+    h.unwrap_or("").to_string()
+}
+
+/// A page of another site can make a browser send requests, but not with this header, and the
+/// browser says where they come from.
+fn own_page(req: &Req, host: &str) -> bool {
+    let get = |k: &str| req.headers().get(k).and_then(|v| v.to_str().ok());
+    let site = get("sec-fetch-site").is_none_or(|s| s == "same-origin" || s == "none");
+    let origin = get("origin").is_none_or(|o| {
+        o.split_once("://")
+            .is_some_and(|(_, o)| o.eq_ignore_ascii_case(host))
+    });
+    site && origin && (req.method() == Method::GET || get("x-nginr") == Some("ui"))
+}
+
+/// Is it the password of this one? An error says to wait.
+async fn check(ip: IpAddr, who: Option<&Person>, given: String) -> Result<bool, Resp> {
+    if let Err(wait) = may_try(ip) {
+        let m = wait.as_secs().div_ceil(60);
+        let e = json!({"error": format!("Too many wrong passwords. Try again in {m} minutes.")});
+        let mut r = say(StatusCode::TOO_MANY_REQUESTS, e);
+        let v = HeaderValue::from(wait.as_secs().max(1));
+        r.headers_mut().insert(header::RETRY_AFTER, v);
+        return Err(r);
+    }
+    let turn = CHECKS.acquire().await;
+    let hash = who.map(|p| p.hash.clone());
+    let run = tokio::task::spawn_blocking(move || {
+        let _turn = turn;
+        // for a name that is not there it takes as long, so nobody learns the names
+        static NOBODY: LazyLock<String> =
+            LazyLock::new(|| bcrypt::hash("nobody", 12).unwrap_or_default());
+        let there = hash.is_some();
+        let hash = hash.unwrap_or_else(|| NOBODY.clone());
+        bcrypt::verify(given, &hash).unwrap_or(false) && there
+    });
+    let ok = run.await.unwrap_or(false);
+    if ok {
+        WRONG.lock().remove(&network(ip));
+    }
+    Ok(ok)
+}
+
+fn with_cookie(name: &str, token: &str, tls: bool) -> Resp {
+    let mut r = say(StatusCode::OK, json!({"in": !token.is_empty()}));
+    let age = if token.is_empty() {
+        0
+    } else {
+        LONGEST.as_secs()
+    };
+    let secure = if tls { "; Secure" } else { "" };
+    let v = format!("{name}={token}; Path=/; HttpOnly; SameSite=Strict; Max-Age={age}{secure}");
+    if let Ok(v) = HeaderValue::from_str(&v) {
+        r.headers_mut().insert(header::SET_COOKIE, v);
+    }
+    r
+}
+
+fn say(status: StatusCode, v: Value) -> Resp {
+    let mut r = http::Response::new(full_body(v.to_string()));
+    *r.status_mut() = status;
+    let h = r.headers_mut();
+    h.insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("application/json"),
+    );
+    h.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    r
+}
+
+/// The numbers of the first page.
+fn state(server: &Server) -> Value {
+    use crate::metrics::*;
+    let bans: Vec<_> = crate::http::handlers::ban::list()
+        .into_iter()
+        .take(500)
+        .map(|(ip, left)| json!({"client": ip, "seconds_left": left}))
+        .collect();
+    json!({
+        "version": env!("CARGO_PKG_VERSION"),
+        "active": server.active_connections(),
+        "requests": REQUESTS.get(),
+        "status": STATUS.iter().map(|c| c.get()).collect::<Vec<_>>(),
+        "blocked": {
+            "firewall": WAF_BLOCKED.get(), "rate": RATE_LIMITED.get(),
+            "bans": BANS.get(), "crowdsec": CROWDSEC_BLOCKED.get(),
+        },
+        "cache": {"hits": CACHE_HITS.get(), "misses": CACHE_MISSES.get()},
+        "sites": crate::metrics::sites(),
+        "upstreams": crate::proxy::upstream::status_all(),
+        "certificates": crate::tls::STORE.names(),
+        "bans": bans,
+        "tokens": crate::ai::stats::all(),
+    })
+}
+
+const POLICY: &str = "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' data:; \
+     font-src 'self'; connect-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'";
+
+impl Handler for Ui {
+    fn handle<'a>(
+        &'a self,
+        req: Req,
+        ctx: &'a mut Ctx,
+        _next: Next<'a>,
+    ) -> BoxFut<'a, HandlerResult> {
+        ctx.private = true;
+        Box::pin(async move {
+            let path = req.uri().path().to_string();
+            let mut r = if path.starts_with("/api/") {
+                self.api(req, ctx).await
+            } else if matches!(*req.method(), Method::GET | Method::HEAD) {
+                self.file(&path)
+            } else {
+                say(
+                    StatusCode::METHOD_NOT_ALLOWED,
+                    json!({"error": "not allowed"}),
+                )
+            };
+            let h = r.headers_mut();
+            for (k, v) in [
+                ("content-security-policy", POLICY),
+                ("x-content-type-options", "nosniff"),
+                ("x-frame-options", "DENY"),
+                ("referrer-policy", "no-referrer"),
+                ("cross-origin-opener-policy", "same-origin"),
+                ("cross-origin-resource-policy", "same-origin"),
+                ("x-robots-tag", "noindex"),
+            ] {
+                h.insert(k, HeaderValue::from_static(v));
+            }
+            Ok(r)
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn guessing_stops() {
+        let ip: IpAddr = "2001:db8:1:2::1".parse().unwrap();
+        for _ in 0..GUESSES {
+            may_try(ip).unwrap();
+        }
+        // the same network with another address
+        assert!(may_try("2001:db8:1:2:9::9".parse().unwrap()).is_err());
+        assert!(may_try("2001:db8:1:3::1".parse().unwrap()).is_ok());
+        assert!(may_try("192.0.2.1".parse().unwrap()).is_ok());
+    }
+
+    #[test]
+    fn a_session_is_only_its_token() {
+        let t = begin("a").unwrap();
+        assert_eq!(known(&t).as_deref(), Some("a"));
+        for bad in ["", &t[1..], &t.to_lowercase()] {
+            assert!(known(bad).is_none());
+        }
+        SESSIONS_NOW.lock().remove(&sha(t.as_bytes()));
+        assert!(known(&t).is_none());
+    }
+}

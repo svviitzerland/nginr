@@ -1,5 +1,5 @@
 //! What nginr was told while it runs, by the command line and not by the config: providers
-//! of AI models with their keys, and keys for clients. One file in the storage directory.
+//! of AI models with their keys, keys for clients, and sites. One file in the storage directory.
 //!
 //! Keys of providers are encrypted, with AES-256-GCM and a secret in a file of its own.
 //! That helps when one file gets out without the other: in a backup, a repository, a
@@ -15,6 +15,7 @@ use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 const FILE: &str = "saved.json";
 const SECRET: &str = "secret.key";
@@ -27,6 +28,11 @@ pub struct Saved {
     pub keys: Vec<Key>,
     #[serde(default)]
     pub models: Vec<Model>,
+    #[serde(default)]
+    pub sites: Vec<Site>,
+    /// Who may use the web interface.
+    #[serde(default)]
+    pub people: Vec<Person>,
     /// What a newer version wrote. It is still there after going back and forth.
     #[serde(flatten)]
     rest: serde_json::Map<String, serde_json::Value>,
@@ -73,6 +79,47 @@ pub struct Model {
     pub targets: Vec<String>,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Site {
+    pub address: String,
+    /// `proxy`, `redirect` or `ai`.
+    pub kind: String,
+    #[serde(default)]
+    pub to: Vec<String>,
+    #[serde(default)]
+    pub firewall: bool,
+    /// Only these addresses get in. Empty: all.
+    #[serde(default)]
+    pub allow: Vec<String>,
+    #[serde(default)]
+    pub rate: Option<String>,
+    #[serde(default)]
+    pub login: Option<Login>,
+    #[serde(default)]
+    pub off: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Person {
+    pub name: String,
+    /// bcrypt
+    pub hash: String,
+    /// May look and change nothing. One that does not say so in the file may not either.
+    #[serde(default = "yes")]
+    pub look: bool,
+}
+
+fn yes() -> bool {
+    true
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Login {
+    pub user: String,
+    /// bcrypt
+    pub hash: String,
+}
+
 impl Provider {
     pub fn new(
         name: &str,
@@ -92,6 +139,11 @@ impl Provider {
 
     pub fn has_key(&self) -> bool {
         self.key.is_some()
+    }
+
+    /// Take the key of what was there. It opens only if name, kind and addresses are the same.
+    pub fn keep_key(&mut self, old: &Provider) {
+        (self.key, self.hint) = (old.key.clone(), old.hint.clone());
     }
 
     fn bound_to(&self) -> String {
@@ -148,6 +200,27 @@ impl Saved {
         let s = serde_json::to_string_pretty(self).map_err(|e| e.to_string())?;
         crate::tls::internal::write_private(&storage.join(FILE), &s)
     }
+}
+
+/// One change at a time.
+static TURN: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+/// Change what is saved and build the config again with it. If that fails nothing changes.
+pub async fn change<T>(
+    server: &Arc<crate::server::Server>,
+    f: impl FnOnce(&mut Saved, &Path) -> Result<T, String>,
+) -> Result<T, String> {
+    let _turn = TURN.lock().await;
+    let storage = server.current.load().global.storage.clone();
+    let old = Saved::load(&storage)?;
+    let mut new = old.clone();
+    let out = f(&mut new, &storage)?;
+    new.store(&storage)?;
+    if let Err(e) = server.rebuild().await {
+        old.store(&storage)?;
+        return Err(e);
+    }
+    Ok(out)
 }
 
 fn secret(storage: &Path, create: bool) -> Result<LessSafeKey, String> {

@@ -26,6 +26,16 @@ pub fn failed(model: &str, target: &str) {
     *all.entry([model, target].map(String::from)).or_default() += 1;
 }
 
+pub fn all() -> Vec<serde_json::Value> {
+    let all = ANSWERED.lock();
+    all.iter()
+        .map(|([key, model, target], n)| {
+            serde_json::json!({"key": key, "model": model, "target": target,
+                "requests": n[0], "input": n[1], "cached": n[2], "output": n[3]})
+        })
+        .collect()
+}
+
 pub fn render(s: &mut String) {
     use crate::metrics::label;
     let all = ANSWERED.lock().clone();
