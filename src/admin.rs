@@ -203,7 +203,7 @@ async fn route(req: http::Request<Incoming>, server: Arc<Server>) -> Resp {
         ),
         (Method::GET, "/config.json") => json(
             StatusCode::OK,
-            serde_json::to_value(&server.current.load().doc).unwrap_or_default(),
+            serde_json::to_value(without_keys(&server.current.load().doc)).unwrap_or_default(),
         ),
         (Method::POST, "/load") => {
             let body = match req.into_body().collect().await {
@@ -294,6 +294,25 @@ async fn route(req: http::Request<Incoming>, server: Arc<Server>) -> Resp {
             serde_json::json!({"error": "not found"}),
         ),
     }
+}
+
+/// The config without the keys of AI providers. They came out of the environment, so whoever
+/// can read the config has not seen them yet.
+fn without_keys(doc: &crate::config::parser::Document) -> crate::config::parser::Document {
+    fn walk(nodes: &mut [crate::config::parser::Node], provider: bool) {
+        for n in nodes {
+            if provider && n.name == "key" {
+                n.args = vec!["(hidden)".into()];
+            }
+            let inside = n.name == "provider";
+            walk(n.block.as_deref_mut().unwrap_or(&mut []), inside);
+        }
+    }
+    let mut doc = doc.clone();
+    for s in &mut doc.sites {
+        walk(&mut s.directives, false);
+    }
+    doc
 }
 
 fn esc(s: &str) -> String {

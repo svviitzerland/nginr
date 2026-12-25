@@ -102,6 +102,12 @@ enum Cmd {
         #[arg(long, default_value_t = 12)]
         cost: u32,
     },
+    /// Make a key for a client of `ai` (experimental)
+    AiKey {
+        /// What the key is for, shown in logs and metrics
+        #[arg(default_value = "app")]
+        name: String,
+    },
     /// Convert an nginx config into an Nginrfile
     Adapt {
         /// Path to nginx.conf (or a sites-enabled file)
@@ -353,6 +359,17 @@ fn main() {
                 }
             }
         }
+        Cmd::AiKey { name } => match nginr::ai::keys::create() {
+            Ok((key, hash)) => {
+                println!("For the client, shown only now:\n\n    {key}\n");
+                println!("For the ai block of the Nginrfile:\n\n    key {name} {hash}\n");
+                0
+            }
+            Err(e) => {
+                eprintln!("{e}");
+                1
+            }
+        },
         Cmd::Adapt { nginx, out } => adapt(&nginx, out.as_deref()),
         Cmd::Add { plugins } => plugin_work(async {
             let mut code = 0;

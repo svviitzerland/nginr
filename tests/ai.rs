@@ -1,0 +1,727 @@
+//! `ai`: the providers are played by small servers here.
+
+use nginr::server::Server;
+use serde_json::{Value, json};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::{TcpListener, TcpStream};
+
+mod common;
+use common::free_port;
+
+/// A provider that answers with what `f` makes of the head and the body.
+struct Fake {
+    port: u16,
+    got: Arc<Mutex<Vec<(String, Value)>>>,
+}
+
+impl Fake {
+    async fn new(f: impl Fn(&str, &Value) -> String + Send + Sync + 'static) -> Fake {
+        let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = l.local_addr().unwrap().port();
+        let got = Arc::new(Mutex::new(Vec::new()));
+        let (f, all) = (Arc::new(f), got.clone());
+        tokio::spawn(async move {
+            while let Ok((mut s, _)) = l.accept().await {
+                let (f, all) = (f.clone(), all.clone());
+                tokio::spawn(async move {
+                    let (head, body) = read(&mut s).await;
+                    let v: Value = serde_json::from_slice(&body).unwrap_or_default();
+                    let r = f(&head, &v);
+                    all.lock().unwrap().push((head.to_ascii_lowercase(), v));
+                    // `~` is a pause
+                    for part in r.split('~') {
+                        if s.write_all(part.as_bytes()).await.is_err() {
+                            return;
+                        }
+                        tokio::time::sleep(Duration::from_millis(150)).await;
+                    }
+                });
+            }
+        });
+        Fake { port, got }
+    }
+    fn count(&self) -> usize {
+        self.got.lock().unwrap().len()
+    }
+    fn last(&self) -> (String, Value) {
+        self.got.lock().unwrap().last().unwrap().clone()
+    }
+}
+
+async fn read(s: &mut TcpStream) -> (String, Vec<u8>) {
+    let mut buf = Vec::new();
+    let mut b = [0u8; 8192];
+    loop {
+        let text = String::from_utf8_lossy(&buf).into_owned();
+        if let Some((head, _)) = text.split_once("\r\n\r\n") {
+            let len: usize = head
+                .to_ascii_lowercase()
+                .lines()
+                .find_map(|l| l.strip_prefix("content-length:")?.trim().parse().ok())
+                .unwrap_or(0);
+            if buf.len() >= head.len() + 4 + len {
+                return (head.into(), buf[head.len() + 4..].to_vec());
+            }
+        }
+        match s.read(&mut b).await {
+            Ok(n) if n > 0 => buf.extend_from_slice(&b[..n]),
+            _ => return (text, vec![]),
+        }
+    }
+}
+
+fn whole(status: &str, more: &str, v: Value) -> String {
+    let v = v.to_string();
+    format!(
+        "HTTP/1.1 {status}\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n{more}\r\n{v}",
+        v.len()
+    )
+}
+
+fn stream(events: &str) -> String {
+    format!(
+        "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\nconnection: close\r\n\r\n{events}"
+    )
+}
+
+fn chat(text: &str) -> Value {
+    json!({
+        "id": "c1", "object": "chat.completion", "created": 1, "model": "real",
+        "choices": [{"index": 0, "finish_reason": "stop",
+            "message": {"role": "assistant", "content": text}}],
+        "usage": {"prompt_tokens": 10, "completion_tokens": 5, "total_tokens": 15},
+    })
+}
+
+fn message(text: &str) -> Value {
+    json!({
+        "id": "m1", "type": "message", "role": "assistant", "model": "real",
+        "content": [{"type": "text", "text": text}], "stop_reason": "end_turn",
+        "stop_sequence": null, "usage": {"input_tokens": 10, "output_tokens": 5},
+    })
+}
+
+struct Nginr {
+    port: u16,
+    _server: Arc<Server>,
+}
+
+fn config(port: u16, ai: &str) -> String {
+    let dir = tempfile::tempdir().unwrap().keep();
+    format!(
+        "{{\n\tadmin off\n\tstorage {}\n}}\n:{port} {{\n\tai {{\n{ai}\n\t}}\n\trespond /hello hi\n}}\n",
+        dir.display()
+    )
+}
+
+async fn nginr(ai: &str) -> Nginr {
+    nginr::init_crypto();
+    let port = free_port();
+    let src = config(port, ai);
+    let rt = nginr::config::build::load_str(&src, "test").unwrap_or_else(|e| panic!("{e}\n{src}"));
+    let s = Server::new(rt, None);
+    s.start().await.unwrap();
+    Nginr { port, _server: s }
+}
+
+fn refuses(ai: &str) -> String {
+    nginr::init_crypto();
+    match nginr::config::build::load_str(&config(1, ai), "test") {
+        Ok(_) => panic!("this loads:\n{ai}"),
+        Err(e) => e,
+    }
+}
+
+impl Nginr {
+    async fn send(
+        &self,
+        method: &str,
+        path: &str,
+        headers: &[(&str, &str)],
+        body: &str,
+    ) -> (u16, String, String) {
+        let mut r = format!(
+            "{method} {path} HTTP/1.1\r\nHost: a.test\r\nConnection: close\r\nContent-Length: {}\r\n",
+            body.len()
+        );
+        for (k, v) in headers {
+            r += &format!("{k}: {v}\r\n");
+        }
+        let r = r + "\r\n" + body;
+        let mut s = TcpStream::connect(("127.0.0.1", self.port)).await.unwrap();
+        s.write_all(r.as_bytes()).await.unwrap();
+        let mut out = Vec::new();
+        tokio::time::timeout(Duration::from_secs(10), s.read_to_end(&mut out))
+            .await
+            .expect("an answer in time")
+            .unwrap();
+        let out = String::from_utf8(out).unwrap();
+        let (head, body) = out.split_once("\r\n\r\n").expect("a head");
+        let body = match head
+            .to_ascii_lowercase()
+            .contains("transfer-encoding: chunked")
+        {
+            true => unchunk(body),
+            false => body.into(),
+        };
+        let status = head.split(' ').nth(1).unwrap().parse().unwrap();
+        (status, head.to_ascii_lowercase(), body)
+    }
+
+    async fn ask(&self, path: &str, key: &str, body: Value) -> (u16, Value) {
+        let k = format!("Bearer {key}");
+        let (s, _, b) = self
+            .send("POST", path, &[("Authorization", &k)], &body.to_string())
+            .await;
+        (s, serde_json::from_str(&b).unwrap_or(b.into()))
+    }
+}
+
+fn unchunk(mut b: &str) -> String {
+    let mut out = String::new();
+    while let Some((n, rest)) = b.split_once("\r\n") {
+        let n = usize::from_str_radix(n, 16).unwrap();
+        out += &rest[..n];
+        b = rest[n..].trim_start_matches("\r\n");
+    }
+    out
+}
+
+fn events(s: &str) -> Vec<Value> {
+    s.lines()
+        .filter_map(|l| l.strip_prefix("data: "))
+        .map(|d| serde_json::from_str(d).unwrap_or(d.into()))
+        .collect()
+}
+
+const CHAT: &str = "/v1/chat/completions";
+const MESSAGES: &str = "/v1/messages";
+
+fn hello(model: &str) -> Value {
+    json!({"model": model, "messages": [{"role": "user", "content": "hi"}]})
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn only_with_a_key_and_nothing_else_gets_through() {
+    let up = Fake::new(|_, _| {
+        whole(
+            "200 OK",
+            "set-cookie: a=b\r\nopenai-organization: secret-org\r\n",
+            chat("yes"),
+        )
+    })
+    .await;
+    let (key, hash) = nginr::ai::keys::create().unwrap();
+    let (other, other_hash) = nginr::ai::keys::create().unwrap();
+    let n = nginr(&format!(
+        "key web {hash}\nkey small {other_hash} {{\nmodels local\n}}\n\
+         model smart up/big\nmodel local up/little\nmodel free-* up/*\n\
+         provider up http://127.0.0.1:{} {{\nkey sk-provider\n}}",
+        up.port
+    ))
+    .await;
+    // no key, a wrong one, on each path
+    for path in [
+        CHAT,
+        MESSAGES,
+        "/v1/responses",
+        "/v1/embeddings",
+        "/v1/messages/count_tokens",
+    ] {
+        let (s, h, b) = n.send("POST", path, &[], &hello("smart").to_string()).await;
+        assert_eq!(s, 401, "{path} {b}");
+        assert!(
+            h.contains("www-authenticate") && b.contains("\"error\""),
+            "{h}"
+        );
+        assert_eq!(n.ask(path, "nginr-wrong", hello("smart")).await.0, 401);
+    }
+    assert_eq!(n.send("GET", "/v1/models", &[], "").await.0, 401);
+    assert_eq!(up.count(), 0);
+
+    let bearer = format!("Bearer {key}");
+    let headers = [
+        ("Authorization", bearer.as_str()),
+        ("Cookie", "session=1"),
+        ("X-Forwarded-For", "1.1.1.1"),
+        ("OpenAI-Organization", "mine"),
+        ("X-Secret", "2"),
+    ];
+    let body = r#"{"model":"smart","messages":[{"role":"user","content":"hi"}],"top_p":1.0}"#;
+    let (s, h, b) = n.send("POST", CHAT, &headers, body).await;
+    assert_eq!(s, 200, "{b}");
+    assert!(b.contains("yes"));
+    assert!(
+        !h.contains("set-cookie") && !h.contains("secret-org"),
+        "{h}"
+    );
+    assert!(h.contains("cache-control: no-store"), "{h}");
+    let (head, got) = up.last();
+    assert!(head.starts_with("post /v1/chat/completions "), "{head}");
+    assert!(head.contains("authorization: bearer sk-provider"), "{head}");
+    for no in [
+        "cookie",
+        "forwarded",
+        "organization",
+        "x-secret",
+        &key.to_lowercase(),
+    ] {
+        assert!(!head.contains(no), "{no}: {head}");
+    }
+    assert_eq!(got["model"], "big");
+
+    // the models of a key, and no difference between forbidden and missing
+    let (s, v) = n.ask(CHAT, &other, hello("smart")).await;
+    let missing = n.ask(CHAT, &other, hello("nothing")).await;
+    assert_eq!((s, v), missing);
+    assert_eq!(s, 404);
+    assert_eq!(n.ask(CHAT, &other, hello("free-x")).await.0, 404);
+    assert_eq!(n.ask(CHAT, &other, hello("local")).await.0, 200);
+    let k = format!("Bearer {other}");
+    let (_, _, b) = n
+        .send("GET", "/v1/models", &[("authorization", &k)], "")
+        .await;
+    let v: Value = serde_json::from_str(&b).unwrap();
+    assert_eq!(v["data"].as_array().unwrap().len(), 1, "{v}");
+    assert_eq!(v["data"][0]["id"], "local");
+    let get = |p: &'static str| n.send("GET", p, &headers[..1], "");
+    assert_eq!(get("/v1/models/smart").await.0, 200);
+    assert_eq!(get("/v1/models/none").await.0, 404);
+
+    // a star takes the name along
+    assert_eq!(n.ask(CHAT, &key, hello("free-x")).await.0, 200);
+    assert_eq!(up.last().1["model"], "x");
+
+    let before = up.count();
+    for bad in [
+        r#"{"model":"smart","model":"local"}"#,
+        r#"{"messages":[]}"#,
+        r#"{"model":7}"#,
+        "nonsense",
+        r#"{"model":"smart","background":true}"#,
+    ] {
+        assert_eq!(
+            n.send("POST", CHAT, &headers[..1], bad).await.0,
+            400,
+            "{bad}"
+        );
+    }
+    let zipped = [headers[0], ("Content-Encoding", "gzip")];
+    assert_eq!(n.send("POST", CHAT, &zipped, body).await.0, 415);
+    assert_eq!(n.send("GET", CHAT, &headers[..1], "").await.0, 405);
+    // what is not ours is the site's
+    assert_eq!(n.send("GET", "/hello", &[], "").await.2, "hi");
+    assert_eq!(
+        n.send("POST", "/v1/files", &headers[..1], "{}").await.0,
+        404
+    );
+    assert_eq!(up.count(), before);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_next_one_takes_over() {
+    let down = free_port();
+    let busy = Fake::new(|_, _| {
+        whole(
+            "429 Too Many Requests",
+            "retry-after: 60\r\n",
+            json!({"error": {"message": "slow down"}}),
+        )
+    })
+    .await;
+    let locked = Fake::new(|_, _| {
+        whole(
+            "401 Unauthorized",
+            "",
+            json!({"error": {"message": "bad key sk-1234"}}),
+        )
+    })
+    .await;
+    // says yes first and fails then
+    let late = Fake::new(|_, _| {
+        stream("event: error\ndata: {\"type\":\"error\",\"error\":{\"type\":\"overloaded_error\",\"message\":\"x\"}}\n\n")
+    })
+    .await;
+    let moved = Fake::new(|_, _| {
+        "HTTP/1.1 307 Moved\r\nlocation: http://127.0.0.1:1/\r\ncontent-length: 0\r\n\r\n".into()
+    })
+    .await;
+    let good = Fake::new(|_, b| match b["stream"] == true {
+        true => stream("data: {\"id\":\"1\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"good\"}}]}\n\ndata: [DONE]\n\n"),
+        false => whole("200 OK", "", chat("good")),
+    })
+    .await;
+    let picky = Fake::new(|_, _| {
+        whole(
+            "400 Bad Request",
+            "",
+            json!({"error": {"message": "too long", "code": "context_length_exceeded"}}),
+        )
+    })
+    .await;
+    let n = nginr(&format!(
+        "public\n\
+         provider down http://127.0.0.1:{down}\nprovider busy http://127.0.0.1:{}\n\
+         provider locked http://127.0.0.1:{}\nprovider late http://127.0.0.1:{} {{\nformat anthropic\n}}\n\
+         provider moved http://127.0.0.1:{}\nprovider good http://127.0.0.1:{}\nprovider picky http://127.0.0.1:{}\n\
+         model all down/a busy/b locked/c moved/d good/e\nmodel stream late/a good/b\n\
+         model picky picky/a good/b\nmodel busy busy/x\nmodel locked locked/x",
+        busy.port, locked.port, late.port, moved.port, good.port, picky.port
+    ))
+    .await;
+    let (s, v) = n.ask(CHAT, "", hello("all")).await;
+    assert_eq!(
+        (s, &v["choices"][0]["message"]["content"]),
+        (200, &json!("good")),
+        "{v}"
+    );
+    assert_eq!((busy.count(), locked.count(), moved.count()), (1, 1, 1));
+    // those that failed are left alone now
+    assert_eq!(n.ask(CHAT, "", hello("all")).await.0, 200);
+    assert_eq!((busy.count(), locked.count(), moved.count()), (1, 1, 1));
+
+    let mut r = hello("stream");
+    r["stream"] = true.into();
+    let (s, _, b) = n.send("POST", CHAT, &[], &r.to_string()).await;
+    assert!(
+        s == 200 && b.contains("good") && !b.contains("overloaded"),
+        "{b}"
+    );
+    assert_eq!(late.count(), 1);
+
+    // a mistake in the request is the client's to hear about
+    let before = good.count();
+    let (s, v) = n.ask(CHAT, "", hello("picky")).await;
+    assert_eq!(
+        (s, &v["error"]["code"]),
+        (400, &json!("context_length_exceeded")),
+        "{v}"
+    );
+    assert_eq!(v["error"]["message"], "too long");
+    assert_eq!(good.count(), before);
+
+    // nobody left: the reason, but nothing the provider said about our key
+    let (s, h, _) = n.send("POST", CHAT, &[], &hello("busy").to_string()).await;
+    assert!(s == 429 && h.contains("retry-after: 60"), "{h}");
+    let (s, v) = n.ask(MESSAGES, "", hello("locked")).await;
+    assert_eq!((s, &v["error"]["type"]), (502, &json!("api_error")));
+    assert!(!v.to_string().contains("sk-1234"), "{v}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn each_client_speaks_its_own_language() {
+    let claude = Fake::new(|_, b| match b["stream"] == true {
+        true => stream(
+            "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"m\",\"model\":\"c\",\"usage\":{\"input_tokens\":3,\"output_tokens\":1}}}\n\n~\
+             event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\n\
+             event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"from \"}}\n\nevent: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,~\"delta\":{\"type\":\"text_delta\",\"text\":\"claude\"}}\n\n\
+             event: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":4}}\n\n\
+             event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n",
+        ),
+        false => whole("200 OK", "", message("from claude")),
+    })
+    .await;
+    let gpt = Fake::new(|_, b| match b["stream"] == true {
+        true => stream(
+            "data: {\"id\":\"c\",\"model\":\"g\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"from \"},\"finish_reason\":null}]}\n\n~\
+             data: {\"id\":\"c\",\"model\":\"g\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"gpt\"},\"finish_reason\":null}]}\n\n\
+             data: {\"id\":\"c\",\"model\":\"g\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n\
+             data: {\"id\":\"c\",\"model\":\"g\",\"choices\":[],\"usage\":{\"prompt_tokens\":3,\"completion_tokens\":2}}\n\ndata: [DONE]\n\n",
+        ),
+        false => whole("200 OK", "", chat("from gpt")),
+    })
+    .await;
+    let cut = Fake::new(|_, _| {
+        stream("data: {\"id\":\"c\",\"model\":\"g\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"half\"}}]}\n\n")
+    })
+    .await;
+    let n = nginr(&format!(
+        "public\nprovider claude http://127.0.0.1:{} {{\nkey k1\nformat anthropic\n}}\n\
+         provider gpt http://127.0.0.1:{}/api/ {{\nkey k2\n}}\nprovider both http://127.0.0.1:{} {{\nformat openai anthropic\n}}\n\
+         provider cut http://127.0.0.1:{}\n\
+         model claude claude/c\nmodel gpt gpt/g\nmodel both both/b\nmodel cut cut/c",
+        claude.port, gpt.port, claude.port, cut.port
+    ))
+    .await;
+    let (s, v) = n.ask(CHAT, "", hello("claude")).await;
+    assert_eq!(
+        (s, &v["choices"][0]["message"]["content"]),
+        (200, &json!("from claude")),
+        "{v}"
+    );
+    let (head, b) = claude.last();
+    assert!(
+        head.starts_with("post /v1/messages ") && head.contains("x-api-key: k1"),
+        "{head}"
+    );
+    assert!(head.contains("anthropic-version: 2023-06-01"), "{head}");
+    assert_eq!((&b["max_tokens"], &b["model"]), (&json!(8192), &json!("c")));
+
+    let mut r = hello("gpt");
+    r["max_tokens"] = 50.into();
+    let (s, v) = n.ask(MESSAGES, "", r.clone()).await;
+    assert_eq!(
+        (s, &v["content"][0]["text"]),
+        (200, &json!("from gpt")),
+        "{v}"
+    );
+    let (head, b) = gpt.last();
+    assert!(
+        head.starts_with("post /api/chat/completions ") && head.contains("bearer k2"),
+        "{head}"
+    );
+    assert_eq!(b["max_tokens"], 50);
+
+    // streams, in both directions
+    r["stream"] = true.into();
+    let (_, h, b) = n.send("POST", MESSAGES, &[], &r.to_string()).await;
+    assert!(h.contains("content-type: text/event-stream"), "{h}");
+    let ev = events(&b);
+    let said: String = ev
+        .iter()
+        .filter_map(|e| e["delta"]["text"].as_str())
+        .collect();
+    assert_eq!(said, "from gpt");
+    assert_eq!(ev.last().unwrap()["type"], "message_stop");
+    assert_eq!(ev[ev.len() - 2]["usage"]["output_tokens"], 2);
+    let mut r = hello("claude");
+    r["stream"] = true.into();
+    let (_, _, b) = n.send("POST", CHAT, &[], &r.to_string()).await;
+    let ev = events(&b);
+    let said: String = ev
+        .iter()
+        .filter_map(|e| e["choices"][0]["delta"]["content"].as_str())
+        .collect();
+    assert_eq!(
+        (said.as_str(), ev.last().unwrap()),
+        ("from claude", &json!("[DONE]"))
+    );
+    // nobody asked for the usage
+    assert!(!b.contains("usage"), "{b}");
+
+    // the same language is passed on as it is, but the usage is asked for and taken out
+    let mut r = hello("gpt");
+    r["stream"] = true.into();
+    let (_, _, b) = n.send("POST", CHAT, &[], &r.to_string()).await;
+    assert_eq!(gpt.last().1["stream_options"]["include_usage"], true);
+    assert!(
+        b.ends_with("data: [DONE]\n\n") && !b.contains("usage"),
+        "{b}"
+    );
+    r["stream_options"] = json!({"include_usage": true});
+    let (_, _, b) = n.send("POST", CHAT, &[], &r.to_string()).await;
+    assert!(b.contains("\"prompt_tokens\":3"), "{b}");
+
+    // one that speaks both gets what the client speaks
+    n.ask(MESSAGES, "", hello("both")).await;
+    assert!(claude.last().0.starts_with("post /v1/messages "));
+    n.ask(CHAT, "", hello("both")).await;
+    assert!(claude.last().0.starts_with("post /v1/chat/completions "));
+
+    // half an answer does not look like a whole one
+    let mut r = hello("cut");
+    r["stream"] = true.into();
+    let (_, _, b) = n.send("POST", MESSAGES, &[], &r.to_string()).await;
+    assert!(
+        b.contains("half") && b.contains("event: error") && !b.contains("message_stop"),
+        "{b}"
+    );
+
+    // nobody to count, so it is a guess
+    let (s, v) = n.ask("/v1/messages/count_tokens", "", hello("gpt")).await;
+    assert!(s == 200 && v["input_tokens"].as_u64().unwrap() > 0, "{v}");
+    assert_eq!(n.ask("/v1/embeddings", "", hello("claude")).await.0, 400);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_stream_comes_as_it_is_made() {
+    let up = Fake::new(|_, _| {
+        stream("data: {\"choices\":[{\"delta\":{\"content\":\"one\"}}]}\n\n~~~~data: {\"choices\":[{\"delta\":{\"content\":\"two\"}}]}\n\ndata: [DONE]\n\n")
+    })
+    .await;
+    let n = nginr(&format!(
+        "public\nprovider up http://127.0.0.1:{}\nmodel m up/m",
+        up.port
+    ))
+    .await;
+    let mut s = TcpStream::connect(("127.0.0.1", n.port)).await.unwrap();
+    let body = r#"{"model":"m","stream":true,"messages":[]}"#;
+    let r = format!(
+        "POST {CHAT} HTTP/1.1\r\nHost: a\r\nContent-Length: {}\r\n\r\n{body}",
+        body.len()
+    );
+    s.write_all(r.as_bytes()).await.unwrap();
+    let mut got = String::new();
+    let mut b = [0u8; 4096];
+    while !got.contains("one") {
+        let k = s.read(&mut b).await.unwrap();
+        got += &String::from_utf8_lossy(&b[..k]);
+    }
+    assert!(!got.contains("two"), "{got}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_limit_holds() {
+    let up = Fake::new(|_, b| match b["stream"] == true {
+        true => stream("data: {\"choices\":[{\"delta\":{\"content\":\"x\"}}]}\n\n~~~~~~~~~~~~"),
+        false => whole("200 OK", "", chat("yes")),
+    })
+    .await;
+    let (key, hash) = nginr::ai::keys::create().unwrap();
+    let (busy, busy_hash) = nginr::ai::keys::create().unwrap();
+    // each answer takes 15
+    let n = nginr(&format!(
+        "key web {hash} 30/week\nkey busy {busy_hash} 1k/week\nprovider up http://127.0.0.1:{}\nmodel m up/m",
+        up.port
+    ))
+    .await;
+    assert_eq!(n.ask(CHAT, &key, hello("m")).await.0, 200);
+    assert_eq!(n.ask(CHAT, &key, hello("m")).await.0, 200);
+    let k = format!("Bearer {key}");
+    let (s, h, b) = n
+        .send(
+            "POST",
+            CHAT,
+            &[("authorization", &k)],
+            &hello("m").to_string(),
+        )
+        .await;
+    assert!(
+        s == 429 && h.contains("retry-after: ") && b.contains("limit"),
+        "{h} {b}"
+    );
+    assert_eq!(up.count(), 2);
+
+    // one that runs counts with what it may take
+    let mut r = hello("m");
+    r["max_tokens"] = 5000.into();
+    r["stream"] = true.into();
+    let text = r.to_string();
+    let mut s = TcpStream::connect(("127.0.0.1", n.port)).await.unwrap();
+    let head = format!(
+        "POST {CHAT} HTTP/1.1\r\nHost: a\r\nAuthorization: Bearer {busy}\r\nContent-Length: {}\r\n\r\n{text}",
+        text.len()
+    );
+    s.write_all(head.as_bytes()).await.unwrap();
+    let mut b = [0u8; 1024];
+    assert!(s.read(&mut b).await.unwrap() > 0);
+    assert_eq!(n.ask(CHAT, &busy, hello("m")).await.0, 429);
+    // and gives it back when the client leaves
+    drop(s);
+    for _ in 0..50 {
+        if n.ask(CHAT, &busy, hello("m")).await.0 == 200 {
+            let m = nginr::metrics::render();
+            let line =
+                "nginr_ai_tokens_total{key=\"web\",model=\"m\",target=\"up/m\",kind=\"output\"} 10";
+            assert!(m.contains(line), "{m}");
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    panic!("what was set aside never came back");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_request_that_takes_too_long_counts_too() {
+    let up = Fake::new(|_, _| "~~~~~~~~~~~~~~".into()).await;
+    let (key, hash) = nginr::ai::keys::create().unwrap();
+    let n = nginr(&format!(
+        "key web {hash} 10/week\ntimeout 300ms\nprovider up http://127.0.0.1:{}\nmodel m up/m",
+        up.port
+    ))
+    .await;
+    assert_eq!(n.ask(CHAT, &key, hello("m")).await.0, 504);
+    assert_eq!(n.ask(CHAT, &key, hello("m")).await.0, 429);
+}
+
+#[test]
+fn a_config_that_is_not_safe_does_not_load() {
+    let (key, hash) = nginr::ai::keys::create().unwrap();
+    let e = refuses("model m ollama/x");
+    assert!(e.contains("nginr ai-key") && e.contains("public"), "{e}");
+    let e = refuses(&format!("key web {key}\nmodel m ollama/x"));
+    assert!(!e.contains(&key), "{e}");
+    for bad in [
+        "public".to_string(),
+        format!("public\nkey web {hash}\nmodel m ollama/x"),
+        format!("key web {hash} {{\nmodels other\n}}\nmodel m ollama/x"),
+        "public\nmodel m nobody/x".into(),
+        "public\nmodel m ollama".into(),
+        "public\nmodel m ollama/*".into(),
+        "public\nmodel m ollama/x\nmodel m ollama/y".into(),
+        "public\nprovider p ftp://a\nmodel m p/x".into(),
+        "public\nprovider p http://u:p@a\nmodel m p/x".into(),
+        "public\nprovider p http://a {\nkey \"\"\n}\nmodel m p/x".into(),
+        "public\nprovider p http://a {\nkey_file /none\n}\nmodel m p/x".into(),
+        "public\nprovider p\nmodel m p/x".into(),
+        "public yes\nmodel m ollama/x".into(),
+    ] {
+        refuses(&bad);
+    }
+    // the key of a known provider does not go to another address
+    // SAFETY: no other test of this file reads this variable.
+    unsafe { std::env::remove_var("MISTRAL_API_KEY") };
+    let e = refuses("public\nmodel m mistral/x");
+    assert!(e.contains("MISTRAL_API_KEY"), "{e}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn what_was_used_survives_a_restart_and_keys_stay_hidden() {
+    let up = Fake::new(|_, _| whole("200 OK", "", chat("yes"))).await;
+    let (key, hash) = nginr::ai::keys::create().unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let (port, admin) = (free_port(), free_port());
+    let file = dir.path().join("Nginrfile");
+    // a directory that does not exist yet
+    let data = dir.path().join("data");
+    let src = format!(
+        "{{\n\tadmin localhost:{admin}\n\tstorage {}\n}}\n:{port} {{\n\tai {{\n\t\tkey web {hash} 10/week\n\t\tmodel m up/m\n\t\tprovider up http://127.0.0.1:{} {{\n\t\t\tkey {{$AI_TEST_KEY}}\n\t\t}}\n\t}}\n}}\n",
+        data.display(),
+        up.port
+    );
+    std::fs::write(&file, src).unwrap();
+    for (round, want) in [200, 429].into_iter().enumerate() {
+        let mut p = common::nginr()
+            .args(["run", "--config"])
+            .arg(&file)
+            .env("AI_TEST_KEY", "sk-hidden-one")
+            .stdout(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        for _ in 0..100 {
+            if TcpStream::connect(("127.0.0.1", port)).await.is_ok() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        let mut s = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+        let b = hello("m").to_string();
+        let r = format!(
+            "POST {CHAT} HTTP/1.1\r\nHost: a\r\nConnection: close\r\nx-api-key: {key}\r\nContent-Length: {}\r\n\r\n{b}",
+            b.len()
+        );
+        s.write_all(r.as_bytes()).await.unwrap();
+        let mut out = String::new();
+        s.read_to_string(&mut out).await.unwrap();
+        assert!(
+            out.starts_with(&format!("HTTP/1.1 {want}")),
+            "{round}: {out}"
+        );
+        let mut s = TcpStream::connect(("localhost", admin)).await.unwrap();
+        s.write_all(b"GET /config.json HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+            .await
+            .unwrap();
+        let mut out = String::new();
+        s.read_to_string(&mut out).await.unwrap();
+        assert!(
+            out.contains("(hidden)") && !out.contains("sk-hidden-one"),
+            "{out}"
+        );
+        // SAFETY: a signal to a child that has not been waited for.
+        unsafe { libc::kill(p.id() as i32, libc::SIGTERM) };
+        p.wait().unwrap();
+    }
+    assert!(up.last().0.contains("bearer sk-hidden-one"));
+}
