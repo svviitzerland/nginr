@@ -36,10 +36,10 @@ We sent the same requests to four copies, one of which was slow or broken. The s
 
 | One of the four | `round_robin` | `least_conn` | `smart` |
 |---|---|---|---|
-| is 5 times slower | 13%, 3002 ms | 0%, 101 ms | 0%, 22 ms |
-| fails at once | 25%, 22 ms | 70%, 22 ms | 0.1%, 22 ms |
-| hangs | 25%, 3002 ms | 0%, 22 ms | 0%, 22 ms |
-| is as good as the others | 0%, 24 ms | 0%, 22 ms | 0%, 22 ms |
+| is 5 times slower | 13%, 3003 ms | 0%, 102 ms | 0%, 22 ms |
+| fails at once | 25%, 24 ms | 70%, 22 ms | 0.1%, 22 ms |
+| hangs | 25%, 3003 ms | 0%, 22 ms | 0%, 22 ms |
+| is as good as the others | 0%, 26 ms | 0%, 22 ms | 0%, 22 ms |
 
 A visitor gave up after 3 seconds, and there were no health checks. Run it yourself with `cargo test --release --test balance -- --ignored --nocapture`.
 
