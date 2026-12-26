@@ -567,6 +567,7 @@ fn placeholder(name: &str) -> Option<String> {
         "remote_addr" | "binary_remote_addr" => "{remote_host}".into(),
         "scheme" => "{scheme}".into(),
         "request_method" => "{method}".into(),
+        "request_id" => "{request_id}".into(),
         "ssl_client_s_dn" => "{tls_client_subject}".into(),
         "ssl_client_i_dn" => "{tls_client_issuer}".into(),
         n if n.starts_with("http_") => format!("{{header.{}}}", title(&n[5..])),
@@ -832,6 +833,11 @@ fn collect_upstream(ctx: &mut Ctx, d: &Dir, stream: bool) {
         match x.name.as_str() {
             "server" if !x.args.is_empty() => {
                 u.servers.push((x.args[0].clone(), x.args[1..].to_vec()))
+            }
+            "least_time" => u.policy = Some("smart".into()),
+            "random" if x.args.first().is_some_and(|a| a == "two") => {
+                let time = x.args.iter().any(|a| a.starts_with("least_time"));
+                u.policy = Some(if time { "smart" } else { "p2c" }.into());
             }
             "least_conn" | "ip_hash" | "random" => u.policy = Some(x.name.clone()),
             "hash" => {
@@ -2823,6 +2829,18 @@ mod tests {
             c.nginrfile
         );
         assert!(c.nginrfile.contains("lb_policy ip_hash"));
+        for (of, to) in [
+            ("least_time header", "smart"),
+            ("random two least_time=last_byte", "smart"),
+            ("random two", "p2c"),
+        ] {
+            let src = format!(
+                "http {{ upstream u {{ {of}; server a:1; server b:1; }} server {{ listen 80; location / {{ proxy_pass http://u; }} }} }}"
+            );
+            let c = convert(&src);
+            let out = c.unwrap().nginrfile;
+            assert!(out.contains(&format!("lb_policy {to}")), "{out}");
+        }
     }
 
     #[test]
