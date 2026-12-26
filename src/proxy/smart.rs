@@ -25,6 +25,8 @@ use std::time::Duration;
 /// In milliseconds: how fast what is known gets old, how long a slow start takes, and when a
 /// report of an agent is too old.
 const MEMORY: f32 = 5_000.0;
+/// Milliseconds on top of each time. Else half of one would decide between two fast copies.
+const NOISE: f32 = 5.0;
 const START: f32 = 30_000.0;
 const REPORT: u32 = 5_000;
 /// So many copies are compared for a request. With more there would be little to win.
@@ -77,12 +79,12 @@ impl Learned {
     fn learn_at(&self, now: u32, took: Option<Duration>, wrong: bool) {
         // how soon it fails is not how soon it answers
         let took = took.filter(|_| !wrong);
-        // a millisecond more, or tiny differences between very fast apps would count
-        let ln = took.map(|t| (t.as_secs_f32() * 1000.0 + 1.0).ln());
+        let ln = took.map(|t| (t.as_secs_f32() * 1000.0 + NOISE).ln());
         let bad = if wrong { 1.0 } else { 0.0 };
         let at = self.at.load(Relaxed);
         let (ln, bad) = match self.get() {
-            None => (ln.unwrap_or(f32::NAN), bad * 0.3),
+            // the first one had to connect, and an app that just started is slow once
+            None => (f32::NAN, bad * 0.3),
             Some((was, bads)) => {
                 let since = now.wrapping_sub(at);
                 if since == 0 {
@@ -119,7 +121,7 @@ impl Learned {
     /// The usual time to the first byte in milliseconds.
     pub fn usual_ms(&self) -> Option<f64> {
         let (ln, _) = self.get()?;
-        (!ln.is_nan()).then(|| (ln.exp() as f64 - 1.0).max(0.0))
+        (!ln.is_nan()).then(|| (ln.exp() - NOISE).max(0.0) as f64)
     }
 
     /// The share of answers that were failures lately.
