@@ -114,7 +114,13 @@ struct Session {
     out: OnceLock<UdpSocket>,
     waiting: mpsc::Sender<Box<[u8]>>,
     moved: AtomicU64,
-    /// Answers so far.
+    /// The config that this client was checked with last, and the upstream it got.
+    checked: Mutex<Arc<UdpProxy>>,
+    up: OnceLock<Arc<str>>,
+    /// Set when a new config does not have this session anymore.
+    over: Notify,
+    /// Packets of the client and answers so far.
+    asked: AtomicU32,
     count: AtomicU32,
     /// A packet came back: nobody listens at the upstream.
     refused: Notify,
@@ -234,11 +240,16 @@ impl Port {
 
     /// The session of a client, a new one if it has none and may have one.
     fn session(self: &Arc<Self>, key: Key, all: &CancellationToken) -> Option<Arc<Session>> {
-        if let Some(s) = self.sessions.lock().get(&key) {
-            return Some(s.clone());
-        }
         let rt = self.server.current.load();
         let p = rt.udp.get(&self.addr)?;
+        let old = self.sessions.lock().get(&key).cloned();
+        if let Some(s) = old {
+            if s.stays(p, key.0.ip()) {
+                return Some(s);
+            }
+            self.sessions.lock().remove(&key);
+            s.over.notify_one();
+        }
         if !p.admits(key.0.ip().to_canonical()) {
             return None;
         }
@@ -252,13 +263,17 @@ impl Port {
             out: OnceLock::new(),
             waiting: tx,
             moved: AtomicU64::new(now_ms()),
+            checked: Mutex::new(p.clone()),
+            up: OnceLock::new(),
+            over: Notify::new(),
+            asked: AtomicU32::new(0),
             count: AtomicU32::new(0),
             refused: Notify::new(),
         });
         self.sessions.lock().insert(key, s.clone());
         crate::metrics::CONNECTIONS_ACTIVE.inc();
         crate::metrics::CONNECTIONS_TOTAL.inc();
-        let place = Place(self.clone(), key);
+        let place = Place(self.clone(), key, s.clone());
         let (p, me, all) = (p.clone(), s.clone(), all.clone());
         tokio::spawn(async move {
             tokio::select! {
@@ -284,7 +299,7 @@ impl Port {
         let req = http::Request::new(crate::http::empty_body());
         let ctx = Ctx::new(plain, local, false, "/".parse().unwrap());
         let mut tried = Vec::new();
-        let (up, sock) = loop {
+        let (up, sock, others) = loop {
             let Some(i) = p.pool.select(&req, &ctx, &tried) else {
                 tracing::warn!(remote = %plain, "udp: no upstream available");
                 return;
@@ -292,7 +307,7 @@ impl Port {
             tried.push(i);
             let up = &p.pool.ups[i];
             match tokio::time::timeout(p.pool.dial_timeout, open(&up.hostport)).await {
-                Ok(Ok(sock)) => break (up, sock),
+                Ok(Ok((sock, others))) => break (up, sock, others),
                 r => {
                     let why = r.map_or("it took too long".into(), |r| r.unwrap_err().to_string());
                     tracing::warn!(upstream = %up.hostport, "udp: {why}");
@@ -300,7 +315,14 @@ impl Port {
                 }
             }
         };
+        let _ = s.up.set(up.hostport.clone());
         let _busy = up.state.begin();
+        let refuses = || {
+            // the name may have another address, and that one is next
+            if !refused_by(sock_addr(&s)) || !others {
+                p.pool.failed(tried[tried.len() - 1]);
+            }
+        };
         up.state.requests.inc();
         let sock = s.out.get_or_init(|| sock);
         while let Ok(d) = rx.try_recv() {
@@ -321,6 +343,7 @@ impl Port {
                 tokio::select! {
                     r = sock.ready(Interest::READABLE | Interest::ERROR) => r.map(|_| false),
                     _ = s.refused.notified() => Ok(true),
+                    _ = s.over.notified() => Err(ErrorKind::ConnectionAborted.into()),
                 }
             };
             let refused = match tokio::time::timeout(left, news).await {
@@ -330,7 +353,7 @@ impl Port {
             };
             if refused {
                 tracing::debug!(upstream = %up.hostport, "udp: nobody listens");
-                p.pool.failed(tried[tried.len() - 1]);
+                refuses();
                 return;
             }
             // seen, or the next wait would end at once
@@ -347,7 +370,11 @@ impl Port {
                 Ok(()) => {
                     s.moved.store(now_ms(), Relaxed);
                     let n = s.count.fetch_add(1, Relaxed) + 1;
-                    if p.responses.is_some_and(|most| n >= most) {
+                    // two questions from one socket are two times as many answers
+                    let asked = s.asked.load(Relaxed);
+                    if p.responses
+                        .is_some_and(|most| n >= most.saturating_mul(asked))
+                    {
                         return;
                     }
                 }
@@ -356,7 +383,7 @@ impl Port {
                     // the machine is there and nobody listens. The next packet of this
                     // client goes to another upstream
                     tracing::debug!(upstream = %up.hostport, "udp: {e}");
-                    p.pool.failed(tried[tried.len() - 1]);
+                    refuses();
                     return;
                 }
             }
@@ -383,17 +410,36 @@ thread_local! {
 }
 
 /// The place of a session among the others.
-struct Place(Arc<Port>, Key);
+struct Place(Arc<Port>, Key, Arc<Session>);
 
 impl Drop for Place {
     fn drop(&mut self) {
-        self.0.sessions.lock().remove(&self.1);
+        let mut all = self.0.sessions.lock();
+        // the client may have another one by now
+        if all.get(&self.1).is_some_and(|s| Arc::ptr_eq(s, &self.2)) {
+            all.remove(&self.1);
+        }
+        drop(all);
         self.0.open.fetch_sub(1, Relaxed);
         crate::metrics::CONNECTIONS_ACTIVE.dec();
     }
 }
 
 impl Session {
+    /// Whether the config in use now would have it as well.
+    fn stays(&self, p: &Arc<UdpProxy>, client: IpAddr) -> bool {
+        let mut checked = self.checked.lock();
+        if Arc::ptr_eq(&checked, p) {
+            return true;
+        }
+        let there = |at: &Arc<str>| p.pool.ups.iter().any(|u| u.hostport == *at);
+        if !p.admits(client.to_canonical()) || !self.up.get().is_none_or(there) {
+            return false;
+        }
+        *checked = p.clone();
+        true
+    }
+
     /// To the upstream. The error about an earlier packet is told only once, so it may be here
     /// and not where answers are read.
     fn to(&self, o: &UdpSocket, d: &[u8]) {
@@ -405,6 +451,7 @@ impl Session {
     }
 
     fn pass(&self, d: &[u8]) {
+        self.asked.fetch_add(1, Relaxed);
         match self.out.get() {
             Some(o) => self.to(o, d),
             None => {
@@ -419,9 +466,39 @@ impl Session {
     }
 }
 
-async fn open(hostport: &str) -> std::io::Result<UdpSocket> {
+/// Addresses where nobody listened, and until when they come last.
+static REFUSED: Mutex<Vec<(SocketAddr, u64)>> = Mutex::new(Vec::new());
+const REST: u64 = 30_000;
+
+fn sock_addr(s: &Session) -> Option<SocketAddr> {
+    s.out.get()?.peer_addr().ok()
+}
+
+/// Note that nobody listens there. False if that is not known for the first time.
+fn refused_by(a: Option<SocketAddr>) -> bool {
+    let Some(a) = a else { return false };
+    let now = now_ms();
+    let mut all = REFUSED.lock();
+    all.retain(|(_, until)| *until > now);
+    let new = all.iter().all(|(b, _)| *b != a);
+    if new {
+        all.push((a, now + REST));
+    }
+    new
+}
+
+/// A socket to the first address of a name that is not known to refuse, and whether the name
+/// has more of them.
+async fn open(hostport: &str) -> std::io::Result<(UdpSocket, bool)> {
     let mut last = std::io::Error::new(ErrorKind::NotFound, "the name has no address");
-    for a in tokio::net::lookup_host(hostport).await? {
+    let mut all: Vec<_> = tokio::net::lookup_host(hostport).await?.collect();
+    if all.len() > 1 {
+        let now = now_ms();
+        let bad = REFUSED.lock();
+        all.sort_by_key(|a| bad.iter().any(|(b, until)| a == b && *until > now));
+    }
+    let others = all.len() > 1;
+    for a in all {
         let any: SocketAddr = match a.is_ipv4() {
             true => (std::net::Ipv4Addr::UNSPECIFIED, 0).into(),
             false => (std::net::Ipv6Addr::UNSPECIFIED, 0).into(),
@@ -434,7 +511,7 @@ async fn open(hostport: &str) -> std::io::Result<UdpSocket> {
             Ok(s)
         };
         match made.await {
-            Ok(s) => return Ok(s),
+            Ok(s) => return Ok((s, others)),
             Err(e) => last = e,
         }
     }

@@ -74,6 +74,9 @@ pub fn public(ip: IpAddr) -> bool {
                 || i.is_documentation()
                 || (o[0] == 100 && o[1] & 0xc0 == 64)
                 || o[0] == 0
+                // for tests of networks, and for protocols
+                || (o[0] == 198 && o[1] & 0xfe == 18)
+                || o[..3] == [192, 0, 0]
                 || o[0] >= 240)
         }
         // 2000::/3 without the range for documentation, and without 6to4 and Teredo, which

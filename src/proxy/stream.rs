@@ -386,7 +386,7 @@ impl StreamProxy {
         }
         let (mut said, mut name) = (Vec::new(), None);
         if !self.names.is_empty() {
-            match hello(&mut inbound, &mut said).await {
+            match hello(&mut inbound, &mut said, SILENCE).await {
                 Ok(n) => name = n,
                 Err(e) => return tracing::debug!(%remote, "tcp: {e}"),
             }
@@ -510,13 +510,14 @@ impl tokio::io::AsyncWrite for Again {
 pub(super) async fn hello(
     s: &mut (impl tokio::io::AsyncRead + Unpin),
     said: &mut Vec<u8>,
+    silence: Duration,
 ) -> std::io::Result<Option<String>> {
     let mut tls = rustls::server::Acceptor::default();
-    let end = tokio::time::Instant::now() + HELLO;
+    let end = tokio::time::Instant::now() + silence.max(HELLO);
     loop {
         let from = said.len();
         let limit = match from {
-            0 => tokio::time::Instant::now() + SILENCE,
+            0 => tokio::time::Instant::now() + silence,
             _ => end,
         };
         match tokio::time::timeout_at(limit, s.read_buf(said)).await {

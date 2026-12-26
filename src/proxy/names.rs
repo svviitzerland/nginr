@@ -65,6 +65,8 @@ pub fn start(server: &Arc<Server>, names: &Names) {
 
 async fn follow(server: Arc<Server>, name: String, every: Duration) {
     let mut wrong = false;
+    // found, and not in use yet
+    let mut waits = false;
     loop {
         match look(&name).await {
             Ok(now) => {
@@ -72,14 +74,20 @@ async fn follow(server: Arc<Server>, name: String, every: Duration) {
                     tracing::info!("{name} can be looked up again");
                 }
                 let old = KNOWN.lock().insert(name.clone(), now.clone());
-                if old.as_ref() != Some(&now) {
+                let new = old.as_ref() != Some(&now);
+                if new {
                     tracing::info!("{name} has {} addresses", now.len());
                     crate::apps::changed();
+                }
+                if new || waits {
                     // not from here: a new config may end this task
                     let server = server.clone();
                     let built = tokio::spawn(async move { server.rebuild().await }).await;
-                    if let Ok(Err(e)) = built {
-                        tracing::error!("the new addresses of {name} are not used: {e}");
+                    let before = std::mem::replace(&mut waits, matches!(built, Ok(Err(_))));
+                    if let Ok(Err(e)) = built
+                        && !before
+                    {
+                        tracing::error!("the new addresses of {name} are not used yet: {e}");
                     }
                 }
             }

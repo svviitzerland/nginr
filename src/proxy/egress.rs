@@ -10,6 +10,7 @@
 
 use crate::config::parser::Node;
 use crate::http::{Body, Resp, text_response};
+use crate::server::ConnSlot;
 use crate::util::{Cidr, public};
 use http::header::{self, HeaderMap, HeaderName, HeaderValue};
 use http::{Method, StatusCode, Uri};
@@ -26,6 +27,8 @@ use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
 use tokio::net::TcpStream;
 
+/// How long a client may take to begin with TLS.
+const FIRST: Duration = Duration::from_secs(60);
 const DIAL: Duration = Duration::from_secs(10);
 /// How long a client may take for the head of a request, and between two of them.
 const HEAD: Duration = Duration::from_secs(75);
@@ -219,18 +222,36 @@ impl Egress {
         }
     }
 
-    pub async fn serve(self: Arc<Self>, stream: TcpStream, remote: SocketAddr) {
+    pub async fn serve(
+        self: Arc<Self>,
+        stream: TcpStream,
+        remote: SocketAddr,
+        key: SocketAddr,
+        place: Arc<ConnSlot>,
+    ) {
         if !self.clients.iter().any(|c| c.contains(remote.ip())) {
             return tracing::debug!(%remote, "egress: not one of the clients");
         }
         let service = service_fn(move |req: Asked| {
-            let me = self.clone();
-            async move { Ok::<_, std::convert::Infallible>(me.answer(req, remote).await) }
+            let from = From {
+                remote,
+                key,
+                place: place.clone(),
+            };
+            async move {
+                // a connection that stays open follows a new list too
+                let r = match from.now() {
+                    Some(me) => me.answer(req, from).await,
+                    None => no(StatusCode::FORBIDDEN, "this proxy is not for you anymore"),
+                };
+                Ok::<_, std::convert::Infallible>(r)
+            }
         });
         serve(stream, service).await;
     }
 
-    async fn answer(self: Arc<Self>, mut req: Asked, remote: SocketAddr) -> Resp {
+    async fn answer(self: Arc<Self>, mut req: Asked, from: From) -> Resp {
+        let remote = from.remote;
         if req.method() == Method::CONNECT {
             let Some((host, port)) = target(req.uri(), None) else {
                 return no(StatusCode::BAD_REQUEST, "CONNECT needs a name and a port");
@@ -251,11 +272,13 @@ impl Egress {
                     true => through(client, out, &host, port)
                         .await
                         .map_err(|e| e.to_string()),
-                    false => self.open(client, out, host, port, extra).await,
+                    false => self.open(client, out, host, port, from.clone()).await,
                 };
                 if let Err(e) = r {
                     tracing::debug!(%remote, %to, "egress: {e}");
                 }
+                // it counts as a connection until here, and a stop waits for it
+                drop(from);
             });
             return http::Response::new(crate::http::empty_body());
         }
@@ -289,7 +312,7 @@ impl Egress {
         };
         let at = at.rsplit('@').next().unwrap_or_default().to_string();
         match connect(out).await {
-            Ok(mut tx) => pass(&mut tx, req, &at, &[]).await,
+            Ok(mut tx) => pass(&mut tx, req, &at, &[], &from).await,
             Err(e) => no(StatusCode::BAD_GATEWAY, &format!("{host}: {e}")),
         }
     }
@@ -301,7 +324,7 @@ impl Egress {
         out: TcpStream,
         host: String,
         port: u16,
-        extra: Vec<(HeaderName, HeaderValue)>,
+        from: From,
     ) -> Result<(), String>
     where
         C: AsyncRead + AsyncWrite + Unpin + Send + 'static,
@@ -322,8 +345,7 @@ impl Egress {
         let first = self.secure(out, &host).await?;
         let tx = Arc::new(tokio::sync::Mutex::new(first));
         let service = service_fn(move |req: Asked| {
-            let (me, tx, at, host) = (self.clone(), tx.clone(), at.clone(), host.clone());
-            let extra = extra.clone();
+            let (from, tx, at, host) = (from.clone(), tx.clone(), at.clone(), host.clone());
             async move {
                 // the key is for this host and not for another one behind the same address
                 let said = req
@@ -339,6 +361,12 @@ impl Egress {
                         why,
                     ));
                 }
+                // the list and the keys as they are now
+                let Some(me) = from.now().filter(|e| e.may(&host, port)) else {
+                    let why = "this host is not on the list of this proxy anymore";
+                    return Ok(no(StatusCode::FORBIDDEN, why));
+                };
+                let extra = me.extra(&host, port);
                 let mut tx = tx.lock().await;
                 if tx.ready().await.is_err() {
                     let again = match me.dial(&host, port).await {
@@ -350,7 +378,7 @@ impl Egress {
                         Err(e) => return Ok(no(StatusCode::BAD_GATEWAY, &e)),
                     }
                 }
-                Ok(pass(&mut tx, req, &at, &extra).await)
+                Ok(pass(&mut tx, req, &at, &extra, &from).await)
             }
         });
         serve(client, service).await;
@@ -366,6 +394,23 @@ impl Egress {
     }
 }
 
+/// Who asks, and the place of that connection in the limits.
+#[derive(Clone)]
+struct From {
+    remote: SocketAddr,
+    key: SocketAddr,
+    place: Arc<ConnSlot>,
+}
+
+impl From {
+    /// The proxy as the config has it now, if this client may still use it.
+    fn now(&self) -> Option<Arc<Egress>> {
+        let e = self.place.egress(self.key)?;
+        let ip = self.remote.ip();
+        e.clients.iter().any(|c| c.contains(ip)).then_some(e)
+    }
+}
+
 /// Bytes as they are, for a host that gets nothing from us.
 async fn through<C>(mut client: C, mut out: TcpStream, host: &str, port: u16) -> std::io::Result<()>
 where
@@ -374,7 +419,11 @@ where
     if port == 443 {
         // one name on the list must not open the way to others at the same address
         let mut said = Vec::new();
-        let name = super::stream::hello(&mut client, &mut said).await?;
+        let name = super::stream::hello(&mut client, &mut said, FIRST).await?;
+        if said.is_empty() {
+            // with TLS the client begins, and what comes later would not be looked at
+            return Err(ErrorKind::TimedOut.into());
+        }
         if let Some(n) = name.filter(|n| plain(n) != host) {
             tracing::warn!("egress: a connection for {host} asks for {n}, and is refused");
             return Ok(());
@@ -448,6 +497,7 @@ async fn pass(
     mut req: Asked,
     at: &str,
     extra: &[(HeaderName, HeaderValue)],
+    from: &From,
 ) -> Resp {
     let client = hyper::upgrade::on(&mut req);
     let (mut head, body) = req.into_parts();
@@ -477,7 +527,9 @@ async fn pass(
     };
     if r.status() == StatusCode::SWITCHING_PROTOCOLS {
         let server = hyper::upgrade::on(&mut r);
+        let place = from.place.clone();
         tokio::spawn(async move {
+            let _place = place;
             if let (Ok(a), Ok(b)) = tokio::join!(client, server) {
                 let (a, b) = (TokioIo::new(a), TokioIo::new(b));
                 let _ = super::tunnel::run(a, b, CHUNK, None).await;
