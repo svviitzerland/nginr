@@ -54,6 +54,9 @@ service:
   # More ports, for sites with tcp/ and udp/
   # - { name: postgres, port: 5432, protocol: TCP }
   extraPorts: []
+  # Ports that only pods can reach, at <name>-inside, such as an egress/ proxy
+  # - { name: egress, port: 3128 }
+  insidePorts: []
 
 # Use the ports of the node, for clusters without a load balancer
 hostNetwork: false

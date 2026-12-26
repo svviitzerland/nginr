@@ -15,6 +15,8 @@ Tell the program about it:
 export HTTPS_PROXY=http://nginr:3128 HTTP_PROXY=http://nginr:3128
 ```
 
+In Kubernetes add the port to `service.insidePorts` of the chart. It is then at `nginr-inside.<namespace>:3128`, only for pods and never on the load balancer.
+
 Most tools and SDKs follow these variables. Block every other way out with your firewall or a NetworkPolicy, because a program can ignore them.
 
 | Directive | Meaning |

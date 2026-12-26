@@ -34,6 +34,24 @@ spec:
       targetPort: {{ .targetPort | default .port }}
       protocol: {{ .protocol | default "TCP" }}
     {{- end }}
+{{- with .Values.service.insidePorts }}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ include "nginr.fullname" $ }}-inside
+  namespace: {{ $.Release.Namespace }}
+  labels: {{- include "nginr.labels" $ | nindent 4 }}
+spec:
+  selector: {{- include "nginr.select" $ | nindent 4 }}
+  ports:
+    {{- range . }}
+    - name: {{ .name }}
+      port: {{ .port }}
+      targetPort: {{ .targetPort | default .port }}
+      protocol: {{ .protocol | default "TCP" }}
+    {{- end }}
+{{- end }}
 {{- if .Values.metrics.enabled }}
 ---
 apiVersion: v1

@@ -80,13 +80,17 @@ listeners:
 
 Ports of listeners open by themselves on the Service of nginr and close again when the Gateway is gone. Set `gatewayApi.openPorts: false` if you want to do that yourself. TLSRoute and HTTPS can share port 443, as long as their names differ.
 
-All Gateways share the address of nginr. The oldest Gateway that serves a host name keeps it. A route of another namespace can not take it over.
+nginr is run against the official conformance tests of the Gateway API. What is left are the points below and names that two Gateways serve at once.
+
+All Gateways share the address of nginr, so you pay for one load balancer. The oldest Gateway that serves a host name keeps it. A route of another namespace can not take it over.
+
+A CORS filter that allows every origin with `*` never allows credentials, whatever `allowCredentials` says.
 
 Not there (yet) are RequestMirror, BackendTLSPolicy, ListenerSet, filters for a single backend and TLSRoute that ends TLS.
 
 ## Several replicas
 
-The chart starts two. They share certificates through Secrets in the namespace of nginr: one replica orders and all of them can answer the CA. No shared disk and no database.
+The chart starts two. They share certificates through Secrets in the namespace of nginr: one replica orders and all of them can answer the CA. What nginr signs itself, for `tls internal` and the egress proxy, is the same on all of them. No shared disk and no database.
 
 A new pod counts as ready once it has read the cluster, so an update does not answer 404 on the way. `nginr health --ready` asks for that.
 

@@ -52,7 +52,10 @@ service:
 env:
   - name: OPENAI_KEY
     valueFrom:
-      secretKeyRef: { name: openai, key: key }`, file: 'values.yaml', why: 'The agent reaches only these names and never sees the key. The guide about the way out shows what to set in its pod.' },
+      secretKeyRef: { name: openai, key: key }
+service:
+  insidePorts:
+    - { name: egress, port: 3128 }`, file: 'values.yaml', why: 'Set HTTPS_PROXY=http://nginr-inside.nginr:3128 in the pod of the agent. It reaches only these names and never sees the key. The guide about the way out shows how the pod trusts nginr.' },
     { name: 'Everything else', yaml: `config:
   sites: |
     (careful) {
