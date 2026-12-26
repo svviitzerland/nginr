@@ -110,6 +110,9 @@ pub enum Site {
         /// Ask every app here whether it is well, such as /health
         #[arg(long)]
         health: Option<String>,
+        /// Only let in who knows the password of this user, which is asked for
+        #[arg(long, value_name = "USER")]
+        login: Option<String>,
         /// Look for attacks in requests
         #[arg(long)]
         waf: bool,
@@ -157,7 +160,59 @@ pub enum Tunnel {
 }
 
 #[derive(Subcommand)]
+pub enum Notify {
+    /// Add somebody who hears when an app is down: `nginr notify add telegram`
+    ///
+    /// It asks for what is missing, sends a first message and keeps the rest encrypted.
+    Add {
+        /// telegram, discord, slack, ntfy or webhook
+        kind: String,
+        /// The address, or the token and the chat for Telegram. Better leave them out and be
+        /// asked, or they stay in the history of your shell
+        to: Vec<String>,
+        /// Call it something else, for a second one of the same kind
+        #[arg(long)]
+        name: Option<String>,
+        /// What to hear of: app, certificate, tunnel, or "errors 20 in 5m". Also bans and waf
+        #[arg(long)]
+        on: Vec<String>,
+        /// How long something has to be down first, such as 3m
+        #[arg(long)]
+        after: Option<String>,
+        #[arg(long, default_value = ADDRESS)]
+        address: String,
+    },
+    /// Take one out
+    Remove {
+        name: String,
+        #[arg(long, default_value = ADDRESS)]
+        address: String,
+    },
+    /// Show who hears of what
+    List {
+        #[arg(long, default_value = ADDRESS)]
+        address: String,
+    },
+    /// Send a test message to all of them, also to those in the Nginrfile
+    Test {
+        #[arg(default_value = "This is a test. Messages from nginr arrive here.")]
+        text: String,
+        #[arg(long, default_value = ADDRESS)]
+        address: String,
+    },
+}
+
+#[derive(Subcommand)]
 pub enum Ui {
+    /// Open the web interface at an address: `nginr ui open admin.example.com`
+    Open {
+        site: String,
+        /// Close it again
+        #[arg(long)]
+        remove: bool,
+        #[arg(long, default_value = ADDRESS)]
+        address: String,
+    },
     /// Set the password of somebody, who is added if not there yet
     Password {
         /// Their name
@@ -409,8 +464,7 @@ fn add(
         println!("  Use them as {name}/<model>, such as {name}/{m}");
     }
     if list(&r["sites"]).is_empty() {
-        println!("! No site has `ai` yet. Write it into one in the Nginrfile and reload:");
-        println!("\n    ai.example.com {{\n    \tai\n    }}");
+        println!("! No site has `ai` yet. Open one with `nginr ai open ai.example.com`");
     } else if have["keys"].as_array().is_none_or(Vec::is_empty) && have["public"] != true {
         println!("\nNow generate a key for your app with `nginr ai key web`");
     }
@@ -432,7 +486,7 @@ fn key(address: &str, name: String, models: Vec<String>, limit: Vec<String>) -> 
     println!("An app that uses Anthropic, such as Claude Code:\n");
     println!("    ANTHROPIC_BASE_URL={site}\n    ANTHROPIC_API_KEY={key}");
     if sites.is_empty() {
-        println!("\n! No site has `ai` yet, write it into one in the Nginrfile and reload");
+        println!("\n! No site has `ai` yet. Open one with `nginr ai open ai.example.com`");
     }
     Ok(())
 }
@@ -453,7 +507,7 @@ fn show(address: &str) -> Result<(), String> {
         false => "",
     };
     match list(&v["sites"]).as_slice() {
-        [] => println!("No site has `ai` yet, write it into one in the Nginrfile"),
+        [] => println!("No site has `ai` yet. Open one with `nginr ai open ai.example.com`"),
         s => println!("Address    {}", s.join(", ")),
     }
     println!("\nProviders");
@@ -556,6 +610,7 @@ pub fn site(c: Site) -> i32 {
             path,
             balance,
             health,
+            login,
             waf,
             allow,
             rate,
@@ -578,8 +633,15 @@ pub fn site(c: Site) -> i32 {
                 .chunks(2)
                 .map(|p| json!({"path": p[0], "to": p[1]}))
                 .collect();
+            let login = match login.map(|user| {
+                let what = format!("Password for {user} (stays hidden)");
+                hidden(&what).map(|p| json!({"user": user, "password": p}))
+            }) {
+                Some(Err(e)) => return done(Err(e)),
+                l => l.and_then(Result::ok),
+            };
             let more = json!({"health": health, "spa": spa, "php": php, "paths": paths});
-            let body = json!({"address": site, "kind": kind, "to": to, "firewall": waf, "balance": balance, "more": more,
+            let body = json!({"address": site, "kind": kind, "to": to, "firewall": waf, "balance": balance, "login": login, "more": more,
                 "allow": allow, "rate": rate, "shows_key": true});
             ask(&address, "POST", "/sites", body).map(|v| {
                 let url = v["url"].as_str().unwrap_or("");
@@ -593,7 +655,7 @@ pub fn site(c: Site) -> i32 {
         Site::List { address } => ask(&address, "GET", "/sites", Value::Null).map(|v| {
             for s in v["sites"].as_array().into_iter().flatten() {
                 let to = match s["kind"].as_str() {
-                    Some("ai") => "ai".into(),
+                    Some(k @ ("ai" | "ui")) => k.into(),
                     _ => list(&s["to"]).join(", "),
                 };
                 let off = if s["off"] == true { "  (off)" } else { "" };
@@ -706,8 +768,98 @@ fn at_home(url: &str, t: &Value) {
     );
 }
 
+pub fn notify(c: Notify) -> i32 {
+    done(match c {
+        Notify::Add {
+            kind,
+            mut to,
+            name,
+            on,
+            after,
+            address,
+        } => {
+            let name = name.unwrap_or_else(|| kind.clone());
+            // also tells whether there is a server before somebody looks for a token
+            let asked = ask(&address, "GET", "/notify", Value::Null).and_then(|_| {
+                let missing: &[&str] = match (kind.as_str(), to.len()) {
+                    ("telegram", 0) => &["Token of the bot, from @BotFather", "Number of the chat"],
+                    ("telegram", 1) => &["Number of the chat"],
+                    ("discord" | "slack" | "webhook", 0) => &["Address of the webhook"],
+                    ("ntfy", 0) => &["Address, such as https://ntfy.sh/my-topic"],
+                    _ => &[],
+                };
+                for m in missing {
+                    to.push(hidden(&format!("{m} (stays hidden)"))?);
+                }
+                Ok(())
+            });
+            let body = json!({"name": name, "kind": kind, "to": to, "on": on, "after": after});
+            asked
+                .and_then(|()| ask(&address, "POST", "/notify", body))
+                .map(|_| println!("✓ {name} works, a first message is on its way to you"))
+        }
+        Notify::Remove { name, address } => {
+            let path = format!("/notify?name={}", encoded(&name));
+            ask(&address, "DELETE", &path, Value::Null).map(|_| println!("✓ {name} is removed"))
+        }
+        Notify::List { address } => ask(&address, "GET", "/notify", Value::Null).map(|v| {
+            let all = v["notify"].as_array().cloned().unwrap_or_default();
+            if all.is_empty() {
+                println!("Nobody hears of anything yet. Add one with `nginr notify add telegram`");
+            }
+            for n in all {
+                let from = if n["from"] == "config" {
+                    "  (Nginrfile)"
+                } else {
+                    ""
+                };
+                let name = n["name"].as_str().unwrap_or("");
+                println!("  {name:<16} {}{from}", list(&n["on"]).join(", "));
+            }
+        }),
+        Notify::Test { text, address } => {
+            ask(&address, "POST", "/notify/test", json!({"text": text})).and_then(|v| {
+                let all = v["sent"].as_array().cloned().unwrap_or_default();
+                if all.is_empty() {
+                    return Err(
+                        "nobody is there to hear it. Add one with `nginr notify add telegram`"
+                            .into(),
+                    );
+                }
+                let mut bad = 0;
+                for n in &all {
+                    let name = n["name"].as_str().unwrap_or("");
+                    match n["error"].as_str() {
+                        None => println!("✓ {name}"),
+                        Some(e) => {
+                            bad += 1;
+                            eprintln!("✗ {name}: {e}");
+                        }
+                    }
+                }
+                match bad {
+                    0 => Ok(()),
+                    n => Err(format!("{n} of {} did not arrive", all.len())),
+                }
+            })
+        }
+    })
+}
+
 pub fn ui(c: Ui) -> i32 {
     done(match c {
+        Ui::Open {
+            site,
+            remove: true,
+            address,
+        } => gone(&address, &site),
+        Ui::Open { site, address, .. } => {
+            let body = json!({"address": site, "kind": "ui"});
+            ask(&address, "POST", "/sites", body).map(|v| {
+                println!("✓ {}", v["url"].as_str().unwrap_or(""));
+                println!("Set your password with `nginr ui password`");
+            })
+        }
         Ui::Password {
             name,
             look,
@@ -749,7 +901,7 @@ fn password(address: &str, name: &str, look: bool) -> Result<(), String> {
     }
     match list(&r["urls"]).as_slice() {
         [] => println!(
-            "! No site has `ui` yet. After `nginr add ui` write it into one in the Nginrfile and reload:\n\n    admin.example.com {{\n    \tui\n    }}"
+            "! No site has `ui` yet. After `sudo nginr add ui` open one with `nginr ui open admin.example.com`"
         ),
         all => println!("  {}", all.join("\n  ")),
     }

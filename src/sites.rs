@@ -178,8 +178,8 @@ impl Site {
                 [f] => good_folder(f)?,
                 _ => return Err("a site shows one folder".into()),
             },
-            "ai" if self.to.is_empty() => {}
-            _ => return Err("a site is a proxy, a redirect, files or ai".into()),
+            "ai" | "ui" if self.to.is_empty() => {}
+            _ => return Err("a site is a proxy, a redirect, files, ai or ui".into()),
         }
         let m = &self.more;
         if self.kind != "files" && (m.spa || m.php.is_some()) {
@@ -306,7 +306,7 @@ impl Site {
                 let to = format!("{u}{}", if bare { "{uri}" } else { "" });
                 d.push(node("redir", &[&to], None));
             }
-            _ => d.push(node("ai", &[], None)),
+            k => d.push(node(k, &[], None)),
         }
         SiteBlock {
             addresses: vec![self.address.clone()],
@@ -321,6 +321,13 @@ impl Site {
 fn host_of(a: &str) -> String {
     let (_, rest) = a.split_once("://").unwrap_or(("", a));
     rest.to_ascii_lowercase()
+}
+
+/// The web interface is a plugin, and that may have been removed since.
+fn no_page(s: &Site) -> Option<String> {
+    let build = || crate::ui::Ui::build(&node("ui", &[], None));
+    let e = (s.kind == "ui").then(build)?.err()?;
+    Some(e.replace(&format!("{FROM}:0: "), ""))
 }
 
 /// The saved sites as a config has them. One whose address the file has too is left out.
@@ -342,6 +349,8 @@ pub fn blocks(all: &[Site], doc: &[SiteBlock], global: &GlobalOptions) -> Vec<Si
                 s.address
             );
         } else if let Err(e) = s.check(global.admin.as_deref()) {
+            tracing::error!("the saved site {} is left out: {e}", s.address);
+        } else if let Some(e) = no_page(s) {
             tracing::error!("the saved site {} is left out: {e}", s.address);
         } else if let Some(t) = missing(s) {
             tracing::error!(
@@ -454,6 +463,9 @@ pub async fn put(server: &Arc<Server>, by: By, body: &[u8]) -> Result<Value, Str
         if changed {
             return Err("folders are only added on the server, with `nginr site add`".into());
         }
+        if n.kind == "ui" && same.is_none() {
+            return Err("this is only opened on the server, with `nginr ui open`".into());
+        }
     }
     let more = n.more.or_else(|| same.map(|o| o.more.clone()));
     let login = match n.login {
@@ -480,6 +492,9 @@ pub async fn put(server: &Arc<Server>, by: By, body: &[u8]) -> Result<Value, Str
         off: n.off,
     };
     new.check(rt.global.admin.as_deref())?;
+    if let Some(e) = no_page(&new) {
+        return Err(e);
+    }
     if by == By::Command && new.kind == "files" && !std::path::Path::new(&new.to[0]).is_dir() {
         return Err(format!(
             "nginr finds no folder {}, or may not look into it",

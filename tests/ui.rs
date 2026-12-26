@@ -376,6 +376,22 @@ async fn sites_without_the_config() {
     let saved = std::fs::read_to_string(n.dir.path().join("data/saved.json")).unwrap();
     assert!(saved.contains("\"spa\": true"), "{saved}");
 
+    // the interface at another address, and who hears of trouble, are for the command line
+    let i = format!("http://i.localhost:{}", n.port);
+    let v = json!({"address": i, "kind": "ui"});
+    assert_eq!(put(v).await.status(), 400);
+    for (m, p) in [(Method::GET, "/notify"), (Method::POST, "/notify/test")] {
+        assert_eq!(n.api(m, p, &cookie, json!({})).await.status(), 404);
+    }
+    let (ok, out) = n.command(&["ui", "open", &i], "");
+    assert!(ok, "{out}");
+    assert!(n.get("i.localhost").await.1.contains("hello"));
+    assert!(n.command(&["ui", "open", &i, "--remove"], "").0);
+    let l = format!("http://l.localhost:{}", n.port);
+    let (ok, out) = n.command(&["site", "add", &l, &to, "--login", "bob"], "open sesame");
+    assert!(ok, "{out}");
+    assert_eq!(n.get("l.localhost").await.0, 401);
+
     // a login, whose password can not be read and stays when something else changes
     let mut v = json!({"address": a, "was": a, "kind": "proxy", "to": [to],
         "login": {"user": "me", "password": "open sesame"}});

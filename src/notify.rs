@@ -17,12 +17,14 @@
 use crate::config::parser::Node;
 use crate::proxy::home;
 use crate::proxy::upstream::{UNIX, UpstreamState};
+use crate::saved::{Notify, change};
 use crate::server::Server;
 use crate::tls::acme;
 use futures_util::StreamExt;
 use http::Method;
 use parking_lot::Mutex;
-use serde_json::json;
+use serde::Deserialize;
+use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, LazyLock};
@@ -97,6 +99,8 @@ pub struct Target {
     often: Vec<Often>,
     /// How long something has to be down before it is said.
     after: Duration,
+    /// The name it was added with by a command. None if it is in the file.
+    label: Option<String>,
 }
 
 /// Never shows the address: for most of them it is the password.
@@ -153,6 +157,7 @@ impl Target {
             on: vec![],
             often: vec![],
             after: Duration::from_secs(60),
+            label: None,
         };
         for c in n.children() {
             match c.name.as_str() {
@@ -170,6 +175,36 @@ impl Target {
             t.on = vec![Kind::App, Kind::Certificate, Kind::Tunnel];
         }
         Ok(t)
+    }
+
+    /// One that was added by a command. The parts are never read as text.
+    fn made(
+        name: &str,
+        kind: &str,
+        to: &[String],
+        on: &[String],
+        after: Option<&String>,
+    ) -> Result<Target, String> {
+        let node = |name: &str, args: Vec<String>, block| Node {
+            name: name.into(),
+            args,
+            block,
+            line: 0,
+            file: "<saved>".into(),
+        };
+        let words = |l: &String| l.split_whitespace().map(str::to_string).collect();
+        let mut how: Vec<Node> = on.iter().map(|l| node("on", words(l), None)).collect();
+        how.extend(after.map(|a| node("after", vec![a.clone()], None)));
+        let args = std::iter::once(kind.to_string()).chain(to.iter().cloned());
+        let n = node("notify", args.collect(), Some(how));
+        let mut t = Target::build(&n).map_err(|e| e.replace("<saved>:0: ", ""))?;
+        t.label = Some(name.to_string());
+        Ok(t)
+    }
+
+    pub fn saved(n: &Notify, storage: &std::path::Path) -> Result<Target, String> {
+        let to = n.open(storage)?;
+        Target::made(&n.name, &n.kind, &to, &n.on, n.after.as_ref())
     }
 
     fn rule(&mut self, c: &Node) -> Result<(), String> {
@@ -294,6 +329,89 @@ impl Target {
         let text = format!("nginr on {}\n{text}", crate::util::hostname());
         self.send(&text, &[]).await.map_err(|(e, _)| e)
     }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct New {
+    name: String,
+    kind: String,
+    to: Vec<String>,
+    #[serde(default)]
+    on: Vec<String>,
+    #[serde(default)]
+    after: Option<String>,
+}
+
+/// Who hears, without the addresses.
+pub fn show(server: &Server) -> Value {
+    let rt = server.current.load();
+    let all = rt.global.notify.iter().map(|t| {
+        let mut on: Vec<String> = t.on.iter().map(|k| k.name().into()).collect();
+        let often = t.often.iter();
+        on.extend(often.map(|o| format!("{} {} in {}", o.kind.name(), o.n, span(o.within))));
+        json!({"name": t.label.as_deref().unwrap_or(t.name()), "kind": t.name(), "on": on,
+            "after": span(t.after), "from": if t.label.is_some() { "command" } else { "config" }})
+    });
+    json!({"notify": all.collect::<Vec<_>>()})
+}
+
+/// Saved only once a message has arrived there.
+pub async fn add(server: &Arc<Server>, body: &[u8]) -> Result<Value, String> {
+    // the message of serde can repeat a value, and that may be a token
+    let n: New = serde_json::from_slice(body)
+        .map_err(|e| format!("the request is not valid, at column {}", e.column()))?;
+    crate::sites::good_user(&n.name)?;
+    let to: Vec<String> = n.to.iter().map(|t| t.trim().to_string()).collect();
+    let t = Target::made(&n.name, &n.kind, &to, &n.on, n.after.as_ref())?;
+    let taken = |s: &crate::saved::Saved| match s.notify.iter().any(|o| o.name == n.name) {
+        true => Err(format!(
+            "there is a {} already. Take another --name, or remove that one first",
+            n.name
+        )),
+        false => Ok(()),
+    };
+    taken(&crate::saved::Saved::load(
+        &server.current.load().global.storage,
+    )?)?;
+    t.test("Messages from nginr arrive here.")
+        .await
+        .map_err(|e| format!("the first message did not arrive, so nothing is saved: {e}"))?;
+    change(server, |s, storage| {
+        taken(s)?;
+        let (on, after) = (n.on.clone(), n.after.clone());
+        s.notify
+            .push(Notify::new(storage, &n.name, &n.kind, &to, on, after)?);
+        Ok(json!({"name": n.name}))
+    })
+    .await
+}
+
+pub async fn remove(server: &Arc<Server>, name: &str) -> Result<Value, String> {
+    change(server, |s, _| {
+        let n = s.notify.len();
+        s.notify.retain(|o| o.name != name);
+        match n != s.notify.len() {
+            true => Ok(json!({"removed": name})),
+            false => Err(format!(
+                "there is no {} that was added by a command. What the Nginrfile has is changed there",
+                name.escape_debug()
+            )),
+        }
+    })
+    .await
+}
+
+/// A message to everybody, and what became of each.
+pub async fn test_all(server: &Arc<Server>, body: &[u8]) -> Result<Value, String> {
+    let v: Value = serde_json::from_slice(body).unwrap_or_default();
+    let text = v["text"].as_str().unwrap_or("This is a test.");
+    let rt = server.current.load_full();
+    let all = rt.global.notify.iter().map(async |t| {
+        let error = t.test(text).await.err();
+        json!({"name": t.label.as_deref().unwrap_or(t.name()), "error": error})
+    });
+    Ok(json!({"sent": futures_util::future::join_all(all).await}))
 }
 
 fn cut(s: &str, most: usize) -> String {

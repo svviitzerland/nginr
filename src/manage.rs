@@ -30,6 +30,15 @@ pub async fn route(
             let rt = server.current.load_full();
             crate::plugins::store::overview(&rt.doc).await
         }
+        // it holds the way to somebody's phone, and that is not for the page (yet)
+        (_, "/notify" | "/notify/test") if by == By::Page => return None,
+        ("GET", "/notify") => Ok(crate::notify::show(server)),
+        ("POST", "/notify") => crate::notify::add(server, body).await,
+        ("POST", "/notify/test") => crate::notify::test_all(server, body).await,
+        ("DELETE", "/notify") => match named {
+            Ok(n) => crate::notify::remove(server, n).await,
+            Err(e) => Err(e),
+        },
         ("GET", "/sites") => crate::sites::show(server),
         ("POST", "/sites") => crate::sites::put(server, by, body).await,
         ("DELETE", "/sites") => match named {

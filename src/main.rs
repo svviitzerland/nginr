@@ -75,7 +75,7 @@ enum Cmd {
         #[arg(long, default_value = "localhost:2019")]
         address: String,
     },
-    /// Quick reverse proxy: nginr reverse-proxy --from :8080 --to localhost:3000
+    /// Put an app online just for a moment: nginr reverse-proxy --from :8080 --to localhost:3000
     ReverseProxy {
         #[arg(long, default_value = ":8080")]
         from: String,
@@ -91,7 +91,7 @@ enum Cmd {
         #[arg(long)]
         change_host_header: bool,
     },
-    /// Quick static file server: nginr file-server --root ./public --listen :8080 --browse
+    /// Show a folder just for a moment: nginr file-server --root ./public --listen :8080 --browse
     FileServer {
         #[arg(long, default_value = ".")]
         root: PathBuf,
@@ -129,12 +129,10 @@ enum Cmd {
         #[arg(long)]
         key_file: Option<PathBuf>,
     },
-    /// Send a test message to everybody that `notify` names in the config (experimental)
+    /// Who hears when an app is down or a certificate runs out: `nginr notify add telegram` (experimental)
     Notify {
-        #[arg(short, long, env = "NGINR_CONFIG")]
-        config: Option<PathBuf>,
-        #[arg(default_value = "This is a test. Messages from nginr arrive here.")]
-        text: String,
+        #[command(subcommand)]
+        what: cli::Notify,
     },
     /// Make an app here reachable through nginr on another machine (experimental)
     ///
@@ -220,29 +218,6 @@ async fn asked_to_stop() {
         }
     }
     let _ = tokio::signal::ctrl_c().await;
-}
-
-/// Send a message to everybody the config names.
-fn notify(path: &Path, text: &str) -> i32 {
-    let rt = match load(path) {
-        Ok(rt) => rt,
-        Err(e) => {
-            eprintln!("{e}");
-            return 2;
-        }
-    };
-    if rt.global.notify.is_empty() {
-        eprintln!("{} has no `notify` in its global options", path.display());
-        return 2;
-    }
-    plugin_work(async {
-        let mut code = 0;
-        for t in &rt.global.notify {
-            let r = t.test(text).await.map(|()| format!("✓ {}", t.name()));
-            code |= say(r.map_err(|e| format!("{}: {e}", t.name())));
-        }
-        code
-    })
 }
 
 fn tunnel(home: nginr::proxy::home::Home) -> i32 {
@@ -470,13 +445,7 @@ fn main() {
                 }
             }
         }
-        Cmd::Notify { config, text } => match config.or_else(default_config) {
-            Some(p) => notify(&p, &text),
-            None => {
-                eprintln!("no config file found");
-                2
-            }
-        },
+        Cmd::Notify { what } => cli::notify(what),
         Cmd::Tunnel {
             on_the_server: Some(c),
             ..

@@ -228,7 +228,7 @@ async fn route(req: http::Request<Incoming>, server: Arc<Server>) -> Resp {
                 "endpoints": ["GET /config", "GET /config.json", "POST /load", "POST /reload", "POST /stop", "POST /upgrade",
                               "GET /metrics", "GET /upstreams", "GET /certificates", "DELETE /cache", "GET /bans", "DELETE /bans?ip=<address>", "GET /status", "GET /health", "GET /ready",
                               "GET /ai", "POST and DELETE /ai/providers, /ai/keys, /ai/models", "POST /ai/check?name=<provider>",
-                              "GET, POST and DELETE /sites", "GET, POST and DELETE /ui/people"]
+                              "GET, POST and DELETE /sites", "GET, POST and DELETE /notify", "POST /notify/test", "GET, POST and DELETE /ui/people"]
             }),
         ),
         (Method::GET, "/ready") => match crate::apps::ready(crate::apps::By::Kubernetes) {
@@ -344,6 +344,8 @@ async fn route(req: http::Request<Incoming>, server: Arc<Server>) -> Resp {
             if path == "/ai"
                 || path.starts_with("/ai/")
                 || path == "/sites"
+                || path == "/notify"
+                || path == "/notify/test"
                 || path == "/ui/people" =>
         {
             let q = req.uri().query().unwrap_or("").to_string();

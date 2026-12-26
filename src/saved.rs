@@ -40,6 +40,9 @@ pub struct Saved {
     /// Those that came with a site. They go with the last one that uses them.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub tunnels: Vec<Tunnel>,
+    /// Who hears when something is wrong.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub notify: Vec<Notify>,
     /// Who may use the web interface.
     #[serde(default)]
     pub people: Vec<Person>,
@@ -92,7 +95,7 @@ pub struct Model {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Site {
     pub address: String,
-    /// `proxy`, `redirect`, `files` or `ai`.
+    /// `proxy`, `redirect`, `files`, `ai` or `ui`.
     pub kind: String,
     #[serde(default)]
     pub to: Vec<String>,
@@ -164,6 +167,51 @@ pub struct Login {
     pub user: String,
     /// bcrypt
     pub hash: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Notify {
+    pub name: String,
+    /// `telegram`, `discord` and so on.
+    pub kind: String,
+    /// The addresses and tokens, sealed: whoever has them can write there.
+    to: String,
+    /// What it hears of, each as after `on` in the config.
+    #[serde(default)]
+    pub on: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub after: Option<String>,
+}
+
+impl Notify {
+    pub fn new(
+        storage: &Path,
+        name: &str,
+        kind: &str,
+        to: &[String],
+        on: Vec<String>,
+        after: Option<String>,
+    ) -> Result<Notify, String> {
+        let text = serde_json::to_string(to).map_err(|e| e.to_string())?;
+        Ok(Notify {
+            to: seal(&secret(storage, true)?, &Self::bound(name, kind), &text)?,
+            name: name.into(),
+            kind: kind.into(),
+            on,
+            after,
+        })
+    }
+
+    fn bound(name: &str, kind: &str) -> String {
+        serde_json::json!(["nginr notify", name, kind]).to_string()
+    }
+
+    pub fn open(&self, storage: &Path) -> Result<Vec<String>, String> {
+        let s = secret(storage, false)?;
+        open(&s, &Self::bound(&self.name, &self.kind), &self.to)
+            .and_then(|t| serde_json::from_str(&t).ok())
+            .ok_or_else(|| "it can not be read with this secret. Add it again".into())
+    }
 }
 
 impl Provider {

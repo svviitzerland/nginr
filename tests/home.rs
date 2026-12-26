@@ -161,7 +161,16 @@ async fn answer(mut s: TcpStream) -> (u16, Vec<u8>) {
 /// `/` says hello, `/big` sends 20 MB, `/slow` answers after a second, a POST says how much
 /// came, `/ws` sends back what it gets.
 async fn app(port: u16) -> tokio::task::JoinHandle<()> {
-    let l = TcpListener::bind(("127.0.0.1", port)).await.unwrap();
+    // a connection of another test can sit on the port for a moment
+    let mut tries = 0;
+    let l = loop {
+        match TcpListener::bind(("127.0.0.1", port)).await {
+            Ok(l) => break l,
+            Err(e) if tries == 50 => panic!("port {port}: {e}"),
+            Err(_) => tokio::time::sleep(Duration::from_millis(100)).await,
+        }
+        tries += 1;
+    };
     tokio::spawn(async move {
         let mut all = tokio::task::JoinSet::new();
         loop {
@@ -509,8 +518,8 @@ async fn somebody_is_told() {
     );
 
     let test = nginr()
-        .args(["notify", "just a test", "--config"])
-        .arg(o.path("Nginrfile"))
+        .args(["notify", "test", "just a test", "--address"])
+        .arg(format!("localhost:{}", o.admin))
         .output()
         .unwrap();
     assert!(test.status.success(), "{test:?}");
@@ -601,4 +610,69 @@ async fn by_command() {
         out.said().contains("its key is not in the config anymore")
     })
     .await;
+}
+
+/// Somebody who hears by command, and whose address nobody reads again.
+#[tokio::test(flavor = "multi_thread")]
+async fn told_by_command() {
+    let (hook, got) = hook().await;
+    let o = Outside::start("", "\trespond hi").await;
+    let run = |args: &[&str], input: &str| {
+        use std::io::Write;
+        let mut c = nginr();
+        c.args(args);
+        c.arg("--address").arg(format!("localhost:{}", o.admin));
+        c.stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        let mut c = c.spawn().unwrap();
+        let _ = writeln!(c.stdin.take().unwrap(), "{input}");
+        let o = c.wait_with_output().unwrap();
+        let said = String::from_utf8([o.stdout, o.stderr].concat()).unwrap();
+        (o.status.success(), said)
+    };
+    let heard = |what: &str| got.lock().unwrap().iter().any(|t| t.contains(what));
+
+    // nobody listens there, so it is not kept
+    let dead = format!("http://127.0.0.1:{}/secret-way", free_port());
+    let (ok, said) = run(&["notify", "add", "webhook"], &dead);
+    assert!(!ok && said.contains("nothing is saved"), "{said}");
+    assert!(!said.contains("secret-way"), "{said}");
+    assert!(run(&["notify", "list"], "").1.contains("Nobody hears"));
+
+    let url = format!("http://127.0.0.1:{hook}/secret-way");
+    let on = ["--on", "app", "--on", "tunnel", "--after", "1s"];
+    let (ok, said) = run(
+        &[&["notify", "add", "webhook", &url, "s3cret"][..], &on].concat(),
+        "",
+    );
+    assert!(ok, "{said}");
+    assert!(heard("Messages from nginr arrive here"));
+    let saved = std::fs::read_to_string(o.path("data/saved.json")).unwrap();
+    assert!(
+        !saved.contains("secret-way") && !saved.contains("s3cret") && saved.contains("webhook")
+    );
+    assert!(
+        !run(&["notify", "add", "webhook"], &url).0,
+        "it is there already"
+    );
+    assert!(!run(&["notify", "add", "pigeon", &url], "").0);
+    assert!(!run(&["notify", "add", "ntfy", &url, "--on", "rain"], "").0);
+
+    // it works like one from the file, also after a reload
+    let port = free_port();
+    let site = format!("http://localhost:{}", free_port());
+    assert!(run(&["site", "add", &site, &format!("127.0.0.1:{port}")], "").0);
+    o.command("reload");
+    let down = format!("app http://127.0.0.1:{port} is down");
+    wait("the message", async || heard(&down)).await;
+    let (_, list) = run(&["notify", "list"], "");
+    assert!(
+        list.contains("app, tunnel") && !list.contains("secret-way"),
+        "{list}"
+    );
+    assert!(run(&["notify", "test", "one two"], "").0);
+    assert!(heard("one two"));
+    assert!(run(&["notify", "remove", "webhook"], "").0);
+    assert!(!run(&["notify", "test"], "").0);
 }

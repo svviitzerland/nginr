@@ -854,6 +854,12 @@ pub fn build(mut doc: Document, source: String) -> Result<Runtime, String> {
             ),
         }
     }
+    for n in &saved.notify {
+        match crate::notify::Target::saved(n, &global.storage) {
+            Ok(t) => global.notify.push(t),
+            Err(e) => tracing::error!("notify {} is left out: {e}", n.name),
+        }
+    }
     let apps = crate::apps::version();
     // last: a host the file serves stays with the file
     let found = crate::apps::sites(&global, &doc.snippets, &doc.sites);
