@@ -6,9 +6,9 @@
 
 pub mod admin;
 pub mod ai;
+pub mod apps;
 pub mod config;
 pub mod crowdsec;
-pub mod docker;
 pub mod doctor;
 pub mod fast;
 pub mod fetch;

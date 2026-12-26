@@ -3,6 +3,7 @@
 window.K8S_NOTES = [
   ["nginr/host", "works", "Start", "Host names for a Service, separated by commas"],
   ["nginr/port", "works", "Start", "Port of the Service, the first one if not set"],
+  ["nginr/network", "works", "Start", "Which network of a container nginr uses"],
   ["nginr/path", "works", "Start", "Only this path and what is below it"],
   ["nginr/tls", "works", "Start", "off for plain HTTP only"],
   ["nginr/tls-secret", "works", "Start", "A certificate from a Secret"],

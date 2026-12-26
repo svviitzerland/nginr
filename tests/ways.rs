@@ -454,6 +454,7 @@ async fn cookies_that_keep_clients() {
             "same_site strict\nsecure off",
             "; Path=/; HttpOnly; SameSite=Strict",
         ),
+        ("same_site lax", "; Path=/; HttpOnly; SameSite=Lax"),
     ] {
         let (port, src) = site(more);
         let _s = start(&src).await;
@@ -501,6 +502,28 @@ async fn a_service_that_lets_in() {
         head.contains("x-user: jo\r\n") && !head.contains("eve"),
         "{head}"
     );
+    // some services say no with another 2xx
+    let (auth, _) = app(|head, _| match head.starts_with("get /yes") {
+        true => answer(200, "", ""),
+        false => answer(202, "", ""),
+    })
+    .await;
+    for (uri, more, want) in [
+        ("/yes", "only_200", "200"),
+        ("/no", "only_200", "403"),
+        ("/no", "", "200"),
+    ] {
+        let port = free_port();
+        let _s = start(&format!(
+            ":{port} {{\n\tforward_auth 127.0.0.1:{auth} {{\n\t\turi {uri}\n\t\t{more}\n\t}}\n\trespond in\n}}\n"
+        ))
+        .await;
+        let r = get(port, "/").await;
+        assert!(
+            r.starts_with(&format!("HTTP/1.1 {want}")),
+            "{uri} {more}: {r}"
+        );
+    }
     // a field that says where a request ends
     for bad in [
         "copy_headers Content-Length",
@@ -699,7 +722,7 @@ async fn names_of_a_client() {
     let (crt, key) = pki.make("site", vec![dns("in.test")], "site");
     let port = free_port();
     let _s = start(&format!(
-        "https://in.test:{port} {{\n\ttls {crt} {key} {{\n\t\tclient_auth {{\n\t\t\tmode verify_if_given\n\t\t\ttrust_pool file {}\n\t\t}}\n\t}}\n\t@jo tls_client_subject CN=jo(,|$)\n\trespond @jo jo\n\trespond somebody\n}}\n",
+        "https://in.test:{port} {{\n\ttls {crt} {key} {{\n\t\tclient_auth {{\n\t\t\tmode verify_if_given\n\t\t\ttrust_pool file {}\n\t\t}}\n\t}}\n\t@jo tls_client_subject CN=jo(,|$)\n\trespond @jo jo{{tls_client_certificate_pem_escaped}}\n\trespond somebody\n}}\n",
         pki.path()
     ))
     .await;
@@ -723,6 +746,12 @@ async fn names_of_a_client() {
             .get(format!("https://in.test:{port}/"))
             .send()
             .await;
-        assert_eq!(r.unwrap().text().await.unwrap(), want, "{cn:?}");
+        let r = r.unwrap().text().await.unwrap();
+        assert!(r.starts_with(want), "{cn:?}: {r}");
+        assert_eq!(
+            r.contains("-----BEGIN%20CERTIFICATE-----"),
+            want == "jo",
+            "{r}"
+        );
     }
 }

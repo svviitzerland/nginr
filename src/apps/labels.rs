@@ -1,0 +1,336 @@
+//! Apps that say in labels or tags what they want.
+//!
+//! ```text
+//! nginr=app.example.com
+//! nginr.port=3000
+//! nginr.limit-rps=10
+//! ```
+//!
+//! A second site of the same app has a number, as in `nginr.2=admin.example.com` and
+//! `nginr.2.port=9000`.
+
+use super::options::{Common, Notes, Nothing, common, told};
+use super::way::{Canary, Way, through};
+use super::{News, Tls, list};
+use crate::config::build::parse_address;
+use std::collections::BTreeMap;
+use std::path::Path;
+
+/// An app, and one place where it wants to be.
+#[derive(Clone, Debug)]
+pub(crate) struct App {
+    pub name: String,
+    /// The options without `nginr.`, and what `nginr` itself says as `host`.
+    labels: Vec<(String, String)>,
+    /// Where it runs.
+    pub ups: Vec<String>,
+}
+
+impl App {
+    /// None if there is no `nginr` label.
+    pub fn read<'l>(name: &str, labels: impl Iterator<Item = (&'l str, &'l str)>) -> Vec<App> {
+        let mut all: BTreeMap<u32, Vec<(String, String)>> = BTreeMap::new();
+        for (k, v) in labels {
+            let Some(k) = k.strip_prefix("nginr") else {
+                continue;
+            };
+            let k = match k.strip_prefix(['.', '/']) {
+                Some(k) => k,
+                None if k.is_empty() => "host",
+                None => continue,
+            };
+            let (first, rest) = k.split_once('.').unwrap_or((k, "host"));
+            let (n, k) = match first.parse() {
+                Ok(n) => (n, rest),
+                Err(_) => (0, k),
+            };
+            let k = k.to_ascii_lowercase().replace('_', "-");
+            all.entry(n).or_default().push((k, v.trim().to_string()));
+        }
+        let all = all.into_values().map(|labels| App {
+            name: name.to_string(),
+            labels,
+            ups: Vec::new(),
+        });
+        all.filter(|a| a.get("host").is_some()).collect()
+    }
+
+    pub fn get(&self, k: &str) -> Option<&str> {
+        let all = &self.labels;
+        all.iter().find(|(n, _)| n == k).map(|(_, v)| v.as_str())
+    }
+
+    /// The port it says, or the lowest of those that are known.
+    pub fn port(&self, known: impl Iterator<Item = u16>) -> Result<u16, String> {
+        match self.get("port") {
+            Some(p) => p.parse().map_err(|_| format!("'{p}' is not a port")),
+            None => known.min().ok_or_else(|| {
+                "nobody knows which port it listens on. Set the label nginr.port".into()
+            }),
+        }
+    }
+
+    /// The names it wants, and whether each has TLS.
+    fn hosts(&self) -> Result<Vec<(String, Tls)>, String> {
+        let all = self.get("host").unwrap_or("").to_ascii_lowercase();
+        let mut out = Vec::new();
+        for h in list(&all) {
+            let a = parse_address(&h)?;
+            let name = a.host.strip_prefix("*.").unwrap_or(&a.host);
+            if a.tcp || a.udp || name.is_empty() || !crate::http::valid_host(name.as_bytes()) {
+                return Err(format!("'{h}' is not a host name"));
+            }
+            out.push(match (h.strip_prefix("http://"), self.get("tls")) {
+                (Some(h), _) => (h.to_string(), Tls::None),
+                (None, Some("off")) => (h, Tls::None),
+                _ => (h, Tls::Auto),
+            });
+        }
+        match out.is_empty() {
+            true => Err("the nginr label has no host name".into()),
+            false => Ok(out),
+        }
+    }
+}
+
+/// Those that want the same place are the same app, and get turns.
+#[derive(Default)]
+struct Place<'a> {
+    main: Vec<&'a App>,
+    canary: Vec<&'a App>,
+    tls: Option<Tls>,
+}
+
+/// The sites of these apps. `https` is the port for that.
+pub(crate) fn found(apps: &[App], dir: &Path, https: u16) -> News {
+    let mut news = News::default();
+    let mut places: BTreeMap<(String, String), Place> = BTreeMap::new();
+    for a in apps {
+        let hosts = match a.hosts() {
+            Ok(h) => h,
+            Err(e) => {
+                news.errors.push(format!("{} is not served: {e}", a.name));
+                continue;
+            }
+        };
+        let path = a.get("path").unwrap_or("/").trim_end_matches('/');
+        for (h, tls) in hosts {
+            let p = places.entry((h, path.to_string())).or_default();
+            match a.get("canary") == Some("true") {
+                true => p.canary.push(a),
+                false => p.main.push(a),
+            }
+            p.tls.get_or_insert(tls);
+        }
+    }
+    for ((host, path), p) in places {
+        let Some(first) = p.main.first() else {
+            let name = &p.canary[0].name;
+            let e = format!("{name} is not served: there is no app that it is the canary of");
+            news.errors.push(e);
+            continue;
+        };
+        let cm = p.options(dir, &mut news);
+        let name = &first.name;
+        let main = addresses(&p.main);
+        if cm.through {
+            let (stream, rule) = through(name, host, &main, https);
+            news.found.streams.push(stream);
+            news.found.rules.push(rule);
+            continue;
+        }
+        let canary = p
+            .canary
+            .first()
+            .map(|a| Canary::of(&Notes::labels(&a.labels)));
+        let canary = match canary.transpose() {
+            Ok(c) => c,
+            Err(e) => {
+                news.errors.push(format!("{}: {e}", p.canary[0].name));
+                None
+            }
+        };
+        let tls = p.tls.clone().unwrap_or(Tls::Auto);
+        let hosts = std::iter::once(&host).chain(&cm.aliases);
+        for host in hosts {
+            let way = Way {
+                name,
+                host: Some(host.clone()),
+                path: if path.is_empty() { "/" } else { &path },
+                exact: false,
+                main: main.clone(),
+                second: canary.as_ref().map(|c| (c, addresses(&p.canary))),
+                tls: tls.clone(),
+                www: tls.clone(),
+            };
+            match way.rules(&cm) {
+                Ok(r) => news.found.rules.extend(r),
+                Err(e) => news.errors.push(format!("{name} is not served: {e}")),
+            }
+        }
+    }
+    news.errors.sort();
+    news.errors.dedup();
+    news.notes.sort();
+    news.notes.dedup();
+    news
+}
+
+fn addresses(apps: &[&App]) -> Vec<String> {
+    let mut all: Vec<String> = apps.iter().flat_map(|a| a.ups.iter().cloned()).collect();
+    all.sort();
+    all.dedup();
+    all
+}
+
+impl Place<'_> {
+    /// The options of the first one, and what any of them asks for to keep people out.
+    fn options(&self, dir: &Path, news: &mut News) -> Common {
+        let mut out: Option<Common> = None;
+        for a in &self.main {
+            let n = Notes::labels(&a.labels);
+            let mut wrong = |e: String| news.errors.push(format!("{}: {e}", a.name));
+            let cm = match common(&n, &Nothing, "", dir, &mut wrong) {
+                Ok(cm) => cm,
+                Err(e) => {
+                    wrong(format!("{e}. It is not served"));
+                    return Common::broken();
+                }
+            };
+            if !cm.idle.is_empty() {
+                news.notes.push(told(&a.name, &cm.idle));
+            }
+            let Some(all) = &mut out else {
+                out = Some(cm);
+                continue;
+            };
+            let text = |n: &crate::config::parser::Node| format!("{n:?}");
+            for n in cm.before {
+                if !all.before.iter().any(|o| text(o) == text(&n)) {
+                    all.before.push(n);
+                }
+            }
+            for i in cm.imports {
+                if !all.imports.contains(&i) {
+                    all.imports.push(i);
+                }
+            }
+            all.strip |= cm.strip;
+        }
+        let mut out = out.unwrap_or_default();
+        // nobody else says when one of them has died
+        out.watch = true;
+        out
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::HashMap;
+
+    fn app(name: &str, labels: &[(&str, &str)]) -> Vec<App> {
+        let mut all = App::read(name, labels.iter().copied());
+        for a in &mut all {
+            a.ups = vec![format!("{name}:{}", a.port([80].into_iter()).unwrap())];
+        }
+        all
+    }
+
+    fn show(all: &[crate::config::parser::Node], deep: usize) -> String {
+        let one = |n: &crate::config::parser::Node| {
+            let words = [&[n.name.clone()][..], &n.args].concat().join(" ");
+            let tabs = "\t".repeat(deep);
+            match &n.block {
+                Some(b) => format!("{tabs}{words} {{\n{}{tabs}}}\n", show(b, deep + 1)),
+                None => format!("{tabs}{words}\n"),
+            }
+        };
+        all.iter().map(one).collect()
+    }
+
+    fn sites(apps: Vec<Vec<App>>) -> (String, Vec<String>) {
+        let news = found(&apps.concat(), Path::new("/none"), 443);
+        let guard = crate::apps::set("deny", &["all"]);
+        let snippets = HashMap::from([("inside".to_string(), vec![guard])]);
+        let all = crate::apps::compile(&news.found, &snippets, (80, 443));
+        let all = all.iter().map(|s| {
+            let lines = show(&s.directives, 1);
+            format!("{} {{\n{lines}}}\n", s.addresses.join(", "))
+        });
+        (all.collect(), news.errors)
+    }
+
+    #[test]
+    fn as_somebody_would_write_it() {
+        let (s, e) = sites(vec![
+            app("y", &[("nginr", "a.com"), ("other", "x")]),
+            app(
+                "x",
+                &[("nginr", "a.com, http://b.com"), ("nginr.port", "81")],
+            ),
+            app("no", &[("nginrx", "c.com")]),
+        ]);
+        assert_eq!(e, [""; 0]);
+        assert_eq!(
+            s,
+            "a.com {\n\treverse_proxy x:81 y:80\n}\nhttp://b.com {\n\treverse_proxy x:81\n}\n"
+        );
+    }
+
+    #[test]
+    fn more_than_one_site() {
+        let l = [
+            ("nginr", "a.com"),
+            ("nginr.2", "b.com"),
+            ("nginr.2.port", "9000"),
+        ];
+        let (s, _) = sites(vec![app("x", &l)]);
+        assert_eq!(
+            s,
+            "a.com {\n\treverse_proxy x:80\n}\nb.com {\n\treverse_proxy x:9000\n}\n"
+        );
+    }
+
+    #[test]
+    fn options_of_all_count() {
+        let (s, e) = sites(vec![
+            app("a", &[("nginr", "a.com"), ("nginr.path", "/api/")]),
+            app(
+                "b",
+                &[
+                    ("nginr", "a.com"),
+                    ("nginr.path", "/api"),
+                    ("nginr.import", "inside"),
+                    ("nginr.limit_rps", "5"),
+                    ("nginr.strip_path", "true"),
+                ],
+            ),
+            app("c", &[("nginr", "a.com"), ("nginr.waf", "maybe")]),
+        ]);
+        for want in [
+            "deny all",
+            "rate_limit 5r/s",
+            "strip_prefix /api",
+            "a:80 b:80",
+            "503",
+        ] {
+            assert!(s.contains(want), "{want}: {s}");
+        }
+        assert!(e.len() == 1 && e[0].starts_with("c: waf is on"), "{e:?}");
+    }
+
+    #[test]
+    fn what_is_no_place() {
+        for bad in ["", ":80", "tcp/:5432", "a.com{respond", "a.com/x"] {
+            let (s, e) = sites(vec![app("x", &[("nginr", bad)])]);
+            assert!(s.is_empty() && e.len() == 1, "{bad}: {s}");
+        }
+        for path in ["api", "/a{env.X}", "/a b"] {
+            let (s, e) = sites(vec![app("x", &[("nginr", "a.com"), ("nginr.path", path)])]);
+            assert!(s.is_empty() && e.len() == 1, "{path}: {s}");
+        }
+        let x = &App::read("x", [("nginr", "a.com"), ("nginr.port", "x")].into_iter())[0];
+        assert!(x.port([80].into_iter()).is_err());
+    }
+}

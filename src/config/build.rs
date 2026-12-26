@@ -45,7 +45,7 @@ pub struct GlobalOptions {
     pub trusted_proxies: Vec<Cidr>,
     /// Balancers that start each connection with a PROXY header.
     pub proxy_protocol: Vec<Cidr>,
-    pub docker: Option<crate::docker::Cfg>,
+    pub docker: Option<crate::apps::docker::Cfg>,
     pub kubernetes: Option<crate::kubernetes::Cfg>,
     pub dynamic_dns: Option<crate::plugins::dyndns::Cfg>,
     pub crowdsec: Option<crate::crowdsec::Cfg>,
@@ -236,7 +236,7 @@ fn parse_global(nodes: &[Node]) -> Result<GlobalOptions, String> {
             "proxy_protocol" => g.proxy_protocol.extend(n.networks()?),
             "dynamic_dns" => g.dynamic_dns = Some(crate::plugins::dyndns::Cfg::build(n)?),
             "kubernetes" => g.kubernetes = Some(crate::kubernetes::Cfg::build(n)?),
-            "docker" => g.docker = Some(crate::docker::Cfg::build(n)?),
+            "docker" => g.docker = Some(crate::apps::docker::Cfg::build(n)?),
             "crowdsec" => g.crowdsec = Some(crate::crowdsec::Cfg::build(n)?),
             "debug" => {
                 n.at_most(0)?;
@@ -613,8 +613,8 @@ pub struct Runtime {
     pub certs: CertPlan,
     pub tasks: Mutex<Vec<Task>>,
     pub source: String,
-    /// The state of the containers this was built with.
-    pub containers: u64,
+    /// The state of the apps this was built with.
+    pub apps: u64,
     pub ai: Vec<Arc<crate::ai::Ai>>,
     pub doc: Document,
 }
@@ -780,16 +780,10 @@ fn site_tls(site: &SiteBlock) -> Result<Option<SiteTls>, String> {
 
 pub fn build(mut doc: Document, source: String) -> Result<Runtime, String> {
     let global = parse_global(&doc.global)?;
-    let containers = crate::docker::version() + crate::kubernetes::version();
-    if global.docker.is_some() {
-        // last: a host the file serves stays with the file
-        let found = crate::docker::sites(&doc.snippets);
-        doc.sites.extend(found);
-    }
-    if global.kubernetes.is_some() {
-        let found = crate::kubernetes::sites(&doc.snippets, (global.http_port, global.https_port));
-        doc.sites.extend(found);
-    }
+    let apps = crate::apps::version();
+    // last: a host the file serves stays with the file
+    let found = crate::apps::sites(&global, &doc.snippets);
+    doc.sites.extend(found);
     let mut b = BuildCtx::new(global.clone());
     b.saved = crate::saved::Saved::load(&global.storage)?;
     let more = crate::sites::blocks(&b.saved.sites, &doc.sites, global.admin.as_deref());
@@ -1211,7 +1205,7 @@ pub fn build(mut doc: Document, source: String) -> Result<Runtime, String> {
         certs,
         tasks: Mutex::new(std::mem::take(&mut b.tasks)),
         source,
-        containers,
+        apps,
         ai: b.ai,
         doc,
     })

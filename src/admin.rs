@@ -231,7 +231,7 @@ async fn route(req: http::Request<Incoming>, server: Arc<Server>) -> Resp {
                               "GET, POST and DELETE /sites", "GET, POST and DELETE /ui/people"]
             }),
         ),
-        (Method::GET, "/ready") => match crate::kubernetes::ready() {
+        (Method::GET, "/ready") => match crate::apps::ready(crate::apps::By::Kubernetes) {
             true => text(StatusCode::OK, "ok\n", "text/plain"),
             false => text(
                 StatusCode::SERVICE_UNAVAILABLE,

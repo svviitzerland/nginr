@@ -3,7 +3,8 @@
 //! Secrets in the namespace of nginr, and so do the answers for the CA, since that may ask
 //! any of them.
 
-use super::{ACCOUNT, Cfg, Cluster, Kind, SERVED, call, text, whole};
+use super::{ACCOUNT, Cfg, Cluster, Kind, call};
+use crate::apps::{self, By, api::whole, text};
 use crate::tls::{
     acme::{self, AcmeCfg},
     internal,
@@ -66,7 +67,7 @@ pub fn ours() -> bool {
     let Some(s) = now() else { return true };
     let turn = *s.turn.lock();
     // before the cluster has been read a certificate may be there that is not known yet
-    SERVED.load(Ordering::Acquire)
+    apps::ready(By::Kubernetes)
         && match turn {
             Turn::Ours(since) => since.elapsed() < Duration::from_secs(HELD as u64 - 5),
             Turn::Alone => true,

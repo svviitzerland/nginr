@@ -1430,7 +1430,7 @@ fn every_option_is_tried_somewhere() {
     for file in [
         "src/config/build.rs",
         "src/crowdsec.rs",
-        "src/docker.rs",
+        "src/apps/docker.rs",
         "src/geoip.rs",
         "src/http/handlers/ban.rs",
         "src/http/handlers/cache.rs",
@@ -1463,6 +1463,7 @@ fn every_option_is_tried_somewhere() {
             seen += 1;
             if !tried.contains(&*o)
                 && !(o.contains('.') && tests.contains(&*o))
+                && !tried.contains(&*format!("tls_client_{o}"))
                 && !inside.contains(&&*o)
             {
                 missing.push(format!("{o} ({file})"));

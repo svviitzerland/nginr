@@ -2,8 +2,12 @@
 //! and UDPRoute, with BackendTLSPolicies and ReferenceGrants. nginr serves all Gateways of its classes itself, it does
 //! not start servers for them. What became of each object is written into its status.
 
-use super::ingress::{Common, Cors, Share, weigh};
-use super::{Cfg, Cluster, Key, Kind, Rule, Stream, Tls, block, born, files, nobody, set};
+use super::{Cfg, Cluster, Key, Kind, born};
+use crate::apps::options::{Common, Cors, of_route, told};
+use crate::apps::{
+    Rule, Share, Stream, Tls, block, check_host, check_path, file, files, nobody, set, steady,
+    text as entry, usable_files, weigh, wildcard,
+};
 use crate::config::parser::Node;
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
@@ -132,7 +136,7 @@ fn certificate(e: &Env, from: (Kind, &str), r: &Value) -> Result<Tls, (&'static 
     let s = e.c.get(Kind::Secret, ns, name);
     let s = s.ok_or_else(|| (BAD, format!("no secret {ns}/{name}")))?;
     files(e.dir, s)
-        .and_then(|t| super::usable_files(&t).map(|()| t))
+        .and_then(|t| usable_files(&t).map(|()| t))
         .map_err(|e| (BAD, format!("the secret {name} {e}")))
 }
 
@@ -161,11 +165,11 @@ fn authorities(e: &Env, from: (Kind, &str), all: &Value) -> Authorities {
         let v = e.c.get(of, ns, name);
         let pem = v.and_then(|v| match of {
             Kind::Config => v["data"]["ca.crt"].as_str().map(str::to_string),
-            _ => super::text(v, "ca.crt"),
+            _ => entry(v, "ca.crt"),
         });
         let made = pem.ok_or(format!("{kind} {ns}/{name} has no ca.crt"));
         let made = made.and_then(|pem| {
-            let f = super::file(e.dir, &pem, "ca")?;
+            let f = file(e.dir, &pem, "ca")?;
             let certs = crate::tls::client_auth::read_certs(&f.to_string_lossy())?;
             crate::tls::client_auth::roots(&certs).map(|_| pem)
         });
@@ -270,7 +274,7 @@ impl Trust {
             let e = "it has no authority that can be used".to_string();
             return (Err(("NoValidCACertificate", e)), wrong);
         }
-        match super::file(e.dir, &good.join("\n"), "ca") {
+        match file(e.dir, &good.join("\n"), "ca") {
             Ok(f) => {
                 out.push(set("tls_trust_pool", &["file", &f.to_string_lossy()]));
                 (Ok(out), wrong)
@@ -368,7 +372,7 @@ fn listeners<'a>(
                     };
                     refs = (false, why, e);
                 }
-                let f = super::file(e.dir, &good.join("\n"), "ca");
+                let f = file(e.dir, &good.join("\n"), "ca");
                 match f {
                     // that lets everybody in, also with a certificate made for somebody else
                     _ if how["mode"] == "AllowInsecureFallback" => {
@@ -414,10 +418,7 @@ fn listeners<'a>(
                 false => "ProtocolConflict",
             };
             Some((why, format!("{} has port {port} already", o.name)))
-        } else if host
-            .as_deref()
-            .is_some_and(|h| super::check_host(h).is_err())
-        {
+        } else if host.as_deref().is_some_and(|h| check_host(h).is_err()) {
             Some(("UnsupportedValue", "that is no hostname".into()))
         } else {
             None
@@ -581,7 +582,7 @@ fn pods(shares: &[Share], scheme: &str, mut opts: Vec<Node>, name: &str) -> Opti
     if ups.is_empty() {
         return None;
     }
-    opts.push(super::steady());
+    opts.push(steady());
     if weighted && !opts.iter().any(|o| o.name == "lb_policy") {
         opts.push(set("lb_policy", &["round_robin"]));
     }
@@ -685,7 +686,7 @@ fn matches(kind: Kind, m: &Value) -> Result<Match, String> {
     } else {
         let p = m["path"]["value"].as_str().unwrap_or("/");
         let how = m["path"]["type"].as_str().unwrap_or("PathPrefix");
-        super::check_path(p, how == "RegularExpression")?;
+        check_path(p, how == "RegularExpression")?;
         out.len = p.len();
         match how {
             "Exact" => {
@@ -807,7 +808,7 @@ fn filters(
                 let r = &x["urlRewrite"];
                 path(&r["path"], &mut f.nodes)?;
                 if let Some(h) = r["hostname"].as_str() {
-                    super::check_host(h)?;
+                    check_host(h)?;
                     f.proxy.push(set("header_up", &["Host", h]));
                 }
             }
@@ -820,7 +821,7 @@ fn filters(
                     .unwrap_or(if https { "https" } else { "http" });
                 let host = r["hostname"].as_str().unwrap_or("{host}");
                 if host != "{host}" {
-                    super::check_host(host)?;
+                    check_host(host)?;
                 }
                 if !["http", "https"].contains(&scheme) {
                     return Err(format!("'{scheme}' is no scheme"));
@@ -897,7 +898,7 @@ fn ask(e: &Env, of: (Kind, &str), r: &Value, l: &Listener) -> Result<Node, Strin
         "" => "/",
         p => p,
     };
-    super::check_path(path, false)?;
+    check_path(path, false)?;
     let Ok(b) = backend(e, of.0, of.1, &r["backendRef"]) else {
         return Ok(broken());
     };
@@ -1014,7 +1015,7 @@ fn fitting<'a>(all: &'a [Tls], host: Option<&str>) -> Option<&'a Tls> {
         let certs = crate::tls::client_auth::read_certs(&c.to_string_lossy());
         let names = certs.ok().and_then(|c| crate::tls::names_in(&c[0]));
         let names = names.unwrap_or_default();
-        let same = |n: &String| n == host || !host.starts_with('*') && super::wildcard(n, host);
+        let same = |n: &String| n == host || !host.starts_with('*') && wildcard(n, host);
         names.iter().any(same)
     };
     all.iter().find(has).or(all.first())
@@ -1171,7 +1172,7 @@ pub(super) fn found(c: &Cluster, cfg: &Cfg, dir: &Path) -> Found {
                 .push((Kind::Trust, k.clone(), json!({"ancestors": all})));
         }
     }
-    let told = |l: &Listener| {
+    let tell = |l: &Listener| {
         let kinds: Vec<Value> = l
             .kinds
             .iter()
@@ -1197,7 +1198,7 @@ pub(super) fn found(c: &Cluster, cfg: &Cfg, dir: &Path) -> Found {
             (_, true) => "ListenersNotValid",
             _ => "Invalid",
         };
-        let all: Vec<Value> = own.iter().map(|l| told(l)).collect();
+        let all: Vec<Value> = own.iter().map(|l| tell(l)).collect();
         f.status.push((
             Kind::Set,
             (*sk).clone(),
@@ -1262,7 +1263,7 @@ pub(super) fn found(c: &Cluster, cfg: &Cfg, dir: &Path) -> Found {
                 "addresses": at,
                 "attachedListenerSets": sets,
                 "conditions": conditions,
-                "listeners": own.iter().map(|l| told(l)).collect::<Vec<_>>(),
+                "listeners": own.iter().map(|l| tell(l)).collect::<Vec<_>>(),
             }),
         ));
     }
@@ -1280,7 +1281,7 @@ fn route(e: &Env, r: &Route, owners: &[(Kind, &Key)], ls: &mut [Listener], f: &m
     let names: Vec<String> = list(&r.v["spec"]["hostnames"])
         .filter_map(|h| Some(h.as_str()?.to_ascii_lowercase()))
         .collect();
-    let mut told = None;
+    let mut refused = None;
     for p in list(&r.v["spec"]["parentRefs"]) {
         let at = p["namespace"].as_str().unwrap_or(ns);
         let kind = p["kind"].as_str().unwrap_or("Gateway");
@@ -1335,7 +1336,7 @@ fn route(e: &Env, r: &Route, owners: &[(Kind, &Key)], ls: &mut [Listener], f: &m
                     }
                 }
                 Err(e) => {
-                    told = Some(e.clone());
+                    refused = Some(e.clone());
                     if !good {
                         why = ("UnsupportedValue", e);
                     }
@@ -1360,7 +1361,7 @@ fn route(e: &Env, r: &Route, owners: &[(Kind, &Key)], ls: &mut [Listener], f: &m
         return; // not for us, and never was
     }
     if parents.len() > before {
-        let all = told.into_iter().chain(wrong.map(|w| w.1));
+        let all = refused.into_iter().chain(wrong.map(|w| w.1));
         f.errors.extend(all.map(|e| format!("{full}: {e}")));
     }
     f.status
@@ -1375,16 +1376,16 @@ fn serve(
     f: &mut Found,
 ) -> Result<(), String> {
     for h in hosts.iter().flatten() {
-        super::check_host(h)?;
+        check_host(h)?;
     }
     if matches!(r.kind, Kind::Http | Kind::Grpc) {
         // all or nothing: half a route is a surprise
         let mut new = Vec::new();
         let name = format!("{}/{}", r.key.0, r.key.1);
         let mut warn = |w: String| f.errors.push(format!("{name}: {w}"));
-        let own = super::ingress::of_route(e.c, &r.key.0, r.v, e.dir, &mut warn)?;
+        let own = of_route(e.c, &r.key.0, r.v, e.dir, &mut warn)?;
         if !own.idle.is_empty() {
-            f.notes.push(super::ingress::told(&name, &own.idle));
+            f.notes.push(told(&name, &own.idle));
         }
         for h in hosts {
             new.extend(http(e, r, l, h.as_deref(), &own)?);

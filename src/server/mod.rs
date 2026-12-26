@@ -190,8 +190,7 @@ impl Server {
                 crate::ai::keys::save();
             }
         });
-        crate::docker::start(self, rt.global.docker.as_ref());
-        crate::kubernetes::start(self, rt.global.kubernetes.as_ref());
+        crate::apps::start(self, &rt.global);
         for (addr, l) in &rt.listeners {
             let kind = match (&l.kind, l.tls) {
                 (ListenerKind::Tcp(_), _) => "tcp",
@@ -858,11 +857,10 @@ impl Server {
     }
 
     async fn go_on_with(self: &Arc<Self>, rt: Runtime) -> Result<(), String> {
-        // containers came or went since this was built
-        let version = crate::docker::version() + crate::kubernetes::version();
-        let follows = rt.global.docker.is_some() || rt.global.kubernetes.is_some();
-        let rt = match follows && rt.containers != version {
-            true => crate::docker::again(&rt)?,
+        // apps came or went since this was built
+        let old = crate::apps::any(&rt.global) && rt.apps != crate::apps::version();
+        let rt = match old {
+            true => crate::apps::again(&rt)?,
             false => rt,
         };
         // a new config may have fixed what kept a certificate from being issued
@@ -870,10 +868,10 @@ impl Server {
         self.switch(rt).await
     }
 
-    /// The current config again, with the containers that run now.
+    /// The current config again, with the apps that run now.
     pub async fn rebuild(self: &Arc<Self>) -> Result<(), String> {
         let _g = self.reload_lock.lock().await;
-        let rt = crate::docker::again(&self.current.load_full())?;
+        let rt = crate::apps::again(&self.current.load_full())?;
         self.switch(rt).await
     }
 
@@ -888,8 +886,7 @@ impl Server {
         })?;
         self.start_tasks(&rt);
         admin.commit(self.clone());
-        crate::docker::start(self, rt.global.docker.as_ref());
-        crate::kubernetes::start(self, rt.global.kubernetes.as_ref());
+        crate::apps::start(self, &rt.global);
         metrics::CONFIG_RELOADS.inc();
         tracing::info!("configuration reloaded");
         Ok(())
