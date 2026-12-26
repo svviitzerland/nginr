@@ -80,12 +80,19 @@
 
 <section class="wrap band" id="start">
   <h2>Set it up</h2>
+  <p class="place">nginr stands in front. On your app servers there is nothing to install.</p>
   <div class="two" data-steps></div>
 </section>
 
 <section class="wrap band" id="agent" data-only="smart">
   <h2>Count CPU and memory too <sup class="flag">Experimental</sup></h2>
+  <p class="place">nginr can also ask your app servers how busy they are. For that the same program runs on both sides, with a different job.</p>
+  <div class="sides">
+    <p><b class="at">nginr server</b>One server. It has the Nginrfile, takes all visitors and asks the agents.</p>
+    <p><b class="at far">each app server</b>Runs your app and <code>nginr agent</code>. It needs no Nginrfile and takes no visitors.</p>
+  </div>
   <div class="two" data-agent></div>
+  <p class="place">Then run <code>nginr reload</code> on the nginr server. The agents have to keep running. <a href="https://github.com/svviitzerland/nginr/blob/main/docs/load-balancing.md#cpu-and-memory-experimental">Start them with the machine</a></p>
 </section>
 
 <section class="wrap band" id="more">
@@ -102,7 +109,7 @@
   <div class="wrap foot">
     <div>
       <a class="brand" href="../"><img src="../assets/logo.svg" alt="" width="28" height="30">nginr</a>
-      <p>For your web and your AI. Free, open source and written in Rust, with thanks to nginx, Caddy and Pingora for the ideas.</p>
+      <p>For your web and your AI. Free, open source and written in Rust, with thanks to all the open source projects we learned from.</p>
     </div>
     <nav aria-label="Start">
       <h2>Start</h2>

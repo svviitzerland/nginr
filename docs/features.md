@@ -19,12 +19,12 @@ What nginr has built in. How to configure each part is in the [docs](https://svv
 * TCP proxy with `tcp/` site addresses, also by the name a TLS client asks for (`sni`)
 * UDP proxy with `udp/` site addresses
 * PROXY protocol, in both directions
-* Sites from labels of your apps in [Docker, Swarm, Nomad and Kubernetes](platforms.md), the last three experimental
+* Sites from labels of your apps in [Docker](platforms/docker.md), [Swarm](platforms/swarm.md), [Nomad](platforms/nomad.md) and [Kubernetes](platforms/kubernetes.md), the last three experimental
 * Names that lead to many copies, looked up again and again with `resolve`
 * Copies of requests to a second app, shares between versions, and second tries by status
 * [Egress proxy](egress.md) with a list of names and keys that programs never see, experimental
 
-## AI (experimental)
+## AI
 
 * [One address](ai.md) for Claude, GPT, Gemini, OpenRouter, Ollama, vLLM and others
 * Apps made for OpenAI or Anthropic work with every model, also in streams, with tools and with pictures
@@ -46,7 +46,7 @@ What nginr has built in. How to configure each part is in the [docs](https://svv
 ## Operations
 
 * Sites by command with `nginr site add`, live at once
-* A [web interface](ui.md) for sites, AI and safety, only if you install it (experimental)
+* A [web interface](ui.md) for sites, AI and safety, only if you install it
 * Hot reload with `nginr reload`, applied to open connections at once
 * Binary upgrade with `nginr upgrade`, no dropped connections
 * Admin API, Prometheus metrics, OpenTelemetry traces and a status page

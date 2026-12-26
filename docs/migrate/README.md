@@ -7,6 +7,7 @@ Pick what you run today.
 | [nginx](nginx.md) | Minutes | `nginr adapt` converts the config |
 | [Caddy](caddy.md) | Minutes | Your `Caddyfile` mostly runs as it is |
 | [Traefik](traefik.md) | An hour | Container labels stay, with fewer of them |
+| [ingress-nginx](../platforms/kubernetes.md#coming-from-ingress-nginx) | An hour | Your Ingresses stay as they are |
 | [Nginx Proxy Manager](nginx-proxy-manager.md) | An hour | One short block per proxy host |
 | [Apache](apache.md) | Depends on `.htaccess` | One block per virtual host |
 | [HAProxy](haproxy.md) | Depends on your ACLs | One block per frontend |

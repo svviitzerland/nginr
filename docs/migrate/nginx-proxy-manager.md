@@ -1,6 +1,6 @@
 # From Nginx Proxy Manager
 
-A proxy host is three lines in a file that you can copy, back up and put in Git. If you would rather click, there is a [web interface](../ui.md) too (experimental).
+A proxy host is three lines in a file that you can copy, back up and put in Git. If you would rather click, there is a [web interface](../ui.md) too.
 
 ## A proxy host
 

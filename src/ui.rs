@@ -20,8 +20,6 @@
 //! - A browser that is signed in does nothing for another page: the cookie is
 //!   `SameSite=Strict`, and a change needs a header that other pages can not send.
 //! - Guessing is slow, and stops after a few times.
-//!
-//! Experimental.
 
 use crate::config::parser::Node;
 use crate::http::{BoxFut, Ctx, Handler, HandlerResult, Next, Req, Resp, full_body};

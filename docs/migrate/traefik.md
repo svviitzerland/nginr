@@ -92,15 +92,15 @@ Paste your old labels on the [website](https://svviitzerland.github.io/nginr/pla
 | Label | Meaning |
 |---|---|
 | `nginr: a.com, www.a.com` | The host names. A container without this label is ignored |
-| `nginr.port: 3000` | The port inside the container. Not needed if the image exposes only one |
+| `nginr.port: 3000` | The port inside the container. If not set, the lowest one the image exposes |
 | `nginr.path: /api` | Only this path and what is below it |
 | `nginr.strip-path: true` | Remove that path before the app sees the request |
 | `nginr.import: guard, zip` | Use these snippets of the Nginrfile |
 | `nginr.network: web` | The network to reach the container on, if there are several |
 
-[All others](../platforms.md#options) work as well, so most middlewares are one label now. A second site of the same container has a number, such as `nginr.2` and `nginr.2.port`.
+[All others](../platforms/README.md#options) work as well, so most middlewares are one label now. A second site of the same container has a number, such as `nginr.2` and `nginr.2.port`.
 
-Containers with the same host share the load. With different paths they share the site. A container that has a health check gets requests once it is healthy.
+Containers with the same host share the load. With different paths they share the site. A container that has a health check gets requests once it is healthy, or if there is no healthy one.
 
 ## Middlewares are labels or snippets
 
@@ -191,7 +191,7 @@ Response caching, the firewall and automatic bans are part of nginr as well: `ca
 
 ## What nginr can not do (yet)
 
-* IngressRoute and Middleware of [Kubernetes](../platforms.md#kubernetes). Ingress and the Gateway API work
-* Consul, ECS and key value stores as a source of routes. A [name or a list](../platforms.md#a-name-for-all-copies) covers most of them
+* IngressRoute and Middleware of [Kubernetes](../platforms/kubernetes.md). Ingress and the Gateway API work
+* Consul, ECS and key value stores as a source of routes. A [name or a list](../platforms/README.md#a-name-for-all-copies) covers most of them
 * Several nginr that share certificates outside of Kubernetes
 * Circuit breaker

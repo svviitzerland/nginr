@@ -14,7 +14,7 @@ Set `NGINR_VERSION=v0.7.0` for a certain version, or `NGINR_INSTALL_DIR=$HOME/.l
 
 ## Docker
 
-The image is a download of about 7 MB. It holds one static binary, runs without root and works on a read only disk.
+The image is a download of about 10 MB. It holds one static binary, runs without root and works on a read only disk.
 
 ```sh
 docker run -d --name nginr -p 80:80 -p 443:443 \
@@ -24,7 +24,16 @@ docker run -d --name nginr -p 80:80 -p 443:443 \
 
 Keep the `/data` volume, it holds your certificates. After you change the config run `docker exec nginr nginr reload`. There is a [compose file](../docker/compose.yaml) to copy from. The same image is on GitHub as `ghcr.io/svviitzerland/nginr`.
 
-nginr can also find your containers by itself, see [where your apps run](platforms.md).
+nginr can also find your containers by itself. One label on each is enough, see [Docker](platforms/docker.md) and [Docker Swarm](platforms/swarm.md).
+
+## Kubernetes and Nomad (experimental)
+
+```sh
+helm install nginr oci://ghcr.io/svviitzerland/charts/nginr -n nginr --create-namespace \
+  --set-string config.global="email you@example.com"
+```
+
+Then one line puts an app online, see [Kubernetes](platforms/kubernetes.md). For Nomad there is a job file, see [Nomad](platforms/nomad.md).
 
 ## Start with the machine
 

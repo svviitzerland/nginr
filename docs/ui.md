@@ -1,6 +1,4 @@
-# Web interface (experimental)
-
-> This is new and may still change. [Tell us](https://github.com/svviitzerland/nginr/issues) how it works for you.
+# Web interface
 
 Sites, AI providers, keys and bans in your browser, with a light and a dark look. It is a plugin. Without it there is no page and no login on your server.
 

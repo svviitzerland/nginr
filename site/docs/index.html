@@ -81,7 +81,7 @@
   -v ./Nginrfile:/etc/nginr/Nginrfile:ro -v ./public:/srv:ro -v nginr:/data \
   nginrhq/nginr</code></pre>
 <p>Keep the <code>/data</code> volume, it holds your certificates. Without it every restart asks for new ones until you hit a limit. After a change run <code>docker exec nginr nginr reload</code>.</p>
-<p>The image is a download of about 7 MB, runs without root and works on a read only disk. The same image is on GitHub as <code>ghcr.io/svviitzerland/nginr</code>.</p>
+<p>The image is a download of about 10 MB, runs without root and works on a read only disk. The same image is on GitHub as <code>ghcr.io/svviitzerland/nginr</code>.</p>
 <div class="note"><p>Mount the folder instead of the file if your editor replaces files when it saves. Docker keeps showing the old one otherwise.</p></div>
 </details>
 <details id="install-another-version-or-folder"><summary>Another version or folder</summary>
@@ -160,7 +160,7 @@ nginr.port: 3000</code></pre>
 </details>
 <details id="from-ingress-nginx"><summary>ingress-nginx</summary>
 <p>Your Ingresses can stay as they are, because nginr reads their annotations. Paste one on the <a href="../platforms/#from">platforms page</a> to see what happens to it.</p>
-<p><a href="https://github.com/svviitzerland/nginr/blob/main/docs/platforms.md#coming-from-ingress-nginx">Full guide</a></p>
+<p><a href="https://github.com/svviitzerland/nginr/blob/main/docs/platforms/kubernetes.md#coming-from-ingress-nginx">Full guide</a></p>
 </details>
 <details id="from-npm"><summary>Nginx Proxy Manager</summary>
 <pre><code>app.example.com {
@@ -338,11 +338,20 @@ respond /health "ok" 200</code></pre>
 <p>What it knows gets old in seconds. A copy that is well again gets its part back.</p>
 </details>
 <details id="load-balancing-cpu-and-memory-of-the-machines"><summary>CPU and memory of the machines</summary>
-<pre><code>NGINR_AGENT_KEY=&lt;key&gt; nginr agent</code></pre>
-<pre><code>lb_policy smart {
-	agent {$NGINR_AGENT_KEY}
+<p>nginr is installed on both sides and does two different jobs. Make one key for all with <code>openssl rand -hex 32</code>.</p>
+<div class="tscroll"><table><tr><th>Where</th><th>What to do</th></tr>
+<tr><td>The nginr server, which takes the visitors</td><td>Write <code>agent</code> and the key into the Nginrfile</td></tr>
+<tr><td>Each app server</td><td>Install nginr and run only the agent, without an Nginrfile</td></tr>
+</table></div>
+<p>On the nginr server:</p>
+<pre><code>reverse_proxy 10.0.0.11:3000 10.0.0.12:3000 {
+	lb_policy smart {
+		agent &lt;the key&gt;
+	}
 }</code></pre>
-<p>The first line runs on each machine of the app, with the key that nginr has too, such as from <code>openssl rand -hex 32</code>. It answers on UDP port 7401 and only to who has the key. Without an answer <code>smart</code> goes on without it.</p>
+<p>On each app server:</p>
+<pre><code>NGINR_AGENT_KEY=&lt;the key&gt; nginr agent</code></pre>
+<p>The agent answers on UDP port 7401 and only to who has the key. Without an answer <code>smart</code> goes on without it.</p>
 </details>
 <details id="load-balancing-when-one-does-not-answer"><summary>When one does not answer</summary>
 <div class="tscroll"><table><tr><th>Option</th><th>Effect</th></tr>
@@ -506,7 +515,7 @@ kubectl annotate service my-app nginr/host=app.example.com</code></pre>
 <details id="kubernetes-who-may-put-an-app-online"><summary>Who may put an app online</summary>
 <p>Everybody who can change a Service. Set <code>serviceAnnotations: false</code> if you do not want that. nginr reads the Secrets of the namespaces it serves, and <code>namespaces</code> limits those.</p>
 </details>
-<p><a href="https://github.com/svviitzerland/nginr/blob/main/docs/platforms.md#kubernetes">Everything about Kubernetes</a></p>
+<p><a href="https://github.com/svviitzerland/nginr/blob/main/docs/platforms/kubernetes.md">Everything about Kubernetes</a></p>
 </section><section id="containers" data-also="docker label podman stack tag container"><h2>Compose, Swarm and Nomad</h2>
 <p class="lead">One line on your app, and nginr finds it.</p>
 <pre><code>services:
@@ -662,7 +671,7 @@ request_body {
 }</code></pre>
 <p>A service such as Authelia is asked before every request. With a 2xx the visitor goes on, and any other answer goes to the browser. If the service is down nobody gets in.</p>
 <details id="login-with-google-or-keycloak-without-a-service"><summary>With Google or Keycloak, without a service</summary>
-<p>The <a href="#plugins">plugin</a> <code>oidc</code> does the login. Plugins are experimental.</p>
+<p>The <a href="#plugins">plugin</a> <code>oidc</code> does the login.</p>
 <pre><code>sudo nginr add oidc</code></pre>
 <pre><code>app.example.com {
 	plugin oidc https://accounts.google.com {$ID} {$SECRET} {
@@ -816,7 +825,7 @@ challenge @pages {
 <p>The admin API listens on localhost only and refuses a foreign Host or Origin, which stops DNS rebinding.</p>
 </details>
 <p>Found a hole? Please <a href="https://github.com/svviitzerland/nginr/blob/main/SECURITY.md">report it privately</a>.</p>
-</section><section id="ai" data-also="llm openai anthropic claude gpt gemini ollama gateway key"><h2>One address for AI <sup class="flag ai">Experimental</sup></h2>
+</section><section id="ai" data-also="llm openai anthropic claude gpt gemini ollama gateway key"><h2>One address for AI</h2>
 <p class="lead">Your apps talk to nginr, and nginr talks to Claude, GPT, Gemini or the model on your own machine.</p>
 <pre><code>ai.example.com {
 	ai
@@ -922,7 +931,7 @@ nginr stop       # finish what is running, then exit</code></pre>
 <tr><td><code>POST /load</code></td><td>Use a new config</td></tr>
 </table></div>
 <p>To see them from elsewhere, put <code>metrics</code> or <code>status</code> in a site. Both tell a lot about your setup, so add <code>allow</code> or <code>basic_auth</code>.</p>
-</section><section id="interface" data-also="ui dashboard gui browser panel"><h2>Web interface <sup class="flag">Experimental</sup></h2>
+</section><section id="interface" data-also="ui dashboard gui browser panel"><h2>Web interface</h2>
 <p class="lead">Sites, AI, safety and users in your browser.</p>
 <pre><code>sudo nginr add ui</code></pre>
 <pre><code>admin.example.com {
@@ -960,7 +969,7 @@ sudo nginr remove oidc</code></pre>
 <details id="plugins-write-one"><summary>Write one</summary>
 <p>The <a href="https://github.com/svviitzerland/nginr/blob/main/docs/plugins.md">full guide</a> and the <a href="https://github.com/svviitzerland/nginr-plugins#write-your-own">examples</a> show how.</p>
 </details>
-<div class="note"><p>Plugins are new. Commands may still change, and a plugin may have to be installed again after an update. <a href="https://github.com/svviitzerland/nginr/issues">Tell us</a> how it works for you.</p></div>
+<div class="note"><p>Commands may still change, and a plugin may have to be installed again after an update. <a href="https://github.com/svviitzerland/nginr/issues">Tell us</a> how it works for you.</p></div>
 </section><section id="nginrfile" data-also="config syntax caddyfile snippet import environment variable"><h2>The Nginrfile</h2>
 <p class="lead">A list of sites. Each one starts with its address and holds what it does.</p>
 <pre><code>{
@@ -1112,7 +1121,7 @@ example.com, www.example.com {
   <div class="wrap foot">
     <div>
       <a class="brand" href="../"><img src="../assets/logo.svg" alt="" width="28" height="30">nginr</a>
-      <p>For your web and your AI. Free, open source and written in Rust, with thanks to nginx, Caddy and Pingora for the ideas.</p>
+      <p>For your web and your AI. Free, open source and written in Rust, with thanks to all the open source projects we learned from.</p>
     </div>
     <nav aria-label="Start">
       <h2>Start</h2>
