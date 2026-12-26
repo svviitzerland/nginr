@@ -1327,6 +1327,14 @@ fn php_site(dirs: &[Dir]) -> Option<Vec<Dir>> {
             {
                 pass.block = Some(vec![]);
             }
+            // a pattern comes before a path: `/remote.php` is no part of `location /remote`
+            let path = |o: &Dir| o.name == "location" && o.args.len() == 1 && o.args[0] != "/";
+            if dirs.iter().any(|o| path(o) && !o.args[0].starts_with('@')) {
+                out.push(Dir {
+                    block: Some(vec![pass.clone()]),
+                    ..d.clone()
+                });
+            }
             out.push(pass);
         } else if d.name == "index" {
             let mut d = d.clone();
@@ -3318,6 +3326,13 @@ mod tests {
                 "\n\tfile_server",
             ],
             &["TODO", "index index", "$request_uri"],
+        );
+        // a pattern for scripts goes before a path that starts the same
+        has(
+            r"server { listen 81; root /n; location ~ \.php(?:$|/) { fastcgi_pass p:9000; } location /remote { return 301 /remote.php$request_uri; }
+             location / { try_files $uri /index.php; } }",
+            &["location ~ \\.php(?:$|/) {\n\t\tphp_fastcgi p:9000\n\t}\n\tphp_fastcgi p:9000"],
+            &[],
         );
     }
 
