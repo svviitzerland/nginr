@@ -55,24 +55,24 @@ window.nginrAt = document.currentScript.src;
 (() => {
   // Keys in the examples are only places for one. Each is marked, and a line under the code
   // says where the real one comes from.
-  const MADE = 'Made by `openssl rand -hex 32`, the same on both sides';
+  const MADE = 'from `openssl rand -hex 32`';
   const YOURS = {
-    'your tunnel key': how => (how === 'Nginrfile' ? MADE : 'Shown once by `nginr tunnel add`'),
+    'your tunnel key': how => (how === 'Nginrfile' ? MADE : 'from `nginr tunnel add`'),
     'your agent key': () => MADE,
-    'your AI key': () => 'Shown once by `nginr ai key web`',
-    'your password hash': () => 'Made from your password by `nginr hash-password`',
+    'your AI key': () => 'from `nginr ai key web`',
+    'your password hash': () => 'from `nginr hash-password`',
   };
   const VARIABLES = {
-    CF_TOKEN: 'An API token from your Cloudflare account',
-    HETZNER_TOKEN: 'An API token from your Hetzner account',
-    OPENAI_API_KEY: 'Your key from OpenAI',
-    BOT_TOKEN: 'What @BotFather on Telegram gives you',
-    CHAT_ID: 'The chat that gets the messages',
-    DISCORD_WEBHOOK: 'The webhook address from the settings of your channel',
-    CROWDSEC_KEY: 'What `cscli bouncers add nginr` shows',
-    TUNNEL_KEY: 'A key you made with `openssl rand -hex 32`',
-    ID: 'The client ID from where your users log in',
-    SECRET: 'The client secret from the same place',
+    CF_TOKEN: 'from your Cloudflare account',
+    HETZNER_TOKEN: 'from your Hetzner account',
+    OPENAI_API_KEY: 'from OpenAI',
+    BOT_TOKEN: 'from @BotFather',
+    CHAT_ID: 'of your chat',
+    DISCORD_WEBHOOK: 'from the settings of your channel',
+    CROWDSEC_KEY: 'from `cscli bouncers add nginr`',
+    TUNNEL_KEY: 'from `openssl rand -hex 32`',
+    ID: 'and',
+    SECRET: 'from your login provider',
   };
   const PLACE = /<(your [A-Za-z ]+)>|\{\$([A-Z_]+)\}/g;
   const words = (to, text) => text.split('`').forEach((t, i) => {
@@ -89,7 +89,7 @@ window.nginrAt = document.currentScript.src;
       const parts = [];
       let at = 0;
       for (const m of n.data.matchAll(PLACE)) {
-        const says = m[1] ? YOURS[m[1]]?.(how) : VARIABLES[m[2]] && `${VARIABLES[m[2]]}. Set it as a variable where nginr runs`;
+        const says = m[1] ? YOURS[m[1]]?.(how) : VARIABLES[m[2]];
         if (!says) continue;
         const e = document.createElement('span');
         e.className = 'fill';
@@ -101,15 +101,15 @@ window.nginrAt = document.currentScript.src;
       if (parts.length) n.replaceWith(...parts, n.data.slice(at));
     });
     if (!found.size) return null;
-    const from = document.createElement('div');
+    const from = document.createElement('p');
     from.className = 'whence';
     found.forEach((says, what) => {
-      const p = document.createElement('p');
+      const one = document.createElement('span');
       const b = document.createElement('b');
       b.textContent = what.replace(/[<>{}$]/g, '').replace(/^y/, 'Y');
-      p.append(b);
-      words(p, says);
-      from.append(p);
+      one.append(b, ' ');
+      words(one, says);
+      from.append(one, ' ');
     });
     return from;
   };
