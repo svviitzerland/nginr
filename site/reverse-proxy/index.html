@@ -63,6 +63,7 @@
     <button type="button" data-way="one" aria-pressed="false">One app</button>
     <button type="button" data-way="more" aria-pressed="false">More apps</button>
     <button type="button" data-way="path" aria-pressed="false">By path</button>
+    <button type="button" data-way="tunnel" aria-pressed="false">Tunnel</button>
   </div>
 </div>
 
@@ -70,7 +71,7 @@
   <div>
     <h1>Reverse proxy</h1>
     <p class="lede" data-lede>nginr stands in front of your app. Visitors get HTTPS, and your app stays as it is.</p>
-    <div class="keys"><a class="btn" href="#start">Set it up</a><a class="btn plain" href="../docs/#reverse-proxy">Read the docs</a></div>
+    <div class="keys"><a class="btn" href="#start">Set it up</a><a class="btn plain" data-docs href="../docs/#reverse-proxy">Read the docs</a></div>
   </div>
   <div class="scene">
     <svg data-scene aria-hidden="true"></svg>
@@ -80,14 +81,15 @@
 </section>
 
 <section class="wrap band" id="start">
-  <h2>Set it up</h2>
+  <h2>Set it up <sup class="flag" data-only="tunnel" hidden>Experimental</sup></h2>
   <div class="two" data-steps></div>
 </section>
 
 <section class="wrap band" id="more">
   <h2>Read on</h2>
   <div class="onward">
-    <a href="../docs/#reverse-proxy"><b>Reverse proxy in detail</b><span>Headers, timeouts and HTTPS to the app</span></a>
+    <a href="../docs/#tunnel" data-only="tunnel" hidden><b>Tunnel in detail</b><span>Several apps, safety and starting with the machine</span></a>
+    <a href="../docs/#reverse-proxy" data-only="one more path"><b>Reverse proxy in detail</b><span>Headers, timeouts and HTTPS to the app</span></a>
     <a href="../docs/#access"><b>Who gets in</b><span>Limits, addresses and passwords</span></a>
     <a href="../load-balancer/"><b>Load balancer</b><span>Several copies of one app</span></a>
   </div>

@@ -29,6 +29,9 @@
     ['Terminal', `export ANTHROPIC_BASE_URL=https://ai.example.com\nexport ANTHROPIC_API_KEY=nginr-...\n\n# the model to ask for\n${model}`],
   ], ['OpenAI SDK', 'Anthropic SDK']];
 
+  // the last word of each says on which machine it is done
+  const [FRONT, APPS, SERVER, HOME, BOTH] = ['nginr server', 'each app server', 'your server', 'at home', 'both'];
+
   // `pick` says which one gets the next visitor, `v` is who asks
   const least = all => all.reduce((a, b) => ((b.open + 1) * b.ms < (a.open + 1) * a.ms ? b : a));
   const USES = {
@@ -114,6 +117,19 @@
         pick: (up, v, me) => up[(me.turn += 1) % up.length],
         steps: [INSTALL, dns('example.com'), site('example.com {\n\thandle_path /api/* {\n\t\treverse_proxy localhost:4000\n\t}\n\thandle_path /docs/* {\n\t\treverse_proxy localhost:5000\n\t}\n\thandle {\n\t\treverse_proxy localhost:3000\n\t}\n}'), RUN],
       },
+      tunnel: {
+        lede: 'Your app runs at home, behind a router. Visitors reach it through your server, and you open no port.',
+        names: [], deeds: ['knock', 'cut'], home: true, docs: 'tunnel',
+        says: 'Home calls your server and stays connected. Visitors come in through that line.',
+        steps: [
+          [...INSTALL, null, BOTH],
+          [...dns('app.example.com'), null, SERVER],
+          ['Make a key', [['Terminal', 'openssl rand -hex 32']], null, SERVER],
+          ['Write the Nginrfile', [['Nginrfile', '{\n\ttunnel home <the key>\n}\n\napp.example.com {\n\treverse_proxy tunnel/home\n}', ['tunnel', 'reverse_proxy']]], null, SERVER],
+          [...RUN, null, SERVER],
+          ['Connect from home', [['Terminal', 'NGINR_TUNNEL_KEY=<the key> \\\n  nginr tunnel app.example.com \\\n  --name home --to localhost:8080', ['nginr tunnel']]], null, HOME],
+        ],
+      },
     },
     'ai-gateway': {
       any: {
@@ -144,8 +160,6 @@
     ['Go to a folder and show it', [['Terminal', 'nginr file-server --root . --browse']]],
     ['Open it', [['Browser', 'http://localhost:8080']]],
   ];
-  // the last word of each says on which machine it is done
-  const [FRONT, APPS] = ['nginr server', 'each app server'];
   const AGENT = [
     ['Make a key', [['Terminal', 'openssl rand -hex 32']], null, FRONT],
     ['Install nginr, start the agent', [['Terminal', `${INSTALL[1][0][1]}\n\nNGINR_AGENT_KEY=<the key> nginr agent`, ['NGINR_AGENT_KEY=<the key>']]], null, APPS],
@@ -168,7 +182,7 @@
       const box = make('div');
       const h = make('h3');
       h.append(make('b', '', String(i + 1)), title);
-      if (where) h.append(make('span', where === APPS ? 'at far' : 'at', where));
+      if (where) h.append(make('span', where === APPS || where === HOME ? 'at far' : 'at', where));
       const paper = make('div', 'paper');
       const file = make('div', 'file');
       const top = make('header');
@@ -226,7 +240,84 @@
   const [Y, top] = [i => 1.35 + i * 3, 0.8];
   const [IN, OUT, X] = [-2.6, 2.4, 4.4];
   let now = null;
+  const enter = me => {
+    me.s.fit(6);
+    svg.getAnimations().forEach(a => a.cancel());
+    if (!calm && now) svg.animate([{ opacity: 0, transform: 'translateY(14px)' }, { opacity: 1, transform: 'none' }], { duration: 420, easing: 'cubic-bezier(0.16, 1, 0.3, 1)' });
+    now = me;
+  };
+  const stack = (s, to, x, y, z) => [0, 1, 2, 3].map(k => {
+    const c = s.group('wait');
+    to.append(c);
+    s.block(x + 0.8 - Math.floor(k / 2) * 0.62, y - 0.6 + (k % 2) * 0.68, z, 0.44, 0.44, 0.44, 'open', c);
+    return c;
+  });
+
+  // Two places with nothing between them but one line, and a wall around the second.
+  const house = use => {
+    const s = window.Iso(svg, 19);
+    const me = { use, s, up: false, here: 0 };
+    const [mid, side, edge, wall] = [Y(1), -3.1, 0.9, 3.9];
+    s.block(wall, 0.6, -0.35, 6.9, 7.5, 0.35, 'ground');
+    s.path([[6.4, mid, 0], [8.2, mid, 0]], 'wire');
+    const app = s.group('pod');
+    s.block(8.1, mid - 0.95, 0, 1.9, 1.9, 1.6, 'warm', app);
+    s.paint(app, 8.1, mid, 0.7, 0.56, 'app').firstChild.setAttribute('text-anchor', 'middle');
+    const cubes = stack(s, app, 8.25, mid, 1.6);
+    me.inside = s.group();
+    const desk = s.group('desk');
+    s.block(5, mid - 0.75, 0, 1.5, 1.5, 1.65, 'lit', desk);
+    s.sign(desk, 4.98, mid - 0.5, 0.5, 1, '../assets/logo-dark.svg');
+    me.wall = s.group('server');
+    s.block(wall, 0.6, 0, 0.3, 7.5, 0.9, '', me.wall);
+    s.paint(me.wall, wall, 2.05, 0.24, 0.52, 'home').firstChild.setAttribute('text-anchor', 'middle');
+    s.block(-6.5, -0.7, -0.35, 8.1, 10.1, 0.35, 'ground');
+    [0, 1, 2].forEach(i => s.path([[-4, Y(i), 0], [side, Y(i), 0], [side, mid, 0]], 'wire'));
+    s.path([[side, mid, 0], [-1.8, mid, 0]], 'wire');
+    me.far = s.group('tube');
+    s.block(edge, mid - 0.32, 0, wall - edge, 0.64, 0.62, '', me.far);
+    const box = s.group('server');
+    s.block(-1.9, mid - 1.45, 0, 2.8, 2.9, top, '', box);
+    s.paint(box, -1.9, mid, 0.2, 0.52, 'server').firstChild.setAttribute('text-anchor', 'middle');
+    const front = s.group('desk');
+    s.block(-1.35, mid - 0.95, top, 1.8, 1.9, 1.9, 'lit', front);
+    s.sign(front, -1.37, mid - 0.68, top + 0.28, 1.36, '../assets/logo-dark.svg');
+    me.front = s.group();
+    [0, 1, 2].forEach(i => s.laptop(-6, Y(i) - 1.3, s.group()));
+    enter(me);
+
+    me.come = v => [[-4.2, Y(v), 0], [side, Y(v), 0], [side, mid, 0], [-1.9, mid, 0]];
+    const z = 0.3;
+    me.line = on => { me.up = on; me.far.classList.toggle('on', on); };
+    // home is the one that calls, so this goes from right to left
+    me.call = async () => {
+      await go(me, [[5, mid, z], [wall, mid, z]], { v: 7, under: me.wall });
+      await go(me, [[wall, mid, z], [edge, mid, z]], { v: 7, under: me.far });
+      if (now === me) me.line(true);
+    };
+    let v = 0;
+    me.visit = async () => {
+      if (me.held || (!me.up && !me.lost)) return;
+      const who = (v += 1) % 3;
+      await go(me, me.come(who), { v: 8, under: me.front });
+      if (now !== me) return;
+      if (!me.up) { await go(me, [...me.come(who)].reverse(), { v: 7, tone: 'evil', under: me.front }); return; }
+      await go(me, [[edge, mid, z], [wall, mid, z]], { v: 9, under: me.far });
+      await go(me, [[wall, mid, z], [5, mid, z]], { v: 9, under: me.wall });
+      await go(me, [[6.5, mid, 0], [8.1, mid, 0]], { v: 9, under: me.inside });
+      if (now !== me) return;
+      me.here = Math.min(4, me.here + 1);
+      cubes.forEach((c, k) => c.classList.toggle('on', k < me.here));
+      await wait(900);
+      me.here -= 1;
+      cubes.forEach((c, k) => c.classList.toggle('on', k < me.here));
+    };
+    if (calm) me.line(true);
+    else wait(500).then(me.call);
+    return me;
+  };
   const stage = use => {
+    if (use.home) return house(use);
     const s = window.Iso(svg, 19);
     const me = { use, s, turn: -1, home: [], all: [], asks: [] };
     s.block(-6.5, -0.7, -0.35, 14.3, 10.1, 0.35, 'ground');
@@ -277,10 +368,7 @@
       // what it asks for stands on its screen
       if (use.files) me.asks.push(s.paint(l, -4.52, Y(i) - 1.02, 0.95, 0.44, use.asks[i][0]).firstChild);
     });
-    s.fit(6);
-    svg.getAnimations().forEach(a => a.cancel());
-    if (!calm && now) svg.animate([{ opacity: 0, transform: 'translateY(14px)' }, { opacity: 1, transform: 'none' }], { duration: 420, easing: 'cubic-bezier(0.16, 1, 0.3, 1)' });
-    now = me;
+    enter(me);
     me.show = c => c.cubes.forEach((q, k) => q.classList.toggle('on', c.up && k < c.here));
     me.come = v => [[-4.2, Y(v), 0], [IN, Y(v), 0], [IN, Y(1), 0], [-0.8, Y(1), 0]];
     // one after the other, as an app with one worker
@@ -358,6 +446,29 @@
   const go = (me, pts, at) => (now === me ? me.s.run(pts, at) : null);
   // each ends early if somebody has moved on to another picture
   const DEEDS = {
+    knock: ['Try the router', async (me, say) => {
+      say('Somebody tries to get in past your server.');
+      me.held = true;
+      await go(me, [[-4.2, Y(2), 0], [3.9, Y(2), 0]], { v: 7, tone: 'evil', under: me.front });
+      if (now !== me) return;
+      me.s.burst([3.9, Y(2), 0.5], 'evil');
+      say('Your router lets nobody in, as before. Only home can start the line.');
+      me.held = false;
+      await wait(2600);
+    }],
+    cut: ['Cut the line', async (me, say) => {
+      me.lost = true;
+      me.line(false);
+      say('The line is gone, so visitors get an error for a moment.');
+      await wait(3000);
+      if (now !== me) return;
+      say('Home calls again by itself.');
+      await me.call();
+      if (now !== me) return;
+      me.lost = false;
+      say('It is back. You did nothing.');
+      await wait(1800);
+    }],
     again: ['Ask again', async (me, say) => {
       say('The first time, the page comes from the disk.');
       await alone(me, '/');
@@ -458,7 +569,9 @@
     says.textContent = use.says;
     $('[data-lede]').textContent = use.lede;
     cards($('[data-steps]'), use.steps);
-    document.querySelectorAll('[data-only]').forEach(e => { e.hidden = e.dataset.only !== name; });
+    document.querySelectorAll('[data-only]').forEach(e => { e.hidden = !e.dataset.only.split(' ').includes(name); });
+    const docs = $('[data-docs]');
+    if (docs) docs.href = `../docs/#${use.docs || page.dataset.use}`;
     if (keep) history.replaceState(null, '', `?with=${name}${location.hash}`);
   };
   if ($('[data-agent]')) cards($('[data-agent]'), AGENT);

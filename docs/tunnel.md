@@ -1,4 +1,4 @@
-# An app at home
+# Tunnel to an app at home
 
 Your app runs at home, on a machine that nobody can reach from the internet. You have a small server that everybody can reach. `nginr tunnel` connects the two, so `cloud.example.com` shows the app at home. No port of your router is opened, and it works behind a provider that gives you no address of your own.
 
