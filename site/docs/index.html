@@ -991,7 +991,7 @@ challenge @pages {
 <p>The admin API listens on localhost only and refuses a foreign Host or Origin, which stops DNS rebinding.</p>
 </details>
 <p>Found a hole? Please <a href="https://github.com/svviitzerland/nginr/blob/main/SECURITY.md">report it privately</a>.</p>
-</section><section id="ai" data-also="llm openai anthropic claude gpt gemini ollama gateway key"><h2>AI gateway</h2>
+</section><section class="of-ai" id="ai" data-also="llm openai anthropic claude gpt gemini ollama gateway key"><h2>AI gateway</h2>
 <p class="lead">One address for Claude, GPT, Gemini and your own models.</p>
 <div class="either"><div data-how="Command"><p class="by"><b>By command</b></p>
 <pre><code>nginr ai open ai.example.com</code></pre>
@@ -1019,7 +1019,7 @@ export ANTHROPIC_API_KEY=&lt;your AI key&gt;</code></pre>
 </details>
 <div class="note"><p>Leave <a href="#waf"><code>waf</code></a> off for this site, because questions about code can look like an attack. The keys protect it.</p></div>
 <p><a href="https://github.com/svviitzerland/nginr/blob/main/docs/ai.md">Full guide</a></p>
-</section><section id="ai-names" data-also="fallback token budget model alias"><h2>Limits and backup models</h2>
+</section><section class="of-ai" id="ai-names" data-also="fallback token budget model alias"><h2>Limits and backup models</h2>
 <p class="lead">Give several models one name. If the first does not answer, the next one is asked.</p>
 <pre><code>nginr ai model smart anthropic/claude-opus-5-6 openrouter/openai/gpt-4o ollama/qwen3</code></pre>
 <p>Your app asks for <code>smart</code>. A key can have a limit:</p>
@@ -1030,7 +1030,7 @@ export ANTHROPIC_API_KEY=&lt;your AI key&gt;</code></pre>
 <p>A day starts at midnight UTC. Without <code>--models</code> a key can use every model, also the expensive ones. <code>nginr ai key web --remove</code> takes a key away.</p>
 <p>The real keys never reach an app, a log or an error message. What people ask and what they get is not logged.</p>
 </details>
-</section><section id="egress" data-also="egress agent sandbox forward proxy api key allowlist"><h2>Egress proxy <sup class="flag">Experimental</sup></h2>
+</section><section class="of-ai" id="egress" data-also="egress agent sandbox forward proxy api key allowlist"><h2>Egress proxy <sup class="flag">Experimental</sup></h2>
 <p class="lead">Let an AI agent or a build reach only the names on your list.</p>
 <pre><code>egress/:3128 {
 	allow api.github.com *.npmjs.org

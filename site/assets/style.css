@@ -257,6 +257,7 @@ footer { position: relative; padding: 40px 0 0; overflow: hidden; }
 .side a { display: block; padding: 4px 0; font-size: 15px; color: var(--muted); text-decoration: none; }
 .side a:hover { color: var(--ink); }
 .side a[aria-current] { color: var(--rust); font-weight: 600; }
+.side a[aria-current]:is([href="#ai"], [href="#ai-names"], [href="#egress"]) { color: var(--ice); }
 .search { display: flex; align-items: center; justify-content: space-between; gap: 12px; width: 100%; padding: 12px 18px; border: 0; border-radius: 99px; background: var(--panel); color: var(--muted); font: 500 16px/1.4 var(--sans); text-align: left; cursor: pointer; transition: background-color 0.15s, color 0.15s; }
 .search:hover { background: var(--raise); color: var(--ink); }
 .side .search { margin: 14px 0 6px; padding: 9px 9px 9px 16px; background: var(--raise); font-size: 15px; }
@@ -301,23 +302,24 @@ footer { position: relative; padding: 40px 0 0; overflow: hidden; }
 .prose a { color: var(--rust); }
 .prose :not(pre) > code { background: var(--raise); border-radius: 6px; padding: 2px 6px; font-size: 0.84em; white-space: nowrap; }
 .prose pre { position: relative; margin-top: 16px; padding: 18px 22px; background: var(--panel); border-radius: 16px; font-size: 13.5px; line-height: 1.7; tab-size: 4; }
+/* what is about AI is blue */
+.prose .of-ai, .use.ice { --rust: var(--ice); --rust-deep: #c6e7f4; --rust-wash: #2b4552; --from: #1b2e37; }
+.prose .of-ai .flag { color: var(--on-ice); }
 /* a place for a key, and where the key comes from */
-.fill { padding: 1px 7px 1px 5px; border-radius: 7px; outline: 1.5px dashed #ff8a4c99; outline-offset: -1px; background: #ff7a3622; color: #ffb185; }
+.fill { padding: 1px 7px 1px 5px; border-radius: 7px; outline: 1.5px dashed color-mix(in srgb, var(--rust) 60%, transparent); outline-offset: -1px; background: color-mix(in srgb, var(--rust) 14%, transparent); color: var(--rust-deep); }
 .fill::before { content: ""; display: inline-block; flex: none; width: 1em; height: 1em; margin-right: 5px; vertical-align: -0.14em; background: currentColor; -webkit-mask: var(--key) center / contain no-repeat; mask: var(--key) center / contain no-repeat; }
 .fill { --key: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%23000' stroke-width='2.4' stroke-linecap='round' stroke-linejoin='round'%3E%3Ccircle cx='8' cy='16' r='4.5'/%3E%3Cpath d='M11.5 12.5 20 4M16 8l3 3'/%3E%3C/svg%3E"); }
-.whence { display: flex; flex-wrap: wrap; gap: 2px 18px; color: var(--muted); font-size: 13px; line-height: 1.6; }
-.whence b { color: #e0a482; font-weight: 600; }
-.whence code { font-size: 12px; color: var(--soft); white-space: nowrap; }
-.prose pre.asks { padding-bottom: 8px; border-radius: 16px 16px 0 0; }
-.prose .whence { margin: 0; padding: 0 22px 14px; border-radius: 0 0 16px 16px; background: var(--panel); }
-.prose details .whence { background: #14110f; }
+.whence { display: flex; flex-wrap: wrap; gap: 2px 18px; background: var(--from, #2d1f17); color: var(--soft); font-size: 13px; line-height: 1.6; }
+.whence b { color: var(--rust-deep); font-weight: 600; }
+.whence code { font-size: 12px; color: var(--ink); white-space: nowrap; }
+.prose pre.asks { border-radius: 16px 16px 0 0; }
+.prose .whence { margin: 0; padding: 8px 22px 9px; border-radius: 0 0 16px 16px; }
 .prose .whence code { padding: 0; background: none; font-size: 12px; }
 .prose .whence + * { margin-top: 26px; }
-.file .whence { margin: 0; padding: 0 24px 20px; }
-.paper .file:has(.whence) pre { padding-bottom: 12px; }
-@media (max-width: 560px) { .file .whence { padding: 0 18px 16px; } }
+.file .whence { margin: 0; padding: 9px 24px 11px; }
+@media (max-width: 560px) { .file .whence { padding-inline: 18px; } }
 @media (prefers-reduced-motion: no-preference) { .fill.look { animation: look 0.7s ease-in-out 3; } }
-@keyframes look { 50% { background: #ff7a36; color: #1a0f08; } }
+@keyframes look { 50% { background: var(--rust); color: #1a0f08; } }
 .prose pre .copy { position: absolute; top: 8px; right: 8px; opacity: 0; transition: opacity 0.15s, border-color 0.15s; }
 .prose pre:hover .copy, .prose pre .copy:focus-visible, .prose pre .copy.done { opacity: 1; }
 .prose table { margin-top: 18px; font-size: 15.5px; font-variant-numeric: tabular-nums; }
