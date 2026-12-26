@@ -1439,6 +1439,8 @@ fn every_option_is_tried_somewhere() {
         "src/http/handlers/file_server.rs",
         "src/http/handlers/forward_auth.rs",
         "src/http/handlers/limits.rs",
+        "src/http/handlers/mirror.rs",
+        "src/proxy/transport.rs",
         "src/http/handlers/mod.rs",
         "src/http/handlers/waf.rs",
         "src/http/matcher.rs",

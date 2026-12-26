@@ -95,7 +95,7 @@ jobs:
           all="--set gatewayApi.createClass=true --set serviceAnnotations=true
             --set service.insidePorts[0].name=egress --set service.insidePorts[0].port=3128"
           helm template nginr charts/nginr -n web $all > all.yaml
-          grep -A12 "name: nginr-inside" all.yaml | grep "port: 3128"
+          grep -A30 "name: nginr-inside" all.yaml | grep "port: 3128"
           helm template nginr charts/nginr $all --set-string config.global="email a@example.com" \
             --show-only templates/config.yaml | sed '1,/Nginrfile:/d;s/^    //' > Nginrfile.chart
           cat Nginrfile.chart

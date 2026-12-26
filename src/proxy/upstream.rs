@@ -1,6 +1,7 @@
 //! Upstream state (shared across reloads, like Caddy's usage pool) and load balancing.
 
 use super::ketama::Continuum;
+use crate::config::parser::Node;
 use crate::http::placeholder::Template;
 use crate::http::{Ctx, Req};
 use parking_lot::Mutex;
@@ -312,9 +313,54 @@ pub struct Sticky {
     name: String,
     /// What stands for each upstream. It does not tell its address.
     marks: Vec<String>,
+    /// What comes after the value.
+    end: String,
+    /// `Secure`: always, never, or if the client came over TLS.
+    secure: Option<bool>,
 }
 
 impl Sticky {
+    /// `{ max_age 1h; path /app; domain example.com; same_site none; secure }`
+    fn options(&mut self, n: &Node) -> Result<(), String> {
+        let (mut path, mut same, mut more) = ("/", "Lax", String::new());
+        for c in n.children() {
+            let bad = || format!("{}: {} can not be '{}'", c.loc(), c.name, c.args.join(" "));
+            let plain = |v: &str| {
+                let odd = |b: u8| b.is_ascii_control() || b" ;,\"".contains(&b) || !b.is_ascii();
+                !v.is_empty() && !v.bytes().any(odd)
+            };
+            match (c.name.as_str(), c.args.as_slice()) {
+                ("path", [v]) if v.starts_with('/') && plain(v) => path = v,
+                ("domain", [v])
+                    if crate::http::valid_host(v.trim_start_matches('.').as_bytes()) =>
+                {
+                    more += &format!("; Domain={v}")
+                }
+                ("max_age", [_]) => more += &format!("; Max-Age={}", c.duration()?.as_secs()),
+                ("same_site", [v]) => {
+                    same = match v.to_ascii_lowercase().as_str() {
+                        "lax" => "Lax",
+                        "strict" => "Strict",
+                        "none" => "None",
+                        _ => return Err(bad()),
+                    }
+                }
+                ("secure", []) => self.secure = Some(true),
+                ("secure", [v]) if v == "on" || v == "off" => self.secure = Some(v == "on"),
+                ("path" | "domain" | "max_age" | "secure", _) => return Err(bad()),
+                _ => {
+                    return Err(format!(
+                        "{}: a cookie has path, domain, max_age, same_site and secure, no {}",
+                        c.loc(),
+                        c.name
+                    ));
+                }
+            }
+        }
+        self.end = format!("; Path={path}; HttpOnly; SameSite={same}{more}");
+        Ok(())
+    }
+
     /// `sticky [name [secret]]`
     fn new(args: &[String], ups: &[Upstream]) -> Result<Sticky, String> {
         let (name, secret) = match args {
@@ -340,11 +386,26 @@ impl Sticky {
             cookie: Template::parse(&format!("{{cookie.{name}}}")),
             name: name.into(),
             marks: ups.iter().map(mark).collect(),
+            end: "; Path=/; HttpOnly; SameSite=Lax".into(),
+            secure: None,
         })
     }
 }
 
 impl Policy {
+    /// `lb_policy <name> <args> { the cookie of sticky }`
+    pub fn of(n: Option<&Node>, ups: &[Upstream]) -> Result<Policy, String> {
+        let mut p = Policy::parse(n.map_or(&[], |n| &n.args), ups)?;
+        match (&mut p, n) {
+            (Policy::Sticky(s), Some(n)) if !n.children().is_empty() => s.options(n)?,
+            (_, Some(n)) if !n.children().is_empty() => {
+                return Err("only `lb_policy sticky` has options in braces".into());
+            }
+            _ => {}
+        }
+        Ok(p)
+    }
+
     pub fn parse(args: &[String], ups: &[Upstream]) -> Result<Policy, String> {
         let ring = || {
             Continuum::new(
@@ -424,8 +485,11 @@ impl Policy {
         if s.cookie.render(req, ctx) == *mark {
             return None;
         }
-        let secure = if ctx.tls { "; Secure" } else { "" };
-        let v = format!("{}={mark}; Path=/; HttpOnly; SameSite=Lax{secure}", s.name);
+        let secure = match s.secure.unwrap_or(ctx.tls) {
+            true => "; Secure",
+            false => "",
+        };
+        let v = format!("{}={mark}{}{secure}", s.name, s.end);
         http::HeaderValue::from_str(&v).ok()
     }
 

@@ -10,8 +10,10 @@ pub mod forward_auth;
 pub mod headers;
 pub mod htpasswd;
 pub mod limits;
+pub mod mirror;
 pub mod plugin;
 pub mod rewrite;
+pub mod split;
 pub mod waf;
 
 use super::placeholder::Template;
@@ -40,6 +42,9 @@ const KNOWN: &[&str] = &[
     "basicauth",
     "forward_auth",
     "rate_limit",
+    "limit_conn",
+    "mirror",
+    "split",
     "encode",
     "cache",
     "handle",
@@ -107,6 +112,9 @@ pub fn build(n: &Node, b: &mut BuildCtx) -> Result<SharedHandler, String> {
         "waf" => Arc::new(waf::Waf::build(n)?),
         "request_body" => Arc::new(limits::RequestBody::build(n)?),
         "rate_limit" => Arc::new(limits::RateLimit::build(n, b)?),
+        "limit_conn" => Arc::new(limits::LimitConn::build(n)?),
+        "mirror" => Arc::new(mirror::Mirror::build(n, b)?),
+        "split" => Arc::new(split::Split::build(n, b)?),
         "basic_auth" | "basicauth" => Arc::new(auth::BasicAuth::build(n)?),
         "encode" => Arc::new(encode::Encode::build(n)?),
         "cache" => Arc::new(cache::Cache::build(n, b)?),

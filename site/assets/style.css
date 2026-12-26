@@ -89,7 +89,6 @@ table { border-collapse: collapse; width: 100%; }
 .btn:active { transform: scale(0.97); }
 .btn.plain { background: var(--raise); color: var(--ink); }
 .btn.plain:hover { background: #40362f; }
-.bar .btn { min-height: 42px; padding: 0 18px; font-size: 15px; white-space: nowrap; }
 .more { font-weight: 650; color: var(--rust); text-decoration: none; }
 .more:hover { text-decoration: underline; }
 
@@ -229,12 +228,6 @@ footer { position: relative; padding: 40px 0 0; overflow: hidden; }
   .side a { padding: 7px 0; }
   .foot { grid-template-columns: repeat(2, minmax(0, 1fr)); }
 }
-@media (max-width: 960px) {
-  .nav nav a.wide:not(.mid) { display: none; }
-}
-@media (max-width: 800px) {
-  .nav nav a.mid { display: none; }
-}
 @media (max-width: 560px) {
   body { font-size: 16px; }
   :root { --nav-h: 76px; }
@@ -243,7 +236,6 @@ footer { position: relative; padding: 40px 0 0; overflow: hidden; }
   .bar .brand { font-size: 0; gap: 0; }
   .gh { display: none; }
   .nav nav a { padding: 8px 10px; font-size: 14.5px; }
-  .bar .btn { min-height: 38px; padding: 0 14px; font-size: 14.5px; }
   .file pre, .prose pre { font-size: 12.5px; }
   .file > header { padding: 16px 18px 0; }
   .file pre { padding: 14px 18px 18px; }
@@ -254,6 +246,6 @@ footer { position: relative; padding: 40px 0 0; overflow: hidden; }
 
 .sr { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
 /* the bar gives up what it can spare before anything is cut off */
-@media (max-width: 660px) { .nav .gh { display: none; } }
-@media (max-width: 389px) { .nav nav a { padding: 8px 7px; font-size: 13.5px; } .nav .btn { padding-inline: 12px; font-size: 13.5px; } }
-@media (max-width: 359px) { .nav .brand { display: none; } .nav nav a { padding: 8px 5px; } .nav .btn { padding-inline: 9px; } }
+@media (max-width: 560px) { .nav .right { display: none; } .bar { padding-right: 8px; } }
+@media (max-width: 419px) { .nav nav a { padding: 8px 8px; font-size: 13.5px; } }
+@media (max-width: 359px) { .nav .brand { display: none; } .bar { justify-content: center; padding-inline: 6px; } }

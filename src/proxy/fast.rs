@@ -755,6 +755,10 @@ impl ReverseProxy {
         self.header_up.is_empty()
             && self.header_down.is_empty()
             && !self.needs_request
+            && self.retry_on.is_empty()
+            && self.backoff.is_zero()
+            && self.hold == 0
+            && self.write_idle.is_none()
             && !self.h2c
             && !self.ups.is_empty()
             && self

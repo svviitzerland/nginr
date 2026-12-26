@@ -848,6 +848,16 @@ pub fn build(mut doc: Document, source: String) -> Result<Runtime, String> {
                     StreamProxy::build(&site.directives, geo).map_err(at)?,
                 )),
             };
+            if let L4::Tcp(sp) = &sp {
+                for (all, new) in [
+                    (&mut certs.acme, &sp.certs.order),
+                    (&mut certs.internal, &sp.certs.sign),
+                ] {
+                    let new = new.iter().filter(|n| !all.contains(n)).cloned();
+                    let new: Vec<String> = new.collect();
+                    all.extend(new);
+                }
+            }
             for a in &addrs {
                 let ip = if a.host.is_empty() {
                     unspecified(&global)

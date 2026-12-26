@@ -56,6 +56,14 @@ pub struct ReverseProxy {
     max_fails: u32,
     fail_duration: Duration,
     unhealthy_status: Vec<String>,
+    /// Answers with one of these are not good enough if there is a try left.
+    retry_on: Vec<String>,
+    /// The wait before the second try. It doubles with each one after it.
+    backoff: Duration,
+    /// How much of a request body is read before an upstream is asked.
+    hold: usize,
+    /// How long nothing of a request body may move.
+    write_idle: Option<Duration>,
     header_up: Vec<Op>,
     header_down: Vec<Op>,
     trusted: Vec<Cidr>,
@@ -205,7 +213,11 @@ impl ReverseProxy {
         let loc = n.loc();
         let e = |m: String| format!("{loc}: {m}");
         let mut specs: Vec<String> = n.args.clone();
-        let mut policy_args: Vec<String> = vec![];
+        let mut policy: Option<&Node> = None;
+        let mut retry_on = vec![];
+        let mut backoff = Duration::ZERO;
+        let mut hold = 0;
+        let mut write_idle = None;
         let mut retries: Option<usize> = None;
         let mut try_duration = Duration::ZERO;
         let mut upstream_tls = transport::UpstreamTls::default();
@@ -231,7 +243,9 @@ impl ReverseProxy {
         for c in n.children() {
             match c.name.as_str() {
                 "to" => specs.extend(c.args.iter().cloned()),
-                "lb_policy" => policy_args = c.args.clone(),
+                "lb_policy" => policy = Some(c),
+                "lb_retry_on" => retry_on = status_pattern(c)?,
+                "lb_backoff" => backoff = c.duration()?,
                 "lb_retries" => retries = Some(c.number()?),
                 "lb_try_duration" => try_duration = c.duration()?,
                 "lb_try_interval" => {
@@ -285,7 +299,13 @@ impl ReverseProxy {
                     c,
                 )?),
                 "trusted_proxies" => trusted.extend(c.networks()?),
-                "flush_interval" | "buffer_requests" | "buffer_responses" => {} // always streaming
+                "buffer_requests" => {
+                    hold = match c.args.is_empty() {
+                        true => 1 << 20,
+                        false => c.size()?.min(1 << 30) as usize,
+                    }
+                }
+                "flush_interval" | "buffer_responses" => {} // always streaming
                 "transport" => {
                     if c.args.first().map(String::as_str) != Some("http") {
                         return Err(format!("{}: only 'transport http' is supported", c.loc()));
@@ -295,6 +315,9 @@ impl ReverseProxy {
                             "dial_timeout" => tcfg.dial_timeout = t.duration()?,
                             "response_header_timeout" | "read_timeout" => {
                                 resp_header_timeout = Some(t.duration()?)
+                            }
+                            "write_timeout" => {
+                                write_idle = Some(t.duration()?).filter(|d| !d.is_zero())
                             }
                             "read_idle_timeout" => {
                                 read_idle = t.duration()?;
@@ -320,6 +343,8 @@ impl ReverseProxy {
                             }
                             "tls_client_auth"
                             | "tls_server_name"
+                            | "tls_verify_names"
+                            | "tls_protocols"
                             | "tls_trust_pool"
                             | "tls_trusted_ca_certs" => {
                                 tls_upstream = true;
@@ -380,7 +405,7 @@ impl ReverseProxy {
         tcfg.h2c = h2c;
         tcfg.tls = upstream_tls.done();
         transport::tls_client_config(&tcfg).map_err(|m| e(m.to_string()))?;
-        let policy = Policy::parse(&policy_args, &ups).map_err(e)?;
+        let policy = Policy::of(policy, &ups).map_err(e)?;
         let ups = Arc::new(ups);
         if health.uri.is_some() {
             let ups2 = ups.clone();
@@ -414,6 +439,10 @@ impl ReverseProxy {
             max_fails,
             fail_duration,
             unhealthy_status,
+            retry_on,
+            backoff,
+            hold,
+            write_idle,
             header_up,
             header_down,
             trusted,
@@ -422,6 +451,17 @@ impl ReverseProxy {
             read_idle,
             h2c,
         })
+    }
+
+    /// Before every try after the first.
+    async fn wait(&self, tries: usize) {
+        if !self.backoff.is_zero() {
+            let much = self
+                .backoff
+                .saturating_mul(1 << tries.saturating_sub(1).min(16));
+            let most = self.backoff.max(Duration::from_secs(10));
+            tokio::time::sleep(much.min(most)).await;
+        }
     }
 
     /// How long to wait before the next round of tries. What `lb_try_duration` allows does
@@ -586,12 +626,35 @@ impl Handler for ReverseProxy {
                 .extensions()
                 .get::<Arc<crate::server::ConnSlot>>()
                 .cloned();
+            let held = req.extensions().get::<crate::http::Held>().cloned();
             let server_upgrade = if upgrade {
                 Some(hyper::upgrade::on(&mut req))
             } else {
                 None
             };
-            let replayable = body_is_empty(&req);
+            // all of a body that is small enough to be sent again
+            let mut kept: Option<Bytes> = None;
+            if self.hold > 0 && !upgrade && !body_is_empty(&req) {
+                let (p, b) = req.into_parts();
+                let (b, whole) = match hold(b, self.hold, self.read_idle).await {
+                    Ok(b) => b,
+                    Err(e) => {
+                        let status = if e.is::<http_body_util::LengthLimitError>() {
+                            StatusCode::PAYLOAD_TOO_LARGE
+                        } else if e.is::<tokio::time::error::Elapsed>() {
+                            StatusCode::REQUEST_TIMEOUT
+                        } else {
+                            StatusCode::BAD_REQUEST
+                        };
+                        ctx.error_status = Some(status);
+                        return Ok(error_response(status));
+                    }
+                };
+                kept = whole;
+                req = Request::from_parts(p, b);
+            }
+            let bodyless = body_is_empty(&req);
+            let replayable = bodyless || kept.is_some();
             // A request copy is only needed for hash policies and placeholder header edits.
             let snapshot = if self.needs_request {
                 crate::http::handlers::headers::snapshot(&req)
@@ -609,6 +672,7 @@ impl Handler for ReverseProxy {
                     | http::Method::TRACE
             );
             let may_retry = self.retries > 0 || !self.try_duration.is_zero();
+            let again_on = !self.retry_on.is_empty() && replayable && idempotent && !upgrade;
             let (parts, body) = req.into_parts();
             let mut parts = Some(parts);
             let mut body = Some(body);
@@ -651,9 +715,10 @@ impl Handler for ReverseProxy {
                 } else {
                     self.tcfg.max_idle_per_host
                 };
-                let b = match body.take() {
-                    Some(b) => b,
-                    None => crate::http::empty_body(),
+                let b = match (body.take(), &kept) {
+                    (_, Some(all)) => crate::http::full_body(all.clone()),
+                    (Some(b), _) => b,
+                    (None, _) => crate::http::empty_body(),
                 };
                 let t0_body = Instant::now();
                 // The upstream may be silent while the request body is still on its way
@@ -697,10 +762,11 @@ impl Handler for ReverseProxy {
                     let wait = HeadWait {
                         hard: self.resp_header_timeout,
                         idle: self.read_idle,
+                        write: self.write_idle,
                         dial: self.tcfg.dial_timeout,
                         progress,
                         sent: sent.clone(),
-                        bodyless: replayable,
+                        bodyless,
                         t0: t0_body,
                         probe: || match in_use.lock().as_ref() {
                             None => Probe::Dialing,
@@ -764,10 +830,11 @@ impl Handler for ReverseProxy {
                         let wait = HeadWait {
                             hard: self.resp_header_timeout,
                             idle: self.read_idle,
+                            write: self.write_idle,
                             dial: self.tcfg.dial_timeout,
                             progress,
                             sent: sent.clone(),
-                            bodyless: replayable,
+                            bodyless,
                             t0: t0_body,
                             probe: || match &*picked.connection_metadata() {
                                 _ if own && dialed.load(Ordering::Relaxed) => Probe::Conn(None),
@@ -801,6 +868,29 @@ impl Handler for ReverseProxy {
                         {
                             st.record_failure(self.max_fails, self.fail_duration);
                         }
+                        let left = attempt < self.retries
+                            || !self.try_duration.is_zero()
+                                && started.elapsed() < self.try_duration;
+                        if again_on
+                            && left
+                            && self
+                                .retry_on
+                                .iter()
+                                .any(|p| status_matches(p, resp.status()))
+                        {
+                            tracing::debug!(upstream = %up.hostport, status = %resp.status(), "one more try");
+                            // the rest of this answer is of no use, and nor is its connection
+                            drop((resp, pooled_sender, st));
+                            tried.push(idx);
+                            attempt += 1;
+                            again = None;
+                            self.wait(attempt).await;
+                            if tried.len() >= self.ups.len() {
+                                tried.clear();
+                                tokio::time::sleep(self.pause(attempt, started)).await;
+                            }
+                            continue;
+                        }
                         if upgrade && resp.status() == StatusCode::SWITCHING_PROTOCOLS {
                             let up_upgrade = hyper::upgrade::on(&mut resp);
                             let (mut rparts, _) = resp.into_parts();
@@ -808,10 +898,10 @@ impl Handler for ReverseProxy {
                                 rparts.headers.append(header::SET_COOKIE, c);
                             }
                             if let Some(su) = server_upgrade {
-                                let slot = slot.clone();
+                                let (slot, held) = (slot.clone(), held.clone());
                                 let stall = self.read_idle;
                                 tokio::spawn(async move {
-                                    let _slot = slot;
+                                    let _slot = (slot, held);
                                     let _busy = st;
                                     match tokio::try_join!(su, up_upgrade) {
                                         Ok((a, b)) => {
@@ -928,6 +1018,7 @@ impl Handler for ReverseProxy {
                                 || (!self.try_duration.is_zero()
                                     && started.elapsed() < self.try_duration));
                         if can_retry {
+                            self.wait(attempt).await;
                             if tried.len() >= self.ups.len() {
                                 tried.clear(); // allow cycling during try_duration
                                 tokio::time::sleep(self.pause(attempt, started)).await;
@@ -963,6 +1054,39 @@ impl UpErr {
             UpErr::H2(h2pool::Error::Upstream(e)) => Some(e),
             _ => None,
         }
+    }
+}
+
+/// Read up to `most` of a body. The body as it can be sent now, and all of it if that was
+/// everything.
+async fn hold(
+    mut b: crate::http::Body,
+    most: usize,
+    idle: Duration,
+) -> Result<(crate::http::Body, Option<Bytes>), crate::http::BoxError> {
+    let mut had = bytes::BytesMut::new();
+    loop {
+        let next = tokio::time::timeout(idle, b.frame()).await?;
+        let Some(f) = next else {
+            let all = had.freeze();
+            return Ok((crate::http::full_body(all.clone()), Some(all)));
+        };
+        let f = match f?.into_data() {
+            Ok(d) => {
+                had.extend_from_slice(&d);
+                if had.len() <= most {
+                    continue;
+                }
+                None
+            }
+            // trailers, which only a streamed body can carry
+            Err(f) => Some(f),
+        };
+        let first = Some(Frame::data(had.freeze())).into_iter().chain(f);
+        let first = futures_util::stream::iter(first.map(Ok));
+        let rest = http_body_util::BodyStream::new(b);
+        let all = http_body_util::StreamBody::new(futures_util::StreamExt::chain(first, rest));
+        return Ok((all.boxed_unsync(), None));
     }
 }
 
@@ -1048,6 +1172,8 @@ enum Probe {
 struct HeadWait<P> {
     hard: Option<Duration>,
     idle: Duration,
+    /// In place of `idle` while the request body is on its way.
+    write: Option<Duration>,
     dial: Duration,
     /// When the request body last moved, on the clock of [`watch::now_ms`].
     progress: Arc<std::sync::atomic::AtomicU64>,
@@ -1068,7 +1194,9 @@ impl<P: Fn() -> Probe> HeadWait<P> {
             Probe::Dialing => (moved.saturating_add(ms(self.dial)), true),
             Probe::Conn(seen) => (moved.max(seen.unwrap_or(0)), false),
         };
-        (last.saturating_add(ms(self.idle)), dialing)
+        let sending = !self.bodyless && !self.sent.done.load(Ordering::Acquire);
+        let idle = self.write.filter(|_| sending).unwrap_or(self.idle);
+        (last.saturating_add(ms(idle)), dialing)
     }
 
     /// When `hard` is over. It starts when the last of a request body has left, because how

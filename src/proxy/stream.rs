@@ -17,6 +17,9 @@
 //!     proxy 10.0.0.9:443
 //! }
 //! ```
+//!
+//! With `tls cert.pem key.pem` beside a `proxy` nginr does the TLS and the app sees plain TCP.
+//! Below `sni` a `tls` without files gets the certificate by itself.
 
 use super::upstream::{Policy, Upstream};
 use crate::config::parser::Node;
@@ -24,7 +27,9 @@ use crate::http::Ctx;
 use crate::http::Req;
 use crate::http::handlers::limits::Access;
 use std::net::SocketAddr;
+use std::pin::Pin;
 use std::sync::Arc;
+use std::task::{Context, Poll};
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
@@ -131,6 +136,43 @@ struct Route {
     idle_timeout: Option<Duration>,
     /// Tell the upstream who the client is: Some(true) with version 2 of the protocol.
     send_proxy: Option<bool>,
+    /// TLS ends here, and the upstream gets what is in it.
+    tls: Option<Arc<rustls::ServerConfig>>,
+}
+
+/// What `tls` asks for. The names are those of `sni`, which need a certificate.
+fn ends_tls(
+    n: &Node,
+    names: &[String],
+    own: &mut Certs,
+) -> Result<Arc<rustls::ServerConfig>, String> {
+    n.no_block()?;
+    let plain = |s: &String| !s.contains('*');
+    let named = !names.is_empty() && names.iter().all(plain);
+    let names = names.iter().map(|n| n.to_ascii_lowercase());
+    match n.args.as_slice() {
+        [cert, key] => {
+            let ck = crate::tls::load_manual(cert.as_ref(), key.as_ref());
+            let ck = ck.map_err(|e| format!("{}: {e}", n.loc()))?;
+            return Ok(crate::tls::plain_config(Some(ck)));
+        }
+        [] if named => own.order.extend(names),
+        [i] if i == "internal" && named => own.sign.extend(names),
+        _ => {
+            return Err(format!(
+                "{}: usage: tls <cert.pem> <key.pem>. Below `sni` with whole names also `tls` and `tls internal`",
+                n.loc()
+            ));
+        }
+    }
+    Ok(crate::tls::plain_config(None))
+}
+
+/// The names that need a certificate which nobody has given.
+#[derive(Default)]
+pub struct Certs {
+    pub order: Vec<String>,
+    pub sign: Vec<String>,
 }
 
 impl Route {
@@ -154,6 +196,7 @@ impl Route {
             pool,
             idle_timeout,
             send_proxy,
+            tls: None,
         })
     }
 }
@@ -170,6 +213,7 @@ pub struct StreamProxy {
     rest: Option<Route>,
     rules: Access,
     geo: Option<Arc<crate::geoip::Geo>>,
+    pub certs: Certs,
 }
 
 impl StreamProxy {
@@ -179,6 +223,7 @@ impl StreamProxy {
     ) -> Result<StreamProxy, String> {
         let mut rest = None;
         let mut names: Vec<(String, Option<Arc<Route>>)> = Vec::new();
+        let (mut certs, mut tls) = (Certs::default(), None);
         for d in directives {
             match d.name.as_str() {
                 "proxy" | "reverse_proxy" if rest.is_none() => rest = Some(Route::build(d)?),
@@ -186,7 +231,9 @@ impl StreamProxy {
                     return Err(format!("{}: only one 'proxy' can count", d.loc()));
                 }
                 "sni" => {
-                    let [n] = d.children() else {
+                    let (own, rest): (Vec<_>, Vec<_>) =
+                        d.children().iter().partition(|c| c.name == "tls");
+                    let ([n], [] | [_]) = (rest.as_slice(), own.as_slice()) else {
                         return Err(format!(
                             "{}: usage: sni <name...> {{ proxy <to> }}",
                             d.loc()
@@ -194,9 +241,15 @@ impl StreamProxy {
                     };
                     let to = match n.name.as_str() {
                         "proxy" | "reverse_proxy" if !d.args.is_empty() => {
-                            Some(Arc::new(Route::build(n)?))
+                            let mut to = Route::build(n)?;
+                            if let [t] = own.as_slice() {
+                                to.tls = Some(ends_tls(t, &d.args, &mut certs)?);
+                            }
+                            Some(Arc::new(to))
                         }
-                        "close" if !d.args.is_empty() && n.args.is_empty() => None,
+                        "close" if !d.args.is_empty() && n.args.is_empty() && own.is_empty() => {
+                            None
+                        }
                         _ => {
                             return Err(format!(
                                 "{}: usage: sni <name...> {{ proxy <to> }}",
@@ -216,14 +269,22 @@ impl StreamProxy {
                         names.push((name, to.clone()));
                     }
                 }
+                "tls" if tls.is_none() => tls = Some(ends_tls(d, &[], &mut certs)?),
                 "allow" | "deny" => {}
                 other => {
                     return Err(format!(
-                        "{}: unknown tcp directive '{other}' (expected proxy/sni/allow/deny)",
+                        "{}: unknown tcp directive '{other}' (expected proxy/sni/tls/allow/deny)",
                         d.loc()
                     ));
                 }
             }
+        }
+        match &mut rest {
+            Some(r) => r.tls = tls,
+            None if tls.is_some() => {
+                return Err("`tls` belongs beside a proxy, or below `sni`".into());
+            }
+            None => {}
         }
         if rest.is_none() && names.is_empty() {
             return Err("tcp server needs a 'proxy' directive".into());
@@ -235,6 +296,7 @@ impl StreamProxy {
             rest,
             rules: rules(directives)?,
             geo,
+            certs,
         })
     }
 
@@ -332,6 +394,32 @@ impl StreamProxy {
         let Some(to) = self.route(name.as_deref()) else {
             return tracing::debug!(%remote, ?name, "tcp: no upstream for this name");
         };
+        let Some(tls) = to.tls.clone() else {
+            return to.serve(inbound, said, remote, local).await;
+        };
+        let inbound = Again {
+            said,
+            at: 0,
+            io: inbound,
+        };
+        let shake = tokio_rustls::TlsAcceptor::from(tls).accept(inbound);
+        match tokio::time::timeout(HELLO, shake).await {
+            Ok(Ok(s)) => to.serve(s, Vec::new(), remote, local).await,
+            Ok(Err(e)) => tracing::debug!(%remote, "tcp: TLS: {e}"),
+            Err(_) => tracing::debug!(%remote, "tcp: TLS took too long"),
+        }
+    }
+}
+
+impl Route {
+    async fn serve(
+        &self,
+        mut inbound: impl tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+        mut said: Vec<u8>,
+        remote: SocketAddr,
+        local: SocketAddr,
+    ) {
+        let to = self;
         // Hash policies key on the client address.
         let req = http::Request::new(crate::http::empty_body());
         let ctx = Ctx::new(remote, local, false, "/".parse().unwrap());
@@ -375,6 +463,45 @@ impl StreamProxy {
                 }
             }
         }
+    }
+}
+
+/// A connection from the beginning, though its first bytes were read already.
+struct Again {
+    said: Vec<u8>,
+    at: usize,
+    io: TcpStream,
+}
+
+impl tokio::io::AsyncRead for Again {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        to: &mut tokio::io::ReadBuf<'_>,
+    ) -> Poll<std::io::Result<()>> {
+        if self.at < self.said.len() {
+            let n = to.remaining().min(self.said.len() - self.at);
+            to.put_slice(&self.said[self.at..self.at + n]);
+            self.at += n;
+            return Poll::Ready(Ok(()));
+        }
+        Pin::new(&mut self.io).poll_read(cx, to)
+    }
+}
+
+impl tokio::io::AsyncWrite for Again {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        b: &[u8],
+    ) -> Poll<std::io::Result<usize>> {
+        Pin::new(&mut self.io).poll_write(cx, b)
+    }
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.io).poll_flush(cx)
+    }
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.io).poll_shutdown(cx)
     }
 }
 

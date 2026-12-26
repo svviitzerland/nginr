@@ -28,6 +28,35 @@ pub struct ForwardAuth {
     copy: Vec<(HeaderName, HeaderName)>,
     /// Where to send somebody who has to log in first, on a 401.
     login: Option<Template>,
+    method: Option<Method>,
+    /// Only these fields of the request are shown to the service.
+    send: Option<Vec<HeaderName>>,
+    /// The client gets the cookies of the service, such as a session that goes on.
+    cookies: bool,
+    /// The path of the request is added to `uri`.
+    add_path: bool,
+}
+
+/// Fields that say where a message ends or belong to one connection. Copied into another
+/// request they would make two of one.
+pub fn never_copied(n: &HeaderName) -> bool {
+    [
+        "content-length",
+        "transfer-encoding",
+        "te",
+        "connection",
+        "keep-alive",
+        "upgrade",
+        "proxy-connection",
+        "trailer",
+        "http2-settings",
+        "expect",
+        "host",
+        "authority",
+        "proxy-authenticate",
+        "proxy-authorization",
+    ]
+    .contains(&n.as_str())
 }
 
 impl ForwardAuth {
@@ -35,12 +64,36 @@ impl ForwardAuth {
         let (mut uri, mut login) = (None, None);
         let mut copy = Vec::new();
         let mut rest = Vec::new();
+        let (mut method, mut send, mut cookies, mut add_path) = (None, None, false, false);
+        let field = |s: &str, at: &Node| {
+            HeaderName::from_bytes(s.as_bytes())
+                .map_err(|_| format!("{}: invalid header name '{s}'", at.loc()))
+        };
         for c in n.children() {
             match c.name.as_str() {
                 "uri" => match c.args.as_slice() {
                     [u] if u.starts_with('/') => uri = Some(Template::parse(u)),
                     _ => return Err(format!("{}: uri needs a path", c.loc())),
                 },
+                "method" => match c.args.as_slice() {
+                    [m] => {
+                        let m = Method::from_bytes(m.to_ascii_uppercase().as_bytes());
+                        method = Some(m.map_err(|_| format!("{}: bad method", c.loc()))?);
+                    }
+                    _ => return Err(format!("{}: usage: method POST", c.loc())),
+                },
+                "send_headers" => {
+                    let all = c.args.iter().map(|s| field(s, c));
+                    send = Some(all.collect::<Result<Vec<_>, _>>()?);
+                }
+                "copy_cookies" => {
+                    c.at_most(0)?;
+                    cookies = true;
+                }
+                "add_path" => {
+                    c.at_most(0)?;
+                    add_path = true;
+                }
                 "login" => match c.args.as_slice() {
                     [to] => login = Some(Template::parse(to)),
                     _ => return Err(format!("{}: login needs an address", c.loc())),
@@ -48,11 +101,11 @@ impl ForwardAuth {
                 "copy_headers" => {
                     for f in c.args.iter().chain(c.children().iter().map(|l| &l.name)) {
                         let (from, to) = f.split_once('>').unwrap_or((f, f));
-                        let name = |s: &str| {
-                            HeaderName::from_bytes(s.as_bytes())
-                                .map_err(|_| format!("{}: invalid header name '{s}'", c.loc()))
-                        };
-                        copy.push((name(from)?, name(to)?));
+                        let to = field(to, c)?;
+                        if never_copied(&to) {
+                            return Err(format!("{}: {to} can not be copied", c.loc()));
+                        }
+                        copy.push((field(from, c)?, to));
                     }
                 }
                 _ => rest.push(c.clone()),
@@ -66,6 +119,10 @@ impl ForwardAuth {
                 .ok_or_else(|| format!("{}: forward_auth needs a uri, the path to ask", n.loc()))?,
             copy,
             login,
+            method,
+            send,
+            cookies,
+            add_path,
         })
     }
 
@@ -96,6 +153,14 @@ impl ForwardAuth {
         {
             h.insert(header::HOST, HeaderValue::from_str(a.as_str()).ok()?);
         }
+        if let Some(only) = &self.send {
+            let gone = h
+                .keys()
+                .filter(|k| *k != header::HOST && *k != header::AUTHORIZATION && !only.contains(k));
+            for k in gone.cloned().collect::<Vec<_>>() {
+                h.remove(k);
+            }
+        }
         let asked = req.uri().path_and_query().map_or("/", |p| p.as_str());
         remove_alike(h, "x-forwarded-method");
         remove_alike(h, "x-forwarded-uri");
@@ -104,8 +169,13 @@ impl ForwardAuth {
             HeaderValue::from_str(req.method().as_str()).ok()?,
         );
         h.insert("x-forwarded-uri", HeaderValue::from_str(asked).ok()?);
-        *q.uri_mut() = self.uri.render(req, ctx).parse().ok()?;
-        *q.method_mut() = Method::GET;
+        let mut uri = self.uri.render(req, ctx);
+        if self.add_path {
+            uri.truncate(uri.trim_end_matches('/').len());
+            uri.push_str(asked);
+        }
+        *q.uri_mut() = uri.parse().ok()?;
+        *q.method_mut() = self.method.clone().unwrap_or(Method::GET);
         *q.version_mut() = http::Version::HTTP_11;
         Some(q)
     }
@@ -173,7 +243,13 @@ impl Handler for ForwardAuth {
                     req.headers_mut().append(to.clone(), v.clone());
                 }
             }
-            next.run(req, ctx).await
+            let cookies = head.headers.get_all(header::SET_COOKIE).iter();
+            let cookies: Vec<_> = cookies.filter(|_| self.cookies).cloned().collect();
+            let mut r = next.run(req, ctx).await?;
+            for c in cookies {
+                r.headers_mut().append(header::SET_COOKIE, c);
+            }
+            Ok(r)
         })
     }
 }

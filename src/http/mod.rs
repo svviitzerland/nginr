@@ -176,6 +176,10 @@ impl<'a> Next<'a> {
     }
 }
 
+/// What has to stay for as long as a request goes on, also as a tunnel.
+#[derive(Clone, Default)]
+pub struct Held(pub Vec<std::sync::Arc<dyn std::any::Any + Send + Sync>>);
+
 /// A request body with the `read_body` timeout: a client that stops sending in the middle
 /// of a body fails the request instead of holding it open. The timer is created the first
 /// time the body has to wait.

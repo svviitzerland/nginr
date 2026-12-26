@@ -309,3 +309,65 @@ impl Handler for RateLimit {
         next.run(req, ctx)
     }
 }
+
+/// `limit_conn [<matcher>] <N>`: a client has at most N requests under way at once, WebSockets
+/// included. More get 429.
+pub struct LimitConn {
+    open: Arc<crate::limits::PerIp>,
+    most: usize,
+}
+
+/// One request under way, until its answer has been sent.
+struct Under(Arc<crate::limits::PerIp>, IpAddr);
+
+impl Drop for Under {
+    fn drop(&mut self) {
+        self.0.leave(self.1);
+    }
+}
+
+impl LimitConn {
+    pub fn build(n: &Node) -> Result<LimitConn, String> {
+        n.no_block()?;
+        let most: usize = n.number()?;
+        if most == 0 {
+            return Err(format!(
+                "{}: limit_conn 0 lets nobody in, use deny all",
+                n.loc()
+            ));
+        }
+        Ok(LimitConn {
+            open: Arc::default(),
+            most,
+        })
+    }
+}
+
+impl Handler for LimitConn {
+    fn handle<'a>(
+        &'a self,
+        mut req: Req,
+        ctx: &'a mut Ctx,
+        next: Next<'a>,
+    ) -> BoxFut<'a, HandlerResult> {
+        if !self.open.enter(ctx.client, self.most) {
+            crate::metrics::RATE_LIMITED.inc();
+            return Box::pin(async { Ok(error_response(StatusCode::TOO_MANY_REQUESTS)) });
+        }
+        let place = Arc::new(Under(self.open.clone(), ctx.client));
+        // a tunnel goes on after the answer, and keeps what is in here
+        req.extensions_mut()
+            .get_or_insert_default::<crate::http::Held>()
+            .0
+            .push(place.clone());
+        Box::pin(async move {
+            let r = next.run(req, ctx).await?;
+            let (parts, body) = r.into_parts();
+            let body = body.map_frame(move |f| {
+                let _ = &place;
+                f
+            });
+            Ok(http::Response::from_parts(parts, body.boxed_unsync()))
+        })
+    }
+}

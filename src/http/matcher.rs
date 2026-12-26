@@ -133,6 +133,9 @@ pub enum Cond {
     Header(HeaderName, Vec<String>),
     HeaderRegexp(Vec<String>, HeaderName, Regex),
     Query(Vec<(String, String)>),
+    QueryRegexp(String, Regex),
+    /// The name in the certificate that the client has shown.
+    ClientName(Regex),
     /// The peer of the connection.
     RemoteIp(Vec<Cidr>),
     /// The client, seen through trusted proxies.
@@ -330,6 +333,21 @@ fn parse_cond(name: &str, args: &[String], n: &Node) -> Result<Cond, String> {
                     .collect(),
             )
         }
+        "query_regexp" | "tls_client_subject" => {
+            let query = name == "query_regexp";
+            need(1 + query as usize)?;
+            let [first @ .., re] = args else {
+                unreachable!("there is one")
+            };
+            if first.len() != query as usize {
+                return Err(format!("{}: {name} takes one pattern", n.loc()));
+            }
+            let re = Regex::new(re).map_err(|e| format!("{}: bad regex: {e}", n.loc()))?;
+            match first {
+                [k] => Cond::QueryRegexp(k.clone(), re),
+                _ => Cond::ClientName(re),
+            }
+        }
         "remote_ip" | "client_ip" => {
             let cs = Node {
                 args: args.to_vec(),
@@ -521,6 +539,16 @@ fn cond_matches(c: &Cond, req: &Req, ctx: &mut Ctx) -> bool {
             // each name has to be there, with one of the values given for it
             kvs.iter()
                 .all(|(k, _)| kvs.iter().any(|(n, v)| n == k && has(n, v)))
+        }
+        Cond::QueryRegexp(k, re) => {
+            let q = req.uri().query().unwrap_or("");
+            super::placeholder::query_params(q, k).any(|v| re.is_match(&v))
+        }
+        Cond::ClientName(re) => {
+            ctx.private = true;
+            let subject = crate::tls::client_auth::Field::Subject;
+            let name = ctx.peer.as_ref().map(|p| p.field(subject));
+            name.is_some_and(|n| !n.is_empty() && re.is_match(&n))
         }
         Cond::RemoteIp(cs) => {
             let hit = cs.iter().any(|c| c.contains(ctx.remote.ip()));
