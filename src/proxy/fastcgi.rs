@@ -90,6 +90,8 @@ pub struct PhpFastCgi {
     /// Where PHP sees the files, when that is not where nginr sees them.
     root: Option<String>,
     index: String,
+    /// Whether `/a.php/more` runs `a.php`.
+    path_info: bool,
     env: Vec<(String, Template)>,
     dial_timeout: Duration,
     read_timeout: Duration,
@@ -125,6 +127,7 @@ impl PhpFastCgi {
             turn: AtomicUsize::new(0),
             root: None,
             index: "index.php".into(),
+            path_info: true,
             env: Vec::new(),
             dial_timeout: Duration::from_secs(3),
             read_timeout: Duration::from_secs(60),
@@ -156,6 +159,13 @@ impl PhpFastCgi {
             match c.name.as_str() {
                 "root" => p.root = Some(a0()?.trim_end_matches('/').to_string()),
                 "index" => p.index = a0()?.trim_start_matches('/').to_string(),
+                "path_info" => {
+                    p.path_info = match a0()?.as_str() {
+                        "on" => true,
+                        "off" => false,
+                        _ => return Err(format!("{}: path_info is on or off", c.loc())),
+                    }
+                }
                 "env" => match c.args.as_slice() {
                     [k, v] => p.env.push((k.clone(), Template::parse(v))),
                     _ => return Err(format!("{}: usage: env <name> <value>", c.loc())),
@@ -175,7 +185,7 @@ impl PhpFastCgi {
         let hidden = path
             .split('/')
             .any(|s| s.starts_with('.') && s != ".well-known");
-        let mut end = 0;
+        let (mut end, mut inside) = (0, false);
         for seg in path.split_inclusive('/') {
             end += seg.len();
             let name = seg.trim_end_matches('/');
@@ -185,10 +195,16 @@ impl PhpFastCgi {
                 if hidden || !name.ends_with(".php") {
                     return Pick::Refuse;
                 }
+                // no script is meant, so the front controller gets it
+                if !self.path_info && script.len() < path.len() {
+                    inside = true;
+                    break;
+                }
                 return Pick::Run(script.to_string(), path[script.len()..].to_string());
             }
         }
-        if path != "/" && is_file(root, path).await {
+        // `/a.php/` is the script for the file system, and its source is for nobody
+        if path != "/" && !inside && is_file(root, path).await {
             return Pick::Pass;
         }
         if !self.index.is_empty() && !hidden {
@@ -203,6 +219,9 @@ impl PhpFastCgi {
         let front = format!("/{}", self.index);
         if !self.index.is_empty() && is_file(root, &front).await {
             return Pick::Run(front, String::new());
+        }
+        if inside {
+            return Pick::Refuse;
         }
         Pick::Pass
     }
@@ -812,6 +831,17 @@ mod tests {
             ("/a\0.php", Pick::Refuse),
         ] {
             assert_eq!(p.pick(d.path(), path).await, want, "{path}");
+        }
+        let p = PhpFastCgi {
+            path_info: false,
+            ..p
+        };
+        for (path, script) in [
+            ("/sub/a.php", "/sub/a.php"),
+            ("/sub/a.php/x", "/index.php"),
+            ("/sub/a.php/", "/index.php"),
+        ] {
+            assert_eq!(p.pick(d.path(), path).await, run(script, ""), "{path}");
         }
     }
 }

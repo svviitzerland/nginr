@@ -343,6 +343,32 @@ impl LimitConn {
     }
 }
 
+/// The body of an answer that counts until it is sent. Its length stays known.
+struct Counted {
+    inner: crate::http::Body,
+    _place: Arc<Under>,
+}
+
+impl http_body::Body for Counted {
+    type Data = bytes::Bytes;
+    type Error = crate::http::BoxError;
+
+    fn poll_frame(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Option<Result<http_body::Frame<bytes::Bytes>, Self::Error>>> {
+        std::pin::Pin::new(&mut self.inner).poll_frame(cx)
+    }
+
+    fn is_end_stream(&self) -> bool {
+        self.inner.is_end_stream()
+    }
+
+    fn size_hint(&self) -> http_body::SizeHint {
+        self.inner.size_hint()
+    }
+}
+
 impl Handler for LimitConn {
     fn handle<'a>(
         &'a self,
@@ -363,10 +389,10 @@ impl Handler for LimitConn {
         Box::pin(async move {
             let r = next.run(req, ctx).await?;
             let (parts, body) = r.into_parts();
-            let body = body.map_frame(move |f| {
-                let _ = &place;
-                f
-            });
+            let body = Counted {
+                inner: body,
+                _place: place,
+            };
             Ok(http::Response::from_parts(parts, body.boxed_unsync()))
         })
     }

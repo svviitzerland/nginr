@@ -56,6 +56,14 @@ impl Drop for ConnSlot {
 }
 
 impl ConnSlot {
+    /// What the config in use now says about the proxy at `key`.
+    pub fn egress(&self, key: SocketAddr) -> Option<Arc<crate::proxy::egress::Egress>> {
+        match &self.server.current.load().listeners.get(&key)?.kind {
+            ListenerKind::Egress(e) => Some(e.clone()),
+            _ => None,
+        }
+    }
+
     /// Read the PROXY header of a balancer we trust and take the client's place in the
     /// limits. A connection without one is refused: it would count as the balancer's.
     async fn client(
@@ -522,11 +530,13 @@ impl Server {
                 .await;
             }
             ListenerKind::Egress(e) => {
-                let e = e.clone();
+                let (e, server) = (e.clone(), me.clone());
+                // a tunnel has a task of its own, and its place stays taken there
+                let place = Arc::new(slot);
                 Box::pin(async {
                     tokio::select! {
-                        _ = e.serve(stream, remote) => {}
-                        _ = me.shutdown_deadline() => {}
+                        _ = e.serve(stream, remote, key, place) => {}
+                        _ = server.shutdown_deadline() => {}
                     }
                 })
                 .await;

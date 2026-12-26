@@ -286,6 +286,26 @@ impl Upstream {
         }
     }
 
+    /// What an app behind HTTPS is called, where the address does not say it.
+    pub fn name_beside(&self) -> Option<String> {
+        let at = crate::http::strip_port(&self.authority);
+        if self.scheme != Scheme::Https
+            || at == self.host
+            || at.trim_matches(['[', ']']) == self.host
+        {
+            return None;
+        }
+        let port = self
+            .hostport
+            .rsplit(':')
+            .next()
+            .filter(|p| !self.is_unix() && *p != "443");
+        Some(match port {
+            Some(p) => format!("{}:{p}", self.host),
+            None => self.host.clone(),
+        })
+    }
+
     pub fn is_unix(&self) -> bool {
         self.hostport.starts_with(UNIX)
     }

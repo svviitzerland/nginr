@@ -24,6 +24,21 @@ pub fn known(hash: &str) -> bool {
     }
 }
 
+/// How long a check takes, only good to compare two of them.
+pub fn effort(hash: &str) -> u64 {
+    let mut parts = hash.split('$').skip(1);
+    let (kind, next) = (parts.next().unwrap_or(""), parts.next().unwrap_or(""));
+    match kind {
+        "" => 0,
+        "apr1" | "1" => 1,
+        "5" | "6" => match next.strip_prefix("rounds=") {
+            Some(n) => n.parse::<u64>().unwrap_or(5000) / 500,
+            None => 10,
+        },
+        _ => 100 << next.parse::<u32>().unwrap_or(10).clamp(4, 31),
+    }
+}
+
 pub fn verify(pass: &str, hash: &str) -> bool {
     if hash.starts_with("$2") {
         return bcrypt::verify(pass, hash).unwrap_or(false);

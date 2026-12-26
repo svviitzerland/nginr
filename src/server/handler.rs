@@ -128,27 +128,7 @@ where
         if let Some(snap) = &snapshot {
             let mut ereq = crate::http::handlers::headers::snapshot(snap);
             *ereq.uri_mut() = ctx.original_uri.clone();
-            // The error page is a page of its own: it is fetched, whatever was asked for,
-            // and what the client said about the first answer or its body does not apply.
-            if *ereq.method() != http::Method::HEAD {
-                *ereq.method_mut() = http::Method::GET;
-            }
-            for h in [
-                header::RANGE,
-                header::IF_RANGE,
-                header::IF_MATCH,
-                header::IF_NONE_MATCH,
-                header::IF_MODIFIED_SINCE,
-                header::IF_UNMODIFIED_SINCE,
-                header::CONTENT_LENGTH,
-                header::CONTENT_TYPE,
-                header::CONTENT_ENCODING,
-                header::TRANSFER_ENCODING,
-                header::EXPECT,
-                header::UPGRADE,
-            ] {
-                ereq.headers_mut().remove(h);
-            }
+            crate::http::handlers::intercept::ask_for_page(&mut ereq);
             let n = Next {
                 chain: &errors.entries,
                 parent: None,
@@ -160,19 +140,7 @@ where
             if er.status() == StatusCode::OK || er.extensions().get::<ErrorMarker>().is_some() {
                 *er.status_mut() = marker.0;
             }
-            // the status means little without these
-            for h in [
-                header::WWW_AUTHENTICATE,
-                header::ALLOW,
-                header::RETRY_AFTER,
-                header::CONTENT_RANGE,
-            ] {
-                if !er.headers().contains_key(&h)
-                    && let Some(v) = resp.headers().get(&h)
-                {
-                    er.headers_mut().insert(h, v.clone());
-                }
-            }
+            crate::http::handlers::intercept::keep_meaning(resp.headers(), er.headers_mut());
             resp = er;
         }
     }

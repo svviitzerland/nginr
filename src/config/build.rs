@@ -727,11 +727,49 @@ struct SiteTls {
     open: bool,
 }
 
-fn site_tls(site: &SiteBlock) -> Result<Option<SiteTls>, String> {
-    for d in &site.directives {
-        if d.name != "tls" {
+/// All `tls` lines of a site as one. A snippet can bring the second one, with who may come in.
+fn one_tls(site: &SiteBlock) -> Result<Option<Node>, String> {
+    let mut one: Option<Node> = None;
+    for d in site.directives.iter().filter(|d| d.name == "tls") {
+        let Some(o) = &mut one else {
+            one = Some(d.clone());
             continue;
+        };
+        let source =
+            |n: &Node| !n.args.is_empty() || n.children().iter().any(|c| c.name != "client_auth");
+        let unused = source(o) && source(d) && o.args != d.args;
+        if unused {
+            tracing::warn!(
+                "{}: this site has a certificate from {} already, so this one is not used",
+                d.loc(),
+                o.loc()
+            );
         }
+        if !source(o) {
+            o.args = d.args.clone();
+        }
+        let more = |c: &&Node| !unused || c.name == "client_auth";
+        for c in d.children().iter().filter(more) {
+            let same = o.children().iter().find(|b| b.name == c.name);
+            match same {
+                None => o.block.get_or_insert_default().push(c.clone()),
+                Some(b) if serde_json::to_value(b).ok() == serde_json::to_value(c).ok() => {}
+                Some(b) => {
+                    return Err(format!(
+                        "{}: this site has another {} at {}",
+                        c.loc(),
+                        c.name,
+                        b.loc()
+                    ));
+                }
+            }
+        }
+    }
+    Ok(one)
+}
+
+fn site_tls(site: &SiteBlock) -> Result<Option<SiteTls>, String> {
+    if let Some(d) = one_tls(site)? {
         // An option that is skipped in silence can be the one that keeps people out.
         if let Some(c) = d
             .children()
@@ -792,7 +830,7 @@ pub fn build(mut doc: Document, source: String) -> Result<Runtime, String> {
     let global = parse_global(&doc.global)?;
     let apps = crate::apps::version();
     // last: a host the file serves stays with the file
-    let found = crate::apps::sites(&global, &doc.snippets);
+    let found = crate::apps::sites(&global, &doc.snippets, &doc.sites);
     doc.sites.extend(found);
     let mut b = BuildCtx::new(global.clone());
     b.saved = crate::saved::Saved::load(&global.storage)?;

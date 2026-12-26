@@ -30,6 +30,9 @@ use tokio::sync::mpsc;
 const MOST: usize = 1000;
 /// Parts of a body that wait for the second app. If there are more, its copy ends there.
 const WAITING: usize = 64;
+/// Bytes of one copy that wait, and of all copies of one `mirror`.
+const WAITING_BYTES: usize = 1 << 20;
+const ALL_BYTES: usize = 64 << 20;
 /// How long one copy may take.
 const LONGEST: Duration = Duration::from_secs(60);
 
@@ -38,19 +41,50 @@ pub struct Mirror {
     /// Of a million.
     share: u32,
     open: Arc<AtomicUsize>,
+    waiting: Arc<AtomicUsize>,
 }
 
 type Part = Result<Frame<Bytes>, crate::http::BoxError>;
 
+/// A part that waits, and counts until it is taken or thrown away.
+struct Waits {
+    part: Bytes,
+    counts: [Arc<AtomicUsize>; 2],
+}
+
+impl Drop for Waits {
+    fn drop(&mut self) {
+        for c in &self.counts {
+            c.fetch_sub(self.part.len(), Relaxed);
+        }
+    }
+}
+
 /// The body of the client, which leaves a copy of each part on its way.
 struct Tee {
     inner: crate::http::Body,
-    copy: Option<mpsc::Sender<Part>>,
+    copy: Option<mpsc::Sender<Waits>>,
+    /// Bytes that wait, of this copy and of all.
+    waiting: [Arc<AtomicUsize>; 2],
     /// Set when the copy has everything. Otherwise its end is an error.
     whole: Arc<AtomicBool>,
 }
 
 impl Tee {
+    /// Whether the copy could take this part.
+    fn give(&self, to: &mpsc::Sender<Waits>, part: &Bytes) -> bool {
+        for c in &self.waiting {
+            c.fetch_add(part.len(), Relaxed);
+        }
+        let one = Waits {
+            part: part.clone(),
+            counts: self.waiting.clone(),
+        };
+        self.waiting[0].load(Relaxed) <= WAITING_BYTES
+            && self.waiting[1].load(Relaxed) <= ALL_BYTES
+            && to.try_send(one).is_ok()
+    }
+
     fn end(&mut self) {
         if self.copy.is_some() {
             self.whole.store(true, Release);
@@ -68,7 +102,7 @@ impl HttpBody for Tee {
         match &r {
             Poll::Ready(Some(Ok(f))) => {
                 if let (Some(d), Some(to)) = (f.data_ref(), &self.copy)
-                    && to.try_send(Ok(Frame::data(d.clone()))).is_err()
+                    && !self.give(to, d)
                 {
                     self.copy = None;
                 }
@@ -115,6 +149,7 @@ impl Mirror {
             to: Arc::new(ReverseProxy::build(&p, b)?),
             share,
             open: Arc::default(),
+            waiting: Arc::default(),
         })
     }
 
@@ -132,13 +167,13 @@ impl Mirror {
         if req.body().is_end_stream() {
             return (req, Some(copy));
         }
-        let (tx, rx) = mpsc::channel(WAITING);
+        let (tx, rx) = mpsc::channel::<Waits>(WAITING);
         let (parts, inner) = req.into_parts();
         let whole = Arc::new(AtomicBool::new(false));
         let parts_of = futures_util::stream::unfold(Some((rx, whole.clone())), |s| async {
             let (mut rx, whole) = s?;
             match rx.recv().await {
-                Some(one) => Some((one, Some((rx, whole)))),
+                Some(one) => Some((Ok(Frame::data(one.part.clone())), Some((rx, whole)))),
                 None if whole.load(Acquire) => None,
                 // half a request must not look like a whole one
                 None => Some((Err("the copy is not complete".into()), None)),
@@ -148,6 +183,7 @@ impl Mirror {
         let tee = Tee {
             inner,
             copy: Some(tx),
+            waiting: [Arc::default(), self.waiting.clone()],
             whole,
         };
         let req = http::Request::from_parts(parts, tee.boxed_unsync());
