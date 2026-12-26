@@ -85,9 +85,9 @@ impl Pool {
                 continue;
             }
             let mut u = Upstream::parse(s, false).map_err(|e| format!("{}: {e}", n.loc()))?;
-            if u.is_unix() {
+            if u.is_path() {
                 return Err(format!(
-                    "{}: a {kind} proxy can not use a unix socket",
+                    "{}: a {kind} proxy can not use a unix socket or a tunnel (yet)",
                     n.loc()
                 ));
             }

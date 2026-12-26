@@ -8,6 +8,7 @@ pub mod fast;
 pub mod fastcgi;
 pub mod h1pool;
 mod h2pool;
+pub mod home;
 pub mod ketama;
 pub mod names;
 pub mod smart;
@@ -415,6 +416,19 @@ impl ReverseProxy {
             let s = crate::config::lexer::expand_env(s);
             ups.push(Upstream::parse(&s, tls_upstream).map_err(e)?);
         }
+        for u in &ups {
+            let Some(name) = u.tunnel() else { continue };
+            if !b.global.tunnels.iter().any(|t| t.name == name) {
+                return Err(e(format!(
+                    "there is no tunnel {name}. The global options need `tunnel {name} <key>`"
+                )));
+            }
+            if health.port.is_some() {
+                return Err(e(
+                    "health_port does not work with a tunnel, which leads to one port".into(),
+                ));
+            }
+        }
         if ups.is_empty() {
             return Err(e("reverse_proxy needs at least one upstream".into()));
         }
@@ -593,7 +607,7 @@ impl ReverseProxy {
                 p.headers.insert(header::HOST, h.clone());
             }
             (None, _) => {
-                let name = if up.is_unix() {
+                let name = if up.is_path() {
                     &*up.host
                 } else {
                     &*up.hostport
@@ -1488,7 +1502,7 @@ async fn active_health(ups: Arc<Vec<Upstream>>, client: Client, cfg: HealthCfg) 
             // with HTTP/2 the name is in the address
             if let Some(name) = up.name_beside() {
                 req = req.header(header::HOST, name);
-            } else if up.scheme == Scheme::Http || up.is_unix() {
+            } else if up.scheme == Scheme::Http || up.is_path() {
                 req = req.header(header::HOST, up.host.as_str());
             }
             let req = match req

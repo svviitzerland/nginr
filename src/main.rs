@@ -129,6 +129,34 @@ enum Cmd {
         #[arg(long)]
         key_file: Option<PathBuf>,
     },
+    /// Send a test message to everybody that `notify` names in the config (experimental)
+    Notify {
+        #[arg(short, long, env = "NGINR_CONFIG")]
+        config: Option<PathBuf>,
+        #[arg(default_value = "This is a test. Messages from nginr arrive here.")]
+        text: String,
+    },
+    /// Make an app here reachable through nginr on another machine (experimental)
+    ///
+    /// For an app behind a router that lets nobody in, such as one at home. The other nginr
+    /// needs `tunnel <name> <key>` in its global options and a site with
+    /// `reverse_proxy tunnel/<name>`.
+    Tunnel {
+        /// A name that leads to the other nginr, such as cloud.example.com
+        server: String,
+        /// The name of the tunnel over there
+        #[arg(long)]
+        name: String,
+        /// Where the app is, such as localhost:8080
+        #[arg(long)]
+        to: String,
+        /// A file with the key. Else it is in NGINR_TUNNEL_KEY
+        #[arg(long)]
+        key_file: Option<PathBuf>,
+        /// Root certificate of a private CA that the other side has its certificate from
+        #[arg(long)]
+        ca: Option<PathBuf>,
+    },
     /// Convert an nginx config into an Nginrfile
     Adapt {
         /// Path to nginx.conf (or a sites-enabled file)
@@ -165,6 +193,71 @@ fn plugin_work(f: impl Future<Output = i32>) -> i32 {
             1
         }
     }
+}
+
+/// From this file or else from the environment.
+fn secret(file: Option<&Path>, var: &str) -> Result<String, String> {
+    match file {
+        Some(f) => std::fs::read_to_string(f).map_err(|e| format!("{}: {e}", f.display())),
+        None => std::env::var(var).map_err(|_| format!("set {var} or --key-file")),
+    }
+}
+
+async fn asked_to_stop() {
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{SignalKind, signal};
+        if let Ok(mut term) = signal(SignalKind::terminate()) {
+            tokio::select! {
+                _ = term.recv() => {}
+                _ = tokio::signal::ctrl_c() => {}
+            }
+            return;
+        }
+    }
+    let _ = tokio::signal::ctrl_c().await;
+}
+
+/// Send a message to everybody the config names.
+fn notify(path: &Path, text: &str) -> i32 {
+    let rt = match load(path) {
+        Ok(rt) => rt,
+        Err(e) => {
+            eprintln!("{e}");
+            return 2;
+        }
+    };
+    if rt.global.notify.is_empty() {
+        eprintln!("{} has no `notify` in its global options", path.display());
+        return 2;
+    }
+    plugin_work(async {
+        let mut code = 0;
+        for t in &rt.global.notify {
+            let r = t.test(text).await.map(|()| format!("✓ {}", t.name()));
+            code |= say(r.map_err(|e| format!("{}: {e}", t.name())));
+        }
+        code
+    })
+}
+
+fn tunnel(home: nginr::proxy::home::Home) -> i32 {
+    #[cfg(unix)]
+    raise_file_limit();
+    init_logging(false, false);
+    plugin_work(async {
+        let stop = tokio_util::sync::CancellationToken::new();
+        let asked = stop.clone();
+        tokio::spawn(async move {
+            asked_to_stop().await;
+            asked.cancel();
+            // a second time means now
+            asked_to_stop().await;
+            std::process::exit(1);
+        });
+        home.run(stop).await;
+        0
+    })
 }
 
 fn say(r: Result<String, String>) -> i32 {
@@ -366,12 +459,32 @@ fn main() {
                 }
             }
         }
+        Cmd::Notify { config, text } => match config.or_else(default_config) {
+            Some(p) => notify(&p, &text),
+            None => {
+                eprintln!("no config file found");
+                2
+            }
+        },
+        Cmd::Tunnel {
+            server,
+            name,
+            to,
+            key_file,
+            ca,
+        } => {
+            let home = secret(key_file.as_deref(), "NGINR_TUNNEL_KEY")
+                .and_then(|k| nginr::proxy::home::Home::new(&server, &name, &to, &k, ca));
+            match home {
+                Ok(h) => tunnel(h),
+                Err(e) => {
+                    eprintln!("{e}");
+                    2
+                }
+            }
+        }
         Cmd::Agent { listen, key_file } => {
-            let key = match &key_file {
-                Some(f) => std::fs::read_to_string(f).map_err(|e| format!("{}: {e}", f.display())),
-                None => std::env::var("NGINR_AGENT_KEY")
-                    .map_err(|_| "set NGINR_AGENT_KEY or --key-file".into()),
-            };
+            let key = secret(key_file.as_deref(), "NGINR_AGENT_KEY");
             let done = key.and_then(|k| nginr::proxy::smart::agent(listen, &k));
             done.map_or_else(
                 |e| {

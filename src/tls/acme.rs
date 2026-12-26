@@ -365,7 +365,7 @@ struct Plan {
     window: Option<(i64, i64)>,
 }
 
-fn now() -> i64 {
+pub fn now() -> i64 {
     SystemTime::now()
         .duration_since(SystemTime::UNIX_EPOCH)
         .map_or(0, |d| d.as_secs() as i64)
@@ -435,11 +435,22 @@ static ORDERED: LazyLock<Mutex<HashSet<String>>> = LazyLock::new(Default::defaul
 /// itself, because a CA soon stops talking to a client that fails too often.
 static BACKOFF: LazyLock<Mutex<HashMap<String, (std::time::Instant, Duration)>>> =
     LazyLock::new(Default::default);
+/// How often in a row a certificate could not be had, and why it was so the last time. Only
+/// a success ends it.
+static FAILED: LazyLock<Mutex<HashMap<String, (u32, String)>>> = LazyLock::new(Default::default);
 static PLANS: LazyLock<Mutex<HashMap<String, Plan>>> = LazyLock::new(Default::default);
 
 /// Try the domains that failed again right away.
 pub fn try_again() {
     BACKOFF.lock().clear();
+}
+
+/// Those of `domains` that have failed more than once, and why.
+pub fn failing(domains: &[String]) -> Vec<(String, String)> {
+    let all = FAILED.lock();
+    let why = |d: &String| all.get(d).filter(|f| f.0 > 1).map(|f| f.1.clone());
+    let with = |d: &String| Some((d.clone(), why(d)?));
+    domains.iter().filter_map(with).collect()
 }
 
 /// Obtain or renew one certificate and note how it went.
@@ -456,9 +467,15 @@ async fn order(
     match r {
         Ok(()) => {
             BACKOFF.lock().remove(&domain);
+            FAILED.lock().remove(&domain);
             PLANS.lock().remove(&domain);
         }
         Err(e) => {
+            {
+                let mut all = FAILED.lock();
+                let f = all.entry(domain.clone()).or_default();
+                *f = (f.0 + 1, e.clone());
+            }
             let mut b = BACKOFF.lock();
             let wait = b
                 .get(&domain)

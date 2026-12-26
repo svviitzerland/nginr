@@ -119,6 +119,9 @@ async fn connect(hostport: &str, dial_timeout: Duration) -> Result<(Sender, Mark
             let s = s.inspect_err(super::dial::note)?;
             return Ok(Sock::Unix(TokioIo::new(s)));
         }
+        if let Some(name) = hostport.strip_prefix(super::home::PREFIX) {
+            return super::home::sock(name, dial_timeout).await;
+        }
         let s = super::dial::tcp(hostport, dial_timeout).await?;
         Ok::<_, std::io::Error>(Sock::Tcp(TokioIo::new(s)))
     };

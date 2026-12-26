@@ -191,6 +191,15 @@ pub fn client_ip<'a>(
 /// Longer than any timeout means anything, and short enough to add to a clock.
 const MAX_DURATION: Duration = Duration::from_secs(100 * 365 * 86400);
 
+/// What this machine is called.
+pub fn hostname() -> String {
+    let mut b = [0u8; 256];
+    // SAFETY: the buffer is as long as we say, and its last byte stays zero.
+    unsafe { libc::gethostname(b.as_mut_ptr().cast(), b.len() - 1) };
+    let end = b.iter().position(|c| *c == 0).unwrap_or(0);
+    String::from_utf8_lossy(&b[..end]).into_owned()
+}
+
 /// Parse durations like `500ms`, `30s`, `5m`, `1h`, `1d`, `1h30m`, or a bare number of
 /// seconds. More than a hundred years is refused.
 pub fn parse_duration(s: &str) -> Option<Duration> {

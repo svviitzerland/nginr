@@ -51,6 +51,9 @@ pub struct GlobalOptions {
     pub apps: Option<crate::apps::list::Cfg>,
     pub dynamic_dns: Option<crate::plugins::dyndns::Cfg>,
     pub crowdsec: Option<crate::crowdsec::Cfg>,
+    pub notify: Vec<crate::notify::Target>,
+    /// Who may connect from behind a router.
+    pub tunnels: Vec<crate::proxy::home::Allowed>,
     pub geoip: Option<Arc<crate::geoip::Geo>>,
     pub tracing: Option<crate::otlp::Cfg>,
     pub debug: bool,
@@ -120,6 +123,8 @@ impl Default for GlobalOptions {
             apps: None,
             dynamic_dns: None,
             crowdsec: None,
+            notify: vec![],
+            tunnels: vec![],
             geoip: None,
             tracing: None,
             debug: false,
@@ -244,6 +249,8 @@ fn parse_global(nodes: &[Node]) -> Result<GlobalOptions, String> {
             "apps" => g.apps = Some(crate::apps::list::Cfg::build(n)?),
             "docker" => g.docker = Some(crate::apps::docker::Cfg::build(n)?),
             "crowdsec" => g.crowdsec = Some(crate::crowdsec::Cfg::build(n)?),
+            "notify" => g.notify.push(crate::notify::Target::build(n)?),
+            "tunnel" => g.tunnels.push(crate::proxy::home::Allowed::build(n)?),
             "debug" => {
                 n.at_most(0)?;
                 g.debug = true

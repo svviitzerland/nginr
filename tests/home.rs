@@ -1,0 +1,539 @@
+#![cfg(unix)]
+//! An app at home behind `nginr tunnel`, and the messages of `notify`. Each side is a process
+//! of its own, as in real life.
+
+use std::path::{Path, PathBuf};
+use std::process::{Child, Stdio};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::{TcpListener, TcpStream};
+
+mod common;
+use common::{free_port, nginr};
+
+const KEY: &str = "0123456789abcdef0123456789abcdef";
+
+struct Running(Child);
+impl Drop for Running {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+/// The nginr on the internet.
+struct Outside {
+    dir: tempfile::TempDir,
+    http: u16,
+    https: u16,
+    admin: u16,
+    _run: Running,
+}
+
+impl Outside {
+    async fn start(global: &str, site: &str) -> Outside {
+        let dir = tempfile::tempdir().unwrap();
+        let (http, https, admin) = (free_port(), free_port(), free_port());
+        let file = dir.path().join("Nginrfile");
+        std::fs::write(&file, config(dir.path(), http, https, admin, global, site)).unwrap();
+        let run = nginr()
+            .args(["run", "--config"])
+            .arg(&file)
+            .stdout(log(&dir.path().join("outside.log")))
+            .spawn()
+            .unwrap();
+        let me = Outside {
+            dir,
+            http,
+            https,
+            admin,
+            _run: Running(run),
+        };
+        wait("the port", async || {
+            TcpStream::connect(("127.0.0.1", http)).await.is_ok()
+        })
+        .await;
+        me
+    }
+
+    fn path(&self, name: &str) -> PathBuf {
+        self.dir.path().join(name)
+    }
+
+    fn reload(&self, global: &str, site: &str) {
+        let c = config(
+            self.dir.path(),
+            self.http,
+            self.https,
+            self.admin,
+            global,
+            site,
+        );
+        std::fs::write(self.path("Nginrfile"), c).unwrap();
+        self.command("reload");
+    }
+
+    fn command(&self, what: &str) {
+        let mut c = nginr();
+        c.arg(what);
+        if what == "reload" {
+            c.arg("--config").arg(self.path("Nginrfile"));
+        }
+        let c = c.arg("--address").arg(format!("localhost:{}", self.admin));
+        let out = c.output().unwrap();
+        assert!(out.status.success(), "{out:?}");
+    }
+
+    fn home(&self, name: &str, key: &str, app: u16) -> Running {
+        let file = self.path("home.log");
+        let run = nginr()
+            .arg("tunnel")
+            .arg(format!("localhost:{}", self.https))
+            .args(["--name", name, "--to", &format!("127.0.0.1:{app}"), "--ca"])
+            .arg(self.path("data/pki/authorities/local/root.crt"))
+            .env("NGINR_TUNNEL_KEY", key)
+            .stdout(log(&file))
+            .spawn();
+        Running(run.unwrap())
+    }
+
+    fn said(&self) -> String {
+        let read = |n| std::fs::read_to_string(self.path(n)).unwrap_or_default();
+        format!(
+            "--- outside\n{}--- home\n{}",
+            read("outside.log"),
+            read("home.log")
+        )
+    }
+
+    async fn get(&self, path: &str) -> (u16, Vec<u8>) {
+        let mut s = TcpStream::connect(("127.0.0.1", self.http)).await.unwrap();
+        let ask = format!("GET {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
+        s.write_all(ask.as_bytes()).await.unwrap();
+        answer(s).await
+    }
+
+    async fn is(&self, status: u16) {
+        let r = tokio::time::timeout(Duration::from_secs(20), async {
+            while self.get("/").await.0 != status {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        });
+        if r.await.is_err() {
+            panic!("never {status}\n{}", self.said());
+        }
+    }
+}
+
+fn log(p: &Path) -> Stdio {
+    let mut o = std::fs::OpenOptions::new();
+    o.create(true).append(true).open(p).unwrap().into()
+}
+
+fn config(d: &Path, http: u16, https: u16, admin: u16, global: &str, site: &str) -> String {
+    let data = d.join("data");
+    format!(
+        "{{\n\tadmin localhost:{admin}\n\tstorage {}\n{global}\n}}\nhttp://localhost:{http}, https://localhost:{https} {{\n{site}\n}}\n",
+        data.display()
+    )
+}
+
+async fn wait(what: &str, f: impl AsyncFn() -> bool) {
+    let end = Instant::now() + Duration::from_secs(20);
+    while !f().await {
+        assert!(Instant::now() < end, "still waiting for {what}");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+async fn answer(mut s: TcpStream) -> (u16, Vec<u8>) {
+    let mut all = Vec::new();
+    let _ = s.read_to_end(&mut all).await;
+    let Some(i) = all.windows(4).position(|w| w == b"\r\n\r\n") else {
+        return (0, all);
+    };
+    let status = std::str::from_utf8(&all[9..12]).unwrap().parse().unwrap();
+    (status, all[i + 4..].to_vec())
+}
+
+/// `/` says hello, `/big` sends 20 MB, `/slow` answers after a second, a POST says how much
+/// came, `/ws` sends back what it gets.
+async fn app(port: u16) -> tokio::task::JoinHandle<()> {
+    let l = TcpListener::bind(("127.0.0.1", port)).await.unwrap();
+    tokio::spawn(async move {
+        let mut all = tokio::task::JoinSet::new();
+        loop {
+            let (s, _) = l.accept().await.unwrap();
+            all.spawn(visit(s));
+        }
+    })
+}
+
+async fn visit(mut s: TcpStream) {
+    let mut b = vec![0; 64 * 1024];
+    let mut have = Vec::new();
+    loop {
+        let end = loop {
+            if let Some(i) = have.windows(4).position(|w| w == b"\r\n\r\n") {
+                break i + 4;
+            }
+            match s.read(&mut b).await {
+                Ok(n) if n > 0 => have.extend_from_slice(&b[..n]),
+                _ => return,
+            }
+        };
+        let head = String::from_utf8(have.drain(..end).collect()).unwrap();
+        let path = head.split(' ').nth(1).unwrap();
+        let body = match path {
+            "/big" => vec![b'x'; 20 << 20],
+            "/host" => {
+                let h = head.to_ascii_lowercase();
+                let l = h.lines().find(|l| l.starts_with("host:")).unwrap();
+                l.as_bytes().to_vec()
+            }
+            "/slow" => {
+                tokio::time::sleep(Duration::from_secs(1)).await;
+                b"slow".to_vec()
+            }
+            "/ws" => {
+                let r = "HTTP/1.1 101 Switching Protocols\r\nConnection: upgrade\r\nUpgrade: websocket\r\n\r\n";
+                s.write_all(r.as_bytes()).await.unwrap();
+                while let Ok(n) = s.read(&mut b).await {
+                    if n == 0 || s.write_all(&b[..n]).await.is_err() {
+                        return;
+                    }
+                }
+                return;
+            }
+            "/post" => {
+                let h = head.to_ascii_lowercase();
+                let l = h.lines().find_map(|l| l.strip_prefix("content-length: "));
+                let len: usize = l.unwrap().parse().unwrap();
+                let mut n = have.len();
+                have.clear();
+                while n < len {
+                    n += s.read(&mut b).await.unwrap();
+                }
+                n.to_string().into_bytes()
+            }
+            "/broken" => {
+                let r = "HTTP/1.1 500 No\r\nContent-Length: 0\r\n\r\n";
+                s.write_all(r.as_bytes()).await.unwrap();
+                continue;
+            }
+            _ => b"hello from home".to_vec(),
+        };
+        let r = format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n", body.len());
+        if s.write_all(r.as_bytes()).await.is_err() || s.write_all(&body).await.is_err() {
+            return;
+        }
+    }
+}
+
+async fn socket(port: u16) -> TcpStream {
+    let mut c = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+    let ask =
+        "GET /ws HTTP/1.1\r\nHost: localhost\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\r\n";
+    c.write_all(ask.as_bytes()).await.unwrap();
+    let mut b = [0; 1024];
+    let n = c.read(&mut b).await.unwrap();
+    let head = String::from_utf8_lossy(&b[..n]).into_owned();
+    assert!(head.starts_with("HTTP/1.1 101"), "{head}");
+    c
+}
+
+async fn echo(c: &mut TcpStream, what: &[u8]) {
+    let talk = async {
+        c.write_all(what).await.unwrap();
+        let mut b = vec![0; what.len()];
+        c.read_exact(&mut b).await.unwrap();
+        assert_eq!(b, what);
+    };
+    tokio::time::timeout(Duration::from_secs(5), talk)
+        .await
+        .unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_app_at_home() {
+    let port = free_port();
+    let app = app(port).await;
+    let o = Arc::new(
+        Outside::start(
+            &format!("\ttunnel home {KEY}"),
+            "\treverse_proxy tunnel/home",
+        )
+        .await,
+    );
+    let home = o.home("home", KEY, port);
+    o.is(200).await;
+    assert_eq!(o.get("/").await.1, b"hello from home");
+    // the app sees the name that the visitor asked for
+    assert_eq!(o.get("/host").await.1, b"host: localhost");
+
+    let mut ws = socket(o.http).await;
+    echo(&mut ws, b"ping").await;
+
+    // visitors who read nothing do not hold up the others
+    let mut stuck = Vec::new();
+    for _ in 0..20 {
+        let mut s = TcpStream::connect(("127.0.0.1", o.http)).await.unwrap();
+        s.write_all(b"GET /big HTTP/1.1\r\nHost: localhost\r\n\r\n")
+            .await
+            .unwrap();
+        stuck.push(s);
+    }
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let many = (0..100).map(|i| {
+        let o = o.clone();
+        tokio::spawn(async move {
+            let (path, len) = if i % 50 == 0 {
+                ("/big", 20 << 20)
+            } else {
+                ("/", 15)
+            };
+            let (s, b) = o.get(path).await;
+            assert_eq!((s, b.len()), (200, len), "{}", o.said());
+        })
+    });
+    let many: Vec<_> = many.collect();
+    for m in many {
+        let r = tokio::time::timeout(Duration::from_secs(30), m).await;
+        r.expect("others wait for them").unwrap();
+    }
+    drop(stuck);
+
+    let mut s = TcpStream::connect(("127.0.0.1", o.http)).await.unwrap();
+    let len = 10 << 20;
+    let head = format!(
+        "POST /post HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\nContent-Length: {len}\r\n\r\n"
+    );
+    s.write_all(head.as_bytes()).await.unwrap();
+    s.write_all(&vec![1; len]).await.unwrap();
+    assert_eq!(answer(s).await, (200, len.to_string().into_bytes()));
+
+    // the app is down, and then it is there again
+    app.abort();
+    let _ = app.await;
+    o.is(502).await;
+    let _app = self::app(port).await;
+    o.is(200).await;
+
+    // home is gone, which visitors hear without a long wait, and comes back
+    drop(home);
+    let t = Instant::now();
+    assert!(matches!(o.get("/").await.0, 502..=504));
+    assert!(t.elapsed() < Duration::from_secs(8), "{:?}", t.elapsed());
+    let _home = o.home("home", KEY, port);
+    o.is(200).await;
+    assert!(!o.said().contains(KEY));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn only_with_the_key() {
+    let port = free_port();
+    let _app = app(port).await;
+    let on = format!(
+        "\ttunnel home {KEY}\n\ttunnel other {}",
+        KEY.replace('0', "9")
+    );
+    let o = Outside::start(&on, "\treverse_proxy tunnel/home").await;
+    let refused = async |home: Running| {
+        let had = o.said().matches("refuses it").count();
+        wait("a refusal", async || {
+            o.said().matches("refuses it").count() > had
+        })
+        .await;
+        drop(home);
+    };
+    refused(o.home("home", &KEY.replace('0', "1"), port)).await;
+    // the key of another one
+    refused(o.home("home", &KEY.replace('0', "9"), port)).await;
+    refused(o.home("nothing", KEY, port)).await;
+    // a visitor who opens the address sees what the site has there
+    let r = o.get("/.well-known/nginr-tunnel").await;
+    assert!(matches!(r.0, 502..=504), "{r:?}");
+
+    let _home = o.home("home", KEY, port);
+    o.is(200).await;
+    let mut ws = socket(o.http).await;
+    echo(&mut ws, b"ping").await;
+
+    // another key: whoever has the old one is out, with all that is open
+    o.reload(
+        &format!("\ttunnel home {}", KEY.replace('0', "2")),
+        "\treverse_proxy tunnel/home",
+    );
+    let mut b = [0; 1];
+    let end = tokio::time::timeout(Duration::from_secs(5), ws.read(&mut b)).await;
+    assert!(matches!(end, Ok(Ok(0) | Err(_))), "{end:?}");
+    let r = o.get("/").await;
+    assert!(matches!(r.0, 502..=504), "{r:?}");
+    o.reload(
+        &format!("\ttunnel home {KEY}"),
+        "\treverse_proxy tunnel/home",
+    );
+    o.is(200).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_tunnel_over_an_upgrade() {
+    let port = free_port();
+    let _app = app(port).await;
+    let on = format!("\ttunnel home {KEY}");
+    let o = Arc::new(Outside::start(&on, "\treverse_proxy tunnel/home").await);
+    let _home = o.home("home", KEY, port);
+    o.is(200).await;
+    let mut ws = socket(o.http).await;
+    echo(&mut ws, b"before").await;
+    let bad = Arc::new(Mutex::new(Vec::new()));
+    let stop = Arc::new(AtomicUsize::new(0));
+    let visitors: Vec<_> = (0..4)
+        .map(|i| {
+            let (o, bad, stop) = (o.clone(), bad.clone(), stop.clone());
+            tokio::spawn(async move {
+                while stop.load(Ordering::Relaxed) == 0 {
+                    let r = o.get(if i == 0 { "/slow" } else { "/" }).await;
+                    if r.0 != 200 {
+                        bad.lock().unwrap().push(r.0);
+                    }
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            })
+        })
+        .collect();
+    o.command("upgrade");
+    wait("the new connection", async || o.said().contains("restarts")).await;
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    stop.store(1, Ordering::Relaxed);
+    for v in visitors {
+        v.await.unwrap();
+    }
+    assert_eq!(*bad.lock().unwrap(), [0u16; 0], "{}", o.said());
+    // what was open goes on through the old one
+    echo(&mut ws, b"after").await;
+    drop(ws);
+    // the new process is no child of ours
+    o.command("stop");
+}
+
+/// Collects what is sent to it. The first try fails.
+async fn hook() -> (u16, Arc<Mutex<Vec<String>>>) {
+    let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = l.local_addr().unwrap().port();
+    let got = Arc::new(Mutex::new(Vec::new()));
+    let all = got.clone();
+    tokio::spawn(async move {
+        loop {
+            let (mut s, _) = l.accept().await.unwrap();
+            let (mut have, mut b) = (Vec::new(), [0; 4096]);
+            let body = loop {
+                let n = s.read(&mut b).await.unwrap();
+                have.extend_from_slice(&b[..n]);
+                let t = String::from_utf8_lossy(&have).into_owned();
+                let Some((h, body)) = t.split_once("\r\n\r\n") else {
+                    assert!(n > 0);
+                    continue;
+                };
+                let h = h.to_ascii_lowercase();
+                let len = h.lines().find_map(|l| l.strip_prefix("content-length: "));
+                if body.len() == len.unwrap().parse::<usize>().unwrap() {
+                    assert!(h.contains("authorization: bearer s3cret"), "{h}");
+                    break body.to_string();
+                }
+            };
+            all.lock().unwrap().push(body);
+            let r = "HTTP/1.1 204 OK\r\nConnection: close\r\n\r\n";
+            let _ = s.write_all(r.as_bytes()).await;
+        }
+    });
+    (port, got)
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn somebody_is_told() {
+    let (port, second) = (free_port(), free_port());
+    let first = app(port).await;
+    let _second = app(second).await;
+    let (hook, got) = hook().await;
+    let on = format!(
+        "\ttunnel home {KEY}\n\tnotify webhook http://127.0.0.1:{hook}/x s3cret {{\n\t\ton app tunnel\n\t\ton errors 5 in 1m\n\t\tafter 2s\n\t}}"
+    );
+    let site = format!(
+        "\thandle /home* {{\n\t\treverse_proxy tunnel/home\n\t}}\n\thandle {{\n\t\treverse_proxy 127.0.0.1:{port}\n\t}}"
+    );
+    let o = Outside::start(&on, &site).await;
+    let heard = async |what: &str| {
+        let is = async || got.lock().unwrap().iter().any(|t| t.contains(what));
+        wait(what, is).await;
+    };
+    heard("tunnel home is down").await;
+    let _home = o.home("home", KEY, second);
+    heard("tunnel home is back").await;
+    let app_name = format!("app http://127.0.0.1:{port}");
+    assert!(!got.lock().unwrap().iter().any(|t| t.contains(&app_name)));
+    for _ in 0..6 {
+        assert_eq!(o.get("/broken").await.0, 500);
+    }
+    heard("6 requests ended with a server error").await;
+
+    first.abort();
+    let _ = first.await;
+    heard(&format!("{app_name} is down")).await;
+    // a reload is no reason to say it again
+    o.reload(&format!("{on}\n\tgrace_period 1s"), &site);
+    tokio::time::sleep(Duration::from_secs(4)).await;
+    let down = format!("{app_name} is down");
+    let times = got
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|t| t.contains(&down))
+        .count();
+    assert_eq!(times, 1);
+    let _first = app(port).await;
+    heard(&format!("{app_name} is back")).await;
+
+    let (_, metrics) = {
+        let mut s = TcpStream::connect(("127.0.0.1", o.admin)).await.unwrap();
+        let ask = "GET /metrics HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n";
+        s.write_all(ask.as_bytes()).await.unwrap();
+        answer(s).await
+    };
+    let metrics = String::from_utf8_lossy(&metrics).into_owned();
+    assert!(
+        metrics.contains("nginr_tunnel_up{name=\"home\"} 1"),
+        "{metrics}"
+    );
+
+    let test = nginr()
+        .args(["notify", "just a test", "--config"])
+        .arg(o.path("Nginrfile"))
+        .output()
+        .unwrap();
+    assert!(test.status.success(), "{test:?}");
+    heard("just a test").await;
+}
+
+#[test]
+fn what_a_config_may_not_say() {
+    let bad = |src: &str| match nginr::config::build::load_str(src, "t") {
+        Ok(_) => panic!("{src}"),
+        Err(e) => e,
+    };
+    let on = format!("{{\n\ttunnel home {KEY}\n}}\n");
+    let site = |s: &str| format!("{on}:8080 {{\n\t{s}\n}}");
+    assert!(nginr::config::build::load_str(&site("reverse_proxy tunnel/home"), "t").is_ok());
+    let e = bad(&site("reverse_proxy tunnel/hme"));
+    assert!(e.contains("no tunnel hme"), "{e}");
+    bad(&site("reverse_proxy https://tunnel/home"));
+    bad(&site("reverse_proxy tunnel/"));
+    bad(&site("reverse_proxy tunnel/home/x"));
+    bad(&format!("{on}tcp/:8080 {{\n\tproxy tunnel/home\n}}"));
+    bad("{\n\ttunnel home short\n}\n:8080 {\n\trespond hi\n}");
+    bad(&format!(
+        "{{\n\ttunnel {KEY}\n}}\n:8080 {{\n\trespond hi\n}}"
+    ));
+}

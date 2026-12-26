@@ -56,6 +56,11 @@ impl Drop for ConnSlot {
 }
 
 impl ConnSlot {
+    /// Cancelled when the server stops.
+    pub fn stopping(&self) -> CancellationToken {
+        self.server.shutdown.clone()
+    }
+
     /// What the config in use now says about the proxy at `key`.
     pub fn egress(&self, key: SocketAddr) -> Option<Arc<crate::proxy::egress::Egress>> {
         match &self.server.current.load().listeners.get(&key)?.kind {
@@ -185,6 +190,7 @@ impl Server {
         crate::admin::serve_status(self);
         self.sync_listeners(&rt, || {})?;
         crate::proxy::upstream::live(self.id, rt.ups.clone());
+        crate::proxy::home::allow(self.id, &rt.global.tunnels);
         #[cfg(unix)]
         listener::close_unused();
         self.start_tasks(&rt);
@@ -278,6 +284,16 @@ impl Server {
         if let Some(c) = &rt.global.tracing {
             // ends by itself, requests of this configuration may outlive it
             tokio::spawn(crate::otlp::run(c.clone()));
+        }
+        if !rt.global.notify.is_empty() {
+            let work = crate::notify::follow(self.clone(), rt.global.notify.clone());
+            let tok = token.clone();
+            tokio::spawn(async move {
+                tokio::select! {
+                    _ = tok.cancelled() => {}
+                    _ = work => {}
+                }
+            });
         }
         if !rt.certs.internal.is_empty() {
             let names = rt.certs.internal.clone();
@@ -898,6 +914,7 @@ impl Server {
             certs.commit();
         })?;
         crate::proxy::upstream::live(self.id, rt.ups.clone());
+        crate::proxy::home::allow(self.id, &rt.global.tunnels);
         self.start_tasks(&rt);
         admin.commit(self.clone());
         crate::apps::start(self, &rt.global);
@@ -973,6 +990,7 @@ impl Server {
         if late {
             tracing::warn!("grace period elapsed; closing remaining connections");
         }
+        crate::proxy::home::allow(self.id, &[]);
         // without connections there was no time for it yet
         let _ = tokio::time::timeout(Duration::from_secs(2), left).await;
         crate::http::handlers::ban::save();
