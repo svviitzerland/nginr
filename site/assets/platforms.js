@@ -56,9 +56,6 @@
 ${labels(notes, '      ')}
 networks:
   apps: { external: true }`;
-  const run = (title, notes) => `docker run -d --name ${title} --network apps \\
-${Object.entries(notes).map(([k, v]) => `  --label ${`nginr${k === 'host' ? '' : `.${k}`}=${v}`.replace(/^.*[^\w.,:/@=-].*$/, "'$&'")} \\`).join('\n')}
-  my/app`;
   const swarm = (title, notes) => `services:
   ${title}:
     image: my/app
@@ -91,9 +88,8 @@ spec:
       targetPort: 3000`;
 
   const PLACES = {
-    docker: {
-      name: 'Docker', file: 'compose.yaml', app: compose, net: n => n,
-      ways: { compose: 'Compose', run: 'docker run' }, run: { file: 'Terminal', app: run },
+    compose: {
+      name: 'Docker Compose', file: 'compose.yaml', app: compose, net: n => n,
       set: { file: 'Terminal', text: `mkdir config
 cat > config/Nginrfile <<'EOF'
 {
@@ -103,7 +99,7 @@ cat > config/Nginrfile <<'EOF'
 EOF
 curl -fsSLO ${RAW}compose.labels.yaml
 docker compose -f compose.labels.yaml up -d`, why: 'The file starts nginr, a network with the name apps, and a small helper that lets nginr see which containers run and nothing else. Podman works too.' },
-      first: 'Start it, and a few seconds later the app is online with a certificate. When the container stops, the site is gone.',
+      first: 'Add the label and run docker compose up. A few seconds later the app is online with a certificate. When the container stops, the site is gone.',
     },
     swarm: {
       name: 'Docker Swarm', file: 'stack.yaml', app: swarm, net: n => n,
@@ -127,7 +123,7 @@ nomad job run nginr.nomad.hcl`, why: 'You need no Consul. Put your email into th
       first: 'nginr waits until Nomad says that a new instance is healthy. Until then the old ones get the visitors.',
     },
     kubernetes: {
-      name: 'Kubernetes', ways: { service: 'On a Service', gateway: 'With the Gateway API' }, file: 'service.yaml', app: service, net: n => `${n}.default.svc.cluster.local`,
+      name: 'Kubernetes', file: 'service.yaml', app: service, net: n => `${n}.default.svc.cluster.local`,
       set: { file: 'Terminal', text: `helm install nginr \\
   oci://ghcr.io/svviitzerland/charts/nginr \\
   -n nginr --create-namespace \\
@@ -161,34 +157,20 @@ spec:
     - backendRefs: [{ name: my-app, port: 80 }]`, hot: ['svviitzerland'], why: 'For teams that share a cluster. With this option every host name of a route gets its own certificate. The options of nginr work on a route too.' };
 
   // everything below follows the place that is chosen
-  const view = { place: 'kubernetes', want: null, way: '' };
+  const view = { place: 'kubernetes', want: null, way: 'service' };
   const follow = [];
   const kube = () => view.place === 'kubernetes';
 
   const one = $('[data-first]');
-  const ways = $('.tabs', one);
-  // some places have two ways to say the same
-  const choices = p => {
-    const names = Object.keys(p.ways || {});
-    if (!names.includes(view.way)) view.way = names[0] || '';
-    ways.hidden = !names.length;
-    ways.replaceChildren(...names.map(k => {
-      const b = make('button', '', p.ways[k]);
-      b.type = 'button';
-      b.setAttribute('aria-pressed', String(k === view.way));
-      b.addEventListener('click', () => { view.way = k; tell(); $('[aria-pressed="true"]', ways).focus(); });
-      return b;
-    }));
-  };
-  // how an app is written here, in the way that is chosen
-  const written = p => p[view.way] || p;
+  const ways = all('[data-way]');
   follow.push(p => {
-    choices(p);
     show($('[data-set]'), p.set);
-    if (view.way === 'gateway') show(one, GATE);
-    else if (kube()) show(one, { file: 'Terminal', text: `kubectl annotate service my-app \\\n  nginr/host=${HOST}`, hot: ['nginr/'], why: p.first });
-    else show(one, { file: written(p).file, text: written(p).app('my-app', { host: HOST, port: '3000' }), hot: ['nginr'], why: p.first });
+    $('.tabs', one).hidden = !kube();
+    if (!kube()) show(one, { file: p.file, text: p.app('my-app', { host: HOST, port: '3000' }), hot: ['nginr'], why: p.first });
+    else if (view.way === 'gateway') show(one, GATE);
+    else show(one, { file: 'Terminal', text: `kubectl annotate service my-app \\\n  nginr/host=${HOST}`, hot: ['nginr/'], why: p.first });
   });
+  ways.forEach(b => b.addEventListener('click', () => { view.way = b.dataset.way; press(ways, b); tell(); }));
 
   const wants = $('[data-wants]');
   const chart = r => `# values.yaml of the chart
@@ -207,11 +189,11 @@ ${r.ports.map(([n, p, u]) => `    - { name: ${n}, port: ${p}${u ? `, protocol: $
       return show(paper, { file: kube() ? 'values.yaml' : 'Nginrfile', text: kube() ? chart(sites) : open + sites.sites, why: r.why });
     }
     const notes = Object.fromEntries(Object.entries(r.notes).map(([k, v]) => [k, v.replace(/@([\w-]+)/, (_, n) => p.net(n))]));
-    const text = written(p).app(r.title || 'my-app', { host: HOST, port: '3000', ...notes });
+    const text = p.app(r.title || 'my-app', { host: HOST, port: '3000', ...notes });
     const more = r.snippet ? (kube() ? `---\n${chart(r)}` : `\n# in the Nginrfile\n${r.snippet}`) : '';
     const keys = Object.keys(r.notes).filter(k => k !== 'host');
     const hot = keys.length ? keys.map(k => (kube() ? `nginr/${k}:` : `nginr.${k}`)) : ['nginr:', 'nginr=', 'nginr/host'];
-    show(paper, { file: written(p).file, text: more ? `${text}\n${more}` : text, hot, why: r.why });
+    show(paper, { file: p.file, text: more ? `${text}\n${more}` : text, hot, why: r.why });
   });
   const chips = [];
   Object.entries(window.RECIPES).forEach(([group, list]) => {
@@ -435,7 +417,7 @@ spec:
   // needs no name. The shop is there from the start, the blog comes with a click.
   const ENV = {
     kubernetes: { names: ['node 1', '', 'node 3'], says: 'nginr shares the visitors between your pods.', copy: 'pod', back: 'Kubernetes starts a new one' },
-    docker: { names: ['your server'], box: true, says: 'nginr shares the visitors between your containers.', copy: 'container', back: 'Docker starts it again' },
+    compose: { names: ['your server'], box: true, says: 'nginr shares the visitors between your containers.', copy: 'container', back: 'Docker starts it again' },
     swarm: { names: ['worker 1', '', 'worker 2'], box: true, says: 'nginr runs on a manager and finds your containers on every server.', copy: 'container', back: 'Swarm starts a new one' },
     nomad: { names: ['client 1', '', 'client 3'], says: 'nginr finds your jobs on every server.', copy: 'instance', back: 'Nomad starts a new one' },
   };
@@ -494,7 +476,7 @@ spec:
     says.textContent = env.says;
     buttons.forEach(b => { b.disabled = false; });
     $('[data-do="add"]').textContent = 'Add an app';
-    $('[data-do="roll"]').hidden = name === 'docker';
+    $('[data-do="roll"]').hidden = name === 'compose';
     me.visit = async () => {
       const up = me.apps.filter(q => q.up);
       me.turn += 1;
@@ -557,13 +539,13 @@ spec:
     all('[data-only]').forEach(e => { e.hidden = (e.dataset.only === 'kubernetes') !== kube(); });
     stage(name);
     all('[data-name]').forEach(e => { e.textContent = PLACES[name].name; });
-    $('[data-new]').hidden = name === 'docker';
+    $('[data-new]').hidden = name === 'compose';
     choose(kube() ? 'nginx' : 'traefik');
     tell();
     if (keep) history.replaceState(null, '', `?on=${name}${location.hash}`);
   };
   switches.forEach(b => b.addEventListener('click', () => move(b.dataset.place, true)));
-  const asked = new URLSearchParams(location.search).get('on')?.replace('compose', 'docker');
+  const asked = new URLSearchParams(location.search).get('on');
   move(PLACES[asked] ? asked : 'kubernetes');
   if (calm) now.visit();
 })();
