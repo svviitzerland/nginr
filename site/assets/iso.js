@@ -183,6 +183,9 @@ window.Iso = (svg, u = 20) => {
       done(g);
     };
     if (layer) { const [to, before = null] = layer(pts[0][0]); to.insertBefore(g, before); }
+    // before the first frame, or it shows up in the corner
+    g.setAttribute('transform', `translate(${p(...pts[0]).map(c => c.toFixed(1)).join(' ')})`);
+    box1.setAttribute('transform', `scale(${size})`);
     requestAnimationFrame(step);
   });
   // splinters where something hits
