@@ -1,3 +1,4 @@
+{{- if not .Values.ingressClass.names }}{{ fail "ingressClass.names needs at least one name" }}{{ end }}
 apiVersion: v1
 kind: ConfigMap
 metadata:
@@ -9,6 +10,9 @@ data:
     {
     	kubernetes {
     		class {{ join " " .Values.ingressClass.names }}
+    {{- if .Values.gatewayApi.classes }}
+    		gateway_class {{ join " " .Values.gatewayApi.classes }}
+    {{- end }}
     {{- if .Values.publish }}
     		publish {{ join " " .Values.publish }}
     {{- else if eq .Values.service.type "LoadBalancer" }}

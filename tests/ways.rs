@@ -341,6 +341,9 @@ async fn other_pages_for_errors() {
     let port = free_port();
     let (a, _) = app(|h, _| match h.contains("/bad") {
         true => answer(503, "", "a"),
+        false if h.contains("/login") => {
+            answer(404, "WWW-Authenticate: Basic\r\nRetry-After: 7\r\n", "a")
+        }
         false => answer(200, "", "a"),
     })
     .await;
@@ -362,6 +365,14 @@ async fn other_pages_for_errors() {
     assert!(
         body.is_empty() && !head.contains("content-length: 5"),
         "{head}"
+    );
+    // what an answer asks for is still there, and it is no page of its own
+    let r = get(port, "/login").await;
+    assert!(
+        r.starts_with("HTTP/1.1 404")
+            && r.contains("Www-Authenticate: Basic")
+            && r.contains("Retry-After: 7"),
+        "{r}"
     );
     get(port, "/quiet").await;
     get(port, "/last").await;

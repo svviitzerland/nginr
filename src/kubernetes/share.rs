@@ -142,17 +142,17 @@ pub async fn forget(token: &str) {
     }
 }
 
-/// Give the others the files of a certificate, or of an account.
-pub async fn keep(cfg: &AcmeCfg, files: &[&Path]) {
+/// Give the others the files of a certificate, or of an account. False if that did not work.
+pub async fn keep(cfg: &AcmeCfg, files: &[&Path]) -> bool {
     let Some(s) = now().filter(|s| *s.turn.lock() != Turn::Alone) else {
-        return;
+        return true;
     };
     let Some(file) = files
         .first()
         .and_then(|f| f.strip_prefix(&cfg.storage).ok())
         .and_then(Path::to_str)
     else {
-        return;
+        return true;
     };
     let read: Vec<String> = files
         .iter()
@@ -164,12 +164,14 @@ pub async fn keep(cfg: &AcmeCfg, files: &[&Path]) {
         }
         [cert, key] => ("certificate", json!({"tls.crt": cert, "tls.key": key})),
         [one] => ("account", json!({"account": one})),
-        _ => return,
+        _ => return true,
     };
     let name = format!("nginr-{kind}-{}", short(file));
-    if let Err(e) = s.put(kind, &name, file, data).await {
+    let done = s.put(kind, &name, file, data).await;
+    if let Err(e) = &done {
         tracing::error!("kubernetes: {file} can not be shared with the other replicas: {e}");
     }
+    done.is_ok()
 }
 
 fn shared<'a>(c: &'a Cluster, s: &'a Share, kind: &'a str) -> impl Iterator<Item = &'a Value> {
@@ -184,6 +186,13 @@ pub(super) fn seen(c: &Cluster) {
     let all = shared(c, &s, "challenge");
     let all = all.filter_map(|v| Some((text(v, "token")?, text(v, "answer")?)));
     *s.answers.lock() = all.collect();
+}
+
+/// Whether the certificate in a file is good for longer than the one in a Secret.
+fn newer(file: &Path, v: &Value) -> bool {
+    let theirs = text(v, "tls.crt").and_then(|t| acme::until(t.as_bytes()));
+    let ours = || acme::until(&std::fs::read(file).ok()?);
+    theirs.is_some_and(|t| ours().is_some_and(|o| o > t))
 }
 
 /// Put what the others have ordered where our own would be. Gives back something that
@@ -208,6 +217,10 @@ pub(super) fn take(c: &Cluster, storage: &Path) -> Vec<String> {
             false => p.starts_with(acme::FOLDER) && p.components().all(inside),
         };
         if !place {
+            continue;
+        }
+        // renewed here, and the others could not be told yet
+        if newer(&storage.join(file), v) {
             continue;
         }
         for (k, end) in parts {
@@ -237,7 +250,9 @@ pub(super) fn left(c: &Cluster, cfg: &AcmeCfg, names: &[String]) -> Vec<[std::pa
         return Vec::new();
     };
     let have: Vec<&str> = shared(c, &s, "certificate")
-        .filter_map(|v| v["metadata"]["annotations"][FILE].as_str())
+        .filter_map(|v| Some((v["metadata"]["annotations"][FILE].as_str()?, v)))
+        .filter(|(file, v)| !newer(&cfg.storage.join(file), v))
+        .map(|(file, _)| file)
         .collect();
     let all = names.iter().filter_map(|d| {
         let (crt, key) = acme::cert_paths(cfg, d);

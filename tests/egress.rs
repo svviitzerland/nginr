@@ -139,3 +139,42 @@ fn the_way_out() {
     );
     assert!(!log.contains("s3cret"), "{log}");
 }
+
+/// A tunnel is a connection like any other: a host has only so many, and it ends in time.
+#[test]
+fn tunnels_have_limits() {
+    use std::io::{Read, Write};
+    let dir = tempfile::tempdir().unwrap();
+    let port = free_port();
+    let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let to = l.local_addr().unwrap().port();
+    std::thread::spawn(move || {
+        let all: Vec<_> = l.incoming().collect();
+        drop(all);
+    });
+    let mut up = start(
+        dir.path(),
+        "out",
+        port,
+        &format!("egress/127.0.0.1:{port} {{\n\tallow 127.0.0.1:{to}\n\tprivate 127.0.0.0/8\n}}\n"),
+    );
+    let mut s = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
+    s.set_read_timeout(Some(Duration::from_secs(15))).unwrap();
+    let ask = format!("CONNECT 127.0.0.1:{to} HTTP/1.1\r\nHost: 127.0.0.1:{to}\r\n\r\n");
+    s.write_all(ask.as_bytes()).unwrap();
+    let mut b = [0; 200];
+    let n = s.read(&mut b).unwrap();
+    assert!(b[..n].starts_with(b"HTTP/1.1 200"));
+    // a program that is told to stop waits for its tunnels
+    unsafe { libc::kill(up.0.id() as i32, libc::SIGTERM) };
+    std::thread::sleep(Duration::from_millis(700));
+    assert!(up.0.try_wait().unwrap().is_none(), "it did not wait");
+    drop(s);
+    for _ in 0..100 {
+        if up.0.try_wait().unwrap().is_some() {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    panic!("it does not stop");
+}

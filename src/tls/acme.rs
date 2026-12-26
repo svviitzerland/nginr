@@ -100,6 +100,14 @@ pub fn cert_paths(cfg: &AcmeCfg, domain: &str) -> (PathBuf, PathBuf) {
     )
 }
 
+/// Until when a certificate is good.
+pub fn until(pem: &[u8]) -> Option<i64> {
+    use rustls::pki_types::pem::PemObject;
+    let der = rustls::pki_types::CertificateDer::from_pem_slice(pem).ok()?;
+    let (_, x) = x509_parser::parse_x509_certificate(&der).ok()?;
+    Some(x.validity().not_after.timestamp())
+}
+
 /// Put a stored certificate to use, unless it has run out.
 fn load_cached(cfg: &AcmeCfg, domain: &str) -> Option<Stored> {
     let (ck, s) = stored(cfg, domain)?;
@@ -158,7 +166,7 @@ async fn account(cfg: &AcmeCfg) -> Result<Account, String> {
     std::fs::create_dir_all(ca_dir(cfg)).map_err(|e| e.to_string())?;
     let s = serde_json::to_string_pretty(&creds).map_err(|e| e.to_string())?;
     super::internal::write_private(&path, &s)?;
-    share::keep(cfg, &[&path]).await;
+    let _ = share::keep(cfg, &[&path]).await;
     Ok(acct)
 }
 
@@ -260,7 +268,8 @@ pub async fn obtain(
         }
         return Err(e);
     }
-    share::keep(cfg, &[&cp, &kp]).await;
+    // if that fails, `left` gives it to the others later
+    let _ = share::keep(cfg, &[&cp, &kp]).await;
     tracing::info!(%domain, "certificate obtained");
     Ok(())
 }

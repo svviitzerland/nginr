@@ -27,6 +27,10 @@ struct Api {
     all: parking_lot::Mutex<Objects>,
     events: broadcast::Sender<(&'static str, Value)>,
     patched: parking_lot::Mutex<Vec<(String, Value)>>,
+    /// The end of a path that is refused, with what, and how often.
+    refuse: parking_lot::Mutex<(&'static str, u16, u32)>,
+    /// How long a status takes, in milliseconds.
+    slow: std::sync::atomic::AtomicU64,
 }
 
 const INGRESS: &str = "/apis/networking.k8s.io/v1/ingresses";
@@ -44,6 +48,8 @@ impl Api {
             all: Default::default(),
             events: broadcast::channel(1000).0,
             patched: Default::default(),
+            refuse: Default::default(),
+            slow: Default::default(),
         });
         let me = api.clone();
         tokio::spawn(async move {
@@ -66,7 +72,20 @@ impl Api {
         let mut first = head.split(' ');
         let (method, path) = (first.next().unwrap(), first.next().unwrap());
         let (at, query) = path.split_once('?').unwrap_or((path, ""));
+        let no = {
+            let mut r = self.refuse.lock();
+            let hit = r.2 > 0 && at.ends_with(r.0);
+            r.2 -= hit as u32;
+            hit.then_some(r.1)
+        };
+        if let Some(n) = no {
+            let r = format!("HTTP/1.1 {n} No\r\ncontent-length: 0\r\n\r\n");
+            let _ = s.write_all(r.as_bytes()).await;
+            return;
+        }
         if method == "PATCH" {
+            let wait = self.slow.load(std::sync::atomic::Ordering::Relaxed);
+            tokio::time::sleep(Duration::from_millis(wait)).await;
             let start = b.windows(4).position(|w| w == b"\r\n\r\n").unwrap() + 4;
             let body = loop {
                 match serde_json::from_slice(&b[start..]) {
@@ -259,12 +278,16 @@ impl Drop for Up {
 }
 
 async fn start(api: &Api) -> Up {
+    start_with(api, free_port(), "").await
+}
+
+async fn start_with(api: &Api, port: u16, more: &str) -> Up {
     nginr::init_crypto();
     let dir = tempfile::tempdir().unwrap().keep();
     std::fs::write(dir.join("token"), "secret\n").unwrap();
-    let (port, tls, d) = (free_port(), free_port(), dir.display());
+    let (tls, d) = (free_port(), dir.display());
     let src = format!(
-        "{{\n\tadmin off\n\tstorage {d}\n\thttp_port {port}\n\thttps_port {tls}\n\tkubernetes {{\n\t\tapi http://127.0.0.1:{}\n\t\ttoken_file {d}/token\n\t\tpublish 192.0.2.7 lb.example.com\n\t\tservices\n\t\tshare_certificates d\n\t\topen_ports d/edge\n\t}}\n\tacme_ca http://127.0.0.1:1/dir\n}}\n\
+        "{{\n\tadmin off\n\tstorage {d}\n\thttp_port {port}\n\thttps_port {tls}\n\tkubernetes {{\n\t\tapi http://127.0.0.1:{}\n\t\ttoken_file {d}/token\n\t\tpublish 192.0.2.7 lb.example.com\n\t\tservices\n\t\tshare_certificates d\n\t\topen_ports d/edge\n{more}\t}}\n\tacme_ca http://127.0.0.1:1/dir\n}}\n\
          (inside) {{\n\tdeny all\n}}\n\
          http://file.test:{port} {{\n\trespond file\n}}\n",
         api.port
@@ -1572,4 +1595,225 @@ async fn more_of_the_gateway_api() {
             "{name}"
         );
     }
+}
+
+const CLASS: &str = "/apis/gateway.networking.k8s.io/v1/gatewayclasses";
+const GATEWAY: &str = "/apis/gateway.networking.k8s.io/v1/gateways";
+const ROUTE: &str = "/apis/gateway.networking.k8s.io/v1/httproutes";
+
+impl Api {
+    fn class(&self, name: &str) {
+        let v = json!({"metadata": {"name": name, "generation": 1},
+            "spec": {"controllerName": "svviitzerland.github.io/nginr"}});
+        self.put(CLASS, v);
+    }
+
+    fn gateway(&self, name: &str, class: &str, listeners: Value, status: Value) {
+        let m = json!({"namespace": "d", "name": name, "generation": 3, "creationTimestamp": "2026-01-01T00:00:00Z"});
+        let spec = json!({"gatewayClassName": class, "listeners": listeners});
+        self.put(
+            GATEWAY,
+            json!({"metadata": m, "status": status, "spec": spec}),
+        );
+    }
+
+    fn route(&self, ns: &str, name: &str, hosts: Value, rules: Value) {
+        let m = json!({"namespace": ns, "name": name, "generation": 3, "creationTimestamp": "2026-01-01T00:00:00Z"});
+        let spec = json!({"parentRefs": [{"name": "gw", "namespace": "d"}], "hostnames": hosts, "rules": rules});
+        self.put(ROUTE, json!({"metadata": m, "spec": spec}));
+    }
+
+    /// What was last written to the status of something.
+    async fn status(&self, end: &str) -> Value {
+        for _ in 0..80 {
+            let all = self.patched.lock().clone();
+            if let Some((_, v)) = all.iter().rev().find(|(p, _)| p.ends_with(end)) {
+                return v["status"].clone();
+            }
+            nap(100).await;
+        }
+        panic!("nothing was written to {end}");
+    }
+}
+
+async fn nap(ms: u64) {
+    tokio::time::sleep(Duration::from_millis(ms)).await;
+}
+
+/// One bad answer of the cluster is no reason to take a site away.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_cluster_that_stumbles() {
+    let _one = ONE.lock().await;
+    let a = app("a").await;
+    let api = Api::start(true).await;
+    api.service("one", &[a]);
+    let web = free_port();
+    api.class("nginr");
+    let l = json!([{"name": "web", "port": web, "protocol": "HTTP"}]);
+    api.gateway("gw", "nginr", l, json!({}));
+    let to = json!([{"backendRefs": [{"name": "one", "port": 80}]}]);
+    api.route("d", "r", json!(["m.test"]), to);
+    let up = start(&api).await;
+    let at = format!("m.test:{web}");
+    up.gives(&at, "/", 200, "a /").await;
+    *api.refuse.lock() = ("/v1/httproutes", 403, 1);
+    let gone = json!({"type": "ERROR", "object": {"code": 410}});
+    let _ = api.events.send((ROUTE, gone));
+    for _ in 0..30 {
+        assert_eq!(up.ask(&at, "/").await.0, 200);
+        nap(50).await;
+    }
+    assert_eq!(api.refuse.lock().2, 0, "it was never refused");
+}
+
+/// A cluster that is slow to write must not keep visitors at a pod that is gone.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_slow_status() {
+    let _one = ONE.lock().await;
+    let (a, b) = (app("a").await, app("b").await);
+    let api = Api::start(false).await;
+    api.service("one", &[a]);
+    for i in 0..60 {
+        let r = rule(&format!("h{i}.test"), "/", "Prefix", "one");
+        api.ingress(&format!("i{i}"), json!({}), json!({"rules": [r]}));
+    }
+    api.slow.store(1000, std::sync::atomic::Ordering::Relaxed);
+    let up = start(&api).await;
+    up.gives("h0.test", "/", 200, "a /").await;
+    let t = std::time::Instant::now();
+    api.service("one", &[b]);
+    up.gives("h0.test", "/", 200, "b /").await;
+    assert!(t.elapsed() < Duration::from_secs(4), "{:?}", t.elapsed());
+}
+
+/// An Ingress and a route for the same name are one site, as while moving from one to the
+/// other.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_ingress_beside_a_route() {
+    let _one = ONE.lock().await;
+    let (a, b) = (app("a").await, app("b").await);
+    let api = Api::start(true).await;
+    api.service("one", &[a]);
+    api.service("two", &[b]);
+    let (web, tls, other) = (free_port(), free_port(), free_port());
+    api.class("nginr");
+    let auto = json!({"options": {"svviitzerland.github.io/certificate": "auto"}});
+    let ls = json!([
+        {"name": "web", "port": web, "protocol": "HTTP"},
+        {"name": "safe", "port": tls, "protocol": "HTTPS", "tls": auto},
+        // nobody is meant without a selector, and an empty list of kinds is none
+        {"name": "some", "port": other, "protocol": "HTTP", "hostname": "*.some.test",
+            "allowedRoutes": {"kinds": [], "namespaces": {"from": "Selector"}}}]);
+    api.gateway("gw", "nginr", ls, json!({}));
+    let two = json!({"name": "two", "port": 80});
+    let gw = json!({"matches": [{"path": {"value": "/gw"}}], "backendRefs": [two]});
+    let half = json!({"matches": [{"path": {"value": "/half"}}], "backendRefs": [two, {"name": "gone", "port": 80}]});
+    api.route("d", "r", json!(["m.test"]), json!([gw, half]));
+    api.route("d", "any", Value::Null, json!([{"backendRefs": [two]}]));
+    let r = rule("m.test", "/", "Prefix", "one");
+    api.ingress("in", json!({}), json!({"rules": [r]}));
+    let up = start_with(&api, web, "").await;
+    up.gives("m.test", "/gw", 200, "b /gw").await;
+    up.gives("m.test", "/", 200, "a /").await;
+    // a service that is not there has its share of errors
+    let mut codes = Vec::new();
+    for _ in 0..20 {
+        codes.push(up.ask("m.test", "/half").await.0);
+    }
+    let bad = codes.iter().filter(|c| **c == 500).count();
+    assert!((5..=15).contains(&bad), "{codes:?}");
+    // no certificate without a name, and no plain HTTP on that port
+    assert_eq!(up.ask(&format!("who.test:{tls}"), "/").await.0, 0);
+    assert_eq!(up.ask(&format!("a.some.test:{other}"), "/").await.0, 0);
+    let l = api.status("/gw/status").await["listeners"][2].clone();
+    assert_eq!(l["supportedKinds"].as_array().unwrap().len(), 2, "{l}");
+}
+
+/// Conditions that are over, a field an older cluster drops, and another nginr beside us.
+#[tokio::test(flavor = "multi_thread")]
+async fn what_is_written_once() {
+    let _one = ONE.lock().await;
+    let api = Api::start(true).await;
+    let web = free_port();
+    api.class("nginr");
+    api.class("inside");
+    let ls = |second: &str| {
+        json!([{"name": "one", "port": web, "protocol": "HTTP", "hostname": "a.test"},
+            {"name": "two", "port": web, "protocol": "HTTP", "hostname": second}])
+    };
+    api.gateway("gw", "nginr", ls("a.test"), json!({}));
+    api.gateway("other", "inside", ls("b.test"), json!({}));
+    let theirs = json!({"parentRef": {"name": "other", "namespace": "d"}, "conditions": [],
+        "controllerName": "svviitzerland.github.io/nginr"});
+    let foreign = json!({"parentRef": {"name": "x"}, "conditions": [], "controllerName": "x.io/x"});
+    let refs = json!([{"name": "gw"}, {"name": "other"}]);
+    let route = |parents: Value| {
+        json!({"metadata": {"namespace": "d", "name": "r", "generation": 1},
+            "spec": {"parentRefs": refs}, "status": {"parents": parents}})
+    };
+    api.put(ROUTE, route(json!([theirs, foreign])));
+    let _up = start_with(&api, free_port(), "\t\tgateway_class nginr\n").await;
+    let is = |v: &Value| {
+        let all = v["listeners"][1]["conditions"].as_array().unwrap().clone();
+        let c = all.into_iter().find(|c| c["type"] == "Conflicted");
+        c.unwrap()["status"].clone()
+    };
+    let st = api.status("/gateways/gw/status").await;
+    assert_eq!(is(&st), "True");
+    let all = api.status("/httproutes/r/status").await["parents"].clone();
+    assert_eq!((&all[0], &all[1]), (&theirs, &foreign), "{all}");
+    assert_eq!(all[2]["parentRef"]["name"], "gw");
+    api.patched.lock().clear();
+    api.gateway("gw", "nginr", ls("b.test"), st);
+    api.put(ROUTE, route(json!([all[2], theirs, foreign])));
+    let mut st = api.status("/gateways/gw/status").await;
+    assert_eq!(is(&st), "False");
+    st.as_object_mut().unwrap().remove("attachedListenerSets");
+    api.gateway("gw", "nginr", ls("b.test"), st);
+    nap(800).await;
+    api.patched.lock().clear();
+    for i in 0..2 {
+        api.service(&format!("s{i}"), &[]);
+        nap(800).await;
+    }
+    let mut all = api.patched.lock().clone();
+    all.retain(|(p, _)| p.ends_with("/status"));
+    assert!(all.is_empty(), "written for nothing: {all:?}");
+}
+
+/// Renewed here, and the Secret could not be written.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_renewal_that_could_not_be_shared() {
+    use base64::Engine;
+    let _one = ONE.lock().await;
+    let b64 = |s: String| base64::engine::general_purpose::STANDARD.encode(s);
+    let cert = |year: i32| {
+        let mut p = rcgen::CertificateParams::new(vec!["auto.example.com".to_string()]).unwrap();
+        p.not_after = rcgen::date_time_ymd(year, 1, 1);
+        let k = rcgen::KeyPair::generate().unwrap();
+        (p.self_signed(&k).unwrap().pem(), k.serialize_pem())
+    };
+    let a = app("a").await;
+    let api = Api::start(false).await;
+    api.service("one", &[a]);
+    let r = rule("auto.example.com", "/", "Prefix", "one");
+    api.ingress("auto", json!({}), json!({"tls": [{}], "rules": [r]}));
+    let file = "certificates/127.0.0.1-1/auto.example.com/auto.example.com.crt";
+    let (old, new) = (cert(2090), cert(2095));
+    api.put(SECRET, json!({"metadata": {"namespace": "d", "name": "y", "labels": {"nginr/shared": "certificate"},
+        "annotations": {"nginr/file": file}}, "data": {"tls.crt": b64(old.0.clone()), "tls.key": b64(old.1)}}));
+    let up = start(&api).await;
+    let f = up.dir.join(file);
+    for _ in 0..80 {
+        if f.exists() {
+            break;
+        }
+        nap(100).await;
+    }
+    assert_eq!(std::fs::read_to_string(&f).unwrap(), old.0);
+    std::fs::write(f.with_extension("key"), &new.1).unwrap();
+    std::fs::write(&f, &new.0).unwrap();
+    api.service("two", &[a]);
+    nap(1200).await;
+    assert!(std::fs::read_to_string(&f).unwrap() == new.0);
 }

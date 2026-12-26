@@ -127,3 +127,35 @@ subjects:
     name: {{ include "nginr.account" $ }}
     namespace: {{ $.Release.Namespace }}
 {{- end }}
+{{- range .Values.publish }}
+{{- $at := splitList "/" . }}
+{{- if and (eq (len $at) 2) $.Values.namespaces (not (has (first $at) $.Values.namespaces)) (ne (first $at) $.Release.Namespace) }}
+---
+# the address of a Service somewhere else
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: {{ include "nginr.fullname" $ }}-address
+  namespace: {{ first $at }}
+  labels: {{- include "nginr.labels" $ | nindent 4 }}
+rules:
+  - apiGroups: [""]
+    resources: [services]
+    verbs: [get, list, watch]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: {{ include "nginr.fullname" $ }}-address
+  namespace: {{ first $at }}
+  labels: {{- include "nginr.labels" $ | nindent 4 }}
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: {{ include "nginr.fullname" $ }}-address
+subjects:
+  - kind: ServiceAccount
+    name: {{ include "nginr.account" $ }}
+    namespace: {{ $.Release.Namespace }}
+{{- end }}
+{{- end }}

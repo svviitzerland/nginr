@@ -389,3 +389,36 @@ async fn https_beside_other_names() {
         sleep(Duration::from_millis(300)).await;
     }
 }
+
+/// Sessions from before a reload follow the new rules, and an app may answer as often as it
+/// was asked.
+#[tokio::test(flavor = "multi_thread")]
+async fn udp_after_a_reload() {
+    let (a, seen) = app("a").await;
+    let p = free_port();
+    let site = |more: &str| {
+        config(&format!(
+            "udp/:{p} {{\n\tproxy 127.0.0.1:{a} {{\n\t\tresponses 1\n\t}}\n{more}}}\n"
+        ))
+    };
+    let s = start(&format!(
+        "udp/:{p} {{\n\tproxy 127.0.0.1:{a} {{\n\t\tresponses 1\n\t}}\n}}\n"
+    ))
+    .await;
+    // three questions at once are three answers
+    let c = client(v4(p)).await;
+    for _ in 0..3 {
+        c.send(b"x").await.unwrap();
+    }
+    for i in 0..3 {
+        assert!(answer(&c).await.is_some(), "answer {i}");
+    }
+    let c = client(v4(p)).await;
+    c.send(b"x").await.unwrap();
+    assert!(answer(&c).await.is_some());
+    s.0.load(&site("\tdeny all\n"), "t").await.unwrap();
+    sleep(Duration::from_millis(200)).await;
+    let before = seen.load(SeqCst);
+    assert!(ask(&c, b"x").await.is_none());
+    assert_eq!(seen.load(SeqCst), before);
+}

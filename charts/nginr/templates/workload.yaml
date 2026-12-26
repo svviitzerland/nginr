@@ -1,4 +1,8 @@
 {{- if not (has .Values.kind (list "Deployment" "DaemonSet")) }}{{ fail "kind is Deployment or DaemonSet" }}{{ end }}
+{{- $several := or .Values.autoscaling.enabled (gt (int .Values.replicas) 1) (eq .Values.kind "DaemonSet") }}
+{{- if and .Values.persistence.enabled $several (ne .Values.persistence.accessMode "ReadWriteMany") }}
+{{- fail "persistence with more than one pod needs accessMode ReadWriteMany, or set replicas to 1" }}
+{{- end }}
 apiVersion: apps/v1
 kind: {{ .Values.kind }}
 metadata:
@@ -11,10 +15,15 @@ spec:
   {{- end }}
   selector:
     matchLabels: {{- include "nginr.select" . | nindent 6 }}
-  {{- if and (eq .Values.kind "Deployment") (not .Values.hostNetwork) }}
+  {{- if and (eq .Values.kind "Deployment") }}
   strategy:
     {{- if and .Values.persistence.enabled (ne .Values.persistence.accessMode "ReadWriteMany") }}
     type: Recreate
+    {{- else if .Values.hostNetwork }}
+    # the ports of the node are free only once the old pod is gone
+    rollingUpdate:
+      maxUnavailable: 1
+      maxSurge: 0
     {{- else }}
     rollingUpdate:
       maxUnavailable: 0

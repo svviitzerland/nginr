@@ -24,6 +24,9 @@ gatewayApi:
   createClass: false
   # Open the ports of the listeners of Gateways on the Service below, and close them again
   openPorts: true
+  # Only Gateways of these classes, for more than one nginr in a cluster. Empty for all, or
+  # [off] for none
+  classes: []
 
 # Only these namespaces. Empty for all
 namespaces: []
@@ -32,7 +35,7 @@ namespaces: []
 allowExternalNames: false
 
 # What Ingresses and Gateways say about where they can be reached, such as an address.
-# Empty for the address of the Service below
+# Empty for the address of the Service below, [off] to say nothing
 publish: []
 
 config:

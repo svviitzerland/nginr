@@ -313,6 +313,7 @@ fn listeners<'a>(
             _ => vec![],
         };
         let asked = l["allowedRoutes"]["kinds"].as_array();
+        let asked = asked.filter(|a| !a.is_empty());
         let kinds: Vec<Kind> = match asked {
             None => can.clone(),
             Some(a) => {
@@ -442,9 +443,10 @@ fn listeners<'a>(
             ),
             condition("ResolvedRefs", refs.0, refs.1, &refs.2, v),
         ];
-        if why.ends_with("Conflict") {
-            conditions.push(condition("Conflicted", true, why, &text, v));
-        }
+        conditions.push(match why.ends_with("Conflict") {
+            true => condition("Conflicted", true, why, &text, v),
+            false => condition("Conflicted", false, "NoConflicts", "", v),
+        });
         out.push(Listener {
             gateway,
             owner,
@@ -478,7 +480,9 @@ fn selects(c: &Cluster, from: &Value, or: &str, home: &str, ns: &str) -> bool {
             let label = |k: &str| of.and_then(|n| n["metadata"]["labels"][k].as_str());
             let s = &from["selector"];
             let all = s["matchLabels"].as_object().into_iter().flatten();
+            // without a selector nobody is meant
             of.is_some()
+                && s.is_object()
                 && all.into_iter().all(|(k, v)| label(k) == v.as_str())
                 && items(&s["matchExpressions"]).all(|e| {
                     let has = label(e["key"].as_str().unwrap_or(""));
@@ -1030,7 +1034,9 @@ fn send(
 ) -> Result<Node, String> {
     let all = backends(e, of.0, of.1, rule);
     let some = |v: &Value| items(v).next().is_some();
-    // one that can not be used has its share taken by the others
+    let bad = |b: &Result<Backend, Wrong>| b.is_err();
+    // its share of the requests gets an error, as the Gateway API wants it
+    let lost: u32 = all.iter().filter(|a| bad(&a.2)).map(|a| a.0).sum();
     let good: Vec<_> = all
         .iter()
         .filter_map(|(w, f, b)| Some((*w, *f, b.as_ref().ok()?)))
@@ -1049,7 +1055,7 @@ fn send(
     let alike = good
         .iter()
         .all(|(_, f, b)| !some(f) && key(b) == key(first));
-    if alike {
+    if alike && lost == 0 {
         let shares: Vec<Share> = good.iter().map(|(w, _, b)| (*w, b.ups.clone())).collect();
         return Ok(one(&shares, first, opts));
     }
@@ -1064,6 +1070,9 @@ fn send(
         // in this order
         ways.push(block(&w.to_string(), &[], vec![block("route", &[], nodes)]));
     }
+    if lost > 0 {
+        ways.push(block(&lost.to_string(), &[], vec![broken()]));
+    }
     Ok(match ways.is_empty() {
         true => nobody(),
         false => block("split", &[], ways),
@@ -1075,7 +1084,7 @@ pub(super) fn found(c: &Cluster, cfg: &Cfg, dir: &Path) -> Found {
     let mut f = Found::default();
     let mut classes = Vec::new();
     for (k, v) in c.of(Kind::Class) {
-        if v["spec"]["controllerName"] == CONTROLLER {
+        if v["spec"]["controllerName"] == CONTROLLER && cfg.has(&k.1) {
             classes.push(k.1.as_str());
             let is = condition("Accepted", true, "Accepted", "", v);
             f.status
@@ -1128,7 +1137,7 @@ pub(super) fn found(c: &Cluster, cfg: &Cfg, dir: &Path) -> Found {
 
     f.ports = ls
         .iter()
-        .filter(|l| l.tls.is_some())
+        .filter(|l| l.tls.is_some() && l.conditions[0]["status"] == "True")
         .map(|l| (l.port, if l.protocol == "UDP" { "UDP" } else { "TCP" }))
         .collect();
 
@@ -1146,7 +1155,9 @@ pub(super) fn found(c: &Cluster, cfg: &Cfg, dir: &Path) -> Found {
         let Some(v) = c.get(Kind::Trust, &k.0, &k.1) else {
             continue;
         };
-        let theirs = |a: &&Value| a["controllerName"] != CONTROLLER;
+        let theirs = |a: &&Value| {
+            a["controllerName"] != CONTROLLER || elsewhere(&e, &k.0, &a["ancestorRef"])
+        };
         let old = || items(&v["status"]["ancestors"]);
         let mut all: Vec<Value> = old().filter(theirs).cloned().collect();
         let mut at: Vec<&Key> = Vec::new();
@@ -1266,11 +1277,27 @@ pub(super) fn found(c: &Cluster, cfg: &Cfg, dir: &Path) -> Found {
     f
 }
 
+/// Whether a Gateway, or a set of one, belongs to another nginr in this cluster.
+fn elsewhere(e: &Env, ns: &str, r: &Value) -> bool {
+    if e.cfg.gateways.is_none() {
+        return false;
+    }
+    let at = r["namespace"].as_str().unwrap_or(ns);
+    if r["kind"] == "ListenerSet" {
+        let set = e.c.get(Kind::Set, at, text(r, "name"));
+        return set.is_some_and(|s| elsewhere(e, at, &s["spec"]["parentRef"]));
+    }
+    let g = e.c.get(Kind::Gateway, at, text(r, "name"));
+    let class = g.and_then(|g| g["spec"]["gatewayClassName"].as_str());
+    class.is_some_and(|c| !e.cfg.has(c))
+}
+
 fn route(e: &Env, r: &Route, owners: &[(Kind, &Key)], ls: &mut [Listener], f: &mut Found) {
     let (ns, name) = r.key;
     let full = format!("{ns}/{name}");
     // what other controllers have written stays
-    let others = items(&r.v["status"]["parents"]).filter(|p| p["controllerName"] != CONTROLLER);
+    let other = |p: &&Value| p["controllerName"] != CONTROLLER || elsewhere(e, ns, &p["parentRef"]);
+    let others = items(&r.v["status"]["parents"]).filter(other);
     let mut parents: Vec<Value> = others.cloned().collect();
     let before = parents.len();
     let wrong = items(&r.v["spec"]["rules"]).find_map(|x| wrong(e, r.kind, ns, x));
@@ -1352,11 +1379,20 @@ fn route(e: &Env, r: &Route, owners: &[(Kind, &Key)], ls: &mut [Listener], f: &m
             "conditions": [condition("Accepted", good, why.0, &why.1, r.v), refs],
         }));
     }
-    let ours = |p: &Value| p["controllerName"] == CONTROLLER;
-    if parents.len() == before && !items(&r.v["status"]["parents"]).any(ours) {
+    let ours = |p: &Value| !other(&p);
+    // each stays where it was
+    let old = |p: &Value| {
+        let same = |o: &Value| {
+            o["controllerName"] == p["controllerName"] && o["parentRef"] == p["parentRef"]
+        };
+        items(&r.v["status"]["parents"]).position(same)
+    };
+    let added = parents.len() > before;
+    parents.sort_by_cached_key(|p| old(p).unwrap_or(usize::MAX));
+    if !added && !items(&r.v["status"]["parents"]).any(ours) {
         return; // not for us, and never was
     }
-    if parents.len() > before {
+    if added {
         let all = refused.into_iter().chain(wrong.map(|w| w.1));
         f.errors.extend(all.map(|e| format!("{full}: {e}")));
     }
@@ -1373,6 +1409,9 @@ fn serve(
 ) -> Result<(), String> {
     for h in hosts.iter().flatten() {
         check_host(h)?;
+    }
+    if l.tls.iter().flatten().any(|t| *t == Tls::Auto) && hosts.contains(&None) {
+        return Err("a certificate from a CA needs a hostname, here or at the listener".into());
     }
     if matches!(r.kind, Kind::Http | Kind::Grpc) {
         // all or nothing: half a route is a surprise

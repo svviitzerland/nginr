@@ -53,6 +53,10 @@ pub struct Cfg {
     open: Option<Key>,
     /// Whether a Service of the type ExternalName may lead to any host nginr can reach.
     external: bool,
+    /// Say nothing about where nginr is.
+    silent: bool,
+    /// The GatewayClasses that are served, all of nginr if None.
+    gateways: Option<Vec<String>>,
     /// Whether an annotation on a Service is enough.
     services: bool,
     /// The namespace where certificates are shared with other replicas.
@@ -60,6 +64,12 @@ pub struct Cfg {
 }
 
 impl Cfg {
+    /// Whether Gateways of this class are ours.
+    fn has(&self, class: &str) -> bool {
+        let of = self.gateways.as_ref();
+        of.is_none_or(|all| all.iter().any(|c| c == class))
+    }
+
     pub fn build(n: &Node) -> Result<Cfg, String> {
         if let Some(a) = n.args.first() {
             return Err(format!("{}: '{a}' belongs into braces", n.loc()));
@@ -84,6 +94,8 @@ impl Cfg {
             namespaces: Vec::new(),
             publish: Vec::new(),
             open: None,
+            silent: false,
+            gateways: None,
             external: false,
             services: false,
             share: share::home(),
@@ -95,6 +107,12 @@ impl Cfg {
                 ("ca_file", [v]) => cfg.ca = Some(v.into()),
                 ("class", [_, ..]) => cfg.classes.extend(c.args.iter().cloned()),
                 ("namespace", [_, ..]) => cfg.namespaces.extend(c.args.iter().cloned()),
+                ("publish", [v]) if v == "off" => cfg.silent = true,
+                ("gateway_class", [v]) if v == "off" => cfg.gateways = Some(Vec::new()),
+                ("gateway_class", [_, ..]) => {
+                    let all = cfg.gateways.get_or_insert_default();
+                    all.extend(c.args.iter().cloned());
+                }
                 ("publish", [_, ..]) => cfg.publish.extend(c.args.iter().cloned()),
                 ("allow_external_names", []) => cfg.external = true,
                 ("services", []) => cfg.services = true,
@@ -109,7 +127,7 @@ impl Cfg {
                 }
                 _ => {
                     return Err(format!(
-                        "{}: kubernetes takes api, token_file, ca_file, class, namespace, publish, open_ports and share_certificates with a value, and services and allow_external_names",
+                        "{}: kubernetes takes api, token_file, ca_file, class, gateway_class, namespace, publish, open_ports and share_certificates with a value, and services and allow_external_names",
                         c.loc()
                     ));
                 }
@@ -259,6 +277,8 @@ struct Cluster {
     versions: BTreeMap<Kind, String>,
     /// Lists that have not come in once.
     missing: usize,
+    /// The names of the EndpointSlices of each service.
+    slices: BTreeMap<Key, Vec<String>>,
 }
 
 fn key(v: &Value) -> Key {
@@ -301,6 +321,18 @@ impl Cluster {
 
     fn get(&self, k: Kind, ns: &str, name: &str) -> Option<&Value> {
         self.all.get(&k)?.get(&(ns.to_string(), name.to_string()))
+    }
+
+    /// Which pods are behind which service, so that not all are looked at for each of them.
+    fn sort(&mut self) {
+        let mut of: BTreeMap<Key, Vec<String>> = BTreeMap::new();
+        for ((ns, name), v) in self.of(Kind::Slice) {
+            if let Some(s) = v["metadata"]["labels"]["kubernetes.io/service-name"].as_str() {
+                let k = (ns.clone(), s.to_string());
+                of.entry(k).or_default().push(name.clone());
+            }
+        }
+        self.slices = of;
     }
 
     /// A service and the port of it that is meant.
@@ -354,10 +386,11 @@ impl Cluster {
         }
         let port = port["name"].as_str().unwrap_or("");
         let mut out = Vec::new();
-        for ((n, _), v) in self.of(Kind::Slice) {
-            if n != ns || v["metadata"]["labels"]["kubernetes.io/service-name"] != name {
+        let all = self.slices.get(&(ns.to_string(), name.to_string()));
+        for s in all.into_iter().flatten() {
+            let Some(v) = self.get(Kind::Slice, ns, s) else {
                 continue;
-            }
+            };
             let ports = v["ports"].as_array().into_iter().flatten();
             let p = ports
                 .filter(|p| p["name"].as_str().unwrap_or("") == port)
@@ -387,6 +420,9 @@ struct Shared {
     now: Mutex<Cluster>,
     ports: Mutex<std::collections::BTreeSet<(u16, &'static str)>>,
     news: tokio::sync::Notify,
+    /// What the objects should say about themselves by now.
+    status: Mutex<Option<Vec<gateway::Status>>>,
+    tell: tokio::sync::Notify,
 }
 
 pub(crate) async fn follow(server: Arc<Server>, cfg: Cfg) {
@@ -423,6 +459,8 @@ pub(crate) async fn follow(server: Arc<Server>, cfg: Cfg) {
         cfg,
         news: tokio::sync::Notify::new(),
         ports: Default::default(),
+        status: Default::default(),
+        tell: Default::default(),
     });
     // they end together with this function
     let mut all = tokio::task::JoinSet::new();
@@ -430,7 +468,8 @@ pub(crate) async fn follow(server: Arc<Server>, cfg: Cfg) {
         all.spawn(mirror(sh.clone(), kind, ns));
     }
     all.spawn(share::run(sh.cfg.clone()));
-    let (mut told, mut silent, mut shut) = (Vec::new(), false, false);
+    all.spawn(tell(sh.clone()));
+    let mut told = Vec::new();
     let mut again = None;
     loop {
         // try again, also if nothing else happens
@@ -460,28 +499,49 @@ pub(crate) async fn follow(server: Arc<Server>, cfg: Cfg) {
         let rt = server.current.load_full();
         let acme = crate::tls::acme::AcmeCfg::of(&rt);
         let left = share::left(&sh.now.lock(), &acme, &rt.certs.acme);
+        let mut bad = status.is_none();
         for [crt, key] in left {
-            share::keep(&acme, &[&crt, &key]).await;
+            bad |= !share::keep(&acme, &[&crt, &key]).await;
         }
-        let good = match status {
-            Some(s) => publish(&sh, s, &mut silent).await,
-            None => false,
+        if let Some(s) = status {
+            *sh.status.lock() = Some(s);
+            sh.tell.notify_one();
+        }
+        // what changes until then does not wait for it
+        again = bad.then(|| tokio::time::Instant::now() + Duration::from_secs(5));
+    }
+}
+
+/// Write to the cluster what became of its objects. Beside everything else, so that a new pod
+/// does not wait for hundreds of them.
+async fn tell(sh: Arc<Shared>) {
+    let (mut silent, mut shut, mut good) = (false, false, true);
+    loop {
+        let late = async {
+            match good {
+                true => std::future::pending().await,
+                false => tokio::time::sleep(Duration::from_secs(5)).await,
+            }
         };
+        tokio::select! {
+            _ = sh.tell.notified() => {}
+            _ = late => {}
+        }
+        let status = sh.status.lock().clone().unwrap_or_default();
+        good = publish(&sh, status, &mut silent).await;
         let opened = open(&sh).await.inspect_err(|e| {
             if !std::mem::replace(&mut shut, true) {
                 tracing::warn!("kubernetes: the ports of our own Service: {e}. Trying again");
             }
         });
         shut &= opened.is_err();
-        // what changes until then does not wait for it
-        let bad = !good || opened.is_err();
-        again = bad.then(|| tokio::time::Instant::now() + Duration::from_secs(5));
+        good &= opened.is_ok();
     }
 }
 
 /// Keep our copy of one kind of object up to date.
 async fn mirror(sh: Arc<Shared>, kind: Kind, ns: Option<String>) {
-    let (mut first, mut down) = (true, false);
+    let (mut first, mut down, mut times) = (true, false, 0);
     loop {
         let e = match mirror_once(&sh, kind, ns.as_deref(), &mut first, &mut down).await {
             Ok(()) => continue,
@@ -490,14 +550,18 @@ async fn mirror(sh: Arc<Shared>, kind: Kind, ns: Option<String>) {
         // the Gateway API is not in every cluster, and may come later
         let absent = !kind.basic() && e.contains(" 404 ");
         let mut wait = Duration::from_millis(2000 + fastrand::u64(..3000));
-        if !absent && !std::mem::replace(&mut down, true) {
+        let known = !std::mem::replace(&mut down, true);
+        times = if known { 1 } else { times + 1 };
+        if !absent && known {
             let hint = match e.contains(" 403 ") {
                 true => ". The service account of nginr may not read them, see the docs",
                 false => "",
             };
             tracing::error!("kubernetes: {}: {e}{hint}. Trying again", kind.name());
         }
-        if absent || !kind.basic() && e.contains(" 403 ") {
+        // one such answer can also come from a cluster that is just being changed
+        let sure = first || times > 5;
+        if sure && (absent || !kind.basic() && e.contains(" 403 ")) {
             // the rest works without
             wait = Duration::from_secs(60);
             let mut now = sh.now.lock();
@@ -571,7 +635,7 @@ async fn mirror_once(
         }
     }
     sh.news.notify_one();
-    if std::mem::take(down) {
+    if std::mem::take(down) && kind.basic() {
         tracing::info!("kubernetes: {}: connected again", kind.name());
     }
     loop {
@@ -676,11 +740,15 @@ async fn apply(
     let now = server.current.load_full();
     let dir = now.global.storage.join("kubernetes");
     let (news, status) = {
-        let c = sh.now.lock();
+        let mut c = sh.now.lock();
+        c.sort();
         let shared = share::take(&c, &now.global.storage);
         let i = ingress::found(&c, &sh.cfg, &dir, now.global.https_port);
         let g = gateway::found(&c, &sh.cfg, &dir);
-        *sh.ports.lock() = g.ports;
+        // not those that the Nginrfile has for something else
+        let mut open = g.ports;
+        open.retain(|(p, _)| !own_ports(&now).contains(p));
+        *sh.ports.lock() = open;
         let mut status = g.status;
         let at = reach(&c, &sh.cfg);
         // a load balancer that has none for a moment is no reason to take it from everybody
@@ -707,10 +775,21 @@ async fn apply(
     Some(status)
 }
 
+/// Ports that sites of the Nginrfile name.
+fn own_ports(now: &crate::config::build::Runtime) -> Vec<u16> {
+    let file = now.doc.sites.iter().filter(|s| s.line > 0);
+    let usual = [now.global.http_port, now.global.https_port];
+    file.flat_map(|s| &s.addresses)
+        .filter_map(|a| crate::config::build::parse_address(a).ok()?.port)
+        .filter(|p| !usual.contains(p))
+        .collect()
+}
+
 /// Remove the files that are no longer used.
 fn tidy(dir: &Path) {
+    let used = apps::used(By::Kubernetes);
     for f in std::fs::read_dir(dir).into_iter().flatten().flatten() {
-        if !apps::uses(By::Kubernetes, &f.file_name().to_string_lossy()) {
+        if !used.contains(&*f.file_name().to_string_lossy()) {
             let _ = std::fs::remove_file(f.path());
         }
     }
@@ -719,7 +798,7 @@ fn tidy(dir: &Path) {
 /// Where nginr can be reached, for `kubectl get ingress` and external-dns.
 fn reach(c: &Cluster, cfg: &Cfg) -> Vec<Value> {
     let mut at: Vec<Value> = Vec::new();
-    for p in &cfg.publish {
+    for p in cfg.publish.iter().filter(|_| !cfg.silent) {
         match p.split_once('/') {
             Some((ns, name)) => {
                 let s = c.get(Kind::Service, ns, name);
@@ -778,11 +857,15 @@ fn since(new: &mut Value, old: &Value, now: &str) -> bool {
     }
 }
 
+/// The conditions that are ours to write. One that we no longer have is gone.
+const OURS: &[&str] = &["Accepted", "Programmed", "ResolvedRefs", "Conflicted"];
+
 /// Others may have something to say in the same place.
 fn theirs(new: &mut Value, old: &Value) {
     if let Some(ours) = new.get_mut("conditions").and_then(Value::as_array_mut) {
         for c in old["conditions"].as_array().into_iter().flatten() {
-            if !ours.iter().any(|o| o["type"] == c["type"]) {
+            let known = c["type"].as_str().is_some_and(|t| OURS.contains(&t));
+            if !known && !ours.iter().any(|o| o["type"] == c["type"]) {
                 ours.push(c.clone());
             }
         }
@@ -791,7 +874,8 @@ fn theirs(new: &mut Value, old: &Value) {
 
 /// Write what the objects say about themselves, where it changed. False if that did not
 /// work. After the first failure it is `silent` until it works again.
-async fn publish(sh: &Shared, status: Vec<gateway::Status>, silent: &mut bool) -> bool {
+async fn publish(sh: &Arc<Shared>, status: Vec<gateway::Status>, silent: &mut bool) -> bool {
+    use futures_util::StreamExt;
     let time = time::OffsetDateTime::now_utc().replace_nanosecond(0);
     let time = time.ok().and_then(|t| {
         t.format(&time::format_description::well_known::Rfc3339)
@@ -805,6 +889,11 @@ async fn publish(sh: &Shared, status: Vec<gateway::Status>, silent: &mut bool) -
             let Some(v) = c.get(kind, &ns, &name) else {
                 continue;
             };
+            // a cluster with an older Gateway API drops it, and would be told again and again
+            if new["attachedListenerSets"] == 0 && v["status"]["attachedListenerSets"].is_null() {
+                new.as_object_mut()
+                    .map(|n| n.remove("attachedListenerSets"));
+            }
             theirs(&mut new, &v["status"]);
             let ls = new.get_mut("listeners").and_then(Value::as_array_mut);
             for l in ls.into_iter().flatten() {
@@ -822,10 +911,17 @@ async fn publish(sh: &Shared, status: Vec<gateway::Status>, silent: &mut bool) -
         }
     }
     let mut good = true;
-    for (path, name, new) in todo {
+    // a few at once, for the first start in a large cluster
+    let write = |(path, name, new): (String, String, Value)| async move {
         let body = json!({"status": new}).to_string();
         let r = async { whole(call(&sh.cfg, Method::PATCH, &path, Some(body)).await?).await };
-        match r.await {
+        (name, r.await)
+    };
+    let mut all = futures_util::stream::iter(todo)
+        .map(write)
+        .buffer_unordered(8);
+    while let Some((name, r)) = all.next().await {
+        match r {
             Ok(_) => {}
             // gone by now
             Err(e) if e.contains(" 404 ") => {}
