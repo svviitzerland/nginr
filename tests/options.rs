@@ -1105,9 +1105,9 @@ async fn log_files_roll() {
     )
     .await;
     for _ in 0..60 {
-        for n in 0..3 {
+        for port in ports {
             let r = raw(
-                ports[n],
+                port,
                 "GET /some/page HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n",
             );
             assert_eq!(status(&r.await), 200);

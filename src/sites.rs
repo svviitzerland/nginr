@@ -36,7 +36,7 @@ fn good_address(a: &str) -> Result<(), String> {
     }
     let p = parse_address(a).map_err(|_| bad())?;
     let name = p.host.strip_prefix("*.").unwrap_or(&p.host);
-    if p.tcp || name.contains([':', '*']) || (p.host.is_empty() && p.port.is_none()) {
+    if p.tcp || p.udp || name.contains([':', '*']) || (p.host.is_empty() && p.port.is_none()) {
         return Err(bad());
     }
     Ok(())
@@ -386,6 +386,7 @@ mod tests {
             "{env.X}",
             "a.com, b.com",
             "tcp/:22",
+            "udp/:53",
             "*",
             "a.*.com",
             "https://",

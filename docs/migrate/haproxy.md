@@ -83,5 +83,5 @@ tcp/:5432 {
 * Change weights or drain a server at run time. Edit the file and run `nginr reload`, connections stay open
 * ACLs over response data, maps, Lua, SPOE
 * Agent checks, health checks for databases
-* TCP routing by host name (SNI), UDP, QUIC
+* Routing QUIC by host name
 * Sharing its state between two servers

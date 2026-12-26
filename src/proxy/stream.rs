@@ -9,72 +9,62 @@
 //!     allow 10.0.0.0/8
 //!     deny all
 //! }
+//!
+//! tcp/:443 {
+//!     sni db.example.com {
+//!         proxy 10.0.0.1:443
+//!     }
+//!     proxy 10.0.0.9:443
+//! }
 //! ```
 
 use super::upstream::{Policy, Upstream};
 use crate::config::parser::Node;
 use crate::http::Ctx;
+use crate::http::Req;
 use crate::http::handlers::limits::Access;
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 
-pub struct StreamProxy {
-    ups: Vec<Upstream>,
+/// How long a client may take to say which name it wants.
+const HELLO: Duration = Duration::from_secs(10);
+/// One that says nothing may be waiting for the server to speak first, as with MySQL.
+const SILENCE: Duration = Duration::from_secs(3);
+/// The most of a TLS hello, which has 16 KB in one record.
+const HELLO_MAX: usize = 64 * 1024;
+
+/// Upstreams and how to choose one, for TCP and UDP.
+pub(super) struct Pool {
+    pub ups: Vec<Upstream>,
     policy: Policy,
-    dial_timeout: Duration,
+    pub dial_timeout: Duration,
     max_fails: u32,
     fail_duration: Duration,
-    rules: Access,
-    geo: Option<Arc<crate::geoip::Geo>>,
-    idle_timeout: Option<Duration>,
-    /// Tell the upstream who the client is: Some(true) with version 2 of the protocol.
-    send_proxy: Option<bool>,
 }
 
-impl StreamProxy {
+impl Pool {
+    /// `more` takes the options that only one of the two has, and says whether it did.
     pub fn build(
-        directives: &[Node],
-        geo: Option<Arc<crate::geoip::Geo>>,
-    ) -> Result<StreamProxy, String> {
-        let mut proxy: Option<&Node> = None;
-        let mut rules = Vec::new();
-        for d in directives {
-            match d.name.as_str() {
-                "proxy" | "reverse_proxy" => proxy = Some(d),
-                "allow" | "deny" => rules.push((None, d.clone())),
-                other => {
-                    return Err(format!(
-                        "{}: unknown tcp directive '{other}' (expected proxy/allow/deny)",
-                        d.loc()
-                    ));
-                }
-            }
-        }
-        let n = proxy.ok_or("tcp server needs a 'proxy' directive")?;
+        n: &Node,
+        kind: &str,
+        mut more: impl FnMut(&Node) -> Result<bool, String>,
+    ) -> Result<Pool, String> {
         let mut specs = n.args.clone();
         let mut policy_args = vec![];
         let mut dial_timeout = Duration::from_secs(5);
         let mut max_fails = 1;
         let mut fail_duration = Duration::from_secs(10);
-        let mut idle_timeout = None;
-        let mut send_proxy = None;
         for c in n.children() {
             match c.name.as_str() {
                 "to" => specs.extend(c.args.iter().cloned()),
                 "lb_policy" => policy_args = c.args.clone(),
                 "dial_timeout" => dial_timeout = c.duration()?,
-                "max_duration" => idle_timeout = Some(c.duration()?),
                 "max_fails" => max_fails = c.number()?,
                 "fail_duration" | "fail_timeout" => fail_duration = c.duration()?,
-                "proxy_protocol" => {
-                    send_proxy = match c.args.first().map(String::as_str) {
-                        Some("v1") => Some(false),
-                        None | Some("v2") => Some(true),
-                        _ => return Err(format!("{}: proxy_protocol is v1 or v2", c.loc())),
-                    }
-                }
+                _ if more(c)? => {}
                 other => return Err(format!("{}: unknown proxy option '{other}'", c.loc())),
             }
         }
@@ -92,11 +82,11 @@ impl StreamProxy {
             let mut u = Upstream::parse(s, false).map_err(|e| format!("{}: {e}", n.loc()))?;
             if u.is_unix() {
                 return Err(format!(
-                    "{}: a tcp proxy can not use a unix socket",
+                    "{}: a {kind} proxy can not use a unix socket",
                     n.loc()
                 ));
             }
-            u.state = super::upstream::UpstreamState::get(&format!("tcp://{}", u.hostport));
+            u.state = super::upstream::UpstreamState::get(&format!("{kind}://{}", u.hostport));
             ups.push(u);
         }
         if ups.is_empty() {
@@ -105,21 +95,147 @@ impl StreamProxy {
         let policy = Policy::parse(&policy_args, &ups).map_err(|e| format!("{}: {e}", n.loc()))?;
         if matches!(policy, Policy::Sticky(_)) {
             return Err(format!(
-                "{}: there are no cookies in tcp, use lb_policy ip_hash",
+                "{}: there are no cookies in {kind}, use lb_policy ip_hash",
                 n.loc()
             ));
         }
-        Ok(StreamProxy {
+        Ok(Pool {
             ups,
             policy,
             dial_timeout,
             max_fails,
             fail_duration,
-            rules: Access::build(&rules, !rules.iter().any(|(_, n)| n.name == "deny"))?,
-            geo,
+        })
+    }
+
+    pub fn select(&self, req: &Req, ctx: &Ctx, tried: &[usize]) -> Option<usize> {
+        self.policy.select(&self.ups, req, ctx, tried)
+    }
+
+    pub fn failed(&self, i: usize) {
+        let s = &self.ups[i].state;
+        s.record_failure(self.max_fails, self.fail_duration);
+    }
+}
+
+/// Who may connect.
+pub(super) fn rules(directives: &[Node]) -> Result<Access, String> {
+    let rule = |n: &&Node| matches!(n.name.as_str(), "allow" | "deny");
+    let all = directives.iter().filter(rule);
+    let all: Vec<_> = all.map(|n| (None, n.clone())).collect();
+    Access::build(&all, !all.iter().any(|(_, n)| n.name == "deny"))
+}
+
+struct Route {
+    pool: Pool,
+    idle_timeout: Option<Duration>,
+    /// Tell the upstream who the client is: Some(true) with version 2 of the protocol.
+    send_proxy: Option<bool>,
+}
+
+impl Route {
+    fn build(n: &Node) -> Result<Route, String> {
+        let (mut idle_timeout, mut send_proxy) = (None, None);
+        let pool = Pool::build(n, "tcp", |c| {
+            match c.name.as_str() {
+                "max_duration" => idle_timeout = Some(c.duration()?),
+                "proxy_protocol" => {
+                    send_proxy = match c.args.first().map(String::as_str) {
+                        Some("v1") => Some(false),
+                        None | Some("v2") => Some(true),
+                        _ => return Err(format!("{}: proxy_protocol is v1 or v2", c.loc())),
+                    }
+                }
+                _ => return Ok(false),
+            }
+            Ok(true)
+        })?;
+        Ok(Route {
+            pool,
             idle_timeout,
             send_proxy,
         })
+    }
+}
+
+pub struct StreamProxy {
+    /// By the name that a TLS client asks for.
+    names: Vec<(String, Arc<Route>)>,
+    rest: Option<Route>,
+    rules: Access,
+    geo: Option<Arc<crate::geoip::Geo>>,
+}
+
+impl StreamProxy {
+    pub fn build(
+        directives: &[Node],
+        geo: Option<Arc<crate::geoip::Geo>>,
+    ) -> Result<StreamProxy, String> {
+        let mut rest = None;
+        let mut names: Vec<(String, Arc<Route>)> = Vec::new();
+        for d in directives {
+            match d.name.as_str() {
+                "proxy" | "reverse_proxy" if rest.is_none() => rest = Some(Route::build(d)?),
+                "proxy" | "reverse_proxy" => {
+                    return Err(format!("{}: only one 'proxy' can count", d.loc()));
+                }
+                "sni" => {
+                    let [n] = d.children() else {
+                        return Err(format!(
+                            "{}: usage: sni <name...> {{ proxy <to> }}",
+                            d.loc()
+                        ));
+                    };
+                    if !matches!(n.name.as_str(), "proxy" | "reverse_proxy") || d.args.is_empty() {
+                        return Err(format!(
+                            "{}: usage: sni <name...> {{ proxy <to> }}",
+                            d.loc()
+                        ));
+                    }
+                    let to = Arc::new(Route::build(n)?);
+                    for name in &d.args {
+                        let name = name.trim_end_matches('.').to_ascii_lowercase();
+                        let plain = name.strip_prefix("*.").unwrap_or(&name);
+                        if plain.contains('*') || !crate::http::valid_host(plain.as_bytes()) {
+                            return Err(format!("{}: '{name}' is no host name", d.loc()));
+                        }
+                        if names.iter().any(|(n, _)| *n == name) {
+                            return Err(format!("{}: '{name}' is there twice", d.loc()));
+                        }
+                        names.push((name, to.clone()));
+                    }
+                }
+                "allow" | "deny" => {}
+                other => {
+                    return Err(format!(
+                        "{}: unknown tcp directive '{other}' (expected proxy/sni/allow/deny)",
+                        d.loc()
+                    ));
+                }
+            }
+        }
+        if rest.is_none() && names.is_empty() {
+            return Err("tcp server needs a 'proxy' directive".into());
+        }
+        // `a.b.c` before `*.b.c` before `*.c`
+        names.sort_by_key(|(n, _)| (n.starts_with('*'), std::cmp::Reverse(n.len())));
+        Ok(StreamProxy {
+            names,
+            rest,
+            rules: rules(directives)?,
+            geo,
+        })
+    }
+
+    fn route(&self, name: Option<&str>) -> Option<&Route> {
+        let name = name.map(|n| n.trim_end_matches('.').to_ascii_lowercase());
+        let fits = |p: &str, n: &str| match p.strip_prefix('*') {
+            Some(end) => n.len() > end.len() && n.ends_with(end),
+            None => p == n,
+        };
+        name.and_then(|n| self.names.iter().find(|(p, _)| fits(p, &n)))
+            .map(|(_, r)| &**r)
+            .or(self.rest.as_ref())
     }
 
     pub async fn serve(
@@ -136,46 +252,141 @@ impl StreamProxy {
             crate::metrics::CROWDSEC_BLOCKED.inc();
             return;
         }
+        let (mut said, mut name) = (Vec::new(), None);
+        if !self.names.is_empty() {
+            match hello(&mut inbound, &mut said).await {
+                Ok(n) => name = n,
+                Err(e) => return tracing::debug!(%remote, "tcp: {e}"),
+            }
+        }
+        let Some(to) = self.route(name.as_deref()) else {
+            return tracing::debug!(%remote, ?name, "tcp: no upstream for this name");
+        };
         // Hash policies key on the client address.
         let req = http::Request::new(crate::http::empty_body());
         let ctx = Ctx::new(remote, local, false, "/".parse().unwrap());
         let mut tried = Vec::new();
         loop {
-            let Some(i) = self.policy.select(&self.ups, &req, &ctx, &tried) else {
+            let Some(i) = to.pool.select(&req, &ctx, &tried) else {
                 tracing::warn!(%remote, "tcp: no upstream available");
                 return;
             };
             tried.push(i);
-            let up = &self.ups[i];
-            match super::dial::tcp(&up.hostport, self.dial_timeout).await {
+            let up = &to.pool.ups[i];
+            match super::dial::tcp(&up.hostport, to.pool.dial_timeout).await {
                 Ok(mut out) => {
                     let _busy = up.state.begin();
                     up.state.requests.inc();
                     // finds peers that vanished without a word
                     // the client's side has it from the listener
                     crate::server::listener::keep_alive(&out);
-                    if let Some(v2) = self.send_proxy {
-                        use tokio::io::AsyncWriteExt;
-                        let h = crate::server::proxy_protocol::header(v2, remote, local);
-                        if out.write_all(&h).await.is_err() {
-                            return;
-                        }
+                    let mut first = match to.send_proxy {
+                        Some(v2) => crate::server::proxy_protocol::header(v2, remote, local),
+                        None => Vec::new(),
+                    };
+                    first.append(&mut said);
+                    if !first.is_empty() && out.write_all(&first).await.is_err() {
+                        return;
                     }
+                    drop(first);
                     let copy = super::tunnel::run(&mut inbound, &mut out, 16 * 1024, None);
-                    let _ = match self.idle_timeout {
+                    let _ = match to.idle_timeout {
                         Some(t) => tokio::time::timeout(t, copy).await.unwrap_or(Ok(())),
                         None => copy.await,
                     };
                     return;
                 }
                 _ => {
-                    up.state.record_failure(self.max_fails, self.fail_duration);
+                    to.pool.failed(i);
                     tracing::warn!(upstream = %up.hostport, "tcp: dial failed");
-                    if tried.len() >= self.ups.len() {
+                    if tried.len() >= to.pool.ups.len() {
                         return;
                     }
                 }
             }
+        }
+    }
+}
+
+/// The name that a TLS client asks for. None if it does not speak TLS, gives none, or waits
+/// for the server to begin. What was read of it is in `said` and has to go to the upstream.
+async fn hello(s: &mut TcpStream, said: &mut Vec<u8>) -> std::io::Result<Option<String>> {
+    let mut tls = rustls::server::Acceptor::default();
+    let end = tokio::time::Instant::now() + HELLO;
+    loop {
+        let from = said.len();
+        let limit = match from {
+            0 => tokio::time::Instant::now() + SILENCE,
+            _ => end,
+        };
+        match tokio::time::timeout_at(limit, s.read_buf(said)).await {
+            Err(_) if from == 0 => return Ok(None),
+            Err(_) => return Err(std::io::ErrorKind::TimedOut.into()),
+            Ok(r) => {
+                if r? == 0 {
+                    return Ok(None);
+                }
+            }
+        }
+        // a handshake
+        if said[0] != 22 {
+            return Ok(None);
+        }
+        let mut new = &said[from..];
+        while !new.is_empty() {
+            if tls.read_tls(&mut new)? == 0 {
+                break;
+            }
+            match tls.accept() {
+                Ok(Some(a)) => return Ok(a.client_hello().server_name().map(str::to_string)),
+                Ok(None) => {}
+                Err(_) => return Ok(None),
+            }
+        }
+        if said.len() > HELLO_MAX {
+            return Ok(None);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn site(s: &str) -> Result<StreamProxy, String> {
+        let d = crate::config::parser::parse_str(&format!("tcp/:1 {{\n{s}\n}}"), "t", ".".as_ref());
+        StreamProxy::build(&d.unwrap().sites[0].directives, None)
+    }
+
+    #[test]
+    fn names() {
+        let all = "sni *.a.com {\nproxy w:1\n}\nsni x.a.com y.com {\nproxy x:1\n}\nsni *.b.a.com {\nproxy b:1\n}";
+        let s = site(&format!("{all}\nproxy r:1")).unwrap();
+        let to = |n| {
+            s.route(n)
+                .map(|r| r.pool.ups[0].hostport.to_string())
+                .unwrap()
+        };
+        assert_eq!(to(Some("X.a.com")), "x:1");
+        assert_eq!(to(Some("y.com.")), "x:1");
+        assert_eq!(to(Some("z.a.com")), "w:1");
+        assert_eq!(to(Some("z.b.a.com")), "b:1");
+        for other in [Some("a.com"), Some("xa.com"), None] {
+            assert_eq!(to(other), "r:1");
+        }
+        assert!(site(all).unwrap().route(Some("c.com")).is_none());
+        for bad in [
+            "",
+            "allow 10.0.0.0/8",
+            "proxy a:1\nproxy b:1",
+            "sni a.com",
+            "sni {\nproxy a:1\n}",
+            "sni a.*.com {\nproxy a:1\n}",
+            "sni a.com {\nrespond ok\n}",
+            "sni a.com A.com {\nproxy a:1\n}",
+            "proxy a:1 {\nresponses 1\n}",
+        ] {
+            assert!(site(bad).is_err(), "{bad}");
         }
     }
 }

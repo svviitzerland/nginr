@@ -178,6 +178,8 @@ nas.example.com {
 | `entryPoints.x.proxyProtocol.trustedIPs` | `proxy_protocol 10.0.0.0/8` |
 | `entryPoints.x.forwardedHeaders.trustedIPs` | `trusted_proxies 10.0.0.0/8` |
 | TCP router with `HostSNI(*)` | `tcp/:5432 { proxy db:5432 }` |
+| TCP router with ``HostSNI(`a.com`)`` and `tls.passthrough` | `tcp/:443 { sni a.com { proxy app:443 } }` |
+| UDP router | `udp/:53 { proxy dns:53 }` |
 | dashboard | `status` on a site of yours, behind `basic_auth` or `allow` |
 | `metrics.prometheus` | `metrics` on a site, or the admin API |
 | CrowdSec plugin | `crowdsec http://crowdsec:8080 {$CROWDSEC_KEY}` |
@@ -188,6 +190,4 @@ Response caching, the firewall and automatic bans are part of nginr as well: `ca
 
 * Several ports or paths for one container. Write a site in the Nginrfile for the second one
 * Kubernetes, Swarm services, Nomad, Consul, ECS and key value stores as a source of routes
-* UDP
-* TCP routing by host name (SNI)
 * Circuit breaker, mirroring, plugins

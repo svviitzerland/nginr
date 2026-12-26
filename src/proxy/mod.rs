@@ -11,6 +11,7 @@ pub mod ketama;
 pub mod stream;
 pub mod transport;
 pub mod tunnel;
+pub mod udp;
 pub mod upstream;
 pub mod watch;
 

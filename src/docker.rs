@@ -121,7 +121,7 @@ impl Container {
         for h in &hosts {
             let a = crate::config::build::parse_address(h)?;
             let name = a.host.strip_prefix("*.").unwrap_or(&a.host);
-            if a.tcp || name.is_empty() || !crate::http::valid_host(name.as_bytes()) {
+            if a.tcp || a.udp || name.is_empty() || !crate::http::valid_host(name.as_bytes()) {
                 return Err(format!("'{h}' is not a host name"));
             }
         }

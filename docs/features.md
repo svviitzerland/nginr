@@ -15,7 +15,8 @@ What nginr has built in. How to configure each part is in the [docs](https://svv
 * Round robin, weighted, least connections, power of two choices, IP hash, URI hash, header hash, cookie hash and Ketama consistent hashing
 * Active and passive health checks, retries and failover
 * Response cache with a cache lock, so a burst of misses hits your app once
-* TCP proxy with `tcp/` site addresses
+* TCP proxy with `tcp/` site addresses, also by the name a TLS client asks for (`sni`)
+* UDP proxy with `udp/` site addresses
 * PROXY protocol, in both directions
 * Sites from container labels
 

@@ -47,7 +47,7 @@
 <main id="main" class="wrap">
   <button class="btn plain doc-menu" type="button" aria-expanded="false">Sections</button>
   <div class="docs">
-    <aside class="side" aria-label="Docs"><h2>Start</h2><a href="#introduction">Introduction</a><a href="#install">Install</a><a href="#quick-start">Quick start</a><a href="#with-an-ai">Let an AI write it</a><a href="../architecture/">Architecture</a><h2>Config</h2><a href="#nginrfile">The Nginrfile</a><a href="#addresses">Site addresses</a><a href="#matchers">Matchers and routing</a><h2>Serving</h2><a href="#static-files">Static files</a><a href="#compression">Compression</a><a href="#redirects">Redirects and rewrites</a><a href="#headers">Headers</a><h2>Proxy</h2><a href="#reverse-proxy">Reverse proxy</a><a href="#load-balancing">Load balancing</a><a href="#health-checks">Health checks</a><a href="#php">PHP</a><a href="#containers">Container labels</a><a href="#cache">Response cache</a><a href="#tcp">TCP proxy</a><h2>AI <sup class="flag ai">Experimental</sup></h2><a href="#ai">One address for AI</a><a href="#ai-names">Names and limits</a><h2>Security</h2><a href="#https">Automatic HTTPS</a><a href="#security">Security model</a><a href="#access">Access control and limits</a><a href="#waf">Firewall and bans</a><h2>Operate</h2><a href="#interface">Web interface <sup class="flag">Experimental</sup></a><a href="#site-command">Sites by command</a><a href="#placeholders">Placeholders</a><a href="#logging">Logging</a><a href="#global-options">Global options</a><a href="#admin">Admin API and metrics</a><a href="#zero-downtime">Zero downtime</a><h2>More</h2><a href="#plugins">Plugins <sup class="flag">Experimental</sup></a><a href="#migrate">Move to nginr</a><a href="#benchmarks">Benchmarks</a><a href="#cli">CLI reference</a></aside>
+    <aside class="side" aria-label="Docs"><h2>Start</h2><a href="#introduction">Introduction</a><a href="#install">Install</a><a href="#quick-start">Quick start</a><a href="#with-an-ai">Let an AI write it</a><a href="../architecture/">Architecture</a><h2>Config</h2><a href="#nginrfile">The Nginrfile</a><a href="#addresses">Site addresses</a><a href="#matchers">Matchers and routing</a><h2>Serving</h2><a href="#static-files">Static files</a><a href="#compression">Compression</a><a href="#redirects">Redirects and rewrites</a><a href="#headers">Headers</a><h2>Proxy</h2><a href="#reverse-proxy">Reverse proxy</a><a href="#load-balancing">Load balancing</a><a href="#health-checks">Health checks</a><a href="#php">PHP</a><a href="#containers">Container labels</a><a href="#cache">Response cache</a><a href="#tcp">TCP and UDP proxy</a><h2>AI <sup class="flag ai">Experimental</sup></h2><a href="#ai">One address for AI</a><a href="#ai-names">Names and limits</a><h2>Security</h2><a href="#https">Automatic HTTPS</a><a href="#security">Security model</a><a href="#access">Access control and limits</a><a href="#waf">Firewall and bans</a><h2>Operate</h2><a href="#interface">Web interface <sup class="flag">Experimental</sup></a><a href="#site-command">Sites by command</a><a href="#placeholders">Placeholders</a><a href="#logging">Logging</a><a href="#global-options">Global options</a><a href="#admin">Admin API and metrics</a><a href="#zero-downtime">Zero downtime</a><h2>More</h2><a href="#plugins">Plugins <sup class="flag">Experimental</sup></a><a href="#migrate">Move to nginr</a><a href="#benchmarks">Benchmarks</a><a href="#cli">CLI reference</a></aside>
     <article class="prose"><section id="introduction">
 <h1>nginr docs</h1>
 <p class="lead">nginr is a web server, reverse proxy, load balancer and AI gateway in Rust. These docs are short on purpose. Each section shows the config you need and nothing more.</p>
@@ -134,7 +134,8 @@ nginr fmt --overwrite</code></pre>
 <tr><td><code>localhost</code>, <code>app.test</code></td><td>HTTPS with the local CA</td></tr>
 <tr><td><code>http://example.com</code></td><td>Plain HTTP only</td></tr>
 <tr><td><code>:8080</code></td><td>Any host on port 8080, plain HTTP</td></tr>
-<tr><td><code>tcp/:5432</code></td><td>A TCP proxy, see <a href="#tcp">TCP proxy</a></td></tr>
+<tr><td><code>tcp/:5432</code></td><td>A TCP proxy, see <a href="#tcp">TCP and UDP proxy</a></td></tr>
+<tr><td><code>udp/:53</code></td><td>A UDP proxy</td></tr>
 </table></div>
 </section><section id="matchers"><h2>Matchers and routing</h2>
 <p>Most directives take an optional matcher to limit them to some requests.</p>
@@ -312,7 +313,7 @@ services:
 reverse_proxy app:8080</code></pre>
 <p>Cache-Control and Expires are respected. A cache lock lets one request refresh a key while others wait, so a burst of misses hits your app once. Responses carry <code>X-Cache: HIT</code> or <code>MISS</code>. The cache survives a reload. Event streams (<code>text/event-stream</code>) pass through as they come. So does any answer without a length that takes longer than 250 ms, and it is still kept if it ends. Clients that ask for the same page meanwhile wait at most 5 seconds in all, then they go to the app themselves. Line by line formats without a length, like <code>application/x-ndjson</code>, are only cached when the app says for how long.</p>
 <p>An expired response with an ETag or a Last-Modified date is checked with the upstream first and kept if it did not change (<code>X-Cache: REVALIDATED</code>). A successful POST, PUT, PATCH or DELETE removes what is cached for that URL. <code>CDN-Cache-Control</code> is for the cache only, <code>must-revalidate</code> and <code>stale-if-error</code> win over <code>stale</code>.</p>
-</section><section id="tcp"><h2>TCP proxy</h2>
+</section><section id="tcp"><h2>TCP and UDP proxy</h2>
 <pre><code>tcp/:5432 {
 	proxy db1:5432 db2:5432 {
 		lb_policy least_conn
@@ -321,6 +322,29 @@ reverse_proxy app:8080</code></pre>
 	deny all
 }</code></pre>
 <p>With <code>proxy_protocol v2</code> inside <code>proxy</code> the upstream learns who the client is. The other way round, <code>proxy_protocol 10.0.0.0/8</code> in the global options reads that header from a load balancer in front of nginr. It has to come with every connection from those addresses and is never read from others.</p>
+<h3>By host name</h3>
+<p>A TLS client says which name it wants before anything is encrypted. With <code>sni</code> nginr reads that name and passes the connection on as it is, so the certificate stays with the app.</p>
+<pre><code>tcp/:443 {
+	sni git.example.com {
+		proxy 10.0.0.5:443
+	}
+	sni *.db.example.com {
+		proxy 10.0.0.6:5432
+	}
+	proxy 127.0.0.1:8443
+}</code></pre>
+<p>The last <code>proxy</code> takes all other names and clients without TLS. Leave it out and they are turned away. Postgres asks for TLS in its own way first, so it needs <code>sslnegotiation=direct</code> in the client.</p>
+<h3>UDP</h3>
+<p>For DNS, game servers, WireGuard or syslog.</p>
+<pre><code>udp/:53 {
+	proxy 10.0.0.1:53 10.0.0.2:53 {
+		lb_policy ip_hash
+		idle_timeout 30s
+	}
+	allow 10.0.0.0/8
+	deny all
+}</code></pre>
+<p>Each client keeps its upstream until nothing has come from either side for <code>idle_timeout</code>, 60 seconds if you do not set it. <code>responses 1</code> ends that after one answer, which fits DNS. The source of a UDP packet can be forged, so a site keeps at most 10,000 clients at a time. <code>max_sessions</code> changes that. After <code>nginr upgrade</code> clients get a new place at the upstream, and most games and tunnels carry on by themselves.</p>
 </section><section id="ai"><h2>One address for AI <sup class="flag ai">Experimental</sup></h2>
 <p>Your apps talk to nginr, and nginr talks to Claude, GPT, Gemini or the model on your own machine.</p>
 <pre><code>ai.example.com {

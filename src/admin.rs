@@ -418,6 +418,9 @@ fn status_page(server: &Server) -> String {
                 .join("<br>")
         ));
     }
+    for addr in rt.udp.keys() {
+        sites.push_str(&format!("<tr><td>udp://{addr}</td><td>udp proxy</td></tr>"));
+    }
     let mut ups = String::new();
     for u in crate::proxy::upstream::status_all() {
         let ok = u.healthy && !u.passive_down;

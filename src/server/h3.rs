@@ -74,12 +74,15 @@ fn bind_one(addr: SocketAddr) -> std::io::Result<std::net::UdpSocket> {
     let _ = s.set_recv_buffer_size(4 << 20);
     let _ = s.set_send_buffer_size(4 << 20);
     s.set_nonblocking(true)?;
+    // Also says that packets come with the address they were sent to. Those that arrive before
+    // that is asked for have none, so it comes before the port is open.
+    UdpSocketState::new((&s).into())?;
     match s.bind(&addr.into()) {
         Ok(()) => Ok(s.into()),
         Err(e) if without_ipv6(addr, &e) => bind_one(v4),
         Err(e) => Err(std::io::Error::new(
             e.kind(),
-            format!("binding {addr} (UDP, for HTTP/3): {e}"),
+            format!("binding {addr} (UDP): {e}"),
         )),
     }
 }

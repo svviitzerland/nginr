@@ -39,6 +39,7 @@ The certificate, the redirect to HTTPS, HTTP/2 and WebSocket are on by default.
 | Redirection host | `old.com { redir https://new.com{uri} permanent }` |
 | 404 host | `gone.com { respond 404 }` |
 | Stream, TCP | `tcp/:25565 { proxy 192.168.1.10:25565 }` |
+| Stream, UDP | `udp/:19132 { proxy 192.168.1.10:19132 }` |
 | Wildcard certificate with a DNS challenge | `tls { dns cloudflare {$CF_TOKEN} }` |
 | Custom certificate | `tls cert.pem key.pem` |
 | Advanced tab, `auth_request` | `forward_auth` |
@@ -93,6 +94,5 @@ Stop the old container, start nginr on ports 80 and 443 and keep the `data` fold
 ## What nginr can not do (yet)
 
 * An audit log page. Who changed what is in the log of nginr
-* UDP streams
 * The Advanced tab. nginx directives do not work, look them up in the [nginx guide](nginx.md)
 * DNS providers other than Cloudflare, Route 53, Hetzner, netcup and DuckDNS. For those there is [`dns httpreq`](caddy.md#a-wildcard)

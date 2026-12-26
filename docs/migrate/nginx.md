@@ -74,6 +74,8 @@ The redirect, the certificate and its renewal, HTTP/2, the forwarded headers and
 | `listen 443 quic;` and the `Alt-Svc` header | `servers { protocols h1 h2 h3 }` in the global options |
 | `listen 443 proxy_protocol;` | `proxy_protocol 10.0.0.0/8` in the global options |
 | `stream { server { listen 5432; proxy_pass db:5432; } }` | `tcp/:5432 { proxy db:5432 }` |
+| `listen 53 udp` in a `stream` server | `udp/:53 { proxy dns:53 }` |
+| `ssl_preread on` with a `map` of names | `sni a.com { proxy app:443 }` in a `tcp/` site |
 | `ssl_client_certificate ca.pem; ssl_verify_client on;` | `tls { client_auth { trust_pool file ca.pem } }` |
 | `sticky cookie srv;` | `lb_policy sticky srv` |
 | `stub_status;` | `metrics` or `status` |
@@ -124,5 +126,5 @@ This covers WordPress, Laravel and most others. A `.php` file runs only if it ex
 * `if`, `map`, `set` and the other parts of the rewrite module, except what matchers cover
 * Lua, njs, Perl and dynamic modules
 * `sub_filter`, server side includes, image filter, secure links, WebDAV
-* Mail proxy, UDP proxy
+* Mail proxy
 * uWSGI and SCGI. Run the app with an HTTP port instead

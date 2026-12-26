@@ -291,6 +291,8 @@ struct Ctx {
     ignored: BTreeSet<String>,
     http_ups: HashMap<String, Upstream>,
     stream_ups: HashMap<String, Upstream>,
+    /// By the variable that a `map` of TLS names sets: a name and where it goes.
+    sni: HashMap<String, Vec<(String, String)>>,
     zones: HashMap<String, String>,
     matchers: usize,
     servers_seen: usize,
@@ -1888,48 +1890,152 @@ fn include_warn(ctx: &mut Ctx, d: &Dir) {
 
 // ───────────────────────────── stream servers ─────────────────────────────
 
-fn stream_server(ctx: &mut Ctx, dirs: &[Dir]) -> Option<String> {
+/// `map $ssl_preread_server_name $backend { ... }`: names and where they go.
+fn sni_map(ctx: &mut Ctx, d: &Dir) -> bool {
+    let [from, to] = d.args.as_slice() else {
+        return false;
+    };
+    if from != "$ssl_preread_server_name" {
+        return false;
+    }
+    let mut all = Vec::new();
+    for x in d.block.iter().flatten() {
+        let Some(app) = x.args.first() else {
+            continue; // `hostnames;`
+        };
+        if x.name.starts_with('~') {
+            ctx.warn(format!(
+                "line {}: a name with a pattern ({}) can not be converted, left out",
+                x.line, x.name
+            ));
+            continue;
+        }
+        // `.a.com` is both
+        match x.name.strip_prefix('.') {
+            Some(n) => all.push((format!("{n} *.{n}"), app.clone())),
+            None => all.push((x.name.clone(), app.clone())),
+        }
+    }
+    ctx.sni.insert(to.clone(), all);
+    true
+}
+
+/// The lines of a `proxy` in a stream server.
+fn stream_proxy(
+    ctx: &mut Ctx,
+    to: &str,
+    options: &[String],
+    n: usize,
+    udp: bool,
+) -> Option<Vec<String>> {
+    let (ups, policy) = match ctx.stream_ups.get(to).cloned() {
+        Some(u) => (expand(ctx, to, &u, "").0, u.policy),
+        None => (vec![to.to_string()], None),
+    };
+    if ups.is_empty()
+        || ups
+            .iter()
+            .any(|u| u.starts_with("unix:") || u.contains('$'))
+    {
+        return None;
+    }
+    let mut inner: Vec<String> = policy.iter().map(|p| format!("lb_policy {p}")).collect();
+    // nginx waits ten minutes, which also keeps a quiet tunnel open
+    if udp && !options.iter().any(|o| o.starts_with("idle_timeout")) {
+        inner.push("idle_timeout 10m".into());
+    }
+    inner.extend(options.iter().cloned());
+    if inner.is_empty() {
+        return Some(vec![ind(n, &format!("proxy {}", quoted(&ups)))]);
+    }
+    let mut out = vec![ind(n, &format!("proxy {} {{", quoted(&ups)))];
+    out.extend(inner.iter().map(|l| ind(n + 1, l)));
+    out.push(ind(n, "}"));
+    Some(out)
+}
+
+fn stream_server(ctx: &mut Ctx, dirs: &[Dir]) -> Vec<String> {
     ctx.servers_seen += 1;
-    let mut addrs = Vec::new();
+    let (mut tcp, mut udp) = (Vec::new(), Vec::new());
     for d in dirs.iter().filter(|d| d.name == "listen") {
         let Some(l) = parse_listen(ctx, d) else {
             continue;
         };
-        if d.args.iter().any(|a| a == "udp") {
-            ctx.warn(format!("line {}: a UDP server is not supported", d.line));
-            continue;
-        }
-        push_unique(
-            &mut addrs,
-            format!("tcp/{}:{}", l.ip.as_deref().unwrap_or(""), l.port),
-        );
+        let (kind, to) = match d.args.iter().any(|a| a == "udp") {
+            true => ("udp", &mut udp),
+            false => ("tcp", &mut tcp),
+        };
+        let ip = l.ip.as_deref().unwrap_or("");
+        push_unique(to, format!("{kind}/{ip}:{}", l.port));
     }
-    if addrs.is_empty() {
-        ctx.warn("stream server without a TCP port skipped");
-        return None;
+    if tcp.is_empty() && udp.is_empty() {
+        ctx.warn("stream server without a port skipped");
+        return Vec::new();
+    }
+    let both = [(tcp, false), (udp, true)];
+    let all = both.into_iter().filter(|(a, _)| !a.is_empty());
+    all.filter_map(|(addrs, udp)| stream_site(ctx, dirs, &addrs, udp))
+        .collect()
+}
+
+fn stream_site(ctx: &mut Ctx, dirs: &[Dir], addrs: &[String], udp: bool) -> Option<String> {
+    let first = |n: &str| {
+        let d = dirs.iter().find(|d| d.name == n)?;
+        d.args.first().cloned()
+    };
+    let mut options = Vec::new();
+    if let Some(t) = first("proxy_connect_timeout") {
+        options.push(format!("dial_timeout {}", dur(&t)));
+    }
+    match udp {
+        true => {
+            if let Some(t) = first("proxy_timeout") {
+                options.push(format!("idle_timeout {}", dur(&t)));
+            }
+            if let Some(n) = first("proxy_responses").filter(|n| n != "0") {
+                options.push(format!("responses {n}"));
+            }
+        }
+        false if first("proxy_protocol").as_deref() == Some("on") => {
+            options.push("proxy_protocol v1".into());
+        }
+        false => {}
     }
     let mut body = Vec::new();
+    let mut to_app = false;
     for d in dirs {
+        let a = d.args.first().map(String::as_str).unwrap_or("");
         match d.name.as_str() {
-            "listen" => {}
+            "listen" | "ssl_preread" | "proxy_connect_timeout" => {}
+            // the site for UDP has it, if there is one
+            "proxy_responses" => {}
+            "proxy_timeout" if udp || dirs.iter().any(|d| d.args.iter().any(|a| a == "udp")) => {}
+            "proxy_protocol" if !udp || a == "off" => {}
+            "allow" | "deny" if a != "unix:" => {
+                body.push(ind(1, &format!("{} {}", d.name, q(a))));
+            }
             "proxy_pass" => {
-                let t = d.args.first().map(String::as_str).unwrap_or("");
-                let (ups, policy) = match ctx.stream_ups.get(t).cloned() {
-                    Some(u) => (expand(ctx, t, &u, "").0, u.policy),
-                    None => (vec![t.to_string()], None),
-                };
-                if ups.is_empty() || ups.iter().any(|u| u.starts_with("unix:")) {
-                    body.push(ind(1, &ctx.unsupported(d)));
-                    continue;
-                }
-                match policy {
-                    Some(p) => {
-                        body.push(ind(1, &format!("proxy {} {{", quoted(&ups))));
-                        body.push(ind(2, &format!("lb_policy {p}")));
-                        body.push(ind(1, "}"));
+                // with a variable the name decides
+                let names = ctx.sni.get(a).cloned().filter(|_| !udp);
+                let mut lines = Vec::new();
+                for (name, app) in names.clone().unwrap_or(vec![("default".into(), a.into())]) {
+                    let rest = name == "default";
+                    match stream_proxy(ctx, &app, &options, if rest { 1 } else { 2 }, udp) {
+                        Some(l) if rest => lines.extend(l),
+                        Some(l) => {
+                            lines.push(ind(1, &format!("sni {name} {{")));
+                            lines.extend(l);
+                            lines.push(ind(1, "}"));
+                        }
+                        None if names.is_some() => ctx.warn(format!(
+                            "line {}: {name} goes to {app}, which nginr can not reach, left out",
+                            d.line
+                        )),
+                        None => lines.push(ind(1, &ctx.unsupported(d))),
                     }
-                    None => body.push(ind(1, &format!("proxy {}", quoted(&ups)))),
                 }
+                to_app |= lines.iter().any(|l| l.trim_start().starts_with("proxy "));
+                body.extend(lines);
             }
             other if IGNORED.contains(&other) => {
                 ctx.ignored.insert(other.to_string());
@@ -1937,7 +2043,7 @@ fn stream_server(ctx: &mut Ctx, dirs: &[Dir]) -> Option<String> {
             _ => body.push(ind(1, &ctx.unsupported(d))),
         }
     }
-    if !body.iter().any(|l| l.starts_with("\tproxy ")) {
+    if !to_app {
         ctx.warn(format!(
             "stream server {}: nothing to pass connections to, so it is left out",
             addrs.join(", ")
@@ -2021,10 +2127,15 @@ pub fn convert_in(src: &str, base: Option<&Path>) -> Result<Converted, String> {
                     }
                 }
             }
-            ("stream", Some(b)) => b
-                .iter()
-                .filter(|x| x.name == "upstream")
-                .for_each(|x| collect_upstream(&mut ctx, x, true)),
+            ("stream", Some(b)) => {
+                for x in b {
+                    match x.name.as_str() {
+                        "upstream" => collect_upstream(&mut ctx, x, true),
+                        "map" if !sni_map(&mut ctx, x) => other_directive(&mut ctx, x, "stream"),
+                        _ => {}
+                    }
+                }
+            }
             _ => {}
         }
     }
@@ -2073,7 +2184,7 @@ pub fn convert_in(src: &str, base: Option<&Path>) -> Result<Converted, String> {
                         "server" => {
                             sites.extend(stream_server(&mut ctx, x.block.as_deref().unwrap_or(&[])))
                         }
-                        "upstream" => {}
+                        "upstream" | "map" => {}
                         _ => other_directive(&mut ctx, x, "stream"),
                     }
                 }
@@ -2256,8 +2367,32 @@ mod tests {
                       server { listen 5432; proxy_pass pg; } server { listen 53 udp; proxy_pass 8.8.8.8:53; } }");
         let o = &c.nginrfile;
         assert!(o.contains("tcp/:5432 {\n\tproxy 10.0.0.1:5432 10.0.0.2:5432 {\n\t\tlb_policy least_conn\n\t}\n}"), "{o}");
-        assert!(!o.contains("\nudp/"), "UDP is not supported\n{o}");
-        assert!(c.warnings.iter().any(|w| w.contains("UDP")));
+        assert!(o.contains("udp/:53 {\n\tproxy 8.8.8.8:53 {"), "{o}");
+    }
+
+    #[test]
+    fn streams_by_name_and_udp() {
+        let c = conv(
+            "stream {
+               map $ssl_preread_server_name $to { hostnames; a.com one; .b.com 10.0.0.2:443; ~x$ one; default 10.0.0.3:443; }
+               upstream one { hash $remote_addr; server 10.0.0.1:443; }
+               server { listen 443; ssl_preread on; proxy_pass $to; proxy_protocol on; proxy_connect_timeout 2s; }
+               server { listen 53 udp; listen 53; proxy_pass 1.1.1.1:53; proxy_responses 1; proxy_timeout 20s; allow 10.0.0.0/8; deny all; }
+               server { listen 51820 udp; proxy_pass 10.0.0.4:51820; } }",
+        );
+        let o = &c.nginrfile;
+        for want in [
+            "\tsni a.com {\n\t\tproxy 10.0.0.1:443 {\n",
+            "\tsni b.com *.b.com {\n\t\tproxy 10.0.0.2:443 {\n\t\t\tdial_timeout 2s\n\t\t\tproxy_protocol v1\n",
+            "\n\tproxy 10.0.0.3:443 {\n",
+            "tcp/:53 {\n\tproxy 1.1.1.1:53\n\tallow 10.0.0.0/8\n\tdeny all\n}",
+            "udp/:53 {\n\tproxy 1.1.1.1:53 {\n\t\tidle_timeout 20s\n\t\tresponses 1\n",
+            "udp/:51820 {\n\tproxy 10.0.0.4:51820 {\n\t\tidle_timeout 10m\n",
+        ] {
+            assert!(o.contains(want), "{want}\n{o}");
+        }
+        assert!(c.warnings.iter().any(|w| w.contains("~x$")), "{o}");
+        crate::config::build::load_str(o, "t").unwrap();
     }
 
     #[test]

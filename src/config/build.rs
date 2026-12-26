@@ -5,6 +5,7 @@ use crate::http::matcher::{HostPattern, MatcherSet};
 use crate::http::route::{Entry, compile_block};
 use crate::logging::AccessLog;
 use crate::proxy::stream::StreamProxy;
+use crate::proxy::udp::UdpProxy;
 use crate::tls::client_auth::ClientAuth;
 use crate::tls::dns::Dns;
 use crate::util::{Cidr, parse_duration};
@@ -583,6 +584,8 @@ pub struct CertPlan {
 pub struct Runtime {
     pub global: GlobalOptions,
     pub listeners: BTreeMap<SocketAddr, ListenerCfg>,
+    /// `udp/` sites. The same number is another port there.
+    pub udp: BTreeMap<SocketAddr, Arc<UdpProxy>>,
     pub certs: CertPlan,
     pub tasks: Mutex<Vec<Task>>,
     pub source: String,
@@ -598,18 +601,25 @@ pub struct Address {
     pub host: String,
     pub port: Option<u16>,
     pub tcp: bool,
+    pub udp: bool,
 }
 
 pub fn parse_address(a: &str) -> Result<Address, String> {
-    if let Some(rest) = a.strip_prefix("tcp/").or_else(|| a.strip_prefix("tcp://")) {
+    let of = |k: &str| {
+        let rest = a.strip_prefix(k)?;
+        rest.strip_prefix("://").or_else(|| rest.strip_prefix('/'))
+    };
+    let (tcp, udp) = (of("tcp"), of("udp"));
+    if let Some(rest) = tcp.or(udp) {
         let (h, p) = rest
             .rsplit_once(':')
-            .ok_or_else(|| format!("tcp address '{a}' needs a port"))?;
+            .ok_or_else(|| format!("address '{a}' needs a port"))?;
         return Ok(Address {
             scheme: None,
             host: h.to_string(),
             port: Some(p.parse().map_err(|_| format!("bad port in '{a}'"))?),
-            tcp: true,
+            tcp: tcp.is_some(),
+            udp: udp.is_some(),
         });
     }
     let (scheme, rest) = match a.split_once("://") {
@@ -651,6 +661,7 @@ pub fn parse_address(a: &str) -> Result<Address, String> {
         host: host.to_ascii_lowercase(),
         port,
         tcp: false,
+        udp: false,
     })
 }
 
@@ -752,6 +763,7 @@ pub fn build(mut doc: Document, source: String) -> Result<Runtime, String> {
     let more = crate::sites::blocks(&b.saved.sites, &doc.sites, global.admin.as_deref());
     doc.sites.extend(more);
     let mut listeners: BTreeMap<SocketAddr, ListenerCfg> = BTreeMap::new();
+    let mut udp: BTreeMap<SocketAddr, Arc<UdpProxy>> = BTreeMap::new();
     let mut certs = CertPlan::default();
     let mut redirect_hosts: Vec<(String, u16)> = Vec::new();
     let mut explicit_http_hosts: Vec<String> = Vec::new();
@@ -781,17 +793,27 @@ pub fn build(mut doc: Document, source: String) -> Result<Runtime, String> {
             .map_err(|e| format!("{}:{}: {e}", site.file, site.line))?;
 
         // L4 servers
-        if addrs.iter().any(|a| a.tcp) {
-            if !addrs.iter().all(|a| a.tcp) {
+        if addrs.iter().any(|a| a.tcp || a.udp) {
+            if !addrs.iter().all(|a| a.tcp) && !addrs.iter().all(|a| a.udp) {
                 return Err(format!(
-                    "{}:{}: tcp/ addresses can't be mixed with HTTP addresses",
+                    "{}:{}: tcp/, udp/ and HTTP addresses can't be mixed in one site",
                     site.file, site.line
                 ));
             }
-            let sp = Arc::new(
-                StreamProxy::build(&site.directives, global.geoip.clone())
-                    .map_err(|e| format!("{}:{}: {e}", site.file, site.line))?,
-            );
+            let geo = global.geoip.clone();
+            let at = |e: String| format!("{}:{}: {e}", site.file, site.line);
+            enum L4 {
+                Tcp(Arc<StreamProxy>),
+                Udp(Arc<UdpProxy>),
+            }
+            let sp = match addrs[0].udp {
+                true => L4::Udp(Arc::new(
+                    UdpProxy::build(&site.directives, geo).map_err(at)?,
+                )),
+                false => L4::Tcp(Arc::new(
+                    StreamProxy::build(&site.directives, geo).map_err(at)?,
+                )),
+            };
             for a in &addrs {
                 let ip = if a.host.is_empty() {
                     unspecified(&global)
@@ -799,23 +821,28 @@ pub fn build(mut doc: Document, source: String) -> Result<Runtime, String> {
                     a.host
                         .trim_matches(|c| c == '[' || c == ']')
                         .parse()
-                        .map_err(|_| format!("tcp bind must be an IP: {}", a.host))?
+                        .map_err(|_| format!("{} is no IP address to listen on", a.host))?
                 };
                 let sa = SocketAddr::new(ip, a.port.unwrap());
-                if listeners.contains_key(&sa) {
+                let taken = match &sp {
+                    L4::Tcp(sp) => listeners
+                        .insert(
+                            sa,
+                            ListenerCfg {
+                                addr: sa,
+                                tls: false,
+                                kind: ListenerKind::Tcp(sp.clone()),
+                            },
+                        )
+                        .is_some(),
+                    L4::Udp(up) => udp.insert(sa, up.clone()).is_some(),
+                };
+                if taken {
                     return Err(format!(
                         "{}:{}: address {sa} already in use by another server",
                         site.file, site.line
                     ));
                 }
-                listeners.insert(
-                    sa,
-                    ListenerCfg {
-                        addr: sa,
-                        tls: false,
-                        kind: ListenerKind::Tcp(sp.clone()),
-                    },
-                );
             }
             continue;
         }
@@ -1097,9 +1124,18 @@ pub fn build(mut doc: Document, source: String) -> Result<Runtime, String> {
         }
     }
 
+    // HTTP/3 would share the port and each of the two take a part of the packets
+    let h3 = |a: &&SocketAddr| global.h3 && listeners.get(a).is_some_and(|l| l.tls);
+    if let Some(a) = udp.keys().find(h3) {
+        return Err(format!(
+            "udp/{a}: HTTP/3 uses this port. Turn it off with `servers {{ protocols h1 h2 }}` or choose another one"
+        ));
+    }
+
     Ok(Runtime {
         global,
         listeners,
+        udp,
         certs,
         tasks: Mutex::new(std::mem::take(&mut b.tasks)),
         source,
@@ -1173,6 +1209,7 @@ mod tests {
         let a = parse_address("[::1]:9000").unwrap();
         assert_eq!((a.host.as_str(), a.port), ("[::1]", Some(9000)));
         assert!(parse_address("tcp/:5432").unwrap().tcp);
+        assert!(parse_address("udp://[::1]:53").unwrap().udp);
     }
 
     #[test]

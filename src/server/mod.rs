@@ -108,6 +108,8 @@ pub struct Server {
     listeners: Mutex<HashMap<SocketAddr, ListenerHandle>>,
     /// The UDP side of HTTPS listeners, when HTTP/3 is on.
     quic: Mutex<HashMap<SocketAddr, CancellationToken>>,
+    /// `udp/` sites.
+    udp: Mutex<HashMap<SocketAddr, CancellationToken>>,
     pub config_path: Option<PathBuf>,
     shutdown: CancellationToken,
     /// True once shutdown has started. Connections ask this on every poll, so it is a
@@ -132,6 +134,7 @@ impl Server {
             current: ArcSwap::from_pointee(rt),
             listeners: Mutex::new(HashMap::new()),
             quic: Mutex::new(HashMap::new()),
+            udp: Mutex::new(HashMap::new()),
             config_path,
             shutdown: CancellationToken::new(),
             stopping: std::sync::atomic::AtomicBool::new(false),
@@ -196,6 +199,9 @@ impl Server {
                 _ => "http",
             };
             tracing::info!("listening on {kind}://{addr}");
+        }
+        for addr in rt.udp.keys() {
+            tracing::info!("listening on udp://{addr}");
         }
         Ok(())
     }
@@ -326,7 +332,27 @@ impl Server {
                 udp.push((*addr, h3::bind(*addr, n).map_err(|e| e.to_string())?));
             }
         }
+        let mut ports = self.udp.lock();
+        let mut fresh_udp = Vec::new();
+        for addr in rt.udp.keys() {
+            if !ports.contains_key(addr) {
+                fresh_udp.push((*addr, h3::bind(*addr, n).map_err(|e| e.to_string())?));
+            }
+        }
         commit();
+        ports.retain(|a, c| {
+            let keep = rt.udp.contains_key(a);
+            if !keep {
+                c.cancel();
+            }
+            keep
+        });
+        for (addr, socks) in fresh_udp {
+            let cancel = CancellationToken::new();
+            ports.insert(addr, cancel.clone());
+            crate::proxy::udp::serve(self, addr, socks, &cancel);
+        }
+        drop(ports);
         quic.retain(|a, c| {
             let keep = wanted(a);
             if !keep {
@@ -761,6 +787,15 @@ impl Server {
         if tokio::time::timeout(linger, conn.as_mut()).await.is_err() {
             conn.as_mut().graceful_shutdown();
             let _ = tokio::time::timeout(grace - linger, conn).await;
+        }
+    }
+
+    /// When a socket for UDP has to go: at once, or `after` a new process has taken over.
+    pub async fn udp_deadline(&self, after: Duration) {
+        let _open = self.conns.token();
+        self.shutdown.cancelled().await;
+        if self.handing_over.load(Ordering::Acquire) {
+            tokio::time::sleep(after).await;
         }
     }
 

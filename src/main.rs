@@ -261,7 +261,7 @@ fn main() {
                         "✓ {} is valid ({} site block(s), {} listener(s))",
                         path.display(),
                         sites,
-                        rt.listeners.len()
+                        rt.listeners.len() + rt.udp.len()
                     );
                     if !rt.certs.acme.is_empty() {
                         println!("  automatic HTTPS (ACME): {}", rt.certs.acme.join(", "));
