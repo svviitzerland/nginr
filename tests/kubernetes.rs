@@ -577,8 +577,16 @@ async fn certificates_from_secrets() {
     assert!(got.unwrap().0 == second, "still the old one");
     // the key is for us only, and the old one is gone
     use std::os::unix::fs::PermissionsExt;
-    let files = std::fs::read_dir(up.dir.join("kubernetes")).unwrap();
-    let files: Vec<_> = files.map(|f| f.unwrap()).collect();
+    let mut files = Vec::new();
+    // it goes once the new one is in use, which is a moment later
+    for _ in 0..80 {
+        let all = std::fs::read_dir(up.dir.join("kubernetes")).unwrap();
+        files = all.map(|f| f.unwrap()).collect();
+        if files.len() == 2 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
     assert_eq!(files.len(), 2);
     for f in files {
         assert_eq!(f.metadata().unwrap().permissions().mode() & 0o077, 0);
