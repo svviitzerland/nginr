@@ -166,6 +166,7 @@ fn tunnels_have_limits() {
     let n = s.read(&mut b).unwrap();
     assert!(b[..n].starts_with(b"HTTP/1.1 200"));
     // a program that is told to stop waits for its tunnels
+    // SAFETY: kill only takes numbers, and the process is our own child
     unsafe { libc::kill(up.0.id() as i32, libc::SIGTERM) };
     std::thread::sleep(Duration::from_millis(700));
     assert!(up.0.try_wait().unwrap().is_none(), "it did not wait");
