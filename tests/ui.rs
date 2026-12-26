@@ -376,6 +376,25 @@ async fn sites_without_the_config() {
     let saved = std::fs::read_to_string(n.dir.path().join("data/saved.json")).unwrap();
     assert!(saved.contains("\"spa\": true"), "{saved}");
 
+    // an app behind a router: the key is in the one answer that makes it
+    let t = format!("http://t.localhost:{}", n.port);
+    let mut v = json!({"address": t, "kind": "proxy", "to": ["tunnel/t"]});
+    assert_eq!(put(v.clone()).await.status(), 400);
+    v["shows_key"] = true.into();
+    let r = put(v).await.text().await.unwrap();
+    let r: Value = serde_json::from_str(&r).unwrap();
+    let key = r["tunnels"][0]["key"].as_str().unwrap();
+    let r = n.api(Method::GET, "/sites", &cookie, Value::Null).await;
+    let text = r.text().await.unwrap();
+    assert!(
+        text.contains(r#"{"name":"t","up":false}"#) && !text.contains(key),
+        "{text}"
+    );
+    // a port is for the command line
+    let v =
+        json!({"address": format!("tcp/:{}", free_port()), "kind": "stream", "to": ["tunnel/t"]});
+    assert_eq!(put(v).await.status(), 400);
+
     // the interface at another address, and who hears of trouble, are for the command line
     let i = format!("http://i.localhost:{}", n.port);
     let v = json!({"address": i, "kind": "ui"});

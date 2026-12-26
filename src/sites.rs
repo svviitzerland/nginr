@@ -433,7 +433,10 @@ pub fn show(server: &Server) -> Result<Value, String> {
                 "from": if s.line == 0 { &*s.file } else { "config" }})
         })
         .collect();
+    let tunnels = home::status().into_iter();
+    let tunnels = tunnels.map(|(name, up)| json!({"name": name, "up": up}));
     Ok(json!({"sites": mine, "others": file, "ai": with_ai(&rt),
+        "tunnels": tunnels.collect::<Vec<_>>(),
         // the page offers only what this nginr knows
         "balance": WAYS}))
 }
