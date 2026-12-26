@@ -9,7 +9,7 @@ data:
   Nginrfile: |
     {
     	kubernetes {
-    		class {{ join " " .Values.ingressClass.names }}
+    		class {{ include "nginr.words" .Values.ingressClass.names }}
     {{- if .Values.gatewayApi.classes }}
     		gateway_class {{ include "nginr.words" .Values.gatewayApi.classes }}
     {{- end }}

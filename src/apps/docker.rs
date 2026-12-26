@@ -102,8 +102,10 @@ async fn watch(
             Ok(None) => return Ok(()),
             Ok(Some(Err(e))) => return Err(e.to_string()),
             Ok(Some(Ok(_))) => {
-                // `compose up` starts many at once
-                let quiet = Duration::from_millis(400);
+                // at once, because an app that is gone gets requests until then
+                refresh(server, cfg, told).await?;
+                // and again for the others, since `compose up` starts many
+                let quiet = Duration::from_millis(100);
                 for _ in 0..10 {
                     match tokio::time::timeout(quiet, events.frame()).await {
                         Ok(Some(Ok(_))) => {}

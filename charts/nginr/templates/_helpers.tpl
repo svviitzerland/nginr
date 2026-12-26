@@ -18,6 +18,6 @@ helm.sh/chart: {{ printf "%s-%s" .Chart.Name .Chart.Version }}
 {{/* A list as words. YAML reads a plain `off` as false */}}
 {{- define "nginr.words" -}}
 {{- $w := list }}
-{{- range . }}{{ $w = append $w (ternary "off" (toString .) (eq (toString .) "false")) }}{{ end }}
+{{- range . }}{{ if not (toString . | trim) }}{{ fail "a name in the values of nginr is empty" }}{{ end }}{{ $w = append $w (ternary "off" (toString .) (eq (toString .) "false")) }}{{ end }}
 {{- join " " $w }}
 {{- end }}

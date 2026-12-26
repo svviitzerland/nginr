@@ -478,10 +478,10 @@ async fn follows_a_cluster() {
     up.gives("alone.test", "/api/x", 200, "b /x ").await;
     up.gives("a.test", "/two", 200, "b /two ").await;
     // the list is read again when the cluster has forgotten what was new
+    api.all.lock().get_mut(INGRESS).unwrap().remove("strip");
     let _ = api
         .events
         .send((INGRESS, json!({"type": "ERROR", "object": {"code": 410}})));
-    api.all.lock().get_mut(INGRESS).unwrap().remove("strip");
     tokio::time::sleep(Duration::from_millis(100)).await;
     api.ingress(
         "new",
