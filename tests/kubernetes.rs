@@ -1369,7 +1369,14 @@ async fn more_of_the_gateway_api() {
         json!({"metadata": meta("more"), "spec": {"parentRef": {"name": "gw"}, "listeners": [
         {"name": "safe", "port": safe, "protocol": "HTTPS", "tls": certs},
         {"name": "ends", "port": ends, "protocol": "TLS", "tls": ends_here},
-        {"name": "again", "port": web, "protocol": "HTTP"}]}}),
+        {"name": "again", "port": web, "protocol": "HTTP"},
+        {"name": "own", "port": web, "protocol": "HTTP", "hostname": "own.test"},
+        {"name": "twice", "port": web, "protocol": "HTTP", "hostname": "own.test"}]}}),
+    );
+    api.put(
+        list("listenersets"),
+        json!({"metadata": meta("most"), "spec": {"parentRef": {"name": "gw"}, "listeners": [
+        {"name": "own", "port": web, "protocol": "HTTP", "hostname": "own.test"}]}}),
     );
     let mut far = meta("far");
     far["namespace"] = "e".into();
@@ -1591,6 +1598,13 @@ async fn more_of_the_gateway_api() {
         cond(&more["listeners"][2], "Conflicted"),
         "True HostnameConflict"
     );
+    assert_eq!(cond(&more["listeners"][3], "Accepted"), "True Accepted");
+    // not only against the first one on that port
+    let twice = &more["listeners"][4];
+    assert_eq!(cond(twice, "Accepted"), "False HostnameConflict");
+    assert_eq!(cond(twice, "Programmed"), "False HostnameConflict");
+    let most = said("listenersets", "d", "most").await;
+    assert_eq!(cond(&most, "Accepted"), "False ListenersNotValid");
     assert_eq!(
         cond(&said("listenersets", "e", "far").await, "Accepted"),
         "False NotAllowed"

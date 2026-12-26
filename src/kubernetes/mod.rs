@@ -844,10 +844,13 @@ fn since(new: &mut Value, old: &Value, now: &str) -> bool {
             let old = old.as_array().unwrap_or(&none);
             let mut changed = n.len() != old.len();
             for (i, v) in n.iter_mut().enumerate() {
-                // the same condition can be in another place
-                let twin = old
-                    .iter()
-                    .find(|o| !v["type"].is_null() && o["type"] == v["type"]);
+                // the same one can be in another place, and what others wrote stays as it is
+                let twin = old.iter().find(|o| *o == v);
+                let same = |o: &&Value| {
+                    let who = ["type", "name", "controllerName", "parentRef", "ancestorRef"];
+                    v.is_object() && who.iter().all(|k| o[*k] == v[*k])
+                };
+                let twin = twin.or_else(|| old.iter().find(same));
                 let twin = twin.or(old.get(i)).unwrap_or(&Value::Null);
                 changed |= since(v, twin, now);
             }
@@ -1025,5 +1028,18 @@ mod tests {
         let mut b = c("False", 2);
         assert!(since(&mut b, &a, "two"));
         assert_eq!(b["conditions"][0]["lastTransitionTime"], "two");
+
+        // what another controller wrote stays as it is, wherever it is in the list
+        let by = |who: &str, mut v: Value, time: &str| {
+            v["conditions"][0]["lastTransitionTime"] = time.into();
+            v["controllerName"] = who.into();
+            v
+        };
+        let theirs = by("them", c("True", 1), "zero");
+        let old = json!([by("us", c("True", 1), "one"), theirs]);
+        let mut new = json!([theirs, by("us", c("True", 2), "")]);
+        assert!(since(&mut new, &old, "two"));
+        assert_eq!(new[0], theirs);
+        assert_eq!(new[1]["conditions"][0]["lastTransitionTime"], "one");
     }
 }

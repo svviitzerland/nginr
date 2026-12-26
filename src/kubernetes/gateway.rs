@@ -398,12 +398,13 @@ fn listeners<'a>(
         }
         let clash = out
             .iter()
-            .find(|o| {
+            .filter(|o| {
                 o.gateway == gateway
                     && o.port == port
                     && (o.protocol == "UDP") == (protocol == "UDP")
+                    && o.conditions[0]["status"] == "True"
             })
-            .filter(|o| {
+            .find(|o| {
                 // both say in the TLS hello which one is meant
                 let named = |p: &str| matches!(p, "HTTPS" | "TLS");
                 let same = o.protocol == protocol || named(o.protocol) && named(protocol);
@@ -435,18 +436,18 @@ fn listeners<'a>(
             errors.push(format!("{}/{}: listener {name}: {e}", k.0, k.1));
         }
         let (why, text) = accepted.clone().unwrap_or(("Accepted", String::new()));
+        let clashes = why.ends_with("Conflict");
+        let programmed = match good {
+            true => "Programmed",
+            false if clashes => why,
+            false => "Invalid",
+        };
         let mut conditions = vec![
             condition("Accepted", accepted.is_none(), why, &text, v),
-            condition(
-                "Programmed",
-                good,
-                if good { "Programmed" } else { "Invalid" },
-                "",
-                v,
-            ),
+            condition("Programmed", good, programmed, "", v),
             condition("ResolvedRefs", refs.0, refs.1, &refs.2, v),
         ];
-        conditions.push(match why.ends_with("Conflict") {
+        conditions.push(match clashes {
             true => condition("Conflicted", true, why, &text, v),
             false => condition("Conflicted", false, "NoConflicts", "", v),
         });
@@ -1210,7 +1211,7 @@ pub(super) fn found(c: &Cluster, cfg: &Cfg, dir: &Path) -> Found {
     for (_, sk, s, may) in &added {
         let own: Vec<&Listener> = ls.iter().filter(|l| l.owner == (Kind::Set, *sk)).collect();
         let good = own.iter().any(|l| is(l, 1));
-        let (yes, why, text) = match (*may, own.iter().any(|l| is(l, 0))) {
+        let (yes, why, text) = match (*may, good) {
             (false, _) => (
                 false,
                 "NotAllowed",
@@ -1248,7 +1249,7 @@ pub(super) fn found(c: &Cluster, cfg: &Cfg, dir: &Path) -> Found {
         let why = if all { "Accepted" } else { "ListenersNotValid" };
         let sets = added.iter().filter(|(g, sk, _, may)| {
             let mut of = ls.iter().filter(|l| l.owner == (Kind::Set, *sk));
-            *g == k && *may && of.any(|l| is(l, 0))
+            *g == k && *may && of.any(|l| is(l, 1))
         });
         let sets = sets.count();
         let at = super::reach(c, cfg);
