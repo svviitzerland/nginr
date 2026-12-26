@@ -1,7 +1,7 @@
 //! One path of an app, and the rules that come of it.
 
 use super::options::{Common, Notes, refs};
-use super::{Rule, Share, Stream, Tls, block, check_path, nobody, node, set, steady, weigh};
+use super::{Rule, Share, Stream, Tls, block, check_path, hurry, nobody, node, set, steady, weigh};
 use crate::config::parser::Node;
 
 /// How requests are shared with a second version of an app.
@@ -49,8 +49,11 @@ fn proxy(c: &Common, shares: &[Share]) -> Node {
     if weighted && !opts.iter().any(|o| o.name == "lb_policy") {
         opts.push(set("lb_policy", &["round_robin"]));
     }
-    if !c.transport.is_empty() {
-        opts.push(block("transport", &["http"], c.transport.clone()));
+    let mut transport = c.transport.clone();
+    let copies = ups.iter().filter(|u| !u.starts_with("weight=")).count();
+    hurry(copies, &mut opts, &mut transport);
+    if !transport.is_empty() {
+        opts.push(block("transport", &["http"], transport));
     }
     let to: Vec<String> = ups
         .iter()

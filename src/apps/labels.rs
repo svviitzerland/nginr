@@ -380,7 +380,7 @@ mod tests {
         assert_eq!(e, [""; 0]);
         assert_eq!(
             s,
-            "a.com {\n\treverse_proxy x:81 y:80\n}\nhttp://b.com {\n\treverse_proxy x:81\n}\n"
+            "a.com {\n\treverse_proxy x:81 y:80 {\n\t\tlb_retries 2\n\t\ttransport http {\n\t\t\tdial_timeout 1s\n\t\t}\n\t}\n}\nhttp://b.com {\n\treverse_proxy x:81\n}\n"
         );
     }
 

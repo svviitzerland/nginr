@@ -5,8 +5,8 @@
 use super::{Cfg, Cluster, Key, Kind, born};
 use crate::apps::options::{Common, Cors, of_route, told};
 use crate::apps::{
-    Rule, Share, Stream, Tls, block, check_host, check_path, file, files, items, nobody, set,
-    steady, text as entry, usable_files, weigh, wildcard,
+    Rule, Share, Stream, Tls, block, check_host, check_path, file, files, hurry, items, nobody,
+    set, steady, text as entry, usable_files, weigh, wildcard,
 };
 use crate::config::parser::Node;
 use serde_json::{Value, json};
@@ -1061,7 +1061,10 @@ fn send(
         if b.shut {
             return broken();
         }
-        let opts = options(b, l, opts, transport);
+        let (mut opts, mut transport) = (opts, transport.to_vec());
+        let copies = shares.iter().map(|s| s.1.len()).sum();
+        hurry(copies, &mut opts, &mut transport);
+        let opts = options(b, l, opts, &transport);
         pods(shares, b.scheme, opts, "reverse_proxy").unwrap_or_else(nobody)
     };
     let Some((_, _, first)) = good.first() else {

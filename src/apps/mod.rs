@@ -467,6 +467,16 @@ pub(crate) fn steady() -> Node {
     set("max_fails", &["0"])
 }
 
+/// With other copies there is no need to wait long for one, or to give up after the second.
+/// The address of a container or pod that is gone does not answer at all. Those that are
+/// asked for come later and count.
+pub(crate) fn hurry(copies: usize, opts: &mut Vec<Node>, transport: &mut Vec<Node>) {
+    if copies > 1 {
+        opts.insert(0, set("lb_retries", &["2"]));
+        transport.insert(0, set("dial_timeout", &["1s"]));
+    }
+}
+
 pub(crate) fn nobody() -> Node {
     set("respond", &["*", "no pod is ready", "503"])
 }

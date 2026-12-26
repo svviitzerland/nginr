@@ -272,6 +272,8 @@ async fn a_list_of_apps() {
         json!([
             {"host": "http://app.test", "to": to, "waf": "on"},
             {"host": "http://mine.test", "to": to},
+            // two of three are gone, and nothing answers at their addresses
+            {"host": "http://gone.test", "to": [to[0], "192.0.2.1:9", "192.0.2.2:9"]},
             {"host": "http://bad.test", "to": ["{env.HOME}:80"]},
             {"host": "http://closed.test", "to": to, "allowlist-source-range": "10.9.9.9"},
         ])
@@ -283,6 +285,18 @@ async fn a_list_of_apps() {
     let up = start(&alone, &format!("\tapps {}", file.display()), mine).await;
     up.until("app.test", &["a"]).await;
     assert_eq!(up.ask("mine.test").await, "file");
+    let t = std::time::Instant::now();
+    let all = tokio::join!(
+        up.ask("gone.test"),
+        up.ask("gone.test"),
+        up.ask("gone.test")
+    );
+    assert_eq!((&*all.0, &*all.1, &*all.2), ("a", "a", "a"));
+    assert!(
+        t.elapsed() < Duration::from_millis(3500),
+        "{:?}",
+        t.elapsed()
+    );
     assert_eq!(up.ask("bad.test").await, "404");
     assert_eq!(up.ask("closed.test").await, "403");
     std::fs::write(&file, list(&[a, b]).to_string()).unwrap();
