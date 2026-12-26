@@ -9,7 +9,7 @@
 //! A second site of the same app has a number, as in `nginr.2=admin.example.com` and
 //! `nginr.2.port=9000`.
 
-use super::options::{Common, Notes, Nothing, common, told};
+use super::options::{Common, Notes, Nothing, common, switch, told};
 use super::way::{Canary, Way, through};
 use super::{By, News, Tls, split, take};
 use crate::config::build::parse_address;
@@ -26,6 +26,8 @@ pub(crate) struct App {
     labels: Vec<(String, String)>,
     /// Where it runs.
     pub ups: Vec<String>,
+    /// Why it can not be served.
+    pub wrong: Option<String>,
 }
 
 impl App {
@@ -53,6 +55,7 @@ impl App {
             name: name.to_string(),
             labels,
             ups: Vec::new(),
+            wrong: None,
         });
         all.filter(|a| a.get("host").is_some()).collect()
     }
@@ -75,24 +78,30 @@ impl App {
     /// The names it wants, and whether each has TLS.
     fn hosts(&self) -> Result<Vec<(String, Tls)>, String> {
         let all = self.get("host").unwrap_or("").to_ascii_lowercase();
+        let also = self.get("server-alias").unwrap_or("").to_ascii_lowercase();
+        let all = split(&all);
+        if all.is_empty() {
+            return Err("the nginr label has no host name".into());
+        }
+        let own = match self.get("tls") {
+            None | Some("" | "auto" | "on" | "true") => Tls::Auto,
+            Some("off" | "false" | "no") => Tls::None,
+            Some("internal") => Tls::Internal,
+            Some(o) => return Err(format!("tls is off or internal, not {o}")),
+        };
         let mut out = Vec::new();
-        for h in split(&all) {
+        for h in all.into_iter().chain(split(&also)) {
             let a = parse_address(&h)?;
             let name = a.host.strip_prefix("*.").unwrap_or(&a.host);
             if a.tcp || a.udp || name.is_empty() || !crate::http::valid_host(name.as_bytes()) {
                 return Err(format!("'{h}' is not a host name"));
             }
-            out.push(match (h.strip_prefix("http://"), self.get("tls")) {
-                (Some(h), _) => (h.to_string(), Tls::None),
-                (None, Some("off")) => (h, Tls::None),
-                (None, Some("internal")) => (h, Tls::Internal),
-                _ => (h, Tls::Auto),
+            out.push(match h.strip_prefix("http://") {
+                Some(h) => (h.to_string(), Tls::None),
+                None => (h, own.clone()),
             });
         }
-        match out.is_empty() {
-            true => Err("the nginr label has no host name".into()),
-            false => Ok(out),
-        }
+        Ok(out)
     }
 }
 
@@ -102,13 +111,34 @@ struct Place<'a> {
     main: Vec<&'a App>,
     canary: Vec<&'a App>,
     tls: Option<Tls>,
+    /// One wants it with TLS and one without.
+    both: bool,
+}
+
+impl Place<'_> {
+    fn add(&mut self, tls: Tls) {
+        match &self.tls {
+            None => self.tls = Some(tls),
+            Some(t) if (*t == Tls::None) == (tls == Tls::None) => {}
+            Some(t) => {
+                self.both = true;
+                if *t == Tls::None {
+                    self.tls = Some(tls);
+                }
+            }
+        }
+    }
 }
 
 /// The sites of these apps. `https` is the port for that.
 pub(crate) fn found(apps: &[App], dir: &Path, https: u16) -> News {
     let mut news = News::default();
     let mut places: BTreeMap<(String, String), Place> = BTreeMap::new();
+    let mut shut: Vec<(&App, String, String, Tls)> = Vec::new();
     for a in apps {
+        if let Some(e) = &a.wrong {
+            news.errors.push(format!("{} is not served: {e}", a.name));
+        }
         let hosts = match a.hosts() {
             Ok(h) => h,
             Err(e) => {
@@ -118,13 +148,38 @@ pub(crate) fn found(apps: &[App], dir: &Path, https: u16) -> News {
         };
         let path = a.get("path").unwrap_or("/").trim_end_matches('/');
         for (h, tls) in hosts {
+            if a.wrong.is_some() {
+                shut.push((a, h, path.to_string(), tls));
+                continue;
+            }
             let p = places.entry((h, path.to_string())).or_default();
-            match a.get("canary") == Some("true") {
+            match a.get("canary").and_then(switch) == Some(true) {
                 true => p.canary.push(a),
                 false => p.main.push(a),
             }
-            p.tls.get_or_insert(tls);
+            p.add(tls);
         }
+    }
+    // what is meant for an app that can not be served must not end at another one of the host
+    for (a, host, path, tls) in shut {
+        let there = places.contains_key(&(host.clone(), path.clone()));
+        if there || !places.keys().any(|(h, _)| *h == host) {
+            continue;
+        }
+        let way = Way {
+            name: &a.name,
+            host: Some(host),
+            path: if path.is_empty() { "/" } else { &path },
+            exact: false,
+            main: Vec::new(),
+            second: None,
+            tls: tls.clone(),
+            www: tls,
+            forced: false,
+        };
+        news.found
+            .rules
+            .extend(way.rules(&Common::broken()).unwrap_or_default());
     }
     for ((host, path), p) in places {
         let Some(first) = p.main.first() else {
@@ -133,7 +188,12 @@ pub(crate) fn found(apps: &[App], dir: &Path, https: u16) -> News {
             news.errors.push(e);
             continue;
         };
-        let cm = p.options(dir, &mut news);
+        let mut cm = p.options(dir, &mut news);
+        cm.http_too |= p.both;
+        if cm.through && !path.is_empty() {
+            let e = "with ssl-passthrough nginr sees no paths, so all of the host goes to it";
+            news.notes.push(format!("{}: {e}", first.name));
+        }
         let name = &first.name;
         let main = addresses(&p.main);
         if cm.through {
@@ -154,22 +214,20 @@ pub(crate) fn found(apps: &[App], dir: &Path, https: u16) -> News {
             }
         };
         let tls = p.tls.clone().unwrap_or(Tls::Auto);
-        let hosts = std::iter::once(&host).chain(&cm.aliases);
-        for host in hosts {
-            let way = Way {
-                name,
-                host: Some(host.clone()),
-                path: if path.is_empty() { "/" } else { &path },
-                exact: false,
-                main: main.clone(),
-                second: canary.as_ref().map(|c| (c, addresses(&p.canary))),
-                tls: tls.clone(),
-                www: tls.clone(),
-            };
-            match way.rules(&cm) {
-                Ok(r) => news.found.rules.extend(r),
-                Err(e) => news.errors.push(format!("{name} is not served: {e}")),
-            }
+        let way = Way {
+            name,
+            host: Some(host),
+            path: if path.is_empty() { "/" } else { &path },
+            exact: false,
+            main,
+            second: canary.as_ref().map(|c| (c, addresses(&p.canary))),
+            tls: tls.clone(),
+            www: tls,
+            forced: false,
+        };
+        match way.rules(&cm) {
+            Ok(r) => news.found.rules.extend(r),
+            Err(e) => news.errors.push(format!("{name} is not served: {e}")),
         }
     }
     news.errors.sort();
@@ -214,7 +272,10 @@ impl Place<'_> {
     /// The options of the first one, and what any of them asks for to keep people out.
     fn options(&self, dir: &Path, news: &mut News) -> Common {
         let mut out: Option<Common> = None;
-        for a in &self.main {
+        // a newer version is no way around what keeps people out
+        for (a, main) in
+            (self.main.iter().map(|a| (a, true))).chain(self.canary.iter().map(|a| (a, false)))
+        {
             let n = Notes::labels(&a.labels);
             let mut wrong = |e: String| news.errors.push(format!("{}: {e}", a.name));
             let cm = match common(&n, &Nothing, "", dir, &mut wrong) {
@@ -242,9 +303,14 @@ impl Place<'_> {
                     all.imports.push(i);
                 }
             }
-            all.strip |= cm.strip;
+            all.strip |= cm.strip && main;
         }
         let mut out = out.unwrap_or_default();
+        if let Err(e) = out.sees() {
+            let name = &self.main[0].name;
+            news.errors.push(format!("{name}: {e}. It is not served"));
+            return Common::broken();
+        }
         // nobody else says when one of them has died
         out.watch = true;
         out

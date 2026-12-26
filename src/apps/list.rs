@@ -145,7 +145,11 @@ fn app(i: usize, v: &Value) -> Result<App, String> {
     labels.push(("nginr".into(), host.to_string()));
     let labels = labels.iter().map(|(k, v)| (k.as_str(), v.as_str()));
     let mut a = App::read(&name, labels).remove(0);
-    for to in items(&v["to"]) {
+    let one = v["to"].is_string().then_some(&v["to"]);
+    if one.is_none() && !v["to"].is_array() && !v["to"].is_null() {
+        return Err(bad("to is a list of addresses such as 10.0.0.5:3000".into()));
+    }
+    for to in items(&v["to"]).chain(one) {
         let to = to.as_str().unwrap_or("");
         let p = parse_address(to).ok().filter(|p| {
             let host = !p.host.is_empty() && crate::http::valid_host(p.host.as_bytes());

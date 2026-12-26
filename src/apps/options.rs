@@ -18,6 +18,10 @@ pub(crate) trait Around {
     fn get(&self, what: What, ns: &str, name: &str) -> Option<&Value>;
     /// The addresses behind a port of a service.
     fn upstreams(&self, ns: &str, backend: &Value) -> Result<Vec<String>, String>;
+    /// Whether plain HTTP may go to a name that is not known from here.
+    fn by_name(&self) -> bool {
+        false
+    }
 }
 
 pub(crate) enum What {
@@ -34,6 +38,10 @@ impl Around for Nothing {
     }
     fn upstreams(&self, _: &str, _: &Value) -> Result<Vec<String>, String> {
         Ok(Vec::new())
+    }
+    // a network of containers has names, and nobody here has a list of them
+    fn by_name(&self) -> bool {
+        true
     }
 }
 
@@ -86,6 +94,52 @@ pub(crate) const NEEDED: &[&str] = &[
     "server-snippet",
     "stream-snippet",
 ];
+
+/// They keep somebody out. One without a value is a mistake, such as a variable that is not
+/// set, and never a reason to let everybody in.
+const GUARDS: &[&str] = &[
+    "allowlist-source-range",
+    "auth-secret",
+    "auth-tls-secret",
+    "auth-type",
+    "auth-url",
+    "auth-users",
+    "denylist-source-range",
+    "import",
+    "limit-connections",
+    "limit-rpm",
+    "limit-rps",
+    "waf",
+    "whitelist-source-range",
+];
+
+const SWITCHES: &[&str] = &[
+    "auth-tls-pass-certificate-to-upstream",
+    "canary",
+    "compress",
+    "cors-allow-credentials",
+    "enable-access-log",
+    "enable-cors",
+    "enable-modsecurity",
+    "enable-owasp-core-rules",
+    "force-ssl-redirect",
+    "from-to-www-redirect",
+    "service-upstream",
+    "session-cookie-secure",
+    "ssl-passthrough",
+    "ssl-redirect",
+    "strip-path",
+    "use-regex",
+];
+
+/// Yes or no, however somebody writes it.
+pub(crate) fn switch(v: &str) -> Option<bool> {
+    match v.to_ascii_lowercase().as_str() {
+        "true" | "t" | "1" | "on" | "yes" => Some(true),
+        "false" | "f" | "0" | "off" | "no" => Some(false),
+        _ => None,
+    }
+}
 
 /// Parts of something else, which say nothing without it.
 pub(crate) const PARTS: &[&str] = &[
@@ -145,8 +199,11 @@ impl<'a> Notes<'a> {
     pub fn of(v: &'a Value) -> Notes<'a> {
         let all = v["metadata"]["annotations"].as_object();
         let all = all.into_iter().flatten().filter_map(|(k, v)| {
-            let k = k.strip_prefix(NGINX).or_else(|| k.strip_prefix(OURS))?;
-            Some((k, v.as_str()?.trim()))
+            let v = v.as_str()?.trim();
+            // for ingress-nginx an empty one is none, and charts write such
+            let old = k.strip_prefix(NGINX);
+            let old = old.filter(|k| !v.is_empty() || *k == "auth-tls-secret");
+            Some((old.or_else(|| k.strip_prefix(OURS))?, v))
         });
         Notes {
             all: all.collect(),
@@ -169,7 +226,11 @@ impl<'a> Notes<'a> {
     }
 
     pub fn on(&self, k: &str) -> bool {
-        self.get(k) == Some("true")
+        self.get(k).and_then(switch) == Some(true)
+    }
+
+    pub fn off(&self, k: &str) -> bool {
+        self.get(k).and_then(switch) == Some(false)
     }
 
     /// A value that goes into a config as text.
@@ -458,6 +519,14 @@ pub(crate) fn common(
             ));
         }
     }
+    for (k, v) in n.all.iter().filter(|(k, _)| !ignored(k)) {
+        if v.is_empty() && GUARDS.contains(k) {
+            return Err(format!("{k} is empty"));
+        }
+        if !v.is_empty() && SWITCHES.contains(k) && switch(v).is_none() {
+            warn(format!("{k} is true or false, not {v}"));
+        }
+    }
     let secret = |k: &str| -> Result<Option<&Value>, String> {
         let Some(s) = n.get(k) else { return Ok(None) };
         let (at, name) = s.split_once('/').unwrap_or((ns, s));
@@ -469,7 +538,7 @@ pub(crate) fn common(
             .ok_or_else(|| format!("{k}: there is no secret {name}"))
     };
     let mut before = Vec::new();
-    if n.get("enable-access-log") == Some("false") {
+    if n.off("enable-access-log") {
         before.push(set("skip_log", &[]));
     }
 
@@ -522,7 +591,7 @@ pub(crate) fn common(
                     "DNT,Keep-Alive,User-Agent,X-Requested-With,If-Modified-Since,Cache-Control,Content-Type,Range,Authorization",
                 )?,
                 expose: text("cors-expose-headers", "")?,
-                credentials: n.get("cors-allow-credentials") != Some("false"),
+                credentials: !n.off("cors-allow-credentials"),
                 age: n.number("cors-max-age")?.unwrap_or(1728000).into(),
             }
             .nodes(),
@@ -646,7 +715,7 @@ pub(crate) fn common(
     }
 
     match n.get("waf") {
-        None | Some("off") => {}
+        None | Some("off" | "false") => {}
         Some("on" | "true" | "block") => before.push(set("waf", &[])),
         Some("detect") => before.push(set("waf", &["detect"])),
         Some(o) => return Err(format!("waf is on, off or detect, not {o}")),
@@ -735,6 +804,9 @@ pub(crate) fn common(
         }
     }
     let mut cookie = Vec::new();
+    if let Some(o) = n.get("affinity").filter(|o| *o != "cookie") {
+        warn(format!("affinity can only be cookie, not {o}"));
+    }
     if n.get("affinity") == Some("cookie") {
         if let Some(p) = n.plain("session-cookie-path")? {
             cookie.push(set("path", &[p]));
@@ -750,8 +822,7 @@ pub(crate) fn common(
         if let Some(s) = same {
             cookie.push(set("same_site", &[s]));
         }
-        let secure = n.get("session-cookie-secure");
-        if secure == Some("true") || same.is_some_and(|s| s.eq_ignore_ascii_case("none")) {
+        if n.on("session-cookie-secure") || same.is_some_and(|s| s.eq_ignore_ascii_case("none")) {
             cookie.push(set("secure", &[]));
         }
     }
@@ -922,14 +993,9 @@ pub(crate) fn common(
     }
 
     let through = n.on("ssl-passthrough");
-    let guarded = before.iter().any(|b| {
-        let guards = ["allow", "deny", "basic_auth", "forward_auth"];
-        guards.contains(&b.name.as_str())
-    });
-    if through && (guarded || client_ca.is_some()) {
-        return Err(
-            "with ssl-passthrough nginr sees no requests, so it can not keep anybody out".into(),
-        );
+    let limits = ["limit-rps", "limit-rpm", "limit-connections"];
+    if through && limits.iter().any(|k| n.get(k).is_some()) {
+        warn("with ssl-passthrough nginr sees no requests, so it does not count them".into());
     }
 
     let mut done = Common {
@@ -943,7 +1009,7 @@ pub(crate) fn common(
         strip: n.on("strip-path"),
         aliases: split(n.plain("server-alias")?.unwrap_or("")),
         cluster_ip: n.on("service-upstream"),
-        http_too: n.get("ssl-redirect") == Some("false") && !n.on("force-ssl-redirect"),
+        http_too: n.off("ssl-redirect") && !n.on("force-ssl-redirect"),
         www: n.on("from-to-www-redirect"),
         force: n.on("force-ssl-redirect"),
         client_ca,
@@ -953,6 +1019,11 @@ pub(crate) fn common(
         watch: false,
         idle: Vec::new(),
     };
+    done.sees()?;
+    // ModSecurity only watches, unless it is asked for by our own name
+    if through && !matches!(n.get("waf"), None | Some("off" | "false")) {
+        return Err(BLIND.into());
+    }
     let used = n.used.borrow();
     let known = |k: &&str| {
         used.contains(k)
@@ -1069,6 +1140,16 @@ pub(crate) fn other(c: &dyn Around, ns: &str, k: &str, url: &str) -> Result<Othe
             ups.iter().map(|u| format!("{scheme}{u}")).collect()
         }
         None if https => vec![format!("https://{host}:{port}")],
+        // not what listens on the machine of nginr itself
+        None if c.by_name()
+            && crate::http::valid_host(host.as_bytes())
+            && !host.trim_end_matches('.').eq_ignore_ascii_case("localhost")
+            && !host.to_ascii_lowercase().ends_with(".localhost")
+            && host.parse::<std::net::Ipv4Addr>().is_err()
+            && !host.contains(['[', ':']) =>
+        {
+            vec![format!("{host}:{port}")]
+        }
         None => return Err(format!("{k}: there is no service {host}")),
     };
     Ok(Other {
@@ -1175,7 +1256,22 @@ pub(crate) fn told(name: &str, idle: &[String]) -> String {
     )
 }
 
+const BLIND: &str = "with ssl-passthrough nginr sees no requests, so it can not keep anybody out";
+
 impl Common {
+    /// Whether nginr sees what it has to look at.
+    pub fn sees(&self) -> Result<(), String> {
+        let guards = ["allow", "deny", "basic_auth", "forward_auth"];
+        let guarded = self.before.iter().any(|b| guards.contains(&b.name.as_str()))
+            || self.client_ca.is_some()
+            // nobody knows what is in there
+            || !self.imports.is_empty();
+        match self.through && guarded {
+            true => Err(BLIND.into()),
+            false => Ok(()),
+        }
+    }
+
     /// For paths that can not be served as they are meant to be.
     pub fn broken() -> Common {
         Common {

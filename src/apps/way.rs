@@ -79,6 +79,8 @@ pub(crate) struct Way<'a> {
     pub tls: Tls,
     /// For the same name with or without its www.
     pub www: Tls,
+    /// Plain HTTP is sent to HTTPS, and nobody has said which certificate that has.
+    pub forced: bool,
 }
 
 impl Way<'_> {
@@ -109,7 +111,7 @@ impl Way<'_> {
 
         // from here on what the app sees
         let mut inner = cm.before.clone();
-        if self.tls == Tls::None && cm.force {
+        if (self.tls == Tls::None || self.forced) && cm.force {
             // something in front of nginr does the TLS
             inner.insert(0, block("@plain", &[], vec![set("protocol", &["http"])]));
             inner.insert(1, set("redir", &["@plain", "https://{host}{uri}", "308"]));
@@ -139,7 +141,7 @@ impl Way<'_> {
             nodes: inner.iter().cloned().chain([last]).collect(),
             imports: cm.imports.clone(),
             tls: self.tls.clone(),
-            http_too: cm.http_too,
+            http_too: cm.http_too || self.forced,
             client_ca: cm.client_ca.clone(),
         };
 
@@ -189,7 +191,8 @@ impl Way<'_> {
             };
             let to = format!("{{scheme}}://{h}{{uri}}");
             let mut r = rule(vec![], set("redir", &[&to, "308"]), 0);
-            (r.tls, r.conds, r.len) = (self.www.clone(), vec![], 1);
+            // an app that has this name itself comes first
+            (r.tls, r.conds, r.len) = (self.www.clone(), vec![], 0);
             r.nodes = r.nodes.split_off(r.nodes.len() - 1);
             r.host = Some(other);
             new.push(r);

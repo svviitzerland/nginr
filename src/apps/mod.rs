@@ -24,12 +24,13 @@ use crate::server::Server;
 use base64::Engine;
 use parking_lot::Mutex;
 use serde_json::Value;
+use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio_util::sync::CancellationToken;
 
 /// What stands where the file name of a directive is.
@@ -72,6 +73,9 @@ impl By {
 }
 
 static FOUND: LazyLock<Mutex<BTreeMap<By, Found>>> = LazyLock::new(Default::default);
+/// What each had found last, before anything was left out.
+static LAST: LazyLock<Mutex<BTreeMap<By, (String, u64, Instant)>>> =
+    LazyLock::new(Default::default);
 static VERSION: AtomicU64 = AtomicU64::new(0);
 /// The config that each was started with.
 static RUNNING: LazyLock<Mutex<BTreeMap<By, (String, CancellationToken)>>> =
@@ -100,16 +104,40 @@ pub fn any(g: &GlobalOptions) -> bool {
     By::ALL.iter().any(|b| b.on(g))
 }
 
+/// What an address is about: a name on the usual ports, which is one thing with TLS and
+/// without, or on another port.
+type Had = std::collections::HashSet<(String, Option<u16>)>;
+
+fn name(a: &str, ports: (u16, u16)) -> Option<(String, Option<u16>)> {
+    let a = crate::config::build::parse_address(a).ok()?;
+    if a.tcp || a.udp || a.egress || a.host.is_empty() {
+        return None;
+    }
+    let port = a.port.filter(|p| *p != ports.0 && *p != ports.1);
+    Some((a.host.to_ascii_lowercase(), port))
+}
+
+fn names(s: &SiteBlock, ports: (u16, u16)) -> impl Iterator<Item = (String, Option<u16>)> + '_ {
+    s.addresses.iter().filter_map(move |a| name(a, ports))
+}
+
 /// The sites of everything that was found last.
-pub fn sites(g: &GlobalOptions, snippets: &Snippets) -> Vec<SiteBlock> {
+/// `file` has those of the Nginrfile, which come first.
+pub fn sites(g: &GlobalOptions, snippets: &Snippets, file: &[SiteBlock]) -> Vec<SiteBlock> {
     let found = FOUND.lock();
     let on = By::ALL.iter().filter(|b| b.on(g));
     let mut out: Vec<SiteBlock> = Vec::new();
     for f in on.filter_map(|b| found.get(b)) {
         let mut new = compile(f, snippets, (g.http_port, g.https_port));
+        let ports = (g.http_port, g.https_port);
+        let had: Had = file
+            .iter()
+            .chain(&out)
+            .flat_map(|s| names(s, ports))
+            .collect();
         new.retain_mut(|s| {
-            let taken = |a: &String| out.iter().any(|o| o.addresses.contains(a));
-            s.addresses.retain(|a| !taken(a));
+            s.addresses
+                .retain(|a| name(a, ports).is_none_or(|n| !had.contains(&n)));
             !s.addresses.is_empty()
         });
         out.append(&mut new);
@@ -193,6 +221,30 @@ pub(crate) struct News {
 /// Put a new state in place. `told` is what was said last time, so that nothing is said
 /// twice. False if it could not be done.
 pub(crate) async fn take(server: &Arc<Server>, by: By, news: News, told: &mut Vec<String>) -> bool {
+    // what does not fit is looked for again only now and then, since that takes long with
+    // many apps, and Swarm is asked every two seconds
+    let raw = {
+        let now = server.current.load();
+        let own = now.doc.sites.iter().filter(|s| s.line > 0);
+        let own: Vec<_> = own.collect();
+        let (news, doc) = ((&news.found, &news.errors, &news.notes), &now.doc);
+        format!("{news:?}{own:?}{:?}{:?}", doc.global, doc.snippets.len())
+    };
+    let same = |l: &(String, u64, Instant)| {
+        l.0 == raw && l.1 == version() && l.2.elapsed() < Duration::from_secs(60)
+    };
+    if LAST.lock().get(&by).is_some_and(same) {
+        return true;
+    }
+    let done = put(server, by, news, told).await;
+    match done {
+        true => LAST.lock().insert(by, (raw, version(), Instant::now())),
+        false => LAST.lock().remove(&by),
+    };
+    done
+}
+
+async fn put(server: &Arc<Server>, by: By, news: News, told: &mut Vec<String>) -> bool {
     let News {
         mut found,
         mut errors,
@@ -217,7 +269,7 @@ pub(crate) async fn take(server: &Arc<Server>, by: By, news: News, told: &mut Ve
         }
     }
     for (of, a) in taken(by, &compile(&found, &now.doc.snippets, ports), &now) {
-        errors.push(format!("{a} is not served from here: {} has it", of.name()));
+        errors.push(format!("{a} is not served from here: {of} has it"));
     }
     let mut once = std::collections::HashSet::new();
     errors.retain(|e| once.insert(e.clone()));
@@ -239,10 +291,27 @@ pub(crate) async fn take(server: &Arc<Server>, by: By, news: News, told: &mut Ve
         served();
         return true;
     }
-    let sites = compile(&found, &now.doc.snippets, ports);
+    let mut sites = compile(&found, &now.doc.snippets, ports);
+    // an app can ask for a port that somebody else has. Then it goes without those
+    let port = |r: &Rule| r.host.as_ref().is_some_and(|h| h.contains(':'));
+    let mut less = found.clone();
+    less.rules.retain(|r| !port(r));
+    let less = (less.rules.len() < found.rules.len()).then_some(less);
     let old = FOUND.lock().insert(by, found);
     changed();
-    if let Err(e) = server.rebuild().await {
+    let mut built = server.rebuild().await;
+    if let (Err(e), Some(less)) = (&built, less) {
+        let e = format!("apps with a port of their own are not served: {e}");
+        if !told.contains(&e) {
+            tracing::error!("{name}: {e}");
+        }
+        told.push(e);
+        sites = compile(&less, &now.doc.snippets, ports);
+        FOUND.lock().insert(by, less);
+        changed();
+        built = server.rebuild().await;
+    }
+    if let Err(e) = built {
         tracing::error!("{name}: the new state is not used: {e}");
         let mut all = FOUND.lock();
         match old {
@@ -264,18 +333,23 @@ pub(crate) async fn take(server: &Arc<Server>, by: By, news: News, told: &mut Ve
     true
 }
 
-/// Addresses that one before this has already.
-fn taken(by: By, sites: &[SiteBlock], now: &Runtime) -> Vec<(By, String)> {
-    let all = FOUND.lock();
+/// Addresses that the Nginrfile or one before this has already, and who that is.
+fn taken(by: By, sites: &[SiteBlock], now: &Runtime) -> Vec<(&'static str, String)> {
     let ports = (now.global.http_port, now.global.https_port);
-    let before = all.iter().filter(|(b, _)| **b < by && b.on(&now.global));
-    before
-        .flat_map(|(b, f)| {
-            let theirs = compile(f, &now.doc.snippets, ports);
-            let theirs = theirs.into_iter().flat_map(|s| s.addresses);
-            theirs.map(|a| (*b, a))
-        })
-        .filter(|(_, a)| sites.iter().any(|s| s.addresses.contains(a)))
+    let all = FOUND.lock();
+    let mut had: HashMap<_, &'static str> = HashMap::new();
+    for s in &without(&now.doc).sites {
+        had.extend(names(s, ports).map(|n| (n, "the Nginrfile")));
+    }
+    for (b, f) in all.iter().filter(|(b, _)| **b < by && b.on(&now.global)) {
+        for s in compile(f, &now.doc.snippets, ports) {
+            names(&s, ports).for_each(|n| {
+                had.entry(n).or_insert(b.name());
+            });
+        }
+    }
+    let ours = sites.iter().flat_map(|s| &s.addresses);
+    ours.filter_map(|a| Some((*had.get(&name(a, ports)?)?, a.clone())))
         .collect()
 }
 
@@ -332,6 +406,19 @@ pub(crate) struct Rule {
     pub tls: Tls,
     pub http_too: bool,
     pub client_ca: Option<(PathBuf, &'static str)>,
+}
+
+impl Rule {
+    /// The same requests with an error for an answer. Without a rule they would go to the
+    /// next one of the host, and that one may be open.
+    fn shut(&self) -> Rule {
+        Rule {
+            nodes: options::Common::broken().instead.into_iter().collect(),
+            imports: Vec::new(),
+            client_ca: None,
+            ..self.clone()
+        }
+    }
 }
 
 /// A port, or a name on it, that goes to pods as it comes.
@@ -461,7 +548,15 @@ pub(crate) fn compile(all: &Found, snippets: &Snippets, ports: (u16, u16)) -> Ve
     // by host, port, and whether that port is for TLS
     type At<'a> = (Option<&'a str>, Option<u16>, bool);
     let mut hosts: BTreeMap<At, Vec<&Rule>> = BTreeMap::new();
-    for r in all.rules.iter().filter(|r| missing(r, snippets).is_none()) {
+    let rules: Vec<Cow<Rule>> = all
+        .rules
+        .iter()
+        .map(|r| match missing(r, snippets) {
+            Some(_) => Cow::Owned(r.shut()),
+            None => Cow::Borrowed(r),
+        })
+        .collect();
+    for r in rules.iter().map(|r| &**r) {
         let tls = r.port.is_some() && r.tls != Tls::None;
         let of = hosts.entry((r.host.as_deref(), r.port, tls));
         of.or_default().push(r);
@@ -493,6 +588,16 @@ pub(crate) fn compile(all: &Found, snippets: &Snippets, ports: (u16, u16)) -> Ve
             for n in r.imports.iter().flat_map(|name| &snippets[name]) {
                 // these belong to the site, not to a path of it
                 match ["tls", "log", "handle_errors", "bind"].contains(&n.name.as_str()) {
+                    // one can bring the certificate and one who may come in
+                    true if n.name == "tls" => {
+                        let alike = |x: &Node| {
+                            x.name == n.name
+                                && serde_json::to_value(x).ok() == serde_json::to_value(n).ok()
+                        };
+                        if !site.iter().any(alike) {
+                            site.push(n.clone());
+                        }
+                    }
                     true if site.iter().any(|x| x.name == n.name) => {}
                     true => site.push(n.clone()),
                     false => taken.push(n.clone()),
@@ -533,13 +638,18 @@ pub(crate) fn compile(all: &Found, snippets: &Snippets, ports: (u16, u16)) -> Ve
         let mut ca = rules.iter().filter_map(|r| r.client_ca.as_ref());
         let first = ca.clone().next();
         let ca = ca.find(|(_, m)| *m == "require_and_verify").or(first);
-        if !site.iter().any(|n| n.name == "tls") {
+        let source =
+            |n: &Node| !n.args.is_empty() || n.children().iter().any(|c| c.name != "client_auth");
+        let has = site.iter().any(|n| n.name == "tls" && source(n));
+        {
             let ask = ca.map(|(p, mode)| {
                 let p = p.to_string_lossy();
                 let how = vec![set("mode", &[mode]), set("trust_pool", &["file", &p])];
                 vec![block("client_auth", &[], how)]
             });
             match tls {
+                _ if has && ask.is_none() => {}
+                _ if has => site.push(node("tls", &[], ask)),
                 Some(Tls::Files(c, k)) => {
                     let (c, k) = (c.to_string_lossy(), k.to_string_lossy());
                     site.push(node("tls", &[&c, &k], ask));
@@ -640,9 +750,28 @@ pub(crate) fn fit(
     let Err(e) = check(good) else { return };
     good.rules.truncate(had.0);
     good.streams.truncate(had.1);
-    if let [(name, _)] = parts {
+    if let [(name, p)] = parts {
         let e = e.trim_start_matches(&format!("{FILE}:0: "));
         errors.push(format!("{name} is not served: {e}"));
+        // only where the host has something else that would answer
+        let there = |r: &&Rule| {
+            good.rules
+                .iter()
+                .any(|g| g.host == r.host && g.port == r.port)
+        };
+        let shut: Vec<Rule> = p.rules.iter().filter(there).map(Rule::shut).collect();
+        for tls in [true, false] {
+            good.rules.extend(shut.iter().cloned().map(|mut r| {
+                if !tls {
+                    r.tls = Tls::None;
+                }
+                r
+            }));
+            if shut.is_empty() || check(good).is_ok() {
+                return;
+            }
+            good.rules.truncate(had.0);
+        }
         return;
     }
     let (a, b) = parts.split_at(parts.len() / 2);

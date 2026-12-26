@@ -131,7 +131,11 @@ async fn refresh(server: &Arc<Server>, cfg: &Cfg, told: &mut Vec<String>) -> Res
     let mut read: Vec<Result<App, String>> =
         items(&all).flat_map(|v| container(v, cfg, &ours)).collect();
 
-    let info = api.get("/info").await.unwrap_or_default();
+    // a proxy for the socket may not allow it. Any other error is one, and the sites stay
+    let info = match api.get("/info").await {
+        Err(e) if e.contains("403") || e.contains("404") => Value::Null,
+        i => i?,
+    };
     let swarm = info["Swarm"]["ControlAvailable"] == true;
     if swarm {
         // `tasks` first: a service that is gone by then has none
@@ -163,8 +167,12 @@ type Net = (String, String);
 fn networks(v: &Value) -> Vec<Net> {
     let all = v["NetworkSettings"]["Networks"].as_object();
     let all = all.into_iter().flatten();
-    all.map(|(k, n)| (k.clone(), n["IPAddress"].as_str().unwrap_or("").into()))
-        .collect()
+    let of = |n: &Value, k: &str| n[k].as_str().filter(|a| !a.is_empty()).map(str::to_string);
+    all.map(|(k, n)| {
+        let ip = of(n, "IPAddress").or_else(|| of(n, "GlobalIPv6Address"));
+        (k.clone(), ip.unwrap_or_default())
+    })
+    .collect()
 }
 
 /// Those of a task.
@@ -225,7 +233,10 @@ fn container(v: &Value, cfg: &Cfg, ours: &[String]) -> Vec<Result<App, String>> 
         let want = a.get("network").or(cfg.network.as_deref());
         let ip = pick(&networks(v), want, ours);
         let at = port.and_then(|p| Ok(format!("{}:{p}", ip?)));
-        a.ups = vec![at.map_err(|e| format!("{name} is not served: {e}"))?];
+        match at {
+            Ok(at) => a.ups = vec![at],
+            Err(e) => a.wrong = Some(e),
+        }
         Ok(a)
     })
     .collect()
@@ -241,20 +252,18 @@ fn service(
 ) -> Vec<Result<App, String>> {
     let name = v["Spec"]["Name"].as_str().unwrap_or("?");
     let all = App::read(name, texts(&v["Spec"]["Labels"])).into_iter();
-    all.map(|mut a| {
+    let where_to = |a: &App| -> Result<Vec<String>, String> {
         let open = || items(&v["Endpoint"]["Ports"]).filter(|p| p["Protocol"] == "tcp");
         let number = |p: &Value, k: &str| -> Option<u16> { p[k].as_u64()?.try_into().ok() };
-        let bad = |e: String| format!("{name} is not served: {e}");
         let port = a.port(open().filter_map(|p| number(p, "TargetPort")));
-        let port = port.map_err(bad)?;
+        let port = port?;
         if !inside {
             // from here only published ports can be reached
             let p = open().find(|p| number(p, "TargetPort") == Some(port));
-            let p = p.and_then(|p| number(p, "PublishedPort")).ok_or_else(|| {
-                bad("run nginr as a service in the same network, or publish its port".into())
-            })?;
-            a.ups = vec![format!("127.0.0.1:{p}")];
-            return Ok(a);
+            let p = p
+                .and_then(|p| number(p, "PublishedPort"))
+                .ok_or("run nginr as a service in the same network, or publish its port")?;
+            return Ok(vec![format!("127.0.0.1:{p}")]);
         }
         let run = items(tasks).filter(|t| {
             // one that is to stop still runs for a moment, and one with a health check counts
@@ -265,8 +274,14 @@ fn service(
         });
         let want = a.get("network").or(cfg.network.as_deref());
         let ips = run.map(|t| pick(&attached(t), want, ours));
-        let ips = ips.collect::<Result<Vec<_>, _>>().map_err(bad)?;
-        a.ups = ips.iter().map(|ip| format!("{ip}:{port}")).collect();
+        let ips = ips.collect::<Result<Vec<_>, _>>()?;
+        Ok(ips.iter().map(|ip| format!("{ip}:{port}")).collect())
+    };
+    all.map(|mut a| {
+        match where_to(&a) {
+            Ok(ups) => a.ups = ups,
+            Err(e) => a.wrong = Some(e),
+        }
         Ok(a)
     })
     .collect()
@@ -289,8 +304,10 @@ mod tests {
             "Ports": [{"PrivatePort": 9000, "Type": "tcp"}, {"PrivatePort": 3000, "Type": "tcp"}],
             "NetworkSettings": {"Networks": {"a_web": {"IPAddress": "172.18.0.2"}, "b": {"IPAddress": "172.19.0.2"}}}});
         let mut all = container(&v, &cfg(), &["b".into()]);
-        all.pop()
-            .map_or(Ok(String::new()), |a| Ok(a?.ups.join(" ")))
+        all.pop().map_or(Ok(String::new()), |a| {
+            let a = a?;
+            a.wrong.map_or(Ok(a.ups.join(" ")), Err)
+        })
     }
 
     #[test]

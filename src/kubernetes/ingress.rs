@@ -29,9 +29,13 @@ fn services(c: &Cluster, cfg: &Cfg) -> Vec<(Key, Value)> {
     for (k, v) in c.of(Kind::Service).filter(|_| cfg.services) {
         let n = Notes::of(v);
         let Some(hosts) = n.get("host") else { continue };
-        let port = n.get("port").and_then(|p| p.parse::<u16>().ok());
-        let port = port.map_or(v["spec"]["ports"][0]["port"].clone(), Value::from);
-        let to = json!({"service": {"name": k.1, "port": {"number": port}}});
+        // a number or a name. What is neither has no port, and that is said
+        let port = match n.get("port").map(|p| (p, p.parse::<u16>())) {
+            None => json!({"number": v["spec"]["ports"][0]["port"]}),
+            Some((_, Ok(p))) => json!({"number": p}),
+            Some((p, _)) => json!({"name": p}),
+        };
+        let to = json!({"service": {"name": k.1, "port": port}});
         let path =
             json!({"path": n.get("path").unwrap_or("/"), "pathType": "Prefix", "backend": to});
         let rules: Vec<Value> = split(hosts)
@@ -204,7 +208,39 @@ impl One<'_> {
         Ok(())
     }
 
+    /// A path that can not be served is closed. Without a rule of its own its requests would
+    /// go to the next one of the host, which may be open.
     fn path(
+        &mut self,
+        host: Option<&str>,
+        path: &Value,
+        wrong: &mut dyn FnMut(String),
+    ) -> Result<(), String> {
+        let done = self.serve(host, path, wrong);
+        if done.is_err() && !self.cm.through && host.is_none_or(|h| check_host(h).is_ok()) {
+            let host = host.map(str::to_ascii_lowercase);
+            let tls = host.as_ref().map_or(Tls::None, |h| self.tls(h, wrong));
+            let way = Way {
+                name: self.full,
+                path: path["path"].as_str().unwrap_or("/"),
+                exact: path["pathType"] == "Exact",
+                main: Vec::new(),
+                second: None,
+                www: tls.clone(),
+                tls,
+                host,
+                forced: false,
+            };
+            let shut = Common {
+                regex: self.cm.regex || self.cm.rewrite.as_ref().is_some_and(|r| r.contains('$')),
+                ..Common::broken()
+            };
+            self.out.extend(way.rules(&shut).unwrap_or_default());
+        }
+        done
+    }
+
+    fn serve(
         &mut self,
         host: Option<&str>,
         path: &Value,
@@ -244,13 +280,24 @@ impl One<'_> {
             Some(bare) => bare.to_string(),
             None => format!("www.{h}"),
         });
+        let mut tls = host.as_ref().map_or(Tls::None, |h| self.tls(h, wrong));
+        // ingress-nginx has a certificate of its own for a host without `tls`
+        let forced = cm.force && tls == Tls::None && host.is_some();
+        if forced {
+            tls = Tls::Internal;
+            let h = host.as_deref().unwrap_or("");
+            wrong(format!(
+                "{h} is sent to HTTPS and has no tls, so its certificate is one that nobody trusts"
+            ));
+        }
         let new = Way {
             name: self.full,
             path: raw,
             exact: path["pathType"] == "Exact",
             main: of(&path["backend"])?,
             second: second.transpose()?,
-            tls: host.as_ref().map_or(Tls::None, |h| self.tls(h, wrong)),
+            tls,
+            forced,
             www: www.map_or(Tls::None, |h| self.tls(&h, &mut |_| {})),
             host,
         };
