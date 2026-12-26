@@ -340,7 +340,7 @@ respond /health "ok" 200</code></pre>
 <details id="load-balancing-cpu-and-memory-of-the-machines"><summary>CPU and memory of the machines</summary>
 <pre><code>NGINR_AGENT_KEY=&lt;key&gt; nginr agent</code></pre>
 <pre><code>lb_policy smart {
-	agent {env.NGINR_AGENT_KEY}
+	agent {$NGINR_AGENT_KEY}
 }</code></pre>
 <p>The first line runs on each machine of the app, with the key that nginr has too, such as from <code>openssl rand -hex 32</code>. It answers on UDP port 7401 and only to who has the key. Without an answer <code>smart</code> goes on without it.</p>
 </details>

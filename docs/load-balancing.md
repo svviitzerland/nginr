@@ -54,7 +54,7 @@ NGINR_AGENT_KEY=<the key> nginr agent
 ```
 reverse_proxy 10.0.0.5:3000 10.0.0.6:3000 {
 	lb_policy smart {
-		agent {env.NGINR_AGENT_KEY}
+		agent {$NGINR_AGENT_KEY}
 	}
 }
 ```

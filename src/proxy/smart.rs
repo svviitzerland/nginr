@@ -290,7 +290,13 @@ impl Agents {
                 ("agent", _) => return Err(e("usage: agent <key> [port]".into())),
                 _ => return Err(e(format!("lb_policy smart has no {}", c.name))),
             };
-            let key = Key::new(&crate::config::lexer::expand_env(key)).map_err(e)?;
+            // `{$NAME}` is filled in already
+            let name = key.strip_prefix("{env.").and_then(|k| k.strip_suffix('}'));
+            let key = match name {
+                Some(n) => &std::env::var(n).map_err(|_| e(format!("{n} is not set")))?,
+                None => key,
+            };
+            let key = Key::new(key).map_err(e)?;
             agents = Some(Agents { key, port });
         }
         Ok(agents)

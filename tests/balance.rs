@@ -231,6 +231,16 @@ fn what_an_agent_needs() {
     ] {
         load(good).unwrap();
     }
+    // both ways to name a variable, with one that is there and too short to be a key
+    for way in ["{env.CARGO_PKG_NAME}", "{$CARGO_PKG_NAME}"] {
+        let e = load(&format!("smart {{\nagent {way}\n}}")).unwrap_err();
+        assert!(e.contains("32 letters"), "{e}");
+    }
+    assert!(
+        load("smart {\nagent {env.NOT_THERE}\n}")
+            .unwrap_err()
+            .contains("NOT_THERE")
+    );
     for bad in [
         "smart {\nagent short\n}",
         "smart {\nagent\n}",
