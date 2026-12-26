@@ -209,9 +209,53 @@ ${r.ports.map(([n, p, u]) => `    - { name: ${n}, port: ${p}${u ? `, protocol: $
   view.want = window.RECIPES['Who gets in'][0];
   press(chips, chips.find(c => c.textContent === view.want.name));
 
+  // all there is, by the name it has in this place
+  const WORD = { works: 'Works', skip: 'Not needed', stop: 'By hand', not: 'Not yet' };
+  const list = $('[data-list]');
+  const search = $('[data-search]');
+  const tabs = all('[data-show]');
+  const unneeded = window.NOT_NEEDED.flatMap(([group, why, names]) => names.map(k => [k, 'skip', group, why]));
+  let which = 'options';
+  const rowsOf = () => {
+    if (which === 'gateway') return window.GATEWAY;
+    const only = kube() ? window.BOX_ONLY : window.KUBE_ONLY.concat('ignore');
+    const own = window.OPTIONS.filter(([k, s]) => (kube() || s === 'works') && !only.includes(k.replace('nginr/', '')));
+    return kube() ? own.concat(unneeded) : own;
+  };
+  const called = k => {
+    if (which === 'gateway') return k;
+    const name = k.replace('nginr/', '');
+    return kube() ? `nginr/${name}` : name === 'host' ? 'nginr' : `nginr.${name}`;
+  };
+  const look = fresh => {
+    $('.tools .tabs').hidden = !kube();
+    if (!kube()) which = 'options';
+    press(tabs, tabs.find(b => b.dataset.show === which));
+    const words = search.value.toLowerCase().split(/\s+/).filter(Boolean);
+    const every = rowsOf();
+    const rows = every.filter(([k, , group, about]) => { const t = `${called(k)} ${group} ${about}`.toLowerCase(); return words.every(w => t.includes(w) || k.includes(w.replace(/^.*[./](?=.)/, ''))); });
+    list.replaceChildren();
+    if (fresh) list.scrollTop = 0;
+    // what works comes first in each group, and what nobody needs is only found
+    const shown = words.length ? rows : rows.filter(([, s]) => s !== 'skip');
+    new Set(shown.map(r => r[2])).forEach(group => {
+      list.append(make('h3', '', group));
+      shown.filter(r => r[2] === group).forEach(([k, s, , about]) => {
+        const row = make('div', 'row');
+        row.append(make('code', '', called(k)), make('span', '', about), make('b', `state ${s}`, WORD[s]));
+        list.append(row);
+      });
+    });
+    if (!shown.length) list.append(make('p', 'none', 'Nothing found. Try another word, or write it as a snippet and use import.'));
+    const skipped = every.filter(([, s]) => s === 'skip').length;
+    $('[data-count]').textContent = words.length ? `${shown.length} found` : `${every.filter(([, s]) => s === 'works').length} work${skipped ? `, and ${skipped} settings of ingress-nginx are not needed anymore` : ''}.`;
+  };
+  follow.push(() => look(true));
+  tabs.forEach(b => b.addEventListener('click', () => { which = b.dataset.show; look(true); }));
+  search.addEventListener('input', () => look(true));
+
   // what becomes of what somebody has now
   const NGINX = 'nginx.ingress.kubernetes.io/';
-  const WORD = { works: 'Works', skip: 'Not needed', stop: 'By hand', not: 'Unknown' };
   const known = new Map(window.OPTIONS.map(([k, state, , about]) => [k.replace('nginr/', ''), [state, about]]));
   window.NOT_NEEDED.forEach(([, why, names]) => names.forEach(k => known.set(k, ['skip', why])));
   const nginx = text => {

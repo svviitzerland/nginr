@@ -90,6 +90,17 @@
   </div>
 </section>
 
+<section class="wrap band" id="options">
+  <h2>What is supported?</h2>
+  <p class="say">Search for what you need, or for a setting you use today.</p>
+  <div class="tools">
+    <input type="search" class="search" data-search placeholder="Try login, upload or cookie" aria-label="Search in all options" autocomplete="off" spellcheck="false">
+    <div class="tabs" role="group" aria-label="Which list" hidden><button type="button" data-show="options" aria-pressed="true">On an app</button><button type="button" data-show="gateway" aria-pressed="false">Gateway API</button></div>
+  </div>
+  <div class="list" data-list tabindex="0" role="region" aria-label="Options"></div>
+  <p class="say small" data-count aria-live="polite"></p>
+</section>
+
 <section class="wrap band" id="from">
   <h2>What gets simpler with nginr</h2>
   <div class="tabs from" role="group" aria-label="What you use now"><button type="button" data-from="traefik" aria-pressed="false"><svg viewBox="0 0 24 24" aria-hidden="true" data-logo="traefik"></svg>Traefik</button><button type="button" data-from="nginx" aria-pressed="true"><svg viewBox="0 0 24 24" aria-hidden="true" data-logo="nginx"></svg>ingress-nginx</button></div>
@@ -105,7 +116,6 @@
 <section class="wrap band" id="more">
   <h2>Read on</h2>
   <div class="onward">
-    <a href="../docs/#options"><b>Every option</b><span>All lines you can put on an app</span></a>
     <a href="../docs/#kubernetes" data-only="kubernetes"><b>Kubernetes in detail</b><span>Gateway API, replicas and rights</span></a>
     <a href="../docs/#containers" data-only="other"><b><i data-name></i> in detail</b><span>Networks, rights and health</span></a>
     <a href="../docs/#elsewhere"><b>Somewhere else</b><span>ECS, Fly or a script of your own</span></a>
