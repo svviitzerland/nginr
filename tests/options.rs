@@ -55,11 +55,19 @@ struct App {
 impl App {
     async fn new(name: &str) -> Arc<App> {
         // one that no other test had, since nginr remembers how an address did
-        App::on(name, free_port()).await
+        loop {
+            // and somebody else can be faster
+            if let Ok(l) = TcpListener::bind(("127.0.0.1", free_port())).await {
+                return App::with(name, l);
+            }
+        }
     }
 
     async fn on(name: &str, port: u16) -> Arc<App> {
-        let l = TcpListener::bind(("127.0.0.1", port)).await.unwrap();
+        App::with(name, TcpListener::bind(("127.0.0.1", port)).await.unwrap())
+    }
+
+    fn with(name: &str, l: TcpListener) -> Arc<App> {
         let app = Arc::new(App {
             port: l.local_addr().unwrap().port(),
             says: Default::default(),
