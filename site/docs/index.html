@@ -56,7 +56,7 @@
 <main id="main" class="wrap">
   <button class="btn plain doc-menu" type="button" aria-expanded="false">Sections</button>
   <div class="docs">
-    <aside class="side" aria-label="Docs"><a class="first" href="#introduction">All topics</a><h2>Start</h2><a href="#install">Install</a><a href="#quick-start">Your first site</a><a href="#service">Run it as a service</a><a href="#with-an-ai">Let an AI write it</a><a href="#migrate">Move to nginr</a><h2>Sites and apps</h2><a href="#reverse-proxy">Put an app online</a><a href="#static-files">Show files</a><a href="#matchers">Rules for some paths</a><a href="#redirects">Redirects</a><a href="#load-balancing">Several copies of an app</a><a href="#health-checks">Health checks</a><a href="#php">PHP</a><a href="#headers">Headers</a><a href="#compression">Smaller answers</a><a href="#cache">Keep answers</a><a href="#tcp">TCP and UDP</a><h2>Platforms</h2><a href="#kubernetes">Kubernetes</a><a href="#containers">Compose, Swarm and Nomad</a><a href="#options">Options for apps</a><a href="#elsewhere">Somewhere else</a><h2>Safety</h2><a href="#https">HTTPS</a><a href="#access">Limits and passwords</a><a href="#login">Login</a><a href="#countries">Countries</a><a href="#waf">Firewall</a><a href="#bans">Bans and bots</a><a href="#mtls">Client certificates</a><a href="#security">How nginr stays safe</a><h2>AI</h2><a href="#ai">One address for AI</a><a href="#ai-names">Limits and backup models</a><a href="#egress">The way out</a><h2>Day to day</h2><a href="#zero-downtime">Change and update</a><a href="#logging">Logs</a><a href="#admin">Numbers and status</a><a href="#interface">Web interface</a><a href="#site-command">Sites by command</a><a href="#plugins">Plugins</a><h2>Look up</h2><a href="#nginrfile">The Nginrfile</a><a href="#addresses">Site addresses</a><a href="#placeholders">Placeholders</a><a href="#global-options">Global options</a><a href="#cli">Commands</a><a href="#benchmarks">Benchmarks</a></aside>
+    <aside class="side" aria-label="Docs"><a class="first" href="#introduction">All topics</a><h2>Start</h2><a href="#install">Install</a><a href="#quick-start">Your first site</a><a href="#service">Run it as a service</a><a href="#with-an-ai">Let an AI write it</a><a href="#migrate">Move to nginr</a><h2>Sites and apps</h2><a href="#reverse-proxy">Put an app online</a><a href="#tunnel">An app at home</a><a href="#static-files">Show files</a><a href="#matchers">Rules for some paths</a><a href="#redirects">Redirects</a><a href="#load-balancing">Several copies of an app</a><a href="#health-checks">Health checks</a><a href="#php">PHP</a><a href="#headers">Headers</a><a href="#compression">Smaller answers</a><a href="#cache">Keep answers</a><a href="#tcp">TCP and UDP</a><h2>Platforms</h2><a href="#kubernetes">Kubernetes</a><a href="#containers">Compose, Swarm and Nomad</a><a href="#options">Options for apps</a><a href="#elsewhere">Somewhere else</a><h2>Safety</h2><a href="#https">HTTPS</a><a href="#access">Limits and passwords</a><a href="#login">Login</a><a href="#countries">Countries</a><a href="#waf">Firewall</a><a href="#bans">Bans and bots</a><a href="#mtls">Client certificates</a><a href="#security">How nginr stays safe</a><h2>AI</h2><a href="#ai">One address for AI</a><a href="#ai-names">Limits and backup models</a><a href="#egress">The way out</a><h2>Day to day</h2><a href="#zero-downtime">Change and update</a><a href="#logging">Logs</a><a href="#admin">Numbers and status</a><a href="#notify">Messages</a><a href="#interface">Web interface</a><a href="#site-command">Sites by command</a><a href="#plugins">Plugins</a><h2>Look up</h2><a href="#nginrfile">The Nginrfile</a><a href="#addresses">Site addresses</a><a href="#placeholders">Placeholders</a><a href="#global-options">Global options</a><a href="#cli">Commands</a><a href="#benchmarks">Benchmarks</a></aside>
     <article class="prose"><section id="introduction"><h1>What do you want to do?</h1>
 <p class="lead">Pick one, or search for a word.</p>
 <ul class="tasks">
@@ -236,6 +236,24 @@ reverse_proxy unix//run/app.sock</code></pre>
 }</code></pre>
 <p>The status stays. In the block it is <code>{err.status_code}</code>.</p>
 </details>
+</section><section id="tunnel" data-also="tunnel home router nat cgnat cloudflared ngrok frp vps homelab"><h2>An app at home <sup class="flag">Experimental</sup></h2>
+<p class="lead">Show an app that runs behind your router. You open no port at home.</p>
+<p>You need nginr on a server that everybody can reach, and nginr at home. Make one key for both with <code>openssl rand -hex 32</code>.</p>
+<p>On the server:</p>
+<pre><code>{
+	tunnel home {$TUNNEL_KEY}
+}
+cloud.example.com {
+	reverse_proxy tunnel/home
+}</code></pre>
+<p>At home:</p>
+<pre><code>NGINR_TUNNEL_KEY=&lt;the key&gt; nginr tunnel cloud.example.com --name home --to localhost:8080</code></pre>
+<details id="tunnel-good-to-know"><summary>Good to know</summary>
+<p>Visitors see the address of the server and never the one at home. The server passes requests on and can read them, like any reverse proxy, so use one that you trust.</p>
+<p>The server reaches only what <code>--to</code> names. A key that you change or take out ends its connections with the next reload.</p>
+<p>HTTP and WebSockets go through it. <code>tcp/</code> and <code>udp/</code> sites do not (yet).</p>
+</details>
+<p><a href="https://github.com/svviitzerland/nginr/blob/main/docs/tunnel.md">Full guide</a></p>
 </section><section id="static-files" data-also="static html folder spa single page browse error page"><h2>Show files</h2>
 <p class="lead">Name the folder. Caching in the browser and resumed downloads work by themselves.</p>
 <pre><code>example.com {
@@ -936,6 +954,22 @@ nginr stop       # finish what is running, then exit</code></pre>
 <tr><td><code>POST /load</code></td><td>Use a new config</td></tr>
 </table></div>
 <p>To see them from elsewhere, put <code>metrics</code> or <code>status</code> in a site. Both tell a lot about your setup, so add <code>allow</code> or <code>basic_auth</code>.</p>
+</section><section id="notify" data-also="alert notification telegram discord slack ntfy webhook down expire"><h2>Messages <sup class="flag">Experimental</sup></h2>
+<p class="lead">nginr writes to you when an app is down, a certificate runs out or a <a href="#tunnel">tunnel</a> is lost.</p>
+<pre><code>{
+	notify telegram {$BOT_TOKEN} {$CHAT_ID}
+}</code></pre>
+<p>Then send a test with <code>nginr notify</code>. It also takes <code>discord</code>, <code>slack</code>, <code>ntfy</code> and <code>webhook</code>, each with an address.</p>
+<details id="notify-choose-what-you-hear"><summary>Choose what you hear</summary>
+<pre><code>notify discord {$DISCORD_WEBHOOK} {
+	on app certificate
+	on errors 20 in 5m
+	on bans 10 in 5m
+	after 3m
+}</code></pre>
+<p>With <code>on</code> only what you write counts. <code>errors</code> are answers of 500 and above, and <code>waf</code> counts what the firewall refused. <code>after</code> is how long something has to be down first, a minute if you do not say.</p>
+</details>
+<p><a href="https://github.com/svviitzerland/nginr/blob/main/docs/notify.md">Full guide</a></p>
 </section><section id="interface" data-also="ui dashboard gui browser panel"><h2>Web interface</h2>
 <p class="lead">Sites, AI, safety and users in your browser.</p>
 <pre><code>sudo nginr add ui</code></pre>
@@ -1029,6 +1063,8 @@ example.com, www.example.com {
 	proxy_protocol 10.0.0.0/8    # balancers that send a PROXY header
 	docker                       # sites from container labels
 	acme_dns cloudflare {$CF_TOKEN}
+	tunnel home {$TUNNEL_KEY}    # who may connect from home
+	notify ntfy https://ntfy.sh/my-topic
 	servers {
 		protocols h1 h2          # add h3 for HTTP/3, h2c for HTTP/2 without TLS
 		timeouts {
@@ -1056,6 +1092,8 @@ example.com, www.example.com {
 <tr><td><code>nginr site</code></td><td><code>add</code>, <code>remove</code> and <code>list</code> <a href="#site-command">sites</a> while it runs</td></tr>
 <tr><td><code>nginr ai</code></td><td><code>add</code>, <code>remove</code>, <code>model</code>, <code>key</code> and <code>list</code> for <a href="#ai">AI</a></td></tr>
 <tr><td><code>nginr ui</code></td><td><code>password</code>, <code>list</code> and <code>remove</code> for users of the <a href="#interface">web interface</a></td></tr>
+<tr><td><code>nginr tunnel</code></td><td>Make <a href="#tunnel">an app at home</a> reachable</td></tr>
+<tr><td><code>nginr notify</code></td><td>Send a test <a href="#notify">message</a></td></tr>
 <tr><td><code>nginr hash-password</code></td><td>Make a hash for <code>basic_auth</code></td></tr>
 <tr><td><code>nginr trust</code></td><td>Trust the certificates that nginr signs itself</td></tr>
 <tr><td><code>nginr version</code></td><td>Print the version</td></tr>
