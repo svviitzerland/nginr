@@ -390,9 +390,24 @@ async fn sites_without_the_config() {
         text.contains(r#"{"name":"t","up":false}"#) && !text.contains(key),
         "{text}"
     );
-    // a port is for the command line
-    let v =
-        json!({"address": format!("tcp/:{}", free_port()), "kind": "stream", "to": ["tunnel/t"]});
+    // a port can only lead into a tunnel, and into one that is there
+    let p = format!("tcp/:{}", free_port());
+    for bad in [
+        json!([&to]),
+        json!(["localhost:22"]),
+        json!(["tunnel/t/ssh", "localhost:22"]),
+        json!(["tunnel/x/ssh"]),
+        json!(["tunnel/../ssh"]),
+        json!([]),
+    ] {
+        let v = json!({"address": p, "kind": "stream", "to": bad, "shows_key": true});
+        assert_eq!(put(v).await.status(), 400, "{bad}");
+    }
+    let mut v = json!({"address": p, "kind": "stream", "to": ["tunnel/t/ssh"]});
+    assert_eq!(put(v.clone()).await.status(), 200);
+    // and is not pointed elsewhere later
+    v["was"] = json!(p);
+    v["to"] = json!(["localhost:22"]);
     assert_eq!(put(v).await.status(), 400);
 
     // the interface at another address, and who hears of trouble, are for the command line
