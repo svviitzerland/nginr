@@ -1,6 +1,6 @@
-# Plugins (experimental)
+# Plugins
 
-> Plugins are new. The commands and the interface below may still change, and a plugin may have to be installed again after an update of nginr. [Tell us](https://github.com/svviitzerland/nginr/issues) how it works for you.
+> After an update of nginr a plugin may have to be installed again.
 
 nginr has most things built in. What only some people need, like a login with Google or the API of a DNS provider, comes as a plugin.
 

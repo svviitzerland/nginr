@@ -17,11 +17,11 @@
   // account and that nobody has told us yet how it went with a real one.
   const WORDS = {
     ui: ['page', 'Sites, AI, safety and users in your browser, with a light and a dark look.'],
-    oidc: ['login', 'Visitors log in with Google, Keycloak, Authentik and others.', 1],
-    hetzner: ['names', 'Certificates for domains whose DNS is at Hetzner.', 1],
-    netcup: ['names', 'Certificates for domains whose DNS is at netcup.', 1],
-    route53: ['names', 'Certificates for domains whose DNS is at Amazon Route 53.', 1],
-    duckdns: ['names', 'A free name for a server at home, also when its address changes.', 1],
+    oidc: ['login', 'Visitors log in with Google, Keycloak, Authentik and others.'],
+    hetzner: ['names', 'Certificates for domains whose DNS is at Hetzner.'],
+    netcup: ['names', 'Certificates for domains whose DNS is at netcup.'],
+    route53: ['names', 'Certificates for domains whose DNS is at Amazon Route 53.'],
+    duckdns: ['names', 'A free name for a server at home, also when its address changes.'],
     'cloudflare-ips': ['lists', 'The addresses of Cloudflare, kept up to date, for sites behind it.'],
     'spamhaus-drop': ['lists', 'Networks run by criminals, by the Spamhaus Project. Block them all at once.'],
   };
@@ -122,7 +122,6 @@
     const about = make('p', 'about', words(p));
     const facts = make('p', 'reach', `Can only reach ${new Intl.ListFormat('en').format(hosts(p)) || 'nothing outside'}.`);
     const more = [];
-    if (WORDS[p.name]?.[2]) more.push(make('p', 'reach', 'Not tested with a real account (yet).'));
     if (!official(p) && p.by) more.push(make('p', 'reach', `Made by ${p.by}.`));
     const cmd = make('div', 'cmd');
     const copy = make('button', 'copy', 'Copy');

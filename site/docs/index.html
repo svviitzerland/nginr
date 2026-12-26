@@ -671,7 +671,7 @@ request_body {
 }</code></pre>
 <p>A service such as Authelia is asked before every request. With a 2xx the visitor goes on, and any other answer goes to the browser. If the service is down nobody gets in.</p>
 <details id="login-with-google-or-keycloak-without-a-service"><summary>With Google or Keycloak, without a service</summary>
-<p>The <a href="#plugins">plugin</a> <code>oidc</code> does the login. Plugins are experimental.</p>
+<p>The <a href="#plugins">plugin</a> <code>oidc</code> does the login.</p>
 <pre><code>sudo nginr add oidc</code></pre>
 <pre><code>app.example.com {
 	plugin oidc https://accounts.google.com {$ID} {$SECRET} {
@@ -825,7 +825,7 @@ challenge @pages {
 <p>The admin API listens on localhost only and refuses a foreign Host or Origin, which stops DNS rebinding.</p>
 </details>
 <p>Found a hole? Please <a href="https://github.com/svviitzerland/nginr/blob/main/SECURITY.md">report it privately</a>.</p>
-</section><section id="ai" data-also="llm openai anthropic claude gpt gemini ollama gateway key"><h2>One address for AI <sup class="flag ai">Experimental</sup></h2>
+</section><section id="ai" data-also="llm openai anthropic claude gpt gemini ollama gateway key"><h2>One address for AI</h2>
 <p class="lead">Your apps talk to nginr, and nginr talks to Claude, GPT, Gemini or the model on your own machine.</p>
 <pre><code>ai.example.com {
 	ai
@@ -931,7 +931,7 @@ nginr stop       # finish what is running, then exit</code></pre>
 <tr><td><code>POST /load</code></td><td>Use a new config</td></tr>
 </table></div>
 <p>To see them from elsewhere, put <code>metrics</code> or <code>status</code> in a site. Both tell a lot about your setup, so add <code>allow</code> or <code>basic_auth</code>.</p>
-</section><section id="interface" data-also="ui dashboard gui browser panel"><h2>Web interface <sup class="flag">Experimental</sup></h2>
+</section><section id="interface" data-also="ui dashboard gui browser panel"><h2>Web interface</h2>
 <p class="lead">Sites, AI, safety and users in your browser.</p>
 <pre><code>sudo nginr add ui</code></pre>
 <pre><code>admin.example.com {
@@ -956,7 +956,7 @@ nginr site remove app.example.com</code></pre>
 <details id="site-command-options"><summary>Options</summary>
 <p>Name several apps and they share the work. <code>--waf</code> turns the firewall on, <code>--rate 20r/s</code> sets a limit, <code>--allow 10.0.0.0/8</code> lets only that network in and <code>--redirect</code> sends visitors to a URL. If the Nginrfile has the same address, the Nginrfile counts.</p>
 </details>
-</section><section id="plugins" data-also="extension wasm webassembly add"><h2>Plugins <sup class="flag">Experimental</sup></h2>
+</section><section id="plugins" data-also="extension wasm webassembly add"><h2>Plugins</h2>
 <p class="lead">What only some people need comes as a plugin.</p>
 <pre><code>nginr plugins               # what there is and what you have
 sudo nginr add oidc         # install or update
@@ -969,7 +969,7 @@ sudo nginr remove oidc</code></pre>
 <details id="plugins-write-one"><summary>Write one</summary>
 <p>The <a href="https://github.com/svviitzerland/nginr/blob/main/docs/plugins.md">full guide</a> and the <a href="https://github.com/svviitzerland/nginr-plugins#write-your-own">examples</a> show how.</p>
 </details>
-<div class="note"><p>Plugins are new. Commands may still change, and a plugin may have to be installed again after an update. <a href="https://github.com/svviitzerland/nginr/issues">Tell us</a> how it works for you.</p></div>
+<div class="note"><p>After an update of nginr a plugin may have to be installed again.</p></div>
 </section><section id="nginrfile" data-also="config syntax caddyfile snippet import environment variable"><h2>The Nginrfile</h2>
 <p class="lead">A list of sites. Each one starts with its address and holds what it does.</p>
 <pre><code>{

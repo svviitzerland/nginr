@@ -87,7 +87,6 @@
       <div class="moves" data-moves="ai" role="group" aria-label="What to do with AI" hidden>
         <button type="button" data-do="ask" aria-pressed="false">Ask an AI</button>
         <button type="button" data-do="hush" data-wide="Take Claude down&#10;Wake Claude up" aria-pressed="false">Take Claude down</button>
-        <span class="flag ai">Experimental</span>
       </div>
     </div>
     <p class="say" aria-live="polite">Pick something and follow it through the machine.</p>
@@ -135,7 +134,7 @@
 
 <section class="sec" id="ai">
   <div class="wrap">
-    <h2>One address for every AI <sup class="flag ai">Experimental</sup></h2>
+    <h2>One address for every AI</h2>
     <p class="intro">Your apps ask nginr, and nginr asks Claude, GPT or the model on your own machine. Click a model to break it, then ask something.</p>
     <div class="card desk mt" data-desk>
       <div class="desk-bar">
@@ -157,7 +156,7 @@
 
 <section class="sec show" id="interface" data-show>
   <div class="wrap">
-    <h2>Rather click than type? <sup class="flag">Experimental</sup></h2>
+    <h2>Rather click than type?</h2>
     <p class="intro">Your sites, your AI and who gets in, all on one page. It is a plugin, so it is only there if you want it.</p>
     <div class="dock mt">
       <div class="cmd"><code>sudo nginr add ui</code><button class="copy" type="button">Copy</button></div>
@@ -315,7 +314,7 @@
       <div class="card"><h3>No <code>.htaccess</code></h3><p>nginr does not read those files. If your customers bring their own, keep Apache for them.</p></div>
       <div class="card"><h3>No Lua</h3><p>Plugins are WebAssembly, so you write them in Rust and other languages. Most of what Lua is used for is built in.</p></div>
       <div class="card"><h3>One program</h3><p>If it crashes, all of it stops. Let systemd or Docker start it again.</p></div>
-      <div class="card"><h3>What says experimental</h3><p>AI, the web interface, Kubernetes, the egress proxy and plugins work today, but how you set them up may still change.</p></div>
+      <div class="card"><h3>What says experimental</h3><p>Kubernetes, smart load balancing and the egress proxy work today, but how you set them up may still change.</p></div>
     </div>
   </div>
 </section>

@@ -289,5 +289,5 @@ pub async fn show() -> String {
     if let Some(e) = down {
         out += &format!("{e}\n");
     }
-    out + "\n✓ is installed. Add one with `nginr add <name>`. Plugins are experimental and may still change\n"
+    out + "\n✓ is installed. Add one with `nginr add <name>`.\n"
 }

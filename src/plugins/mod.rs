@@ -25,9 +25,8 @@
 //! can do is ask nginr for a request to one of the hosts it names in its own description,
 //! over HTTPS. It gets no more memory, time and requests than set below.
 //!
-//! Experimental: what a plugin has to look like, described in INTERFACE.md of nginr-plugins,
-//! may change.
-//! `API` goes up when it does.
+//! What a plugin has to look like is in INTERFACE.md of nginr-plugins. `API` goes up when
+//! that changes.
 
 pub mod dyndns;
 pub mod lists;

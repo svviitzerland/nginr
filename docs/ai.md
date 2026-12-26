@@ -1,6 +1,4 @@
-# AI (experimental)
-
-> This is new. The options below may still change. [Tell us](https://github.com/svviitzerland/nginr/issues) how it works for you.
+# AI
 
 One address for all your AI models. Your apps talk to nginr, and nginr talks to Claude, GPT, Gemini or the model on your own machine. If one of them is down, the next one answers.
 

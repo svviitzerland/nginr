@@ -23,8 +23,6 @@
 //! - Every path that costs money asks for a key and is counted. All others are not here.
 //! - What a client asks and gets is in no log. Neither is what a provider says when it
 //!   refuses our key.
-//!
-//! Experimental.
 
 mod convert;
 pub mod keys;

@@ -109,13 +109,13 @@ enum Cmd {
         #[arg(long, default_value_t = 12)]
         cost: u32,
     },
-    /// Providers, models and keys of `ai` in a running server (experimental)
+    /// Providers, models and keys of `ai` in a running server
     #[command(subcommand)]
     Ai(cli::Ai),
-    /// Sites in a running server, without the Nginrfile (experimental)
+    /// Sites in a running server, without the Nginrfile
     #[command(subcommand)]
     Site(cli::Site),
-    /// The web interface, a plugin: `nginr add ui` (experimental)
+    /// The web interface, a plugin: `nginr add ui`
     #[command(subcommand)]
     Ui(cli::Ui),
     /// Tell nginr on another machine how busy this one is, for `lb_policy smart`
@@ -138,18 +138,18 @@ enum Cmd {
         #[arg(long)]
         out: Option<PathBuf>,
     },
-    /// Install plugins, such as login or DNS providers: nginr add oidc (experimental)
+    /// Install plugins, such as login or DNS providers: nginr add oidc
     Add {
         /// Names from `nginr plugins`, or .wasm files of your own
         #[arg(required = true)]
         plugins: Vec<String>,
     },
-    /// Remove a plugin (experimental)
+    /// Remove a plugin
     Remove {
         #[arg(required = true)]
         plugins: Vec<String>,
     },
-    /// List the plugins there are and the ones that are installed (experimental)
+    /// List the plugins there are and the ones that are installed
     Plugins,
     /// Install the local CA root into the system trust store
     Trust,

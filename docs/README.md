@@ -6,8 +6,8 @@ nginr serves your websites and is one address for your AI models. Start with [In
 |---|---|
 | [Install](install.md) | Script, Docker, Kubernetes, systemd, by hand |
 | [Features](features.md) | Everything that is built in |
-| [AI](ai.md) | One address for Claude, GPT, Ollama and others, experimental |
-| [Web interface](ui.md) | Sites, AI and safety in the browser, experimental |
+| [AI](ai.md) | One address for Claude, GPT, Ollama and others |
+| [Web interface](ui.md) | Sites, AI and safety in the browser |
 | [Where your apps run](platforms/README.md) | [Docker](platforms/docker.md), [Swarm](platforms/swarm.md), [Nomad](platforms/nomad.md) and [Kubernetes](platforms/kubernetes.md), with the same options |
 | [Load balancing](load-balancing.md) | Which copy of an app gets a request |
 | [The way out](egress.md) | A list of names an agent may reach, and keys it never sees, experimental |

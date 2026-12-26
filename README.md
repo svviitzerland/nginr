@@ -118,7 +118,7 @@ No file at all works too.
 nginr reverse-proxy --from example.com --to localhost:3000
 ```
 
-## For AI (experimental)
+## For AI
 
 The word `ai` is all you write. Then add your models and generate a key for each app.
 
@@ -150,7 +150,7 @@ You do not have to list your apps. Put one line on each, and nginr finds it, get
 
 Limits, logins and the firewall are one more line each, and [the same everywhere](docs/platforms/README.md). You can also [copy a recipe](https://svviitzerland.github.io/nginr/platforms/) from the website.
 
-## Rather click than type? (experimental)
+## Rather click than type?
 
 There is a web interface for your sites, your AI and who gets in. It is a plugin, so there is no page and no login on your server until you add it.
 
@@ -290,12 +290,12 @@ nginr is young, so every guide also lists what it can not do yet. If something y
     <td width="33%" valign="top"><b><a href="docs/security.md">Security</a></b><br>What is protected from the start, and how much the firewall catches.</td>
   </tr>
   <tr>
-    <td width="33%" valign="top"><b><a href="docs/ai.md">AI</a></b> <sup>experimental</sup><br>Claude, GPT, Ollama and others behind one address, with keys and limits.</td>
-    <td width="33%" valign="top"><b><a href="docs/ui.md">Web interface</a></b> <sup>experimental</sup><br>Sites, AI, safety and users in your browser, only if you add it.</td>
+    <td width="33%" valign="top"><b><a href="docs/ai.md">AI</a></b><br>Claude, GPT, Ollama and others behind one address, with keys and limits.</td>
+    <td width="33%" valign="top"><b><a href="docs/ui.md">Web interface</a></b><br>Sites, AI, safety and users in your browser, only if you add it.</td>
     <td width="33%" valign="top"><b><a href="docs/commands.md">Commands</a></b><br>Check a config, reload it or swap the binary without dropping a connection.</td>
   </tr>
   <tr>
-    <td width="33%" valign="top"><b><a href="docs/plugins.md">Plugins</a></b> <sup>experimental</sup><br>Login with Google, certificates through your DNS provider and more.</td>
+    <td width="33%" valign="top"><b><a href="docs/plugins.md">Plugins</a></b><br>Login with Google, certificates through your DNS provider and more.</td>
     <td width="33%" valign="top"><b><a href="docs/install.md">Install</a></b><br>Docker, Kubernetes, systemd and by hand.</td>
     <td width="33%" valign="top"><b><a href="https://svviitzerland.github.io/nginr/docs/">Every directive</a></b><br>The full reference, with a short example for each part.</td>
   </tr>

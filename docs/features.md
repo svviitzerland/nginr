@@ -24,7 +24,7 @@ What nginr has built in. How to configure each part is in the [docs](https://svv
 * Copies of requests to a second app, shares between versions, and second tries by status
 * [Egress proxy](egress.md) with a list of names and keys that programs never see, experimental
 
-## AI (experimental)
+## AI
 
 * [One address](ai.md) for Claude, GPT, Gemini, OpenRouter, Ollama, vLLM and others
 * Apps made for OpenAI or Anthropic work with every model, also in streams, with tools and with pictures
@@ -40,13 +40,13 @@ What nginr has built in. How to configure each part is in the [docs](https://svv
 * Web application firewall, automatic bans and block lists from CrowdSec
 * `challenge`, a small puzzle for browsers that keeps scrapers out
 * `forward_auth` for Authelia, Authentik, oauth2-proxy and others
-* Experimental [plugins](plugins.md), such as login with Google or Keycloak and the addresses of Cloudflare
+* [Plugins](plugins.md), such as login with Google or Keycloak and the addresses of Cloudflare
 * Basic auth, allow and deny lists for addresses and countries, rate limiting and request size limits
 
 ## Operations
 
 * Sites by command with `nginr site add`, live at once
-* A [web interface](ui.md) for sites, AI and safety, only if you install it (experimental)
+* A [web interface](ui.md) for sites, AI and safety, only if you install it
 * Hot reload with `nginr reload`, applied to open connections at once
 * Binary upgrade with `nginr upgrade`, no dropped connections
 * Admin API, Prometheus metrics, OpenTelemetry traces and a status page
