@@ -12,6 +12,10 @@ const GROUP: &str = "gateway.networking.k8s.io";
 /// How GatewayClasses name us.
 const CONTROLLER: &str = "svviitzerland.github.io/nginr";
 
+/// The option of a listener for certificates that nginr gets itself, one for each name that a
+/// route brings.
+const CERTIFICATE: &str = "svviitzerland.github.io/certificate";
+
 /// What an object should say about itself.
 pub(super) type Status = (Kind, Key, Value);
 
@@ -25,6 +29,7 @@ pub(super) struct Found {
 
 struct Listener<'a> {
     gateway: &'a Key,
+    born: &'a str,
     name: &'a str,
     port: u16,
     protocol: &'a str,
@@ -132,7 +137,9 @@ fn listeners<'a>(
             let ns = r["namespace"].as_str().unwrap_or(&k.0);
             let name = r["name"].as_str().unwrap_or("");
             let kind = r["kind"].as_str().unwrap_or("Secret");
-            let made = if r.is_null() {
+            let made = if r.is_null() && l["tls"]["options"][CERTIFICATE] == "auto" {
+                Ok(Tls::Auto)
+            } else if r.is_null() {
                 Err(("InvalidCertificateRef", "it names no certificate".into()))
             } else if kind != "Secret" || !r["group"].as_str().unwrap_or("").is_empty() {
                 Err(("InvalidCertificateRef", format!("{kind} is no Secret")))
@@ -216,6 +223,7 @@ fn listeners<'a>(
         }
         out.push(Listener {
             gateway: k,
+            born: born(g),
             name,
             port,
             protocol,
@@ -606,6 +614,7 @@ fn http(
                 exact: m1.exact,
                 rank: m1.rank,
                 born: born(r.v).to_string(),
+                owner: Some((l.born.to_string(), l.gateway.clone())),
                 conds: m1.conds,
                 nodes,
                 imports: Vec::new(),

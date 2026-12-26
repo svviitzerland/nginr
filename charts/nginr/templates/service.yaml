@@ -1,0 +1,52 @@
+{{- $outside := has .Values.service.type (list "LoadBalancer" "NodePort") }}
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ include "nginr.fullname" . }}
+  namespace: {{ .Release.Namespace }}
+  labels: {{- include "nginr.labels" . | nindent 4 }}
+  {{- with .Values.service.annotations }}
+  annotations: {{- toYaml . | nindent 4 }}
+  {{- end }}
+spec:
+  type: {{ .Values.service.type }}
+  {{- if $outside }}
+  externalTrafficPolicy: {{ .Values.service.externalTrafficPolicy }}
+  {{- end }}
+  {{- if eq .Values.service.type "LoadBalancer" }}
+  {{- with .Values.service.loadBalancerClass }}
+  loadBalancerClass: {{ . }}
+  {{- end }}
+  {{- with .Values.service.loadBalancerSourceRanges }}
+  loadBalancerSourceRanges: {{- toYaml . | nindent 4 }}
+  {{- end }}
+  {{- end }}
+  selector: {{- include "nginr.select" . | nindent 4 }}
+  ports:
+    - { name: http, port: {{ .Values.service.http }}, targetPort: 80 }
+    - { name: https, port: {{ .Values.service.https }}, targetPort: 443 }
+    {{- if .Values.service.http3 }}
+    - { name: http3, port: {{ .Values.service.https }}, targetPort: 443, protocol: UDP }
+    {{- end }}
+    {{- range .Values.service.extraPorts }}
+    - name: {{ .name }}
+      port: {{ .port }}
+      targetPort: {{ .targetPort | default .port }}
+      protocol: {{ .protocol | default "TCP" }}
+    {{- end }}
+{{- if .Values.metrics.enabled }}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ include "nginr.fullname" . }}-metrics
+  namespace: {{ .Release.Namespace }}
+  labels: {{- include "nginr.labels" . | nindent 4 }}
+  annotations:
+    prometheus.io/scrape: "true"
+    prometheus.io/port: {{ .Values.metrics.port | quote }}
+spec:
+  selector: {{- include "nginr.select" . | nindent 4 }}
+  ports:
+    - { name: metrics, port: {{ .Values.metrics.port }}, targetPort: {{ .Values.metrics.port }} }
+{{- end }}

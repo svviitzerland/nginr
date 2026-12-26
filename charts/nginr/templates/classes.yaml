@@ -1,0 +1,23 @@
+{{- if .Values.ingressClass.create }}
+apiVersion: networking.k8s.io/v1
+kind: IngressClass
+metadata:
+  name: {{ first .Values.ingressClass.names }}
+  labels: {{- include "nginr.labels" . | nindent 4 }}
+  {{- if .Values.ingressClass.default }}
+  annotations:
+    ingressclass.kubernetes.io/is-default-class: "true"
+  {{- end }}
+spec:
+  controller: svviitzerland.github.io/nginr
+{{- end }}
+{{- if .Values.gatewayApi.createClass }}
+---
+apiVersion: gateway.networking.k8s.io/v1
+kind: GatewayClass
+metadata:
+  name: nginr
+  labels: {{- include "nginr.labels" . | nindent 4 }}
+spec:
+  controllerName: svviitzerland.github.io/nginr
+{{- end }}

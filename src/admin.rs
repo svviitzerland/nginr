@@ -226,11 +226,19 @@ async fn route(req: http::Request<Incoming>, server: Arc<Server>) -> Resp {
             serde_json::json!({
                 "server": "nginr", "version": env!("CARGO_PKG_VERSION"),
                 "endpoints": ["GET /config", "GET /config.json", "POST /load", "POST /reload", "POST /stop", "POST /upgrade",
-                              "GET /metrics", "GET /upstreams", "GET /certificates", "DELETE /cache", "GET /bans", "DELETE /bans?ip=<address>", "GET /status", "GET /health",
+                              "GET /metrics", "GET /upstreams", "GET /certificates", "DELETE /cache", "GET /bans", "DELETE /bans?ip=<address>", "GET /status", "GET /health", "GET /ready",
                               "GET /ai", "POST and DELETE /ai/providers, /ai/keys, /ai/models", "POST /ai/check?name=<provider>",
                               "GET, POST and DELETE /sites", "GET, POST and DELETE /ui/people"]
             }),
         ),
+        (Method::GET, "/ready") => match crate::kubernetes::ready() {
+            true => text(StatusCode::OK, "ok\n", "text/plain"),
+            false => text(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "the cluster is not read yet\n",
+                "text/plain",
+            ),
+        },
         (Method::GET, "/health") => text(StatusCode::OK, "ok\n", "text/plain"),
         (Method::GET, "/config") => text(
             StatusCode::OK,

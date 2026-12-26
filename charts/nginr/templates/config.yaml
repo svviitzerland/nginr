@@ -1,0 +1,45 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ include "nginr.fullname" . }}
+  namespace: {{ .Release.Namespace }}
+  labels: {{- include "nginr.labels" . | nindent 4 }}
+data:
+  Nginrfile: |
+    {
+    	kubernetes {
+    		class {{ join " " .Values.ingressClass.names }}
+    {{- if .Values.publish }}
+    		publish {{ join " " .Values.publish }}
+    {{- else if eq .Values.service.type "LoadBalancer" }}
+    		publish {{ .Release.Namespace }}/{{ include "nginr.fullname" . }}
+    {{- end }}
+    {{- with .Values.namespaces }}
+    		namespace {{ join " " . }}
+    {{- end }}
+    {{- if .Values.serviceAnnotations }}
+    		services
+    {{- end }}
+    {{- if .Values.allowExternalNames }}
+    		allow_external_names
+    {{- end }}
+    	}
+    {{- if .Values.service.http3 }}
+    	servers {
+    		protocols h1 h2 h3
+    	}
+    {{- end }}
+    {{- with .Values.config.global }}
+    {{- . | trim | nindent 4 }}
+    {{- end }}
+    }
+    {{- if .Values.metrics.enabled }}
+
+    :{{ .Values.metrics.port }} {
+    	metrics /metrics
+    }
+    {{- end }}
+    {{- with .Values.config.sites }}
+
+    {{- . | trim | nindent 4 }}
+    {{- end }}

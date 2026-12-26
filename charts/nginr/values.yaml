@@ -1,0 +1,109 @@
+image:
+  repository: ghcr.io/svviitzerland/nginr
+  # the version of this chart if empty
+  tag: ""
+  pullPolicy: IfNotPresent
+imagePullSecrets: []
+
+# Deployment, or DaemonSet for one on every node
+kind: Deployment
+replicas: 2
+
+ingressClass:
+  # Which Ingresses are served. Add `nginx` here to take over those of ingress-nginx
+  names: [nginr]
+  # Make an IngressClass for the first name
+  create: true
+  default: false
+
+# Serve a Service that has the annotation nginr/host, without an Ingress
+serviceAnnotations: true
+
+gatewayApi:
+  # Make a GatewayClass called nginr. Needs the Gateway API in the cluster
+  createClass: false
+
+# Only these namespaces. Empty for all
+namespaces: []
+
+# A Service of the type ExternalName can lead to any host, so they are left out
+allowExternalNames: false
+
+# What Ingresses and Gateways say about where they can be reached, such as an address.
+# Empty for the address of the Service below
+publish: []
+
+config:
+  # Goes into the global options of the Nginrfile, such as `email you@example.com`
+  global: ""
+  # Goes below them: snippets for the annotation nginr/import, or whole sites
+  sites: ""
+
+service:
+  type: LoadBalancer
+  annotations: {}
+  loadBalancerClass: ""
+  loadBalancerSourceRanges: []
+  # Local keeps the address of the visitor
+  externalTrafficPolicy: Local
+  http: 80
+  https: 443
+  http3: false
+  # More ports for listeners of a Gateway or for sites with tcp/ and udp/
+  # - { name: postgres, port: 5432, protocol: TCP }
+  extraPorts: []
+
+# Use the ports of the node, for clusters without a load balancer
+hostNetwork: false
+
+# Not needed for certificates, replicas share them in Secrets. Keeps the cache of a country
+# list and the like
+persistence:
+  enabled: false
+  size: 1Gi
+  storageClass: ""
+  accessMode: ReadWriteOnce
+  existingClaim: ""
+
+# Environment for the Nginrfile, {$NAME} there
+env: []
+envFrom: []
+
+# Files for the Nginrfile, such as a CA of your own
+extraVolumes: []
+extraVolumeMounts: []
+
+resources:
+  requests:
+    cpu: 100m
+    memory: 64Mi
+
+podDisruptionBudget:
+  # Only with more than one replica
+  enabled: true
+  maxUnavailable: 1
+
+autoscaling:
+  enabled: false
+  minReplicas: 2
+  maxReplicas: 10
+  cpu: 70
+
+metrics:
+  # A port with /metrics, inside the cluster only
+  enabled: false
+  port: 9180
+
+serviceAccount:
+  create: true
+  name: ""
+  annotations: {}
+
+terminationGracePeriodSeconds: 60
+podAnnotations: {}
+podLabels: {}
+nodeSelector: {}
+tolerations: []
+affinity: {}
+topologySpreadConstraints: []
+priorityClassName: ""

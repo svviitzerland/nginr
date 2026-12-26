@@ -16,6 +16,7 @@
 
 mod gateway;
 mod ingress;
+pub mod share;
 
 use crate::config::build::build;
 use crate::config::parser::{Document, Node, SiteBlock};
@@ -51,6 +52,10 @@ pub struct Cfg {
     publish: Vec<String>,
     /// Whether a Service of the type ExternalName may lead to any host nginr can reach.
     external: bool,
+    /// Whether an annotation on a Service is enough.
+    services: bool,
+    /// The namespace where certificates are shared with other replicas.
+    share: Option<String>,
 }
 
 impl Cfg {
@@ -78,6 +83,8 @@ impl Cfg {
             namespaces: Vec::new(),
             publish: Vec::new(),
             external: false,
+            services: false,
+            share: share::home(),
         };
         for c in n.children() {
             match (c.name.as_str(), c.args.as_slice()) {
@@ -88,9 +95,13 @@ impl Cfg {
                 ("namespace", [_, ..]) => cfg.namespaces.extend(c.args.iter().cloned()),
                 ("publish", [_, ..]) => cfg.publish.extend(c.args.iter().cloned()),
                 ("allow_external_names", []) => cfg.external = true,
+                ("services", []) => cfg.services = true,
+                ("share_certificates", [v]) => {
+                    cfg.share = Some(v.clone()).filter(|v| v != "off");
+                }
                 _ => {
                     return Err(format!(
-                        "{}: kubernetes takes api, token_file, ca_file, class, namespace and publish with a value, and allow_external_names",
+                        "{}: kubernetes takes api, token_file, ca_file, class, namespace, publish and share_certificates with a value, and services and allow_external_names",
                         c.loc()
                     ));
                 }
@@ -369,6 +380,8 @@ struct Rule {
     exact: bool,
     rank: usize,
     born: String,
+    /// The Gateway it is served by, with its age.
+    owner: Option<(String, Key)>,
     conds: Vec<Node>,
     /// In the order they act. The last one answers.
     nodes: Vec<Node>,
@@ -391,6 +404,8 @@ struct Stream {
 struct Found {
     rules: Vec<Rule>,
     streams: Vec<Stream>,
+    /// Changes with the certificates that others have ordered.
+    shared: Vec<String>,
 }
 
 impl Found {
@@ -403,6 +418,14 @@ impl Found {
 static FOUND: LazyLock<Mutex<Found>> = LazyLock::new(Default::default);
 static VERSION: AtomicU64 = AtomicU64::new(0);
 static RUNNING: LazyLock<Mutex<Option<(Cfg, CancellationToken)>>> = LazyLock::new(Default::default);
+
+static SERVED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Whether the cluster has been read once. Before that every host is unknown, and nobody
+/// should be sent here.
+pub fn ready() -> bool {
+    RUNNING.lock().is_none() || SERVED.load(Ordering::Acquire)
+}
 
 /// Changes whenever what is found does.
 pub fn version() -> u64 {
@@ -492,8 +515,8 @@ fn usable_files(t: &Tls) -> Result<(), String> {
 type Snippets = HashMap<String, Vec<Node>>;
 
 /// The sites of what was found last.
-pub fn sites(snippets: &Snippets, http_port: u16) -> Vec<SiteBlock> {
-    compile(&FOUND.lock(), snippets, http_port)
+pub fn sites(snippets: &Snippets, ports: (u16, u16)) -> Vec<SiteBlock> {
+    compile(&FOUND.lock(), snippets, ports)
 }
 
 /// The first snippet that does not exist. It can be the one that keeps people out, so
@@ -502,7 +525,8 @@ fn missing<'a>(r: &'a Rule, snippets: &Snippets) -> Option<&'a String> {
     r.imports.iter().find(|i| !snippets.contains_key(*i))
 }
 
-fn compile(all: &Found, snippets: &Snippets, http_port: u16) -> Vec<SiteBlock> {
+/// `ports` are the usual ones for HTTP and HTTPS.
+fn compile(all: &Found, snippets: &Snippets, ports: (u16, u16)) -> Vec<SiteBlock> {
     // by host, port, and whether that port is for TLS
     type At<'a> = (Option<&'a str>, Option<u16>, bool);
     let mut hosts: BTreeMap<At, Vec<&Rule>> = BTreeMap::new();
@@ -521,6 +545,10 @@ fn compile(all: &Found, snippets: &Snippets, http_port: u16) -> Vec<SiteBlock> {
         })
     };
     for ((host, port, _), mut rules) in hosts {
+        // all Gateways are one server here, and a route of one must not take over what another
+        // serves
+        let first = rules.iter().map(|r| &r.owner).min().cloned().flatten();
+        rules.retain(|r| r.owner == first);
         rules.sort_by(|a, b| {
             let k = |r: &Rule| (std::cmp::Reverse((r.len, r.exact, r.rank)), r.born.clone());
             k(a).cmp(&k(b))
@@ -587,20 +615,22 @@ fn compile(all: &Found, snippets: &Snippets, http_port: u16) -> Vec<SiteBlock> {
         }
         let too = rules.iter().any(|r| r.http_too);
         let addresses = match (host, port, tls) {
-            (None, None, _) => vec![format!(":{http_port}")],
+            (None, None, _) => vec![format!(":{}", ports.0)],
             (None, Some(p), _) => vec![format!(":{p}")],
             (Some(h), None, None) => vec![format!("http://{h}")],
             (Some(h), None, Some(_)) if too => vec![format!("http://{h}"), format!("https://{h}")],
             (Some(h), None, Some(_)) => vec![h.to_string()],
             (Some(h), Some(p), None) => vec![format!("http://{h}:{p}")],
+            // with it comes what the CA asks for on the other port
+            (Some(h), Some(p), Some(Tls::Auto)) if p == ports.1 => vec![h.to_string()],
             (Some(h), Some(p), Some(_)) => vec![format!("https://{h}:{p}")],
         };
         add(addresses, site);
     }
 
-    let mut ports: BTreeMap<&str, Vec<Node>> = BTreeMap::new();
+    let mut layer4: BTreeMap<&str, Vec<Node>> = BTreeMap::new();
     for s in &all.streams {
-        let of = ports.entry(&s.address).or_default();
+        let of = layer4.entry(&s.address).or_default();
         let n = match &s.sni {
             Some(h) => block("sni", &[h], vec![s.proxy.clone()]),
             None => s.proxy.clone(),
@@ -611,7 +641,7 @@ fn compile(all: &Found, snippets: &Snippets, http_port: u16) -> Vec<SiteBlock> {
             of.push(n);
         }
     }
-    for (at, nodes) in ports {
+    for (at, nodes) in layer4 {
         add(vec![at.to_string()], nodes);
     }
     out
@@ -619,13 +649,13 @@ fn compile(all: &Found, snippets: &Snippets, http_port: u16) -> Vec<SiteBlock> {
 
 /// What can be served, and what is wrong with the rest. One Ingress that does not fit must
 /// not hold up the others.
-fn usable(doc: &Document, found: Found, http_port: u16) -> (Found, Vec<String>) {
+fn usable(doc: &Document, found: Found, ports: (u16, u16)) -> (Found, Vec<String>) {
     let mut base = without(doc);
     base.global
         .retain(|n| n.name != "docker" && n.name != "kubernetes");
     let check = |f: &Found| {
         let mut doc = base.clone();
-        doc.sites.extend(compile(f, &doc.snippets, http_port));
+        doc.sites.extend(compile(f, &doc.snippets, ports));
         build(doc, String::new()).and_then(|rt| crate::tls::check(&rt))
     };
     if check(&found).is_ok() {
@@ -652,8 +682,10 @@ fn usable(doc: &Document, found: Found, http_port: u16) -> (Found, Vec<String>) 
     streams
         .into_iter()
         .for_each(|(i, s)| parts[i].1.streams.push(s));
+    let shared = found.shared;
     let (mut good, mut errors) = (Found::default(), Vec::new());
     fit(&parts, &check, &mut good, &mut errors);
+    good.shared = shared;
     (good, errors)
 }
 
@@ -723,6 +755,23 @@ async fn follow(server: Arc<Server>, cfg: Cfg) {
             false => lists.extend(cfg.namespaces.iter().map(|n| (kind, Some(n.clone())))),
         }
     }
+    // the addresses to publish can be those of a service somewhere else
+    for ns in cfg
+        .publish
+        .iter()
+        .filter_map(|p| Some(p.split_once('/')?.0))
+    {
+        let one = (Kind::Service, Some(ns.to_string()));
+        if !cfg.namespaces.is_empty() && !lists.contains(&one) {
+            lists.push(one);
+        }
+    }
+    if let Some(ns) = &cfg.share {
+        let one = (Kind::Secret, Some(ns.clone()));
+        if !cfg.namespaces.is_empty() && !lists.contains(&one) {
+            lists.push(one);
+        }
+    }
     let sh = Arc::new(Shared {
         now: Mutex::new(Cluster {
             missing: lists.len(),
@@ -736,6 +785,7 @@ async fn follow(server: Arc<Server>, cfg: Cfg) {
     for (kind, ns) in lists {
         all.spawn(mirror(sh.clone(), kind, ns));
     }
+    all.spawn(share::run(sh.cfg.clone()));
     let (mut told, mut silent) = (Vec::new(), false);
     loop {
         sh.news.notified().await;
@@ -750,6 +800,12 @@ async fn follow(server: Arc<Server>, cfg: Cfg) {
             continue;
         }
         let status = apply(&server, &sh, &mut told).await;
+        let rt = server.current.load_full();
+        let acme = crate::tls::acme::AcmeCfg::of(&rt);
+        let left = share::left(&sh.now.lock(), &acme, &rt.certs.acme);
+        for [crt, key] in left {
+            share::keep(&acme, &[&crt, &key]).await;
+        }
         let good = match status {
             Some(s) => publish(&sh, s, &mut silent).await,
             None => false,
@@ -849,6 +905,9 @@ async fn mirror_once(
         if std::mem::take(first) {
             now.missing -= 1;
         }
+        if kind == Kind::Secret {
+            share::seen(&now);
+        }
     }
     sh.news.notify_one();
     if std::mem::take(down) {
@@ -893,6 +952,9 @@ async fn mirror_once(
                     // the version is too old by now: from the beginning
                     _ => return Ok(()),
                 }
+            }
+            if changed && kind == Kind::Secret {
+                share::seen(&sh.now.lock());
             }
             if changed {
                 sh.news.notify_one();
@@ -943,20 +1005,24 @@ async fn apply(
 ) -> Option<Vec<gateway::Status>> {
     let now = server.current.load_full();
     let dir = now.global.storage.join("kubernetes");
-    let port = now.global.http_port;
+    let port = (now.global.http_port, now.global.https_port);
     let (mut found, mut errors, status) = {
         let c = sh.now.lock();
+        let shared = share::take(&c, &now.global.storage);
         let (rules, mut errors) = ingress::rules(&c, &sh.cfg, &dir);
         let g = gateway::found(&c, &sh.cfg, &dir);
         errors.extend(g.errors);
         let mut found = Found {
             rules,
             streams: g.streams,
+            shared,
         };
         found.rules.extend(g.rules);
         let mut status = g.status;
-        if !sh.cfg.publish.is_empty() {
-            let at = json!({"loadBalancer": {"ingress": reach(&c, &sh.cfg)}});
+        let at = reach(&c, &sh.cfg);
+        // a load balancer that has none for a moment is no reason to take it from everybody
+        if !at.is_empty() {
+            let at = json!({"loadBalancer": {"ingress": at}});
             let ours = ingress::ours(&c, &sh.cfg).into_iter();
             status.extend(ours.map(|(k, _)| (Kind::Ingress, k.clone(), at.clone())));
         }
@@ -982,6 +1048,7 @@ async fn apply(
     }
     *told = errors;
     if current(&found) {
+        SERVED.store(true, Ordering::Release);
         return Some(status);
     }
     let sites = compile(&found, &now.doc.snippets, port).len();
@@ -993,6 +1060,7 @@ async fn apply(
         VERSION.fetch_add(1, Ordering::Release);
         return None;
     }
+    SERVED.store(true, Ordering::Release);
     tracing::info!("kubernetes: {sites} sites");
     tidy(&dir);
     Some(status)
@@ -1193,6 +1261,7 @@ where
         .await
         .map_err(|e| e.to_string())?;
     tokio::spawn(conn);
+    let patch = m == Method::PATCH;
     let mut req = http::Request::builder()
         .method(m)
         .uri(path)
@@ -1200,7 +1269,12 @@ where
         .header("accept", "application/json")
         .header("user-agent", concat!("nginr/", env!("CARGO_PKG_VERSION")));
     if body.is_some() {
-        req = req.header("content-type", "application/merge-patch+json");
+        let kind = match path.contains("fieldManager=") {
+            true => "application/apply-patch+yaml",
+            false if patch => "application/merge-patch+json",
+            false => "application/json",
+        };
+        req = req.header("content-type", kind);
     }
     if let Some(p) = &cfg.token {
         // it is replaced every hour
@@ -1238,6 +1312,7 @@ mod tests {
             exact: false,
             rank: 0,
             born: String::new(),
+            owner: None,
             conds: Vec::new(),
             nodes: vec![set("reverse_proxy", &["10.0.0.1:80"])],
             imports: Vec::new(),
@@ -1252,7 +1327,15 @@ mod tests {
         let doc = "a.test {\n respond a\n}";
         let doc = crate::config::parser::parse_str(doc, "t", Path::new(".")).unwrap();
         let streams = Vec::new();
-        let (good, errors) = usable(&doc, Found { rules, streams }, 80);
+        let (good, errors) = usable(
+            &doc,
+            Found {
+                rules,
+                streams,
+                shared: vec![],
+            },
+            (80, 443),
+        );
         assert_eq!((good.rules.len(), errors.len()), (297, 3), "{errors:?}");
         assert!(errors[1].starts_with("d/77 is not served: "), "{errors:?}");
     }

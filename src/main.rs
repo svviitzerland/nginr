@@ -66,6 +66,9 @@ enum Cmd {
     Health {
         #[arg(long, default_value = "localhost:2019")]
         address: String,
+        /// Only once the sites from Kubernetes are there
+        #[arg(long)]
+        ready: bool,
     },
     /// Zero-downtime binary upgrade of a running server (re-execs the installed binary)
     Upgrade {
@@ -333,7 +336,10 @@ fn main() {
             }
         }
         Cmd::Stop { address } => admin_call(&address, "POST", "/stop", None),
-        Cmd::Health { address } => admin_call(&address, "GET", "/health", None),
+        Cmd::Health { address, ready } => {
+            let path = if ready { "/ready" } else { "/health" };
+            admin_call(&address, "GET", path, None)
+        }
         Cmd::Upgrade { address } => admin_call(&address, "POST", "/upgrade", None),
         Cmd::ReverseProxy {
             from,

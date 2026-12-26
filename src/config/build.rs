@@ -762,7 +762,7 @@ pub fn build(mut doc: Document, source: String) -> Result<Runtime, String> {
         doc.sites.extend(found);
     }
     if global.kubernetes.is_some() {
-        let found = crate::kubernetes::sites(&doc.snippets, global.http_port);
+        let found = crate::kubernetes::sites(&doc.snippets, (global.http_port, global.https_port));
         doc.sites.extend(found);
     }
     let mut b = BuildCtx::new(global.clone());

@@ -1,0 +1,17 @@
+apiVersion: v2
+name: nginr
+description: Ingress controller and Gateway API for Kubernetes that knows the annotations of ingress-nginx
+type: application
+# both are set by the release
+version: 0.0.0
+appVersion: 0.0.0
+kubeVersion: ">=1.25.0-0"
+home: https://svviitzerland.github.io/nginr/
+sources:
+  - https://github.com/svviitzerland/nginr
+keywords: [ingress, gateway-api, reverse-proxy, load-balancer, waf]
+maintainers:
+  - name: svviitzerland
+annotations:
+  artifacthub.io/license: Apache-2.0
+  artifacthub.io/category: networking

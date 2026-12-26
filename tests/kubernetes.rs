@@ -261,7 +261,7 @@ async fn start(api: &Api) -> Up {
     std::fs::write(dir.join("token"), "secret\n").unwrap();
     let (port, tls, d) = (free_port(), free_port(), dir.display());
     let src = format!(
-        "{{\n\tadmin off\n\tstorage {d}\n\thttp_port {port}\n\thttps_port {tls}\n\tkubernetes {{\n\t\tapi http://127.0.0.1:{}\n\t\ttoken_file {d}/token\n\t\tpublish 192.0.2.7 lb.example.com\n\t}}\n}}\n\
+        "{{\n\tadmin off\n\tstorage {d}\n\thttp_port {port}\n\thttps_port {tls}\n\tkubernetes {{\n\t\tapi http://127.0.0.1:{}\n\t\ttoken_file {d}/token\n\t\tpublish 192.0.2.7 lb.example.com\n\t\tservices\n\t}}\n}}\n\
          (inside) {{\n\tdeny all\n}}\n\
          http://file.test:{port} {{\n\trespond file\n}}\n",
         api.port
@@ -437,6 +437,18 @@ async fn follows_a_cluster() {
     up.gives("a.test", "/none", 200, "/none").await;
     api.service("gone", &[a]);
     up.gives("lost.test", "/", 200, "a /").await;
+    // a Service alone is enough, but does not take what an Ingress has
+    let alone = |name: &str, host: &str| {
+        let notes = json!({"nginr/host": host, "nginr/tls": "off", "nginr/strip-path": "true", "nginr/path": "/api"});
+        api.put(
+            SERVICE,
+            json!({"metadata": {"namespace": "d", "name": name, "annotations": notes},
+            "spec": {"ports": [{"port": 80, "name": "http"}]}}),
+        );
+    };
+    alone("two", "alone.test, a.test");
+    up.gives("alone.test", "/api/x", 200, "b /x ").await;
+    up.gives("a.test", "/two", 200, "b /two ").await;
     // the list is read again when the cluster has forgotten what was new
     let _ = api
         .events
@@ -904,6 +916,19 @@ async fn gateway_api() {
             "{name}"
         );
     }
+
+    // a younger Gateway can not take a name from this one
+    let mut younger = meta("e", "gw2");
+    younger["creationTimestamp"] = "2026-02-01T00:00:00Z".into();
+    api.put(list("gateways"), json!({"metadata": younger, "spec": {"gatewayClassName": "nginr", "listeners": [{"name": "web", "port": web, "protocol": "HTTP"}]}}));
+    api.put(SERVICE, json!({"metadata": {"namespace": "e", "name": "own"}, "spec": {"ports": [{"port": 80, "name": "http"}]}}));
+    api.put(SLICE, json!({"metadata": {"namespace": "e", "name": "own-0", "labels": {"kubernetes.io/service-name": "own"}},
+        "ports": [{"name": "http", "port": b}], "endpoints": [{"addresses": ["127.0.0.1"]}]}));
+    let back = json!([{"backendRefs": [{"name": "own", "port": 80}], "matches": [{"path": {"value": "/x/y"}}]}]);
+    api.put(list("httproutes"), json!({"metadata": meta("e", "thief"), "spec": {"parentRefs": [{"name": "gw2"}], "hostnames": ["m.test", "own.test"], "rules": back}}));
+    up.gives(&format!("own.test:{web}"), "/x/y", 200, "b /x/y ")
+        .await;
+    assert!(up.ask(m, "/x/y").await.1.starts_with("a "));
 
     // a route of another namespace to a service here needs both sides to agree
     api.put(list("gateways"), json!({"metadata": meta("d", "gw"), "spec": {"gatewayClassName": "nginr", "listeners": [

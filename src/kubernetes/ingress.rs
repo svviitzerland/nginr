@@ -33,7 +33,10 @@ const NO_MATTER: &[&str] = &[
     "enable-opentelemetry",
     "enable-opentracing",
     "enable-rewrite-log",
+    "host",
     "http2-push-preload",
+    "path",
+    "port",
     "opentelemetry-trust-incoming-span",
     "preserve-trailing-slash",
     "proxy-buffer-size",
@@ -57,6 +60,8 @@ const NO_MATTER: &[&str] = &[
     "session-cookie-secure",
     "ssl-ciphers",
     "ssl-prefer-server-ciphers",
+    "tls",
+    "tls-secret",
     "upstream-hash-by-subset",
     "upstream-hash-by-subset-size",
 ];
@@ -437,6 +442,16 @@ fn common(
         before.push(ask(n, c, ns, url)?);
     }
 
+    match n.get("waf") {
+        None | Some("off") => {}
+        Some("on" | "true" | "block") => before.push(set("waf", &[])),
+        Some("detect") => before.push(set("waf", &["detect"])),
+        Some(o) => return Err(format!("waf is on, off or detect, not {o}")),
+    }
+    if let Some(ttl) = n.plain("cache")?.filter(|v| *v != "off") {
+        before.push(block("cache", &[], vec![set("ttl", &[ttl])]));
+    }
+
     // how the app is asked
     let mut proxy = Vec::new();
     let mut transport = Vec::new();
@@ -758,10 +773,40 @@ pub(super) fn ours<'a>(c: &'a Cluster, cfg: &Cfg) -> Vec<(&'a Key, &'a Value)> {
     all
 }
 
+/// A Service with `nginr/host` needs no Ingress. It is taken as if there were one.
+fn services(c: &Cluster, cfg: &Cfg) -> Vec<(Key, Value)> {
+    let mut out = Vec::new();
+    for (k, v) in c.of(Kind::Service).filter(|_| cfg.services) {
+        let n = Notes::of(v);
+        let Some(hosts) = n.get("host") else { continue };
+        let port = n.get("port").and_then(|p| p.parse::<u16>().ok());
+        let port = port.map_or(v["spec"]["ports"][0]["port"].clone(), Value::from);
+        let to = json!({"service": {"name": k.1, "port": {"number": port}}});
+        let path =
+            json!({"path": n.get("path").unwrap_or("/"), "pathType": "Prefix", "backend": to});
+        let rules: Vec<Value> = crate::docker::list(hosts)
+            .iter()
+            .map(|h| json!({"host": h, "http": {"paths": [path]}}))
+            .collect();
+        let tls = match (n.get("tls"), n.get("tls-secret")) {
+            (Some("off"), _) => json!([]),
+            (_, Some(s)) => json!([{"secretName": s}]),
+            _ => json!([{}]),
+        };
+        let spec = json!({"rules": rules, "tls": tls});
+        out.push((k.clone(), json!({"metadata": v["metadata"], "spec": spec})));
+    }
+    out.sort_by(|(a, v), (b, w)| (super::born(v), a).cmp(&(super::born(w), b)));
+    out
+}
+
 /// Everything the Ingresses of our classes ask for, and what is wrong with them.
 pub(super) fn rules(c: &Cluster, cfg: &Cfg, dir: &Path) -> (Vec<Rule>, Vec<String>) {
     let (mut out, mut errors) = (Vec::new(), Vec::new());
-    let ours = ours(c, cfg);
+    let alone = services(c, cfg);
+    let mut ours = ours(c, cfg);
+    // an Ingress says more, so it counts more
+    ours.extend(alone.iter().map(|(k, v)| (k, v)));
     let mut second = Vec::new();
     for ((ns, name), v) in &ours {
         let n = Notes::of(v);
@@ -956,6 +1001,7 @@ impl One<'_> {
             exact,
             rank,
             born: String::new(),
+            owner: None,
             conds: conds.iter().cloned().chain(extra).collect(),
             nodes: inner.iter().cloned().chain([last]).collect(),
             imports: cm.imports.clone(),

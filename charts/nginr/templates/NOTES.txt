@@ -1,0 +1,9 @@
+nginr serves Ingresses of the class {{ join " and " .Values.ingressClass.names }}.
+
+  kubectl -n {{ .Release.Namespace }} logs {{ lower .Values.kind }}/{{ include "nginr.fullname" . }}
+
+says what is served and what is not.
+
+Put a Service online with
+
+  kubectl annotate service my-app nginr/host=app.example.com

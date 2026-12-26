@@ -1,0 +1,188 @@
+{{- if not (has .Values.kind (list "Deployment" "DaemonSet")) }}{{ fail "kind is Deployment or DaemonSet" }}{{ end }}
+apiVersion: apps/v1
+kind: {{ .Values.kind }}
+metadata:
+  name: {{ include "nginr.fullname" . }}
+  namespace: {{ .Release.Namespace }}
+  labels: {{- include "nginr.labels" . | nindent 4 }}
+spec:
+  {{- if and (eq .Values.kind "Deployment") (not .Values.autoscaling.enabled) }}
+  replicas: {{ .Values.replicas }}
+  {{- end }}
+  selector:
+    matchLabels: {{- include "nginr.select" . | nindent 6 }}
+  {{- if and (eq .Values.kind "Deployment") (not .Values.hostNetwork) }}
+  strategy:
+    {{- if and .Values.persistence.enabled (ne .Values.persistence.accessMode "ReadWriteMany") }}
+    type: Recreate
+    {{- else }}
+    rollingUpdate:
+      maxUnavailable: 0
+      maxSurge: 1
+    {{- end }}
+  {{- end }}
+  template:
+    metadata:
+      labels:
+        {{- include "nginr.labels" . | nindent 8 }}
+        {{- with .Values.podLabels }}{{ toYaml . | nindent 8 }}{{ end }}
+      annotations:
+        checksum/config: {{ include (print $.Template.BasePath "/config.yaml") . | sha256sum }}
+        {{- with .Values.podAnnotations }}{{ toYaml . | nindent 8 }}{{ end }}
+    spec:
+      serviceAccountName: {{ include "nginr.account" . }}
+      terminationGracePeriodSeconds: {{ .Values.terminationGracePeriodSeconds }}
+      {{- with .Values.imagePullSecrets }}
+      imagePullSecrets: {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.priorityClassName }}
+      priorityClassName: {{ . }}
+      {{- end }}
+      {{- if .Values.hostNetwork }}
+      hostNetwork: true
+      dnsPolicy: ClusterFirstWithHostNet
+      {{- end }}
+      securityContext:
+        {{- if .Values.hostNetwork }}
+        # the ports of the node below 1024 are for root only
+        runAsUser: 0
+        {{- else }}
+        runAsNonRoot: true
+        runAsUser: 65532
+        runAsGroup: 65532
+        sysctls:
+          - { name: net.ipv4.ip_unprivileged_port_start, value: "0" }
+        {{- end }}
+        fsGroup: 65532
+        seccompProfile: { type: RuntimeDefault }
+      containers:
+        - name: nginr
+          image: "{{ .Values.image.repository }}:{{ .Values.image.tag | default .Chart.AppVersion }}"
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: [ALL]
+              {{- if .Values.hostNetwork }}
+              add: [NET_BIND_SERVICE]
+              {{- end }}
+          ports:
+            - { name: http, containerPort: 80 }
+            - { name: https, containerPort: 443 }
+            {{- if .Values.service.http3 }}
+            - { name: http3, containerPort: 443, protocol: UDP }
+            {{- end }}
+            {{- if .Values.metrics.enabled }}
+            - { name: metrics, containerPort: {{ .Values.metrics.port }} }
+            {{- end }}
+          {{- with .Values.env }}
+          env: {{- toYaml . | nindent 12 }}
+          {{- end }}
+          {{- with .Values.envFrom }}
+          envFrom: {{- toYaml . | nindent 12 }}
+          {{- end }}
+          # not before the cluster has been read once
+          readinessProbe:
+            exec: { command: [/usr/local/bin/nginr, health, --ready] }
+            periodSeconds: 5
+            timeoutSeconds: 3
+          livenessProbe:
+            exec: { command: [/usr/local/bin/nginr, health] }
+            initialDelaySeconds: 10
+            periodSeconds: 15
+            timeoutSeconds: 5
+            failureThreshold: 4
+          {{- if semverCompare ">=1.30.0-0" .Capabilities.KubeVersion.Version }}
+          lifecycle:
+            # the load balancer needs a moment to notice that this one goes
+            preStop: { sleep: { seconds: 5 } }
+          {{- end }}
+          {{- with .Values.resources }}
+          resources: {{- toYaml . | nindent 12 }}
+          {{- end }}
+          volumeMounts:
+            - { name: config, mountPath: /etc/nginr, readOnly: true }
+            - { name: data, mountPath: /data }
+            {{- with .Values.extraVolumeMounts }}{{ toYaml . | nindent 12 }}{{ end }}
+      volumes:
+        - name: config
+          configMap: { name: {{ include "nginr.fullname" . }} }
+        - name: data
+          {{- if .Values.persistence.enabled }}
+          persistentVolumeClaim:
+            claimName: {{ default (include "nginr.fullname" .) .Values.persistence.existingClaim }}
+          {{- else }}
+          emptyDir: {}
+          {{- end }}
+        {{- with .Values.extraVolumes }}{{ toYaml . | nindent 8 }}{{ end }}
+      {{- with .Values.nodeSelector }}
+      nodeSelector: {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.tolerations }}
+      tolerations: {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- if .Values.affinity }}
+      affinity: {{- toYaml .Values.affinity | nindent 8 }}
+      {{- else if eq .Values.kind "Deployment" }}
+      affinity:
+        podAntiAffinity:
+          preferredDuringSchedulingIgnoredDuringExecution:
+            - weight: 100
+              podAffinityTerm:
+                topologyKey: kubernetes.io/hostname
+                labelSelector:
+                  matchLabels: {{- include "nginr.select" . | nindent 20 }}
+      {{- end }}
+      {{- with .Values.topologySpreadConstraints }}
+      topologySpreadConstraints: {{- toYaml . | nindent 8 }}
+      {{- end }}
+{{- if and .Values.persistence.enabled (not .Values.persistence.existingClaim) }}
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: {{ include "nginr.fullname" . }}
+  namespace: {{ .Release.Namespace }}
+  labels: {{- include "nginr.labels" . | nindent 4 }}
+spec:
+  accessModes: [{{ .Values.persistence.accessMode }}]
+  {{- with .Values.persistence.storageClass }}
+  storageClassName: {{ . }}
+  {{- end }}
+  resources:
+    requests:
+      storage: {{ .Values.persistence.size }}
+{{- end }}
+{{- $many := or .Values.autoscaling.enabled (gt (int .Values.replicas) 1) (eq .Values.kind "DaemonSet") }}
+{{- if and .Values.podDisruptionBudget.enabled $many }}
+---
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: {{ include "nginr.fullname" . }}
+  namespace: {{ .Release.Namespace }}
+  labels: {{- include "nginr.labels" . | nindent 4 }}
+spec:
+  maxUnavailable: {{ .Values.podDisruptionBudget.maxUnavailable }}
+  selector:
+    matchLabels: {{- include "nginr.select" . | nindent 6 }}
+{{- end }}
+{{- if and .Values.autoscaling.enabled (eq .Values.kind "Deployment") }}
+---
+apiVersion: autoscaling/v2
+kind: HorizontalPodAutoscaler
+metadata:
+  name: {{ include "nginr.fullname" . }}
+  namespace: {{ .Release.Namespace }}
+  labels: {{- include "nginr.labels" . | nindent 4 }}
+spec:
+  scaleTargetRef: { apiVersion: apps/v1, kind: Deployment, name: {{ include "nginr.fullname" . }} }
+  minReplicas: {{ .Values.autoscaling.minReplicas }}
+  maxReplicas: {{ .Values.autoscaling.maxReplicas }}
+  metrics:
+    - type: Resource
+      resource:
+        name: cpu
+        target: { type: Utilization, averageUtilization: {{ .Values.autoscaling.cpu }} }
+{{- end }}
