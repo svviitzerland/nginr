@@ -450,12 +450,20 @@ async fn follows_a_cluster() {
     }
     // where they can be reached is told to all of ours, and to no others
     let want = json!({"status": {"loadBalancer": {"ingress": [{"ip": "192.0.2.7"}, {"hostname": "lb.example.com"}]}}});
+    let of = |n: &str| format!("/apis/networking.k8s.io/v1/namespaces/d/ingresses/{n}/status");
+    // that comes after the visitors are served
+    let told = || api.patched.lock().iter().any(|(p, _)| *p == of("main"));
+    for _ in 0..100 {
+        if told() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(told());
     let mut patched = api.patched.lock().clone();
     // what replicas share is told there too
     patched.retain(|(p, _)| p.ends_with("/status"));
     assert!(patched.iter().all(|(_, v)| *v == want), "{patched:?}");
-    let of = |n: &str| format!("/apis/networking.k8s.io/v1/namespaces/d/ingresses/{n}/status");
-    assert!(patched.iter().any(|(p, _)| *p == of("main")));
     assert!(!patched.iter().any(|(p, _)| *p == of("other")));
 
     // pods come and go, services appear, rules change
