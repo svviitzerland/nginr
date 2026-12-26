@@ -360,7 +360,17 @@ async fn route(req: http::Request<Incoming>, server: Arc<Server>) -> Resp {
                 (_, "/ui/people") => {
                     crate::ui::people(&server, &method, name.as_deref(), &body).await
                 }
-                _ => crate::manage::route(&server, &method, path, name.as_deref(), &body).await,
+                _ => {
+                    crate::manage::route(
+                        &server,
+                        crate::manage::By::Command,
+                        &method,
+                        path,
+                        name.as_deref(),
+                        &body,
+                    )
+                    .await
+                }
             };
             match r {
                 Some(Ok(v)) => json(StatusCode::OK, v),

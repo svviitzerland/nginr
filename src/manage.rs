@@ -5,9 +5,17 @@ use http::Method;
 use serde_json::{Value, json};
 use std::sync::Arc;
 
+/// Who asks. The page may do less: a stolen login must not open the files of the server.
+#[derive(Clone, Copy, PartialEq)]
+pub enum By {
+    Command,
+    Page,
+}
+
 /// None for a path that is not there. `/ui/people` is not here: it asks for more.
 pub async fn route(
     server: &Arc<Server>,
+    by: By,
     method: &Method,
     path: &str,
     name: Option<&str>,
@@ -23,7 +31,7 @@ pub async fn route(
             crate::plugins::store::overview(&rt.doc).await
         }
         ("GET", "/sites") => crate::sites::show(server),
-        ("POST", "/sites") => crate::sites::put(server, body).await,
+        ("POST", "/sites") => crate::sites::put(server, by, body).await,
         ("DELETE", "/sites") => match named {
             Ok(n) => crate::sites::remove(server, n).await,
             Err(e) => Err(e),

@@ -4,6 +4,7 @@
 use clap::Subcommand;
 use serde_json::{Value, json};
 use std::io::{IsTerminal, Read, Write};
+use std::path::Path;
 use std::time::Duration;
 
 const ADDRESS: &str = "localhost:2019";
@@ -53,6 +54,15 @@ pub enum Ai {
         #[arg(long, default_value = ADDRESS)]
         address: String,
     },
+    /// Open an address for your apps: `nginr ai open ai.example.com`
+    Open {
+        site: String,
+        /// Close it again
+        #[arg(long)]
+        remove: bool,
+        #[arg(long, default_value = ADDRESS)]
+        address: String,
+    },
     /// Name a model, with others that take over: `nginr ai model smart anthropic/… openai/…`
     Model {
         name: String,
@@ -73,18 +83,33 @@ pub enum Ai {
 
 #[derive(Subcommand)]
 pub enum Site {
-    /// Put an app on the internet: `nginr site add app.example.com localhost:3000`
+    /// Put an app or a folder on the internet: `nginr site add app.example.com localhost:3000`
     ///
     /// The certificate comes by itself. Several apps share the work.
     /// For an app at home there is `nginr tunnel add`.
     Add {
         site: String,
-        /// Where the app is
+        /// Where the app is, or a folder such as /srv/www
         #[arg(required = true)]
         to: Vec<String>,
         /// Send visitors to a URL instead: `nginr site add old.com https://new.com --redirect`
         #[arg(long)]
         redirect: bool,
+        /// The folder is an app with one page, such as React or Vue
+        #[arg(long)]
+        spa: bool,
+        /// The folder has PHP in it. Say --php=127.0.0.1:9000 if nginr does not find it
+        #[arg(long, num_args = 0..=1, require_equals = true, value_name = "WHERE")]
+        php: Option<Option<String>>,
+        /// A path that leads to another app, which sees what comes after it
+        #[arg(long, num_args = 2, value_names = ["PATH", "APP"], action = clap::ArgAction::Append)]
+        path: Vec<String>,
+        /// How several apps share the visitors: round_robin, smart or sticky
+        #[arg(long)]
+        balance: Option<String>,
+        /// Ask every app here whether it is well, such as /health
+        #[arg(long)]
+        health: Option<String>,
         /// Look for attacks in requests
         #[arg(long)]
         waf: bool,
@@ -322,6 +347,16 @@ pub fn ai(c: Ai) -> i32 {
             ask(&address, "POST", "/ai/models", body)
                 .map(|_| println!("✓ {name} is {}", targets.join(", then ")))
         }
+        Ai::Open {
+            site,
+            remove: true,
+            address,
+        } => gone(&address, &site),
+        Ai::Open { site, address, .. } => {
+            let body = json!({"address": site, "kind": "ai"});
+            ask(&address, "POST", "/sites", body)
+                .map(|v| println!("✓ {}", v["url"].as_str().unwrap_or("")))
+        }
         Ai::List { address } => show(&address),
     };
     match r {
@@ -516,13 +551,35 @@ pub fn site(c: Site) -> i32 {
             site,
             to,
             redirect,
+            spa,
+            php,
+            path,
+            balance,
+            health,
             waf,
             allow,
             rate,
             address,
         } => {
-            let kind = if redirect { "redirect" } else { "proxy" };
-            let body = json!({"address": site, "kind": kind, "to": to, "firewall": waf,
+            let folder = match to.as_slice() {
+                [f] if !redirect => folder(f),
+                _ => None,
+            };
+            let (kind, to) = match folder {
+                Some(f) => ("files", vec![f]),
+                None if redirect => ("redirect", to),
+                None => ("proxy", to),
+            };
+            let php = match php.map(|p| p.map_or_else(find_php, Ok)).transpose() {
+                Ok(p) => p,
+                Err(e) => return done(Err(e)),
+            };
+            let paths: Vec<Value> = path
+                .chunks(2)
+                .map(|p| json!({"path": p[0], "to": p[1]}))
+                .collect();
+            let more = json!({"health": health, "spa": spa, "php": php, "paths": paths});
+            let body = json!({"address": site, "kind": kind, "to": to, "firewall": waf, "balance": balance, "more": more,
                 "allow": allow, "rate": rate, "shows_key": true});
             ask(&address, "POST", "/sites", body).map(|v| {
                 let url = v["url"].as_str().unwrap_or("");
@@ -532,10 +589,7 @@ pub fn site(c: Site) -> i32 {
                 }
             })
         }
-        Site::Remove { site, address } => {
-            let path = format!("/sites?name={}", encoded(&site));
-            ask(&address, "DELETE", &path, Value::Null).map(|_| println!("✓ {site} is removed"))
-        }
+        Site::Remove { site, address } => gone(&address, &site),
         Site::List { address } => ask(&address, "GET", "/sites", Value::Null).map(|v| {
             for s in v["sites"].as_array().into_iter().flatten() {
                 let to = match s["kind"].as_str() {
@@ -556,6 +610,48 @@ pub fn site(c: Site) -> i32 {
             }
         }),
     })
+}
+
+fn gone(address: &str, site: &str) -> Result<(), String> {
+    let path = format!("/sites?name={}", encoded(site));
+    ask(address, "DELETE", &path, Value::Null).map(|_| println!("✓ {site} is removed"))
+}
+
+/// The folder that is meant, seen from where the command runs. None if this is an app.
+fn folder(to: &str) -> Option<String> {
+    let looks = to.starts_with(['/', '.']) || (!to.contains(':') && Path::new(to).is_dir());
+    if !looks {
+        return None;
+    }
+    // `..` is taken out here, and a symbolic link stays one: it may lead somewhere else tomorrow
+    let mut p = std::path::PathBuf::new();
+    for c in std::path::absolute(to).ok()?.components() {
+        match c {
+            std::path::Component::ParentDir => {
+                p.pop();
+            }
+            c => p.push(c),
+        }
+    }
+    Some(p.display().to_string())
+}
+
+/// The socket of PHP-FPM where the packages of the distributions put it.
+fn find_php() -> Result<String, String> {
+    let mut all: Vec<_> = ["/run/php", "/run/php-fpm", "/var/run/php"]
+        .iter()
+        .filter_map(|d| std::fs::read_dir(d).ok())
+        .flat_map(|d| d.flatten().map(|f| f.path()))
+        .filter(|f| f.extension().is_some_and(|e| e == "sock"))
+        .collect();
+    all.sort();
+    // the one without a version leads to the one that is in use
+    let plain = all.iter().find(|f| f.ends_with("php-fpm.sock"));
+    let found = plain.or(all.last()).ok_or(
+        "there is no PHP-FPM here that nginr finds. Say where it is, such as --php=127.0.0.1:9000 or --php=unix//run/php/php-fpm.sock",
+    )?;
+    println!("PHP is at {}", found.display());
+    Ok(format!("unix/{}", found.display()))
 }
 
 pub fn tunnel(c: Tunnel) -> i32 {
@@ -584,7 +680,7 @@ pub fn tunnel(c: Tunnel) -> i32 {
 }
 
 /// `app` of `https://app.example.com:8443`.
-fn first_part(site: &str) -> String {
+pub fn first_part(site: &str) -> String {
     let host = site.split_once("://").map_or(site, |(_, h)| h);
     let first = host.split(['.', ':']).next().unwrap_or("").to_lowercase();
     match nginr::proxy::home::good_name(&first) {
@@ -599,9 +695,14 @@ fn at_home(url: &str, t: &Value) {
     // it calls over HTTPS, and a name for many is none to call
     let server = url.strip_prefix("https://").filter(|h| !h.contains('*'));
     let server = server.unwrap_or("<a name of this server>");
+    // what `nginr tunnel` takes by itself
+    let name = match first_part(server) == name {
+        true => String::new(),
+        false => format!(" --name {name}"),
+    };
     println!(
         "\nRun this at home, with the port of your app. The key is only shown now.\n\n  \
-         NGINR_TUNNEL_KEY={key} nginr tunnel {server} --name {name} --to localhost:3000\n"
+         export NGINR_TUNNEL_KEY={key}\n  nginr tunnel {server}{name} --to localhost:3000\n"
     );
 }
 

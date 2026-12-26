@@ -92,13 +92,15 @@ pub struct Model {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Site {
     pub address: String,
-    /// `proxy`, `redirect` or `ai`.
+    /// `proxy`, `redirect`, `files` or `ai`.
     pub kind: String,
     #[serde(default)]
     pub to: Vec<String>,
     /// How several apps share the requests, one of `sites::WAYS`.
     #[serde(default)]
     pub balance: Option<String>,
+    #[serde(flatten)]
+    pub more: More,
     #[serde(default)]
     pub firewall: bool,
     /// Only these addresses get in. Empty: all.
@@ -110,6 +112,30 @@ pub struct Site {
     pub login: Option<Login>,
     #[serde(default)]
     pub off: bool,
+}
+
+/// What only the command line sets, and what the web interface does not know of.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct More {
+    /// Asks every app whether it is well.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub health: Option<String>,
+    /// `index.html` answers for what is not a file.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub spa: bool,
+    /// Where PHP is.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub php: Option<String>,
+    /// Paths that lead to another app.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub paths: Vec<Below>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Below {
+    pub path: String,
+    pub to: String,
 }
 
 /// Only the hash of the key is here.

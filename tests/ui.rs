@@ -342,6 +342,8 @@ async fn sites_without_the_config() {
         ),
         bad("address", json!("x {\n\tfile_server browse\n}")),
         bad("kind", json!("files")),
+        json!({"address": format!("http://b.localhost:{}", n.port), "kind": "files", "to": ["/"]}),
+        bad("more", json!({"paths": [{"path": "/a", "to": to}]})),
         bad("rate", json!("lots")),
         bad("allow", json!(["everybody"])),
         bad("login", json!({"user": "a", "password": ""})),
@@ -356,6 +358,23 @@ async fn sites_without_the_config() {
         200,
         "a refused one changes nothing"
     );
+
+    // a folder from the command line: the page can turn it off and not point it elsewhere
+    let www = n.dir.path().join("www");
+    std::fs::create_dir(&www).unwrap();
+    std::fs::write(www.join("index.html"), "the page").unwrap();
+    let www = www.to_str().unwrap();
+    let f = format!("http://folder.localhost:{}", n.port);
+    let (ok, out) = n.command(&["site", "add", &f, www, "--spa"], "");
+    assert!(ok, "{out}");
+    assert_eq!(n.get("folder.localhost").await, (200, "the page".into()));
+    let mut v = json!({"address": f, "was": f, "kind": "files", "to": ["/"]});
+    assert_eq!(put(v.clone()).await.status(), 400);
+    v["to"] = json!([www]);
+    v["firewall"] = true.into();
+    assert_eq!(put(v).await.status(), 200);
+    let saved = std::fs::read_to_string(n.dir.path().join("data/saved.json")).unwrap();
+    assert!(saved.contains("\"spa\": true"), "{saved}");
 
     // a login, whose password can not be read and stays when something else changes
     let mut v = json!({"address": a, "was": a, "kind": "proxy", "to": [to],

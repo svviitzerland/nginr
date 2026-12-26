@@ -148,8 +148,8 @@ enum Cmd {
         /// A name that leads to the other nginr, such as cloud.example.com
         #[arg(required = true)]
         server: Option<String>,
-        /// The name of the tunnel over there
-        #[arg(long, required = true)]
+        /// The name of the tunnel over there. Without it the first part of the address
+        #[arg(long)]
         name: Option<String>,
         /// Where the app is, such as localhost:8080
         #[arg(long, required = true)]
@@ -357,22 +357,29 @@ fn main() {
             watch,
             log_format,
         } => {
-            let path = config.or_else(default_config);
-            let Some(path) = path else {
-                eprintln!(
-                    "no config: pass --config <file> or create ./Nginrfile\n\nexample Nginrfile:\n\n  example.com {{\n      reverse_proxy localhost:3000\n  }}\n"
-                );
-                std::process::exit(2);
-            };
+            let found = config.or_else(default_config);
+            let empty = found.is_none();
+            // one that is written later is read by `nginr reload`
+            let path = found.unwrap_or_else(|| "Nginrfile".into());
             #[cfg(unix)]
             raise_file_limit();
             let starting = &nginr::saved::STARTING;
             starting.store(true, Ordering::Relaxed);
             let json = log_format == "json";
-            let rt = warned(json, || nginr::config::build::load_file(&path));
+            let rt = warned(json, || match empty {
+                true => nginr::config::build::load_str("", "Nginrfile"),
+                false => nginr::config::build::load_file(&path),
+            });
             starting.store(false, Ordering::Relaxed);
             match rt {
-                Ok(rt) => run(rt, Some(path), watch, json),
+                Ok(rt) => {
+                    if empty && !json {
+                        eprintln!(
+                            "There is no Nginrfile in this folder, so only sites that were added by command are here.\nAdd one in another terminal: nginr site add app.example.com localhost:3000\n"
+                        );
+                    }
+                    run(rt, Some(path), watch, json)
+                }
                 Err(e) => {
                     eprintln!("config error: {e}");
                     2
@@ -483,7 +490,8 @@ fn main() {
             ..
         } => {
             // clap has seen to it that they are there
-            let [server, name, to] = [server, name, to].map(Option::unwrap_or_default);
+            let [server, to] = [server, to].map(Option::unwrap_or_default);
+            let name = name.unwrap_or_else(|| cli::first_part(&server));
             let home = secret(key_file.as_deref(), "NGINR_TUNNEL_KEY")
                 .and_then(|k| nginr::proxy::home::Home::new(&server, &name, &to, &k, ca));
             match home {

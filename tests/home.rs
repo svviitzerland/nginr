@@ -557,12 +557,11 @@ async fn by_command() {
     let name = format!("https://localhost:{https}");
     let (ok, said) = run(&["tunnel", "add", &name]);
     assert!(ok, "{said}");
-    let line = said.lines().find(|l| l.contains("NGINR_TUNNEL_KEY="));
-    let line = line.unwrap_or_else(|| panic!("{said}")).trim();
-    let line = line.strip_prefix("NGINR_TUNNEL_KEY=").unwrap();
-    let (key, rest) = line.split_once(' ').unwrap();
-    let want = format!("nginr tunnel localhost:{https} --name localhost --to localhost:3000");
-    assert_eq!(rest, want);
+    let mut lines = said.lines().map(str::trim);
+    let key = lines.find_map(|l| l.strip_prefix("export NGINR_TUNNEL_KEY="));
+    let key = key.unwrap_or_else(|| panic!("{said}"));
+    let want = format!("nginr tunnel localhost:{https} --to localhost:3000");
+    assert_eq!(lines.next(), Some(&*want));
     let saved = || std::fs::read_to_string(out.path("data/saved.json")).unwrap();
     assert!(!saved().contains(key) && saved().contains("sha256:"));
 

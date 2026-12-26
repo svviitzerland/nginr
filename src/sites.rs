@@ -6,8 +6,9 @@
 use crate::ai::manage::sites as with_ai;
 use crate::config::build::{GlobalOptions, Runtime, parse_address};
 use crate::config::parser::{Node, SiteBlock};
+use crate::manage::By;
 use crate::proxy::home;
-use crate::saved::{Login, Saved, Site, change};
+use crate::saved::{Login, More, Saved, Site, change};
 use crate::server::Server;
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -89,6 +90,47 @@ fn is_here(host: &str) -> bool {
             .is_ok_and(|i| i.to_canonical().is_loopback() || i.is_unspecified())
 }
 
+/// `/srv/www`. Whether it is there is only looked at when it is added.
+fn good_folder(f: &str) -> Result<(), String> {
+    let plain =
+        f.len() <= 1000 && !f.contains(['{', '}', '"', '`']) && !f.contains(char::is_control);
+    let up = std::path::Path::new(f)
+        .components()
+        .any(|c| c == std::path::Component::ParentDir);
+    match plain && !up && std::path::Path::new(f).is_absolute() {
+        true => Ok(()),
+        false => Err(format!("'{}' is not a folder such as /srv/www", clean(f))),
+    }
+}
+
+/// `/api`, with nothing that a matcher reads as more than letters.
+fn good_path(p: &str) -> Result<(), String> {
+    let fits = |c: char| c.is_ascii_alphanumeric() || "/-_.~".contains(c);
+    let parts = p.strip_prefix('/').map(|p| p.split('/'));
+    let parts = parts.is_some_and(|mut a| a.all(|s| !matches!(s, "" | "." | "..")));
+    match parts && p.len() <= 200 && p.chars().all(fits) {
+        true => Ok(()),
+        false => Err(format!("'{}' is not a path such as /api", clean(p))),
+    }
+}
+
+/// `unix//run/php/php-fpm.sock` or `127.0.0.1:9000`.
+fn good_php(p: &str, admin: Option<&str>) -> Result<(), String> {
+    match p.strip_prefix("unix/") {
+        Some(s) if !s.contains(char::is_whitespace) => good_folder(s).map_err(|_| {
+            format!(
+                "'{}' is not a socket such as unix//run/php/php-fpm.sock",
+                clean(p)
+            )
+        }),
+        _ if p.contains("://") || p.starts_with(home::PREFIX) => Err(format!(
+            "'{}' is not an address such as 127.0.0.1:9000",
+            clean(p)
+        )),
+        _ => good_upstream(p, admin),
+    }
+}
+
 /// `https://example.com` with or without a path.
 fn good_target(u: &str) -> Result<(), String> {
     let bad = || format!("'{}' is not a URL such as https://example.com", clean(u));
@@ -110,7 +152,9 @@ pub fn good_user(u: &str) -> Result<(), String> {
 
 impl Site {
     fn tunnels(&self) -> impl Iterator<Item = &str> {
-        self.to.iter().filter_map(|u| u.strip_prefix(home::PREFIX))
+        let below = self.more.paths.iter().map(|p| &p.to);
+        let all = self.to.iter().chain(below);
+        all.filter_map(|u| u.strip_prefix(home::PREFIX))
     }
 
     pub fn check(&self, admin: Option<&str>) -> Result<(), String> {
@@ -130,8 +174,40 @@ impl Site {
                 [u] => good_target(u)?,
                 _ => return Err("a redirect goes to one URL".into()),
             },
+            "files" => match self.to.as_slice() {
+                [f] => good_folder(f)?,
+                _ => return Err("a site shows one folder".into()),
+            },
             "ai" if self.to.is_empty() => {}
-            _ => return Err("a site is a proxy, a redirect or ai".into()),
+            _ => return Err("a site is a proxy, a redirect, files or ai".into()),
+        }
+        let m = &self.more;
+        if self.kind != "files" && (m.spa || m.php.is_some()) {
+            return Err("--spa and --php are for a folder".into());
+        }
+        if m.spa && m.php.is_some() {
+            return Err("a site has either --spa or --php".into());
+        }
+        if let Some(p) = &m.php {
+            good_php(p, admin)?;
+        }
+        if let Some(h) = &m.health {
+            if self.kind != "proxy" {
+                return Err("only an app can be asked whether it is well".into());
+            }
+            if h != "/" {
+                good_path(h.strip_suffix('/').unwrap_or(h))?;
+            }
+        }
+        if !m.paths.is_empty() && !matches!(self.kind.as_str(), "proxy" | "files") {
+            return Err("only an app or a folder can have other apps below it".into());
+        }
+        for (i, p) in m.paths.iter().enumerate() {
+            good_path(&p.path)?;
+            good_upstream(&p.to, admin)?;
+            if m.paths[..i].iter().any(|o| o.path == p.path) {
+                return Err(format!("{} is there twice", p.path));
+            }
         }
         if let Some(b) = &self.balance
             && !WAYS.contains(&b.as_str())
@@ -164,6 +240,22 @@ impl Site {
         Ok(())
     }
 
+    /// What answers, and before it the apps that have a path of their own.
+    fn below(&self, d: &mut Vec<Node>, rest: Vec<Node>) {
+        d.push(node("encode", &[], None));
+        if self.more.paths.is_empty() {
+            return d.extend(rest);
+        }
+        let mut paths: Vec<_> = self.more.paths.iter().collect();
+        // `/api/v2` before `/api`
+        paths.sort_by_key(|p| std::cmp::Reverse(p.path.len()));
+        for p in paths {
+            let to = vec![node("reverse_proxy", &[&p.to], None)];
+            d.push(node("handle_path", &[&format!("{}/*", p.path)], Some(to)));
+        }
+        d.push(node("handle", &[], Some(rest)));
+    }
+
     fn block(&self) -> SiteBlock {
         let mut d = Vec::new();
         if !self.allow.is_empty() {
@@ -183,11 +275,29 @@ impl Site {
         }
         match self.kind.as_str() {
             "proxy" => {
-                d.push(node("encode", &[], None));
                 let to: Vec<&str> = self.to.iter().map(String::as_str).collect();
                 let way = self.balance.as_ref().filter(|_| to.len() > 1);
-                let way = way.map(|b| vec![node("lb_policy", &[b], None)]);
-                d.push(node("reverse_proxy", &to, way));
+                let mut how: Vec<Node> = way
+                    .map(|b| node("lb_policy", &[b], None))
+                    .into_iter()
+                    .collect();
+                if let Some(h) = &self.more.health {
+                    how.push(node("health_uri", &[h], None));
+                }
+                let how = (!how.is_empty()).then_some(how);
+                self.below(&mut d, vec![node("reverse_proxy", &to, how)]);
+            }
+            "files" => {
+                d.push(node("root", &["*", &self.to[0]], None));
+                let mut show = Vec::new();
+                if self.more.spa {
+                    show.push(node("try_files", &["{path}", "/index.html"], None));
+                }
+                if let Some(p) = &self.more.php {
+                    show.push(node("php_fastcgi", &[p], None));
+                }
+                show.push(node("file_server", &[], None));
+                self.below(&mut d, show);
             }
             "redirect" => {
                 // the path goes along if the target has none of its own
@@ -294,6 +404,9 @@ struct New {
     to: Vec<String>,
     #[serde(default)]
     balance: Option<String>,
+    /// Only from the command line. Without it all stays as it was.
+    #[serde(default)]
+    more: Option<More>,
     #[serde(default)]
     firewall: bool,
     #[serde(default)]
@@ -321,7 +434,7 @@ struct NewLogin {
     password: String,
 }
 
-pub async fn put(server: &Arc<Server>, body: &[u8]) -> Result<Value, String> {
+pub async fn put(server: &Arc<Server>, by: By, body: &[u8]) -> Result<Value, String> {
     let n: New = serde_json::from_slice(body)
         .map_err(|e| format!("the request is not valid, at column {}", e.column()))?;
     let rt = server.current.load_full();
@@ -334,6 +447,15 @@ pub async fn put(server: &Arc<Server>, body: &[u8]) -> Result<Value, String> {
     if n.was.is_some() && old.is_none() {
         return Err("this site is not there any more".into());
     }
+    // the rest of it belongs to what it was, and not to another kind of site
+    let same = old.as_ref().filter(|o| o.kind == n.kind);
+    if by == By::Page {
+        let changed = n.more.is_some() || (n.kind == "files" && same.is_none_or(|o| o.to != n.to));
+        if changed {
+            return Err("folders are only added on the server, with `nginr site add`".into());
+        }
+    }
+    let more = n.more.or_else(|| same.map(|o| o.more.clone()));
     let login = match n.login {
         None => None,
         Some(l) if l.password.is_empty() => {
@@ -350,6 +472,7 @@ pub async fn put(server: &Arc<Server>, body: &[u8]) -> Result<Value, String> {
         kind: n.kind,
         to: n.to.iter().map(|t| t.trim().to_string()).collect(),
         balance: n.balance,
+        more: more.unwrap_or_default(),
         firewall: n.firewall,
         allow: n.allow,
         rate: n.rate.filter(|r| !r.is_empty()),
@@ -357,6 +480,12 @@ pub async fn put(server: &Arc<Server>, body: &[u8]) -> Result<Value, String> {
         off: n.off,
     };
     new.check(rt.global.admin.as_deref())?;
+    if by == By::Command && new.kind == "files" && !std::path::Path::new(&new.to[0]).is_dir() {
+        return Err(format!(
+            "nginr finds no folder {}, or may not look into it",
+            new.to[0]
+        ));
+    }
     if new.kind != "proxy" || new.to.len() < 2 {
         new.balance = None;
     }
@@ -485,6 +614,7 @@ mod tests {
         }
         for u in [
             "tunnel/",
+            "/srv/www",
             "tunnel/a b",
             "tunnel/../x",
             "tunnel/home:80",
@@ -515,6 +645,46 @@ mod tests {
             "https://u:p@a",
         ] {
             assert!(good_target(u).is_err(), "{u}");
+        }
+    }
+
+    #[test]
+    fn folders_and_paths() {
+        for f in ["/srv/www", "/srv/my site", "/"] {
+            assert_eq!(good_folder(f), Ok(()), "{f}");
+        }
+        for f in [
+            "",
+            "www",
+            "./www",
+            "/srv/../etc",
+            "/srv/{env.HOME}",
+            "/a\nb",
+            "unix//a",
+        ] {
+            assert!(good_folder(f).is_err(), "{f}");
+        }
+        for p in ["/api", "/api/v2", "/a-b_c.d"] {
+            assert_eq!(good_path(p), Ok(()), "{p}");
+        }
+        for p in [
+            "", "/", "api", "/api/", "/a//b", "/a/../b", "/*", "/a b", "/{x}", "@a",
+        ] {
+            assert!(good_path(p).is_err(), "{p}");
+        }
+        for p in ["unix//run/php/php-fpm.sock", "127.0.0.1:9000", "php:9000"] {
+            assert_eq!(good_php(p, None), Ok(()), "{p}");
+        }
+        for p in [
+            "",
+            "unix/",
+            "unix/run",
+            "unix//a b",
+            "https://a",
+            "tunnel/home",
+            "php",
+        ] {
+            assert!(good_php(p, None).is_err(), "{p}");
         }
     }
 }
