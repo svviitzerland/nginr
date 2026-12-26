@@ -40,8 +40,7 @@ fn curl(proxy: u16, args: &[&str]) -> String {
         .args(["-w", " %{http_code} %{http_connect}"])
         .args(["--proxy", &format!("http://127.0.0.1:{proxy}")])
         .args(args)
-        .output()
-        .unwrap();
+        .run();
     String::from_utf8_lossy(&out.stdout).to_string() + &String::from_utf8_lossy(&out.stderr)
 }
 
@@ -98,8 +97,7 @@ fn the_way_out() {
             "*",
             &format!("http://127.0.0.1:{open}/ca.crt"),
         ])
-        .output()
-        .unwrap();
+        .run();
     assert!(pem.stdout.starts_with(b"-----BEGIN CERTIFICATE"), "{pem:?}");
     std::fs::write(&ca, pem.stdout).unwrap();
     let ca = ca.to_str().unwrap();

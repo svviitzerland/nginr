@@ -158,8 +158,7 @@ fn run(data: &Path, list: &Path, args: &[&str]) -> (bool, String) {
         .args(args)
         .env("NGINR_DATA", data)
         .env("NGINR_PLUGINS", list)
-        .output()
-        .unwrap();
+        .run();
     let text = [o.stdout, o.stderr].concat();
     (o.status.success(), String::from_utf8(text).unwrap())
 }

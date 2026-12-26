@@ -7,12 +7,27 @@ static ALONE: std::sync::Mutex<()> = std::sync::Mutex::new(());
 #[allow(dead_code)]
 pub trait Start {
     fn start(&mut self) -> std::process::Child;
+    /// Like `output`.
+    fn run(&mut self) -> std::process::Output;
+}
+
+/// To start a program in another way than with `Start`.
+#[allow(dead_code)]
+pub fn alone<T>(start: impl FnOnce() -> T) -> T {
+    let _alone = ALONE.lock().unwrap_or_else(|e| e.into_inner());
+    start()
 }
 
 impl Start for std::process::Command {
     fn start(&mut self) -> std::process::Child {
-        let _alone = ALONE.lock().unwrap_or_else(|e| e.into_inner());
-        self.spawn().unwrap()
+        alone(|| self.spawn()).unwrap()
+    }
+
+    fn run(&mut self) -> std::process::Output {
+        use std::process::Stdio;
+        self.stdin(Stdio::null());
+        self.stdout(Stdio::piped()).stderr(Stdio::piped());
+        self.start().wait_with_output().unwrap()
     }
 }
 

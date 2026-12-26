@@ -10,7 +10,7 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::time::sleep;
 
 mod common;
-use common::free_port;
+use common::{alone, free_port};
 
 /// Sends a request down the full pipeline.
 const FULL: &str = "\theader X-Uri {http.request.uri}\n";
@@ -778,7 +778,7 @@ async fn a_question_about_the_server() {
                 "*",
                 &url,
             ];
-            let c = tokio::process::Command::new("curl").args(args).output();
+            let c = alone(|| tokio::process::Command::new("curl").args(args).output());
             let c = c.await.unwrap();
             assert_eq!(String::from_utf8_lossy(&c.stdout), says);
             let to_app = [
@@ -793,7 +793,7 @@ async fn a_question_about_the_server() {
                 &url,
             ];
             app.seen.lock().clear();
-            let c = tokio::process::Command::new("curl").args(to_app).output();
+            let c = alone(|| tokio::process::Command::new("curl").args(to_app).output());
             assert_eq!(c.await.unwrap().stdout, b"a");
             let head = app.seen.lock()[0].clone();
             assert!(head.starts_with("OPTIONS * HTTP/1.1\r\n"), "{head}");
