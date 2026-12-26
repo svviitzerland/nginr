@@ -1085,7 +1085,10 @@ async fn more_annotations_of_ingress_nginx() {
 /// The first message of TLS, with a name.
 fn hello(name: &str) -> Vec<u8> {
     let roots = rustls::RootCertStore::empty();
-    let cfg = rustls::ClientConfig::builder()
+    let with = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+    let cfg = rustls::ClientConfig::builder_with_provider(with)
+        .with_safe_default_protocol_versions()
+        .unwrap()
         .with_root_certificates(roots)
         .with_no_client_auth();
     let name = rustls::pki_types::ServerName::try_from(name.to_string()).unwrap();

@@ -191,6 +191,7 @@ impl Server {
             }
         });
         crate::apps::start(self, &rt.global);
+        crate::proxy::names::start(self, &rt.resolve);
         for (addr, l) in &rt.listeners {
             let kind = match (&l.kind, l.tls) {
                 (ListenerKind::Tcp(_), _) => "tcp",
@@ -858,7 +859,8 @@ impl Server {
 
     async fn go_on_with(self: &Arc<Self>, rt: Runtime) -> Result<(), String> {
         // apps came or went since this was built
-        let old = crate::apps::any(&rt.global) && rt.apps != crate::apps::version();
+        let old = (crate::apps::any(&rt.global) || !rt.resolve.is_empty())
+            && rt.apps != crate::apps::version();
         let rt = match old {
             true => crate::apps::again(&rt)?,
             false => rt,
@@ -887,6 +889,7 @@ impl Server {
         self.start_tasks(&rt);
         admin.commit(self.clone());
         crate::apps::start(self, &rt.global);
+        crate::proxy::names::start(self, &rt.resolve);
         metrics::CONFIG_RELOADS.inc();
         tracing::info!("configuration reloaded");
         Ok(())

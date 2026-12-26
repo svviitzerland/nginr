@@ -16,8 +16,8 @@
 //! with it below `deploy`, wherever its tasks run.
 
 use super::api::{Api, At};
-use super::labels::{self, App};
-use super::{By, take};
+use super::labels::{App, serve};
+use super::{By, items};
 use crate::config::parser::Node;
 use crate::server::Server;
 use http::Method;
@@ -37,20 +37,7 @@ impl Cfg {
     pub fn build(n: &Node) -> Result<Cfg, String> {
         let at = match n.args.as_slice() {
             [] => At::Unix("/var/run/docker.sock".into()),
-            [a] => {
-                let tcp = ["tcp://", "http://"].iter().find_map(|p| a.strip_prefix(p));
-                match (tcp, a.strip_prefix("unix://")) {
-                    (Some(t), _) => At::Url(format!("http://{}", t.trim_end_matches('/'))),
-                    (_, Some(p)) => At::Unix(p.to_string()),
-                    _ if a.starts_with('/') => At::Unix(a.clone()),
-                    _ => {
-                        return Err(format!(
-                            "{}: docker takes unix:///path or tcp://host:port, not '{a}'",
-                            n.loc()
-                        ));
-                    }
-                }
-            }
+            [a] => At::parse(a).map_err(|e| format!("{}: {e}", n.loc()))?,
             _ => return Err(format!("{}: docker takes one address", n.loc())),
         };
         let mut network = None;
@@ -156,28 +143,12 @@ async fn refresh(server: &Arc<Server>, cfg: &Cfg, told: &mut Vec<String>) -> Res
         read.extend(items(&services).flat_map(|s| service(s, &tasks, cfg, &ours, inside)));
     }
 
-    let (mut apps, mut errors) = (Vec::new(), Vec::new());
-    for r in read {
-        match r {
-            Ok(a) => apps.push(a),
-            Err(e) => errors.push(e),
-        }
-    }
-    apps.sort_by(|a, b| a.name.cmp(&b.name));
-    let g = server.current.load_full();
-    let dir = g.global.storage.join("apps");
-    let mut news = labels::found(&apps, &dir, g.global.https_port);
-    news.errors.extend(errors);
+    let mut notes = Vec::new();
     if info["Swarm"]["LocalNodeState"] == "active" && !swarm {
-        let e = "this machine is a worker of Swarm, and only managers know the services";
-        news.notes.push(e.into());
+        notes.push("this machine is a worker of Swarm, and only managers know the services".into());
     }
-    take(server, By::Docker, news, told).await;
+    serve(server, By::Docker, read, notes, told).await;
     Ok(swarm)
-}
-
-fn items(v: &Value) -> impl Iterator<Item = &Value> {
-    v.as_array().into_iter().flatten()
 }
 
 fn texts(v: &Value) -> impl Iterator<Item = (&str, &str)> {

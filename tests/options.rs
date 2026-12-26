@@ -1431,6 +1431,8 @@ fn every_option_is_tried_somewhere() {
         "src/config/build.rs",
         "src/crowdsec.rs",
         "src/apps/docker.rs",
+        "src/apps/list.rs",
+        "src/apps/nomad.rs",
         "src/geoip.rs",
         "src/http/handlers/ban.rs",
         "src/http/handlers/cache.rs",

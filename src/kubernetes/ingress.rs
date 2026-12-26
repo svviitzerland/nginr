@@ -4,7 +4,7 @@
 use super::{Cfg, Cluster, Key, Kind, born};
 use crate::apps::options::{Common, Notes, common, told};
 use crate::apps::way::{Canary, Way, through};
-use crate::apps::{Rule, Stream, Tls, check_host, files, list, wildcard};
+use crate::apps::{Rule, Stream, Tls, check_host, files, items, split, wildcard};
 use serde_json::{Value, json};
 use std::path::Path;
 
@@ -34,7 +34,7 @@ fn services(c: &Cluster, cfg: &Cfg) -> Vec<(Key, Value)> {
         let to = json!({"service": {"name": k.1, "port": {"number": port}}});
         let path =
             json!({"path": n.get("path").unwrap_or("/"), "pathType": "Prefix", "backend": to});
-        let rules: Vec<Value> = list(hosts)
+        let rules: Vec<Value> = split(hosts)
             .iter()
             .map(|h| json!({"host": h, "http": {"paths": [path]}}))
             .collect();
@@ -252,10 +252,6 @@ impl One<'_> {
         self.out.extend(new.rules(cm)?);
         Ok(())
     }
-}
-
-fn items(v: &Value) -> impl Iterator<Item = &Value> {
-    v.as_array().into_iter().flatten()
 }
 
 #[cfg(test)]

@@ -179,6 +179,7 @@ pub fn status_all() -> Vec<UpstreamStatus> {
 /// What the address of an upstream on a unix socket starts with, before the path.
 pub const UNIX: &str = "unix/";
 
+#[derive(Clone)]
 pub struct Upstream {
     pub scheme: Scheme,
     /// host:port as dialed, or `unix//path`
@@ -272,6 +273,17 @@ impl Upstream {
             max_conns: 0,
             state,
         })
+    }
+
+    /// The same app at one address of its name.
+    pub fn at(&self, a: std::net::SocketAddr) -> Upstream {
+        let hostport = a.to_string();
+        Upstream {
+            state: UpstreamState::get(&format!("{}://{hostport}", self.scheme.as_str())),
+            authority: hostport.as_str().into(),
+            hostport: hostport.into(),
+            ..self.clone()
+        }
     }
 
     pub fn is_unix(&self) -> bool {

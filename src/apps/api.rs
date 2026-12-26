@@ -19,6 +19,28 @@ pub(crate) enum At {
     Url(String),
 }
 
+impl At {
+    /// `unix:///path`, `/path`, `tcp://host:port`, `http://host:port` or `https://host:port`.
+    pub fn parse(a: &str) -> Result<At, String> {
+        let path = a.strip_prefix("unix://").unwrap_or(a);
+        if path.starts_with('/') {
+            return Ok(At::Unix(path.to_string()));
+        }
+        let a = a.trim_end_matches('/');
+        let url = match a.strip_prefix("tcp://") {
+            Some(t) => format!("http://{t}"),
+            None => a.to_string(),
+        };
+        let host = url.strip_prefix("http://").or(url.strip_prefix("https://"));
+        match host.is_some_and(|h| !h.is_empty() && !h.contains(['/', '@'])) {
+            true => Ok(At::Url(url)),
+            false => Err(format!(
+                "'{a}' is not an address such as unix:///path or http://host:port"
+            )),
+        }
+    }
+}
+
 pub(crate) struct Api {
     pub at: At,
     /// A file, since tokens are replaced.

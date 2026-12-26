@@ -234,6 +234,15 @@ impl UpstreamTls {
         Ok(())
     }
 
+    /// The name in the certificate, unless an option says another.
+    pub fn for_name(&mut self, name: &str) -> Result<(), String> {
+        if self.name.is_none() {
+            let name = ServerName::try_from(name.to_string());
+            self.name = Some(name.map_err(|e| e.to_string())?);
+        }
+        Ok(())
+    }
+
     /// Nothing, if there was no option.
     pub fn done(mut self) -> Option<Arc<UpstreamTls>> {
         if self.roots.is_empty()

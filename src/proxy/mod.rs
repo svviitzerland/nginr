@@ -9,6 +9,7 @@ pub mod fastcgi;
 pub mod h1pool;
 mod h2pool;
 pub mod ketama;
+pub mod names;
 pub mod stream;
 pub mod transport;
 pub mod tunnel;
@@ -243,10 +244,19 @@ impl ReverseProxy {
         let mut resp_header_timeout = None;
         let mut read_idle = Duration::from_secs(300);
         let mut tls_upstream = false;
+        let mut resolve = None;
         for c in n.children() {
             match c.name.as_str() {
                 "to" => specs.extend(c.args.iter().cloned()),
                 "lb_policy" => policy = Some(c),
+                "resolve" => {
+                    c.at_most(1)?;
+                    let every = match c.args.is_empty() {
+                        true => Duration::from_secs(5),
+                        false => c.duration()?.max(Duration::from_secs(1)),
+                    };
+                    resolve = Some(every);
+                }
                 "lb_retry_on" => retry_on = status_pattern(c)?,
                 "request_timeout" => total = Some(c.duration()?).filter(|d| !d.is_zero()),
                 "lb_backoff" => backoff = c.duration()?,
@@ -404,6 +414,16 @@ impl ReverseProxy {
         }
         if ups.is_empty() {
             return Err(e("reverse_proxy needs at least one upstream".into()));
+        }
+        if let Some(every) = resolve {
+            // a certificate is for the name and not for an address
+            if let Some(u) = ups.iter().find(|u| u.scheme == Scheme::Https) {
+                if ups.iter().any(|o| o.host != u.host) {
+                    return Err(e("resolve with https takes one name".into()));
+                }
+                upstream_tls.for_name(&u.host).map_err(e)?;
+            }
+            ups = names::all(ups, every, &mut b.resolve);
         }
         let h2c = tcfg.h2c || ups.iter().any(|u| u.scheme == Scheme::H2c);
         tcfg.h2c = h2c;
@@ -1402,14 +1422,7 @@ async fn active_health(ups: Arc<Vec<Upstream>>, client: Client, cfg: HealthCfg) 
         // side by side: one that is silent must not delay the news about the others
         let checks = ups.iter().map(|up| async {
             let hostport = match cfg.port {
-                Some(p) => format!(
-                    "{}:{p}",
-                    if up.host.contains(':') {
-                        format!("[{}]", up.host)
-                    } else {
-                        up.host.clone()
-                    }
-                ),
+                Some(p) => format!("{}:{p}", crate::http::strip_port(&up.hostport)),
                 None => up.authority.to_string(),
             };
             let target = format!("{}://{}{}", up.scheme.as_str(), hostport, uri);

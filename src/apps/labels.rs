@@ -11,10 +11,12 @@
 
 use super::options::{Common, Notes, Nothing, common, told};
 use super::way::{Canary, Way, through};
-use super::{News, Tls, list};
+use super::{By, News, Tls, split, take};
 use crate::config::build::parse_address;
+use crate::server::Server;
 use std::collections::BTreeMap;
 use std::path::Path;
+use std::sync::Arc;
 
 /// An app, and one place where it wants to be.
 #[derive(Clone, Debug)]
@@ -74,7 +76,7 @@ impl App {
     fn hosts(&self) -> Result<Vec<(String, Tls)>, String> {
         let all = self.get("host").unwrap_or("").to_ascii_lowercase();
         let mut out = Vec::new();
-        for h in list(&all) {
+        for h in split(&all) {
             let a = parse_address(&h)?;
             let name = a.host.strip_prefix("*.").unwrap_or(&a.host);
             if a.tcp || a.udp || name.is_empty() || !crate::http::valid_host(name.as_bytes()) {
@@ -174,6 +176,30 @@ pub(crate) fn found(apps: &[App], dir: &Path, https: u16) -> News {
     news.notes.sort();
     news.notes.dedup();
     news
+}
+
+/// Serve what was read. False if that did not work.
+pub(super) async fn serve(
+    server: &Arc<Server>,
+    by: By,
+    read: Vec<Result<App, String>>,
+    notes: Vec<String>,
+    told: &mut Vec<String>,
+) -> bool {
+    let (mut apps, mut errors) = (Vec::new(), Vec::new());
+    for r in read {
+        match r {
+            Ok(a) => apps.push(a),
+            Err(e) => errors.push(e),
+        }
+    }
+    apps.sort_by(|a, b| a.name.cmp(&b.name));
+    let now = server.current.load_full();
+    let dir = now.global.storage.join("apps");
+    let mut news = found(&apps, &dir, now.global.https_port);
+    news.errors.extend(errors);
+    news.notes.extend(notes);
+    take(server, by, news, told).await
 }
 
 fn addresses(apps: &[&App]) -> Vec<String> {

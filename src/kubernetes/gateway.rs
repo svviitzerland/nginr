@@ -5,8 +5,8 @@
 use super::{Cfg, Cluster, Key, Kind, born};
 use crate::apps::options::{Common, Cors, of_route, told};
 use crate::apps::{
-    Rule, Share, Stream, Tls, block, check_host, check_path, file, files, nobody, set, steady,
-    text as entry, usable_files, weigh, wildcard,
+    Rule, Share, Stream, Tls, block, check_host, check_path, file, files, items, nobody, set,
+    steady, text as entry, usable_files, weigh, wildcard,
 };
 use crate::config::parser::Node;
 use serde_json::{Value, json};
@@ -67,10 +67,6 @@ struct Listener<'a> {
     conditions: Vec<Value>,
 }
 
-fn list(v: &Value) -> impl Iterator<Item = &Value> {
-    v.as_array().into_iter().flatten()
-}
-
 fn condition(kind: &str, good: bool, reason: &str, message: &str, of: &Value) -> Value {
     json!({
         "type": kind,
@@ -108,10 +104,10 @@ fn granted(c: &Cluster, from: (Kind, &str), to: (&str, &str, &str)) -> bool {
         || c.of(Kind::Grant).any(|((g, _), v)| {
             let is = |v: &Value, k: &str, w: &str| v[k].as_str().unwrap_or("") == w;
             g == at
-                && list(&v["spec"]["from"]).any(|f| {
+                && items(&v["spec"]["from"]).any(|f| {
                     is(f, "group", GROUP) && is(f, "kind", kind.name()) && is(f, "namespace", ns)
                 })
-                && list(&v["spec"]["to"]).any(|t| {
+                && items(&v["spec"]["to"]).any(|t| {
                     is(t, "group", "")
                         && is(t, "kind", what)
                         && (t["name"].is_null() || t["name"] == name)
@@ -146,7 +142,7 @@ type Authorities = (Vec<String>, Option<(&'static str, String)>);
 
 fn authorities(e: &Env, from: (Kind, &str), all: &Value) -> Authorities {
     let (mut good, mut wrong) = (Vec::new(), None);
-    for r in list(all) {
+    for r in items(all) {
         let ns = r["namespace"].as_str().unwrap_or(from.1);
         let (kind, name) = (text(r, "kind"), text(r, "name"));
         let of = match kind {
@@ -203,7 +199,7 @@ impl Trust {
                 Err(e) => Err(e.clone()),
             };
             let mut services = Vec::new();
-            for r in list(&v["spec"]["targetRefs"]) {
+            for r in items(&v["spec"]["targetRefs"]) {
                 if text(r, "kind") != "Service" || !text(r, "group").is_empty() {
                     continue;
                 }
@@ -246,7 +242,7 @@ impl Trust {
     ) {
         let how = &v["spec"]["validation"];
         let mut out = vec![set("tls_server_name", &[text(how, "hostname")])];
-        let names = list(&how["subjectAltNames"]).map(|n| match text(n, "type") {
+        let names = items(&how["subjectAltNames"]).map(|n| match text(n, "type") {
             "URI" => text(n, "uri"),
             _ => text(n, "hostname"),
         });
@@ -306,7 +302,7 @@ fn listeners<'a>(
     let show = &g["spec"]["tls"]["backend"]["clientCertificateRef"];
     let show = (!show.is_null()).then(|| certificate(e, (Kind::Gateway, &gateway.0), show));
     let show = show.and_then(Result::ok);
-    for l in list(&v["spec"]["listeners"]) {
+    for l in items(&v["spec"]["listeners"]) {
         let protocol = l["protocol"].as_str().unwrap_or("");
         let mode = l["tls"]["mode"].as_str().unwrap_or("Terminate");
         let can = match (protocol, mode) {
@@ -359,7 +355,7 @@ fn listeners<'a>(
         let mut client_ca = None;
         if protocol == "HTTPS" {
             let front = &g["spec"]["tls"]["frontend"];
-            let one = list(&front["perPort"]).find(|p| p["port"] == l["port"]);
+            let one = items(&front["perPort"]).find(|p| p["port"] == l["port"]);
             let one = one.map_or(&front["default"], |p| &p["tls"]);
             let how = &one["validation"];
             if how.is_object() {
@@ -484,9 +480,9 @@ fn selects(c: &Cluster, from: &Value, or: &str, home: &str, ns: &str) -> bool {
             let all = s["matchLabels"].as_object().into_iter().flatten();
             of.is_some()
                 && all.into_iter().all(|(k, v)| label(k) == v.as_str())
-                && list(&s["matchExpressions"]).all(|e| {
+                && items(&s["matchExpressions"]).all(|e| {
                     let has = label(e["key"].as_str().unwrap_or(""));
-                    let among = list(&e["values"]).any(|v| has.is_some() && v.as_str() == has);
+                    let among = items(&e["values"]).any(|v| has.is_some() && v.as_str() == has);
                     match e["operator"].as_str() {
                         Some("In") => among,
                         Some("NotIn") => !among,
@@ -528,7 +524,7 @@ fn backend(e: &Env, kind: Kind, ns: &str, r: &Value) -> Result<Backend, Wrong> {
     let ups = e.c.upstreams(at, &service, e.cfg.external);
     let ups = ups.map_err(|e| ("BackendNotFound", e))?;
     let s = e.c.get(Kind::Service, at, name);
-    let port = s.and_then(|s| list(&s["spec"]["ports"]).find(|p| p["port"] == r["port"]));
+    let port = s.and_then(|s| items(&s["spec"]["ports"]).find(|p| p["port"] == r["port"]));
     let port = port.unwrap_or(&Value::Null);
     let h2 = kind == Kind::Grpc || port["appProtocol"] == "kubernetes.io/h2c";
     let mut b = Backend {
@@ -555,7 +551,7 @@ fn backends<'a>(
     ns: &str,
     rule: &'a Value,
 ) -> Vec<(u32, &'a Value, Result<Backend, Wrong>)> {
-    let all = list(&rule["backendRefs"]).map(|r| {
+    let all = items(&rule["backendRefs"]).map(|r| {
         let weight = r["weight"].as_u64().unwrap_or(1) as u32;
         (weight, &r["filters"], backend(e, kind, ns, r))
     });
@@ -565,13 +561,13 @@ fn backends<'a>(
 /// What is wrong with the services a rule names, also in its filters.
 fn wrong(e: &Env, kind: Kind, ns: &str, rule: &Value) -> Option<Wrong> {
     let of = |all: &Value| {
-        list(all).find_map(|f| {
+        items(all).find_map(|f| {
             let r = [&f["requestMirror"], &f["externalAuth"]];
             let r = r.into_iter().find(|f| f.is_object())?;
             backend(e, kind, ns, &r["backendRef"]).err()
         })
     };
-    let own = list(&rule["backendRefs"])
+    let own = items(&rule["backendRefs"])
         .find_map(|r| backend(e, kind, ns, r).err().or_else(|| of(&r["filters"])));
     own.or_else(|| of(&rule["filters"]))
 }
@@ -660,7 +656,7 @@ fn matches(kind: Kind, m: &Value) -> Result<Match, String> {
             regex::Regex::new(&whole).map_err(|e| format!("'{service}/{method}': {e}"))?;
             out.conds.push(set("path_regexp", &[&whole]));
             out.len = 1 + service.len() * 100 + method.len();
-            for h in list(&all["headers"]) {
+            for h in items(&all["headers"]) {
                 out.conds.push(header(h)?);
                 out.rank += 1000;
             }
@@ -714,11 +710,11 @@ fn matches(kind: Kind, m: &Value) -> Result<Match, String> {
             out.rank += 1_000_000;
         }
     }
-    for h in list(&m["headers"]) {
+    for h in items(&m["headers"]) {
         out.conds.push(header(h)?);
         out.rank += 1000;
     }
-    for q in list(&m["queryParams"]) {
+    for q in items(&m["queryParams"]) {
         let (name, value) = (text(q, "name"), text(q, "value"));
         let one = match q["type"] == "RegularExpression" {
             true => format!("^(?:{value})$"),
@@ -786,17 +782,17 @@ fn filters(
     };
     let fields = |v: &Value, name: &str, nodes: &mut Vec<Node>| -> Result<(), String> {
         for (k, sign) in [("set", ""), ("add", "+")] {
-            for h in list(&v[k]) {
+            for h in items(&v[k]) {
                 let field = format!("{sign}{}", text(h, "name"));
                 nodes.push(set(name, &[&field, &literal(text(h, "value"))?]));
             }
         }
-        for h in list(&v["remove"]) {
+        for h in items(&v["remove"]) {
             nodes.push(set(name, &[&format!("-{}", h.as_str().unwrap_or(""))]));
         }
         Ok(())
     };
-    for x in list(all) {
+    for x in items(all) {
         match text(x, "type") {
             "RequestHeaderModifier" => {
                 fields(&x["requestHeaderModifier"], "request_header", &mut f.nodes)?
@@ -844,10 +840,10 @@ fn filters(
             "CORS" => {
                 let r = &x["cors"];
                 let join = |k: &str| {
-                    let all: Vec<&str> = list(&r[k]).filter_map(Value::as_str).collect();
+                    let all: Vec<&str> = items(&r[k]).filter_map(Value::as_str).collect();
                     literal(&all.join(", "))
                 };
-                let origins = list(&r["allowOrigins"]).filter_map(Value::as_str);
+                let origins = items(&r["allowOrigins"]).filter_map(Value::as_str);
                 let cors = Cors {
                     origins: origins.map(str::to_string).collect(),
                     methods: join("allowMethods")?,
@@ -893,7 +889,7 @@ fn ask(e: &Env, of: (Kind, &str), r: &Value, l: &Listener) -> Result<Node, Strin
         return Err("ExternalAuth can not send the body of a request".into());
     }
     let how = &r["http"];
-    let names = |k: &str| -> Vec<&str> { list(&how[k]).filter_map(Value::as_str).collect() };
+    let names = |k: &str| -> Vec<&str> { items(&how[k]).filter_map(Value::as_str).collect() };
     let path = match text(how, "path") {
         "" => "/",
         p => p,
@@ -947,7 +943,7 @@ fn http(
     let mut out = Vec::new();
     let all = json!([{}]);
     let of = (r.kind, &*r.key.0);
-    for rule in list(&r.v["spec"]["rules"]) {
+    for rule in items(&r.v["spec"]["rules"]) {
         let ms = rule["matches"].as_array().filter(|m| !m.is_empty());
         for m in ms.unwrap_or(all.as_array().expect("written above")) {
             let m1 = matches(r.kind, m)?;
@@ -967,7 +963,7 @@ fn http(
             if again.is_object() {
                 let n = again["attempts"].as_u64().unwrap_or(1);
                 opts.push(set("lb_retries", &[&n.to_string()]));
-                let codes: Vec<String> = list(&again["codes"]).map(Value::to_string).collect();
+                let codes: Vec<String> = items(&again["codes"]).map(Value::to_string).collect();
                 if !codes.is_empty() {
                     let codes: Vec<&str> = codes.iter().map(String::as_str).collect();
                     opts.push(set("lb_retry_on", &codes));
@@ -1033,7 +1029,7 @@ fn send(
     transport: &[Node],
 ) -> Result<Node, String> {
     let all = backends(e, of.0, of.1, rule);
-    let some = |v: &Value| list(v).next().is_some();
+    let some = |v: &Value| items(v).next().is_some();
     // one that can not be used has its share taken by the others
     let good: Vec<_> = all
         .iter()
@@ -1151,7 +1147,7 @@ pub(super) fn found(c: &Cluster, cfg: &Cfg, dir: &Path) -> Found {
             continue;
         };
         let theirs = |a: &&Value| a["controllerName"] != CONTROLLER;
-        let old = || list(&v["status"]["ancestors"]);
+        let old = || items(&v["status"]["ancestors"]);
         let mut all: Vec<Value> = old().filter(theirs).cloned().collect();
         let mut at: Vec<&Key> = Vec::new();
         for (s, g) in &f.used {
@@ -1274,15 +1270,15 @@ fn route(e: &Env, r: &Route, owners: &[(Kind, &Key)], ls: &mut [Listener], f: &m
     let (ns, name) = r.key;
     let full = format!("{ns}/{name}");
     // what other controllers have written stays
-    let others = list(&r.v["status"]["parents"]).filter(|p| p["controllerName"] != CONTROLLER);
+    let others = items(&r.v["status"]["parents"]).filter(|p| p["controllerName"] != CONTROLLER);
     let mut parents: Vec<Value> = others.cloned().collect();
     let before = parents.len();
-    let wrong = list(&r.v["spec"]["rules"]).find_map(|x| wrong(e, r.kind, ns, x));
-    let names: Vec<String> = list(&r.v["spec"]["hostnames"])
+    let wrong = items(&r.v["spec"]["rules"]).find_map(|x| wrong(e, r.kind, ns, x));
+    let names: Vec<String> = items(&r.v["spec"]["hostnames"])
         .filter_map(|h| Some(h.as_str()?.to_ascii_lowercase()))
         .collect();
     let mut refused = None;
-    for p in list(&r.v["spec"]["parentRefs"]) {
+    for p in items(&r.v["spec"]["parentRefs"]) {
         let at = p["namespace"].as_str().unwrap_or(ns);
         let kind = p["kind"].as_str().unwrap_or("Gateway");
         let is = p["group"].as_str().unwrap_or(GROUP) == GROUP;
@@ -1328,8 +1324,8 @@ fn route(e: &Env, r: &Route, owners: &[(Kind, &Key)], ls: &mut [Listener], f: &m
                 Ok(()) => {
                     good = true;
                     l.attached += 1;
-                    let rules = list(&r.v["spec"]["rules"]);
-                    for b in rules.flat_map(|x| list(&x["backendRefs"])) {
+                    let rules = items(&r.v["spec"]["rules"]);
+                    for b in rules.flat_map(|x| items(&x["backendRefs"])) {
                         let at = b["namespace"].as_str().unwrap_or(ns);
                         let service = (at.to_string(), text(b, "name").to_string());
                         f.used.insert((service, l.gateway.clone()));
@@ -1357,7 +1353,7 @@ fn route(e: &Env, r: &Route, owners: &[(Kind, &Key)], ls: &mut [Listener], f: &m
         }));
     }
     let ours = |p: &Value| p["controllerName"] == CONTROLLER;
-    if parents.len() == before && !list(&r.v["status"]["parents"]).any(ours) {
+    if parents.len() == before && !items(&r.v["status"]["parents"]).any(ours) {
         return; // not for us, and never was
     }
     if parents.len() > before {
@@ -1395,7 +1391,7 @@ fn serve(
         }
         return Ok(());
     }
-    let mut rules = list(&r.v["spec"]["rules"]);
+    let mut rules = items(&r.v["spec"]["rules"]);
     let all = backends(e, r.kind, &r.key.0, rules.next().unwrap_or(&Value::Null));
     let shares: Vec<Share> = all
         .into_iter()

@@ -8,7 +8,7 @@
 //! something and can not be done keeps its paths from being served: that is noticed, a
 //! missing login is not.
 
-use super::{Tls, block, file, files, list, node, set, steady, text};
+use super::{Tls, block, file, files, node, set, split, steady, text};
 use crate::config::parser::Node;
 use serde_json::{Value, json};
 use std::path::Path;
@@ -449,7 +449,7 @@ pub(crate) fn common(
     dir: &Path,
     warn: &mut dyn FnMut(String),
 ) -> Result<Common, String> {
-    let skip: Vec<String> = list(n.get("ignore").unwrap_or(""));
+    let skip: Vec<String> = split(n.get("ignore").unwrap_or(""));
     let ignored = |k: &str| skip.iter().any(|s| s == k);
     for (k, v) in &n.all {
         if NEEDED.contains(k) && !ignored(k) && !v.is_empty() && *v != "false" {
@@ -491,7 +491,7 @@ pub(crate) fn common(
         ("allowlist-source-range", "allow"),
     ] {
         if let Some(v) = n.plain(k)? {
-            let nets = list(v);
+            let nets = split(v);
             if let Some(bad) = nets.iter().find(|n| crate::util::Cidr::parse(n).is_none()) {
                 return Err(format!("{k}: '{bad}' is no network"));
             }
@@ -512,7 +512,7 @@ pub(crate) fn common(
     }
     if n.on("enable-cors") {
         let text = |k: &str, or: &str| n.plain(k).map(|v| v.unwrap_or(or).to_string());
-        let origins = list(&text("cors-allow-origin", "*")?);
+        let origins = split(&text("cors-allow-origin", "*")?);
         before.extend(
             Cors {
                 origins,
@@ -571,7 +571,7 @@ pub(crate) fn common(
             if let Some(w) = n.plain("limit-whitelist")? {
                 // those have no limit
                 let name = format!("@limit-{unit}");
-                let nets = list(w);
+                let nets = split(w);
                 let mut args = vec!["client_ip"];
                 args.extend(refs(&nets));
                 before.push(block(&name, &[], vec![set("not", &args)]));
@@ -590,7 +590,7 @@ pub(crate) fn common(
         let v = v.to_string();
         match n.plain("limit-whitelist")? {
             Some(w) => {
-                let nets = list(w);
+                let nets = split(w);
                 let mut args = vec!["client_ip"];
                 args.extend(refs(&nets));
                 before.push(block("@limit-conn", &[], vec![set("not", &args)]));
@@ -837,7 +837,7 @@ pub(crate) fn common(
         spare = c.upstreams(ns, &b)?;
     }
     if let Some(v) = n.get("custom-http-errors") {
-        let codes = list(v);
+        let codes = split(v);
         if codes.iter().any(|c| c.parse().is_ok_and(|c: u16| c < 400)) {
             warn("custom-http-errors takes 400 and more, the others stay as they are".into());
         }
@@ -931,13 +931,13 @@ pub(crate) fn common(
         rewrite: n.plain("rewrite-target")?.map(str::to_string),
         regex: n.on("use-regex"),
         strip: n.on("strip-path"),
-        aliases: list(n.plain("server-alias")?.unwrap_or("")),
+        aliases: split(n.plain("server-alias")?.unwrap_or("")),
         cluster_ip: n.on("service-upstream"),
         http_too: n.get("ssl-redirect") == Some("false") && !n.on("force-ssl-redirect"),
         www: n.on("from-to-www-redirect"),
         force: n.on("force-ssl-redirect"),
         client_ca,
-        imports: list(n.get("import").unwrap_or("")),
+        imports: split(n.get("import").unwrap_or("")),
         spare,
         through,
         watch: false,
@@ -1135,7 +1135,7 @@ pub(crate) fn ask(
         }
     }
     if let Some(h) = n.plain("auth-response-headers")? {
-        let names = list(h);
+        let names = split(h);
         opts.push(set("copy_headers", &refs(&names)));
     }
     if let Some(s) = n.get("auth-signin") {

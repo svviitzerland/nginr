@@ -1,5 +1,5 @@
-//! Sites of apps that run somewhere else: containers, services of Swarm, jobs of Nomad and
-//! everything in a Kubernetes cluster.
+//! Sites of apps that run somewhere else: containers, services of Swarm, jobs of Nomad,
+//! everything in a Kubernetes cluster, and what a list says.
 //!
 //! Each kind of place has a file that only finds the apps and says what they ask for. How a
 //! site is made of that, what an option means, and how a new state is put in place is here
@@ -13,6 +13,8 @@
 pub(crate) mod api;
 pub mod docker;
 pub(crate) mod labels;
+pub mod list;
+pub mod nomad;
 pub(crate) mod options;
 pub(crate) mod way;
 
@@ -37,17 +39,21 @@ const FILE: &str = "apps";
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
 pub enum By {
     Docker,
+    Nomad,
     Kubernetes,
+    List,
 }
 
 impl By {
-    const ALL: [By; 2] = [By::Docker, By::Kubernetes];
+    const ALL: [By; 4] = [By::Docker, By::Nomad, By::Kubernetes, By::List];
 
     /// The global option that turns it on.
     pub fn name(self) -> &'static str {
         match self {
             By::Docker => "docker",
+            By::Nomad => "nomad",
             By::Kubernetes => "kubernetes",
+            By::List => "apps",
         }
     }
 
@@ -58,7 +64,9 @@ impl By {
     fn on(self, g: &GlobalOptions) -> bool {
         match self {
             By::Docker => g.docker.is_some(),
+            By::Nomad => g.nomad.is_some(),
             By::Kubernetes => g.kubernetes.is_some(),
+            By::List => g.apps.is_some(),
         }
     }
 }
@@ -82,6 +90,11 @@ pub fn version() -> u64 {
     VERSION.load(Ordering::Acquire)
 }
 
+/// Say that they did, or that something else did that a config is built from.
+pub(crate) fn changed() {
+    VERSION.fetch_add(1, Ordering::Release);
+}
+
 /// Whether a config has sites from here at all.
 pub fn any(g: &GlobalOptions) -> bool {
     By::ALL.iter().any(|b| b.on(g))
@@ -91,9 +104,17 @@ pub fn any(g: &GlobalOptions) -> bool {
 pub fn sites(g: &GlobalOptions, snippets: &Snippets) -> Vec<SiteBlock> {
     let found = FOUND.lock();
     let on = By::ALL.iter().filter(|b| b.on(g));
-    on.filter_map(|b| found.get(b))
-        .flat_map(|f| compile(f, snippets, (g.http_port, g.https_port)))
-        .collect()
+    let mut out: Vec<SiteBlock> = Vec::new();
+    for f in on.filter_map(|b| found.get(b)) {
+        let mut new = compile(f, snippets, (g.http_port, g.https_port));
+        new.retain_mut(|s| {
+            let taken = |a: &String| out.iter().any(|o| o.addresses.contains(a));
+            s.addresses.retain(|a| !taken(a));
+            !s.addresses.is_empty()
+        });
+        out.append(&mut new);
+    }
+    out
 }
 
 /// A config as the file has it, without the sites from here.
@@ -111,6 +132,8 @@ pub fn again(rt: &Runtime) -> Result<Runtime, String> {
 /// Follow all that the config names. Called after every change of it.
 pub fn start(server: &Arc<Server>, g: &GlobalOptions) {
     follow(server, By::Docker, g.docker.as_ref(), docker::follow);
+    follow(server, By::Nomad, g.nomad.as_ref(), nomad::follow);
+    follow(server, By::List, g.apps.as_ref(), list::follow);
     follow(
         server,
         By::Kubernetes,
@@ -133,7 +156,7 @@ where
         tok.cancel();
         FOUND.lock().remove(&by);
         SERVED.lock().retain(|b| *b != by);
-        VERSION.fetch_add(1, Ordering::Release);
+        changed();
     }
     let (Some(cfg), Some(text)) = (want.cloned(), text) else {
         return;
@@ -193,6 +216,9 @@ pub(crate) async fn take(server: &Arc<Server>, by: By, news: News, told: &mut Ve
             ));
         }
     }
+    for (of, a) in taken(by, &compile(&found, &now.doc.snippets, ports), &now) {
+        errors.push(format!("{a} is not served from here: {} has it", of.name()));
+    }
     let mut once = std::collections::HashSet::new();
     errors.retain(|e| once.insert(e.clone()));
     for e in errors.iter().filter(|e| !told.contains(e)) {
@@ -215,7 +241,7 @@ pub(crate) async fn take(server: &Arc<Server>, by: By, news: News, told: &mut Ve
     }
     let sites = compile(&found, &now.doc.snippets, ports);
     let old = FOUND.lock().insert(by, found);
-    VERSION.fetch_add(1, Ordering::Release);
+    changed();
     if let Err(e) = server.rebuild().await {
         tracing::error!("{name}: the new state is not used: {e}");
         let mut all = FOUND.lock();
@@ -223,7 +249,7 @@ pub(crate) async fn take(server: &Arc<Server>, by: By, news: News, told: &mut Ve
             Some(old) => all.insert(by, old),
             None => all.remove(&by),
         };
-        VERSION.fetch_add(1, Ordering::Release);
+        changed();
         return false;
     }
     served();
@@ -238,6 +264,21 @@ pub(crate) async fn take(server: &Arc<Server>, by: By, news: News, told: &mut Ve
     true
 }
 
+/// Addresses that one before this has already.
+fn taken(by: By, sites: &[SiteBlock], now: &Runtime) -> Vec<(By, String)> {
+    let all = FOUND.lock();
+    let ports = (now.global.http_port, now.global.https_port);
+    let before = all.iter().filter(|(b, _)| **b < by && b.on(&now.global));
+    before
+        .flat_map(|(b, f)| {
+            let theirs = compile(f, &now.doc.snippets, ports);
+            let theirs = theirs.into_iter().flat_map(|s| s.addresses);
+            theirs.map(|a| (*b, a))
+        })
+        .filter(|(_, a)| sites.iter().any(|s| s.addresses.contains(a)))
+        .collect()
+}
+
 /// Whether a file of ours is in use.
 pub(crate) fn uses(by: By, file: &str) -> bool {
     let all = FOUND.lock();
@@ -245,7 +286,11 @@ pub(crate) fn uses(by: By, file: &str) -> bool {
         .is_some_and(|f| format!("{f:?}").contains(file))
 }
 
-pub(crate) fn list(v: &str) -> Vec<String> {
+pub(crate) fn items(v: &Value) -> impl Iterator<Item = &Value> {
+    v.as_array().into_iter().flatten()
+}
+
+pub(crate) fn split(v: &str) -> Vec<String> {
     v.split([',', ' '])
         .filter(|s| !s.is_empty())
         .map(str::to_string)

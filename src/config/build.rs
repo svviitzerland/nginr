@@ -47,6 +47,8 @@ pub struct GlobalOptions {
     pub proxy_protocol: Vec<Cidr>,
     pub docker: Option<crate::apps::docker::Cfg>,
     pub kubernetes: Option<crate::kubernetes::Cfg>,
+    pub nomad: Option<crate::apps::nomad::Cfg>,
+    pub apps: Option<crate::apps::list::Cfg>,
     pub dynamic_dns: Option<crate::plugins::dyndns::Cfg>,
     pub crowdsec: Option<crate::crowdsec::Cfg>,
     pub geoip: Option<Arc<crate::geoip::Geo>>,
@@ -114,6 +116,8 @@ impl Default for GlobalOptions {
             proxy_protocol: vec![],
             docker: None,
             kubernetes: None,
+            nomad: None,
+            apps: None,
             dynamic_dns: None,
             crowdsec: None,
             geoip: None,
@@ -236,6 +240,8 @@ fn parse_global(nodes: &[Node]) -> Result<GlobalOptions, String> {
             "proxy_protocol" => g.proxy_protocol.extend(n.networks()?),
             "dynamic_dns" => g.dynamic_dns = Some(crate::plugins::dyndns::Cfg::build(n)?),
             "kubernetes" => g.kubernetes = Some(crate::kubernetes::Cfg::build(n)?),
+            "nomad" => g.nomad = Some(crate::apps::nomad::Cfg::build(n)?),
+            "apps" => g.apps = Some(crate::apps::list::Cfg::build(n)?),
             "docker" => g.docker = Some(crate::apps::docker::Cfg::build(n)?),
             "crowdsec" => g.crowdsec = Some(crate::crowdsec::Cfg::build(n)?),
             "debug" => {
@@ -357,6 +363,7 @@ pub struct BuildCtx {
     pub zones: HashMap<String, Arc<crate::http::handlers::cache::Store>>,
     pub saved: crate::saved::Saved,
     pub ai: Vec<Arc<crate::ai::Ai>>,
+    pub resolve: crate::proxy::names::Names,
     pub names_set: crate::http::handlers::headers::Names,
 }
 
@@ -373,6 +380,7 @@ impl BuildCtx {
             zones: HashMap::new(),
             saved: Default::default(),
             ai: vec![],
+            resolve: Default::default(),
             names_set: Default::default(),
         }
     }
@@ -615,6 +623,8 @@ pub struct Runtime {
     pub source: String,
     /// The state of the apps this was built with.
     pub apps: u64,
+    /// Names of upstreams that are looked up again and again.
+    pub resolve: crate::proxy::names::Names,
     pub ai: Vec<Arc<crate::ai::Ai>>,
     pub doc: Document,
 }
@@ -1206,6 +1216,7 @@ pub fn build(mut doc: Document, source: String) -> Result<Runtime, String> {
         tasks: Mutex::new(std::mem::take(&mut b.tasks)),
         source,
         apps,
+        resolve: b.resolve,
         ai: b.ai,
         doc,
     })
