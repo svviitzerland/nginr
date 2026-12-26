@@ -312,9 +312,7 @@ services:
 <p>Then one annotation puts an app online, with a certificate. You need no Ingress and no cert-manager for it.</p>
 <pre><code>kubectl annotate service my-app nginr/host=app.example.com</code></pre>
 <p>Ingresses with <code>ingressClassName: nginr</code> work as well, and so do Gateways with routes for HTTP, gRPC, TLS, TCP and UDP. Several replicas share their certificates through Secrets.</p>
-<h3>Coming from ingress-nginx</h3>
-<p>nginr reads its annotations, so your Ingresses can stay as they are. Install it beside ingress-nginx with <code>--set "ingressClass.names={nginr,nginx}"</code>, try your sites against its address, and then move your DNS. If a path has an annotation that protects it and nginr can not do it, the path answers 503 and the log says why.</p>
-<p>The <a href="https://github.com/svviitzerland/nginr/blob/main/docs/kubernetes.md">Kubernetes guide</a> has every annotation and what is missing.</p>
+<p>The <a href="kubernetes/">Kubernetes page</a> has recipes to copy, every annotation, and a check for the Ingresses you have.</p>
 </section><section id="cache"><h2>Response cache</h2>
 <pre><code>cache {
 	ttl 1m            # for responses without cache headers
@@ -345,6 +343,7 @@ reverse_proxy app:8080</code></pre>
 	proxy 127.0.0.1:8443
 }</code></pre>
 <p>The last <code>proxy</code> takes all other names and clients without TLS. Leave it out and they are turned away. Postgres asks for TLS in its own way first, so it needs <code>sslnegotiation=direct</code> in the client.</p>
+<p>Your own HTTPS sites can use the same port. Leave out the last <code>proxy</code>, and every name without <code>sni</code> goes to them. A name that none of your sites has is closed.</p>
 <h3>UDP</h3>
 <p>For DNS, game servers, WireGuard or syslog.</p>
 <pre><code>udp/:53 {
@@ -821,6 +820,7 @@ tcp/:5432 {
     <nav aria-label="Learn">
       <h2>Learn</h2>
       <a href="../architecture/">How it works</a>
+      <a href="../docs/kubernetes/">Kubernetes</a>
       <a href="../#ai">AI</a>
       <a href="../#interface">Web interface</a>
       <a href="../docs/">Docs</a>

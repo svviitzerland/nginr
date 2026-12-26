@@ -1,0 +1,179 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Kubernetes | nginr</title>
+<meta name="description" content="nginr in Kubernetes. One annotation puts a Service online, Ingresses of ingress-nginx keep working, and the Gateway API is there too.">
+<meta name="theme-color" content="#14110f">
+<meta property="og:title" content="Kubernetes | nginr">
+<meta property="og:description" content="nginr in Kubernetes. One annotation puts a Service online, Ingresses of ingress-nginx keep working, and the Gateway API is there too.">
+<meta property="og:type" content="website">
+<meta property="og:url" content="https://svviitzerland.github.io/nginr/docs/kubernetes/">
+<meta property="og:image" content="https://svviitzerland.github.io/nginr/assets/og.png">
+<meta property="og:image:width" content="1200">
+<meta property="og:image:height" content="630">
+<meta property="og:image:alt" content="A castle with the nginr sign over its gate guards a small town. Fast as nginx. Easy as Caddy. Secure for web and AI.">
+<meta name="twitter:card" content="summary_large_image">
+<link rel="icon" href="../../favicon.svg" type="image/svg+xml">
+<link rel="alternate" type="text/plain" href="../../llms.txt" title="For AI">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Onest:wght@400..800&amp;display=swap">
+<link rel="stylesheet" href="../../assets/style.css">
+<link rel="stylesheet" href="../../assets/k8s.css">
+<script src="../../assets/site.js" defer></script>
+<script src="../../assets/iso.js" defer></script>
+<script src="../../assets/k8s-data.js" defer></script>
+<script src="../../assets/k8s-recipes.js" defer></script>
+<script src="../../assets/k8s.js" defer></script>
+</head>
+<body>
+<a class="skip" href="#main">Skip to content</a>
+<header class="nav">
+  <div class="bar">
+    <a class="brand" href="../../" aria-label="nginr, home"><img src="../../assets/logo.svg" alt="" width="22" height="24">nginr</a>
+    <nav aria-label="Main">
+      <a href="../../architecture/">How it works</a>
+      <a href="../../#ai">AI</a>
+      <a class="wide mid" href="../../#interface">Interface</a>
+      <a class="wide" href="../../#benchmarks">Speed</a>
+      <a class="wide" href="../../#security">Security</a>
+      <a class="wide mid" href="../../plugins/">Plugins</a>
+      <a href="../../docs/" aria-current="page">Docs</a>
+    </nav>
+    <div class="right">
+      <a class="gh" href="https://github.com/svviitzerland/nginr" aria-label="nginr on GitHub"><svg viewBox="0 0 24 24" width="20" height="20" aria-hidden="true"><path fill="currentColor" d="M12 .7a11.500 11.500 0 0 0-3.640 22.410c.580.100.790-.250.790-.550v-2.150c-3.200.700-3.880-1.360-3.880-1.360-.530-1.330-1.280-1.690-1.280-1.690-1.050-.710.080-.700.080-.700 1.160.080 1.770 1.190 1.770 1.190 1.030 1.760 2.700 1.250 3.360.960.100-.750.400-1.250.730-1.540-2.550-.290-5.240-1.280-5.240-5.690 0-1.260.450-2.290 1.190-3.090-.120-.290-.520-1.460.110-3.050 0 0 .970-.310 3.160 1.180a11 11 0 0 1 5.760 0c2.190-1.490 3.150-1.180 3.150-1.180.630 1.590.230 2.760.120 3.050.740.800 1.180 1.830 1.180 3.090 0 4.420-2.690 5.390-5.260 5.680.410.360.780 1.060.780 2.140v3.170c0 .310.210.670.800.550A11.500 11.500 0 0 0 12 .7z"/></svg><span data-stars hidden><svg viewBox="0 0 24 24" width="15" height="15" aria-hidden="true"><path fill="currentColor" d="M12 2l3.100 6.500 7.100.900-5.200 4.900 1.300 7L12 17.900 5.700 21.300l1.300-7L1.800 9.400l7.100-.900z"/></svg><b></b></span></a>
+      <a class="btn" href="../../#build">Build a config</a>
+    </div>
+  </div>
+</header>
+
+<main id="main" class="kube">
+<section class="wrap dock">
+  <div>
+    <span class="flag">Experimental</span>
+    <h1>nginr in Kubernetes</h1>
+    <p class="lede">Put an app online with one line. nginr gets the certificate, finds the pods and keeps going when they change. Your old Ingresses can come along.</p>
+    <div class="cmd"><code>helm install nginr \
+  oci://ghcr.io/svviitzerland/charts/nginr \
+  -n nginr --create-namespace \
+  --set-string \
+  config.global="email you@example.com"</code><button class="copy" type="button">Copy</button></div>
+    <div class="keys"><a class="btn" href="#start">Put an app online</a><a class="btn plain" href="#check">Check my Ingress</a></div>
+  </div>
+  <div class="scene">
+    <svg data-scene aria-hidden="true"></svg>
+    <div class="tabs" role="group" aria-label="Try it">
+      <button type="button" data-do="add">Add an app</button>
+      <button type="button" data-do="lose">Lose a pod</button>
+      <button type="button" data-do="roll">Update nginr</button>
+    </div>
+    <p data-says aria-live="polite">Visitors come in on the left, nginr is in the middle, and your pods are on the right. Pick one.</p>
+  </div>
+</section>
+
+<section class="wrap band" id="start">
+  <h2>Start with what you have</h2>
+  <p class="say">You do not need cert-manager, a shared disk or new kinds of objects for any of these.</p>
+  <div class="pick" data-start>
+    <div class="menu" role="group" aria-label="What you have"></div>
+    <div class="paper"><div class="file"><header><b></b><button class="copy" type="button">Copy</button></header><pre><code></code></pre></div><p class="why" aria-live="polite"></p></div>
+  </div>
+</section>
+
+<section class="wrap band" id="recipes">
+  <h2>What do you need?</h2>
+  <p class="say">Pick one and copy it. Most of them are one more line on your Service or Ingress.</p>
+  <div class="pick" data-wants>
+    <div class="wants"></div>
+    <div class="paper"><div class="tabs" role="group" aria-label="Where it goes"><button type="button" data-as="service" aria-pressed="true">On a Service</button><button type="button" data-as="ingress" aria-pressed="false">On an Ingress</button></div><div class="file"><header><b></b><button class="copy" type="button">Copy</button></header><pre><code></code></pre></div><p class="why" aria-live="polite"></p></div>
+  </div>
+</section>
+
+<section class="wrap band" id="check">
+  <h2>Coming from ingress-nginx?</h2>
+  <p class="say">ingress-nginx is retired, and nginr reads its annotations. Paste an Ingress to see what happens to it. It stays in your browser.</p>
+  <div class="check2">
+    <textarea data-paste spellcheck="false" autocapitalize="off" autocomplete="off" aria-label="Your Ingress" placeholder="kubectl get ingress -A -o yaml"></textarea>
+    <div class="found" data-found aria-live="polite"></div>
+  </div>
+  <ol class="steps4">
+    <li><b>Install nginr beside it</b> with <code>--set "ingressClass.names={nginr,nginx}"</code>. Both serve the same Ingresses now.</li>
+    <li><b>Try your sites</b> with <code>curl --resolve</code> and the address of nginr.</li>
+    <li><b>Read the log</b> of nginr. Lines with <code>kubernetes:</code> name what it can not do.</li>
+    <li><b>Point your DNS</b> at nginr, wait, and remove ingress-nginx.</li>
+  </ol>
+</section>
+
+<section class="wrap band" id="support">
+  <h2>What works</h2>
+  <p class="say">Each annotation works with <code>nginr/</code> and with <code>nginx.ingress.kubernetes.io/</code> in front. What protects a path is never left out in silence. If nginr can not do it, the path answers 503 and the log says why.</p>
+  <div class="tools">
+    <div class="tabs" role="group" aria-label="Show">
+      <button type="button" data-show="ingress" aria-pressed="true">Annotations</button>
+      <button type="button" data-show="gateway" aria-pressed="false">Gateway API</button>
+    </div>
+    <input type="search" data-search placeholder="Search, for example cookie" aria-label="Search">
+  </div>
+  <div class="list" data-list tabindex="0" role="region" aria-label="What works"></div>
+  <noscript><p class="say">The list needs JavaScript. You can also read it <a href="https://github.com/svviitzerland/nginr/blob/main/docs/kubernetes.md">on GitHub</a>.</p></noscript>
+</section>
+
+<section class="wrap band" id="care">
+  <h2>What it takes care of</h2>
+  <div class="duo">
+    <div class="card wide2"><h3>Updates nobody notices</h3><p>A new pod of nginr takes visitors only after it has read the whole cluster. An old one finishes what it has begun. The same goes for your apps.</p></div>
+    <div class="card"><h3>Certificates for all replicas</h3><p>One replica orders, and the others get it through a Secret within a second or so. If that one goes away, another takes over.</p></div>
+    <div class="card"><h3>One bad Ingress stays alone</h3><p>A mistake in one of them does not stop the others. The log names it.</p></div>
+    <div class="card"><h3>No way in through an annotation</h3><p>An annotation can not carry config or read the environment of nginr. That is how clusters with ingress-nginx could be taken over in 2025.</p></div>
+    <div class="card"><h3>Names stay with their owner</h3><p>All Gateways share the address of nginr. The oldest one that serves a host name keeps it, so another team can not take it.</p></div>
+  </div>
+</section>
+
+<section class="wrap band" id="limits">
+  <h2>Good to know</h2>
+  <div class="duo">
+    <div class="card"><h3>What is missing (yet)</h3><ul><li>Objects of Traefik, such as IngressRoute</li><li>An own address for each Gateway</li><li>Copying requests to a second app</li><li>TLS from nginr to the app through BackendTLSPolicy</li></ul></div>
+    <div class="card"><h3>Counted in each replica</h3><p>Rate limits, bans and the cache are not shared. With three replicas a client can get up to three times the limit.</p></div>
+    <div class="card"><h3>What it may read</h3><p>nginr reads the Secrets of the namespaces it serves, because certificates are there. Set <code>namespaces</code> to those it should see.</p></div>
+    <div class="card"><h3>All settings</h3><p>Replicas, ports, a node port or a load balancer are in the <a href="https://github.com/svviitzerland/nginr/blob/main/charts/nginr/values.yaml">values of the chart</a>. The <a href="https://github.com/svviitzerland/nginr/blob/main/docs/kubernetes.md">guide</a> has the rest.</p></div>
+  </div>
+</section>
+</main>
+
+<footer>
+  <div class="wrap foot">
+    <div>
+      <a class="brand" href="../../"><img src="../../assets/logo.svg" alt="" width="28" height="30">nginr</a>
+      <p>For your web and your AI. Free, open source and written in Rust, with thanks to nginx, Caddy and Pingora for the ideas.</p>
+    </div>
+    <nav aria-label="Start">
+      <h2>Start</h2>
+      <a href="../../docs/#install">Install</a>
+      <a href="../../docs/#quick-start">Quick start</a>
+      <a href="../../docs/#migrate">Move to nginr</a>
+    </nav>
+    <nav aria-label="Learn">
+      <h2>Learn</h2>
+      <a href="../../architecture/">How it works</a>
+      <a href="../../docs/kubernetes/">Kubernetes</a>
+      <a href="../../#ai">AI</a>
+      <a href="../../#interface">Web interface</a>
+      <a href="../../docs/">Docs</a>
+      <a href="../../plugins/">Plugins</a>
+      <a href="../../docs/#benchmarks">Benchmarks</a>
+      <a href="../../llms.txt">For AI assistants</a>
+    </nav>
+    <nav aria-label="Project">
+      <h2>Project</h2>
+      <a href="https://github.com/svviitzerland/nginr">GitHub</a>
+      <a href="https://github.com/svviitzerland/nginr/releases">Releases</a>
+      <a href="https://github.com/svviitzerland/nginr/blob/main/SECURITY.md">Report a problem</a>
+      <a href="https://github.com/svviitzerland/nginr/blob/main/LICENSE">License, Apache 2.0</a>
+    </nav>
+  </div>
+  <canvas class="field-3d" data-field aria-hidden="true"></canvas>
+</footer>
+</body>
+</html>

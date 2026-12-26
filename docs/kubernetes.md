@@ -1,5 +1,7 @@
 # Kubernetes
 
+The [page on the website](https://svviitzerland.github.io/nginr/docs/kubernetes/) has recipes to copy and checks an Ingress you paste.
+
 nginr serves Ingresses, the Gateway API and plain Services from one small program. This is experimental, so how you set it up may still change.
 
 ```sh
@@ -54,7 +56,7 @@ ingress-nginx is retired. nginr reads its annotations, so your Ingresses can sta
 | Paths | `rewrite-target`, `use-regex`, `app-root`, `x-forwarded-prefix`, `server-alias` |
 | Redirects | `ssl-redirect`, `force-ssl-redirect`, `permanent-redirect`, `temporal-redirect`, `from-to-www-redirect` |
 | Access | `whitelist-source-range`, `denylist-source-range`, `limit-rps`, `limit-rpm`, `enable-cors` and its options |
-| Login | `auth-type: basic` with bcrypt, `auth-url`, `auth-signin`, `auth-response-headers`, `auth-tls-secret` |
+| Login | `auth-type: basic`, `auth-url`, `auth-signin`, `auth-response-headers`, `auth-tls-secret` |
 | Apps | `backend-protocol`, `proxy-ssl-*`, `proxy-body-size`, the timeouts, `upstream-vhost`, `service-upstream` |
 | Balancing | `affinity: cookie`, `upstream-hash-by`, `load-balance`, `canary` by header, cookie and weight |
 
@@ -76,7 +78,9 @@ listeners:
         svviitzerland.github.io/certificate: auto
 ```
 
-The oldest Gateway that serves a host name keeps it. A route of another namespace can not take it over.
+Ports of listeners open by themselves on the Service of nginr and close again when the Gateway is gone. Set `gatewayApi.openPorts: false` if you want to do that yourself. TLSRoute and HTTPS can share port 443, as long as their names differ.
+
+All Gateways share the address of nginr. The oldest Gateway that serves a host name keeps it. A route of another namespace can not take it over.
 
 Not there (yet) are RequestMirror, BackendTLSPolicy, ListenerSet, filters for a single backend and TLSRoute that ends TLS.
 
@@ -89,7 +93,6 @@ A new pod counts as ready once it has read the cluster, so an update does not an
 ## Limits
 
 * Limits per client, bans and the cache are counted in each replica
-* A Secret with htpasswd needs bcrypt, `htpasswd -B`
 * nginr reads the Secrets of the namespaces it serves. Set `namespaces` to those it should see
 
 All values are in [values.yaml](../charts/nginr/values.yaml). For the way out of the cluster there is the [egress proxy](egress.md).

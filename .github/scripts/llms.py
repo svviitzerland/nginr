@@ -80,6 +80,8 @@ class Markdown(HTMLParser):
                 to = SITE + "docs/" + to
             elif to.startswith("../"):
                 to = SITE + to[3:]
+            elif "://" not in to:
+                to = SITE + "docs/" + to
             self.put(f"]({to})")
         elif tag in ("td", "th"):
             kind, start = self.row[-1]
