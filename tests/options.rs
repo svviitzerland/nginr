@@ -351,6 +351,7 @@ async fn weights() {
             "weighted_round_robin",
             "least_conn",
             "random",
+            "smart",
         ] {
             let (a, b) = (App::new("a").await, App::new("b").await);
             let port = free_port();
@@ -380,7 +381,7 @@ async fn weights() {
 /// One that has a lot to do gets nothing more.
 #[tokio::test(flavor = "multi_thread")]
 async fn the_less_busy_of_two() {
-    for policy in ["p2c", "random_choose 2", "least_conn"] {
+    for policy in ["p2c", "random_choose 2", "least_conn", "smart"] {
         let (a, b) = (App::new("a").await, App::new("b").await);
         a.say("/slow", 0, "", "");
         b.say("/slow", 0, "", "");

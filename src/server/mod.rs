@@ -184,6 +184,7 @@ impl Server {
         crate::ai::keys::restore(&rt.global.storage);
         crate::admin::serve_status(self);
         self.sync_listeners(&rt, || {})?;
+        crate::proxy::upstream::live(self.id, rt.ups.clone());
         #[cfg(unix)]
         listener::close_unused();
         self.start_tasks(&rt);
@@ -896,6 +897,7 @@ impl Server {
             self.cfg_gen.fetch_add(1, Ordering::Release);
             certs.commit();
         })?;
+        crate::proxy::upstream::live(self.id, rt.ups.clone());
         self.start_tasks(&rt);
         admin.commit(self.clone());
         crate::apps::start(self, &rt.global);
@@ -943,6 +945,7 @@ impl Server {
         // the flag first: the token wakes the connections, which then read the flag
         self.stopping.store(true, Ordering::Release);
         self.shutdown.cancel();
+        crate::proxy::upstream::live(self.id, vec![]);
     }
 
     /// Stop accepting, let in-flight requests finish (bounded by grace_period), then return.

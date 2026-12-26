@@ -12,6 +12,7 @@
 | `nginr upgrade` | Swap the binary with zero downtime |
 | `nginr stop` | Stop gracefully |
 | `nginr health` | Check that a server is up, for containers. With `--ready` also that it has read the Kubernetes cluster |
+| `nginr agent` | Tell nginr how busy a machine is, for [`lb_policy smart`](load-balancing.md#cpu-and-memory-experimental) |
 | `nginr adapt` | Convert an nginx config |
 | `nginr hash-password` | Make a bcrypt hash for basic auth |
 | `nginr site add <address> <app>`, `remove`, `list` | Sites without the Nginrfile, live at once |

@@ -364,6 +364,8 @@ pub struct BuildCtx {
     pub saved: crate::saved::Saved,
     pub ai: Vec<Arc<crate::ai::Ai>>,
     pub resolve: crate::proxy::names::Names,
+    /// Every upstream there is.
+    pub ups: Vec<Arc<crate::proxy::upstream::UpstreamState>>,
     pub names_set: crate::http::handlers::headers::Names,
 }
 
@@ -381,6 +383,7 @@ impl BuildCtx {
             saved: Default::default(),
             ai: vec![],
             resolve: Default::default(),
+            ups: vec![],
             names_set: Default::default(),
         }
     }
@@ -625,6 +628,8 @@ pub struct Runtime {
     pub apps: u64,
     /// Names of upstreams that are looked up again and again.
     pub resolve: crate::proxy::names::Names,
+    /// Every upstream there is, to show how they are.
+    pub ups: Vec<Arc<crate::proxy::upstream::UpstreamState>>,
     pub ai: Vec<Arc<crate::ai::Ai>>,
     pub doc: Document,
 }
@@ -891,6 +896,17 @@ pub fn build(mut doc: Document, source: String) -> Result<Runtime, String> {
                     StreamProxy::build(&site.directives, geo).map_err(at)?,
                 )),
             };
+            let pools: Vec<_> = match &sp {
+                L4::Tcp(sp) => sp.pools().collect(),
+                L4::Udp(up) => vec![&up.pool],
+                L4::Egress(_) => vec![],
+            };
+            for p in pools {
+                b.ups.extend(p.ups.iter().map(|u| u.state.clone()));
+                if let Some(w) = p.watch() {
+                    b.spawn(w);
+                }
+            }
             if let L4::Tcp(sp) = &sp {
                 for (all, new) in [
                     (&mut certs.acme, &sp.certs.order),
@@ -1255,6 +1271,7 @@ pub fn build(mut doc: Document, source: String) -> Result<Runtime, String> {
         source,
         apps,
         resolve: b.resolve,
+        ups: b.ups,
         ai: b.ai,
         doc,
     })

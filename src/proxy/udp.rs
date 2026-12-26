@@ -45,7 +45,7 @@ const WAITING: usize = 32;
 const HANDING_OVER: Duration = Duration::from_secs(5);
 
 pub struct UdpProxy {
-    pool: Pool,
+    pub pool: Pool,
     rules: Access,
     geo: Option<Arc<crate::geoip::Geo>>,
     idle: Duration,

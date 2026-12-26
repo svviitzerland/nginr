@@ -40,7 +40,9 @@ impl Counter {
         self.0[shard()].0.fetch_sub(1, Ordering::Relaxed);
     }
     pub fn get(&self) -> u64 {
-        self.0
+        // nobody has written to those of threads that are not there
+        let used = NEXT_SHARD.load(Ordering::Relaxed).min(SHARDS);
+        self.0[..used]
             .iter()
             .map(|c| c.0.load(Ordering::Relaxed))
             .sum::<i64>()

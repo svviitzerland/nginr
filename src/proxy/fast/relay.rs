@@ -133,6 +133,9 @@ impl ReverseProxy {
             let first = tried.count == 0;
             let got = self.relay_once(r, gate, extra, out, up, seen, first).await;
             drop(busy);
+            if self.learns && matches!(got, Err(Fail::Late | Fail::Upstream { .. })) {
+                st.learned.failed();
+            }
             match got {
                 Ok(done) => {
                     let took = done.duration_since(started);
@@ -211,6 +214,9 @@ impl ReverseProxy {
             }
         };
         conn.buf.advance(head.len);
+        if self.learns {
+            up.state.learned.answer(head.status, Some(now.elapsed()));
+        }
         // From here on the response counts, even if the rest of it fails or the client does
         // not wait for it. Else a `ban` would never see who leaves early.
         (seen.status, seen.size) = (head.status, head.length);

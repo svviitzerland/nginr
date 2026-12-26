@@ -1,6 +1,7 @@
 //! Upstream state (shared across reloads, like Caddy's usage pool) and load balancing.
 
 use super::ketama::Continuum;
+use super::smart::Agents;
 use crate::config::parser::Node;
 use crate::http::placeholder::Template;
 use crate::http::{Ctx, Req};
@@ -39,6 +40,10 @@ pub struct UpstreamState {
     /// passive health: recent failures and down-until (ms since process start)
     fails: Mutex<Vec<Instant>>,
     down_until_ms: AtomicU64,
+    /// When it was first heard of, or found well again.
+    up_since_ms: AtomicU64,
+    /// For `lb_policy smart`.
+    pub learned: super::smart::Learned,
     pub last_latency_us: AtomicU64,
     pub consecutive_ok: AtomicU32,
 }
@@ -47,8 +52,21 @@ static START: LazyLock<Instant> = LazyLock::new(Instant::now);
 static REGISTRY: LazyLock<Mutex<HashMap<String, Weak<UpstreamState>>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
 
-fn now_ms() -> u64 {
+pub(super) fn now_ms() -> u64 {
     START.elapsed().as_millis() as u64
+}
+
+/// The upstreams that each server of this process uses now. A worker without requests keeps
+/// the config it had, and with it upstreams that are gone.
+static LIVE: LazyLock<Mutex<HashMap<u64, Vec<Arc<UpstreamState>>>>> =
+    LazyLock::new(Default::default);
+
+/// What a server uses from now on. Nothing when it ends.
+pub fn live(server: u64, ups: Vec<Arc<UpstreamState>>) {
+    match ups.is_empty() {
+        true => LIVE.lock().remove(&server),
+        false => LIVE.lock().insert(server, ups),
+    };
 }
 
 impl UpstreamState {
@@ -65,6 +83,8 @@ impl UpstreamState {
             healthy: AtomicBool::new(true),
             fails: Mutex::new(Vec::new()),
             down_until_ms: AtomicU64::new(0),
+            up_since_ms: AtomicU64::new(now_ms()),
+            learned: Default::default(),
             last_latency_us: AtomicU64::new(0),
             consecutive_ok: AtomicU32::new(0),
         });
@@ -74,11 +94,10 @@ impl UpstreamState {
     }
 
     pub fn all() -> Vec<Arc<UpstreamState>> {
-        REGISTRY
-            .lock()
-            .values()
-            .filter_map(|w| w.upgrade())
-            .collect()
+        let mut seen = std::collections::HashSet::new();
+        let live = LIVE.lock();
+        let all = live.values().flatten();
+        all.filter(|u| seen.insert(&u.addr)).cloned().collect()
     }
 
     /// Count a request in flight until the returned guard is dropped. A guard, because a
@@ -94,6 +113,21 @@ impl UpstreamState {
 
     pub fn available(&self) -> bool {
         self.healthy.load(Ordering::Relaxed) && !self.passive_down()
+    }
+
+    /// The verdict of a health check, and whether it is news.
+    pub fn check(&self, ok: bool) -> bool {
+        let news = self.healthy.swap(ok, Ordering::Relaxed) != ok;
+        if news && ok {
+            self.up_since_ms.store(now_ms(), Ordering::Relaxed);
+        }
+        news
+    }
+
+    /// For how many milliseconds it has been in use without a break.
+    pub fn up_for(&self) -> u64 {
+        let since = self.up_since_ms.load(Ordering::Relaxed);
+        now_ms().saturating_sub(since.max(self.down_until_ms.load(Ordering::Relaxed)))
     }
 
     /// nginx `max_fails` / `fail_timeout` semantics.
@@ -157,6 +191,12 @@ pub struct UpstreamStatus {
     pub total_requests: u64,
     pub fails: u64,
     pub last_latency_ms: f64,
+    /// What `lb_policy smart` knows: the usual time to the first byte, and the share of
+    /// failures lately. The rest is from `nginr agent`.
+    pub answer_ms: Option<f64>,
+    pub errors: f64,
+    pub cpu: Option<f32>,
+    pub memory: Option<f32>,
 }
 
 pub fn status_all() -> Vec<UpstreamStatus> {
@@ -170,6 +210,10 @@ pub fn status_all() -> Vec<UpstreamStatus> {
             total_requests: s.requests.get(),
             fails: s.failures_total.load(Ordering::Relaxed),
             last_latency_ms: s.last_latency_us.load(Ordering::Relaxed) as f64 / 1000.0,
+            answer_ms: s.learned.usual_ms(),
+            errors: s.learned.failing(),
+            cpu: s.learned.load().map(|l| l.0),
+            memory: s.learned.load().map(|l| l.1),
         })
         .collect();
     v.sort_by(|a, b| a.address.cmp(&b.address));
@@ -334,6 +378,8 @@ pub enum Policy {
     LeastConn,
     PowerOfTwo,
     First,
+    /// The one that will answer soonest.
+    Smart(Option<Agents>),
     /// consistent hash on a key template (ip_hash, uri_hash, header, cookie, ketama)
     Hash(Template, Continuum),
     /// By a cookie of our own that names the upstream.
@@ -430,8 +476,9 @@ impl Policy {
         let mut p = Policy::parse(n.map_or(&[], |n| &n.args), ups)?;
         match (&mut p, n) {
             (Policy::Sticky(s), Some(n)) if !n.children().is_empty() => s.options(n)?,
+            (Policy::Smart(a), Some(n)) => *a = Agents::of(n)?,
             (_, Some(n)) if !n.children().is_empty() => {
-                return Err("only `lb_policy sticky` has options in braces".into());
+                return Err("only `lb_policy sticky` and `smart` have options in braces".into());
             }
             _ => {}
         }
@@ -465,6 +512,7 @@ impl Policy {
             Some("least_conn") => Policy::LeastConn,
             Some("random_choose") | Some("p2c") => Policy::PowerOfTwo,
             Some("first") => Policy::First,
+            Some("smart") => Policy::Smart(None),
             Some("ip_hash") | Some("client_ip_hash") => {
                 Policy::Hash(Template::parse("{client_ip}"), ring())
             }
@@ -506,6 +554,19 @@ impl Policy {
     /// Whether it needs to know the request.
     pub fn needs_request(&self) -> bool {
         matches!(self, Policy::Hash(..) | Policy::Sticky(_))
+    }
+
+    /// Whether it wants to know how each request went.
+    pub fn learns(&self) -> bool {
+        matches!(self, Policy::Smart(_))
+    }
+
+    /// Those to ask about the machines of the apps.
+    pub fn agents(&self) -> Option<Agents> {
+        match self {
+            Policy::Smart(a) => a.clone(),
+            _ => None,
+        }
     }
 
     /// The cookie that keeps a client at upstream `i`, unless it has it already.
@@ -597,6 +658,10 @@ impl Policy {
                     hit
                 })
             }
+            Policy::Smart(_) => {
+                let c: Vec<usize> = (0..ups.len()).filter(|&i| cand(i)).collect();
+                super::smart::pick(c, ups)
+            }
             Policy::RoundRobin(cw) => {
                 let mut cw = cw[crate::metrics::shard() % RR_SHARDS].0.lock();
                 if cw.len() != ups.len() {
@@ -644,7 +709,7 @@ fn turn(cw: &mut [i64], ups: &[Upstream], cand: impl Fn(usize) -> bool) -> Optio
     best
 }
 
-fn weighted_random(c: &[usize], ups: &[Upstream]) -> Option<usize> {
+pub(super) fn weighted_random(c: &[usize], ups: &[Upstream]) -> Option<usize> {
     if c.is_empty() {
         return None;
     }

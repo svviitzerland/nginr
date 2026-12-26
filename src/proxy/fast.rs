@@ -906,6 +906,9 @@ impl ReverseProxy {
                 )
                 .await;
             drop(busy);
+            if self.learns && matches!(r, Err(Fail::Late | Fail::Upstream { .. })) {
+                st.learned.failed();
+            }
             match r {
                 Ok((keep, status, done)) => {
                     seen.upstream = Some(idx);
@@ -1187,6 +1190,11 @@ impl ReverseProxy {
             }
         };
         conn.buf.advance(head.len);
+        if self.learns {
+            // how long a client takes to send a body is not up to the app
+            let took = (rest == 0).then(|| checkout.elapsed());
+            up.state.learned.answer(head.status, took);
+        }
         // from here on the response is committed: it is counted and logged even if the
         // rest of it fails
         seen.status = head.status;

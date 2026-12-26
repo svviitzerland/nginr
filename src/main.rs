@@ -118,6 +118,17 @@ enum Cmd {
     /// The web interface, a plugin: `nginr add ui` (experimental)
     #[command(subcommand)]
     Ui(cli::Ui),
+    /// Tell nginr on another machine how busy this one is, for `lb_policy smart`
+    ///
+    /// The key is the same on both sides, 32 letters or more. Nobody without it gets an answer.
+    Agent {
+        /// Address and UDP port to answer on (default: port 7401 of all addresses)
+        #[arg(long)]
+        listen: Option<std::net::SocketAddr>,
+        /// A file with the key. Else it is in NGINR_AGENT_KEY
+        #[arg(long)]
+        key_file: Option<PathBuf>,
+    },
     /// Convert an nginx config into an Nginrfile
     Adapt {
         /// Path to nginx.conf (or a sites-enabled file)
@@ -334,6 +345,21 @@ fn main() {
                     1
                 }
             }
+        }
+        Cmd::Agent { listen, key_file } => {
+            let key = match &key_file {
+                Some(f) => std::fs::read_to_string(f).map_err(|e| format!("{}: {e}", f.display())),
+                None => std::env::var("NGINR_AGENT_KEY")
+                    .map_err(|_| "set NGINR_AGENT_KEY or --key-file".into()),
+            };
+            let done = key.and_then(|k| nginr::proxy::smart::agent(listen, &k));
+            done.map_or_else(
+                |e| {
+                    eprintln!("{e}");
+                    2
+                },
+                |()| 0,
+            )
         }
         Cmd::Stop { address } => admin_call(&address, "POST", "/stop", None),
         Cmd::Health { address, ready } => {

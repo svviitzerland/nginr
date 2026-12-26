@@ -10,6 +10,7 @@ pub mod h1pool;
 mod h2pool;
 pub mod ketama;
 pub mod names;
+pub mod smart;
 pub mod stream;
 pub mod transport;
 pub mod tunnel;
@@ -76,6 +77,8 @@ pub struct ReverseProxy {
     pub(crate) read_idle: Duration,
     h2c: bool,
     needs_request: bool,
+    /// The policy wants to know how each request went.
+    learns: bool,
 }
 
 /// hop-by-hop headers (RFC 9110 §7.6.1)
@@ -431,6 +434,10 @@ impl ReverseProxy {
         transport::tls_client_config(&tcfg).map_err(|m| e(m.to_string()))?;
         let policy = Policy::of(policy, &ups).map_err(e)?;
         let ups = Arc::new(ups);
+        b.ups.extend(ups.iter().map(|u| u.state.clone()));
+        if let Some(a) = policy.agents() {
+            b.spawn(a.watch(ups.clone()));
+        }
         if health.uri.is_some() {
             let ups2 = ups.clone();
             // a connection of its own for each check: a pooled one may be closed by the app at
@@ -457,6 +464,7 @@ impl ReverseProxy {
             policy.needs_request() || !header_up.is_empty() || !header_down.is_empty();
         Ok(ReverseProxy {
             needs_request,
+            learns: policy.learns(),
             ups,
             policy,
             retries,
@@ -795,6 +803,7 @@ impl ReverseProxy {
                 // The upstream may be silent while the request body is still on its way
                 // to it, but not after: the body reports its progress to the wait below.
                 let progress = Arc::new(std::sync::atomic::AtomicU64::new(watch::now_ms()));
+                let moved = progress.clone();
                 let sent = Arc::new(Sent::default());
                 if let Some(a) = asked {
                     *a.lock() = Some((idx, sent.clone(), bodyless));
@@ -936,8 +945,19 @@ impl ReverseProxy {
                 match res {
                     Ok(mut resp) => {
                         let stay = self.policy.cookie(idx, &snapshot, ctx);
+                        let took = t0.elapsed();
                         st.last_latency_us
-                            .store(t0.elapsed().as_micros() as u64, Ordering::Relaxed);
+                            .store(took.as_micros() as u64, Ordering::Relaxed);
+                        if self.learns {
+                            // how long a client takes to send a body is not up to the app
+                            let quiet =
+                                watch::now_ms().saturating_sub(moved.load(Ordering::Relaxed));
+                            let took = match bodyless {
+                                true => took,
+                                false => took.min(Duration::from_millis(quiet)),
+                            };
+                            st.learned.answer(resp.status().as_u16(), Some(took));
+                        }
                         if self
                             .unhealthy_status
                             .iter()
@@ -1058,6 +1078,9 @@ impl ReverseProxy {
                     }
                     Err(err) => {
                         st.record_failure(self.max_fails, self.fail_duration);
+                        if self.learns {
+                            st.learned.failed();
+                        }
                         // the slot is free while this request waits for its next try
                         drop(st);
                         crate::metrics::UPSTREAM_ERRORS.inc();
@@ -1506,8 +1529,7 @@ async fn active_health(ups: Arc<Vec<Upstream>>, client: Client, cfg: HealthCfg) 
                 }
                 _ => false,
             };
-            let was = up.state.healthy.swap(ok, Ordering::Relaxed);
-            if was != ok {
+            if up.state.check(ok) {
                 if ok {
                     tracing::info!(upstream = %up.hostport, "health check passed: upstream is healthy");
                 } else {

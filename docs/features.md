@@ -12,6 +12,7 @@ What nginr has built in. How to configure each part is in the [docs](https://svv
 ## Proxying
 
 * HTTP/1.1, HTTP/2, h2c and WebSocket, over TCP or a unix socket, and HTTP/3 towards clients
+* [Load balancing](load-balancing.md) that picks the copy which will answer soonest, experimental
 * Round robin, weighted, least connections, power of two choices, IP hash, URI hash, header hash, cookie hash and Ketama consistent hashing
 * Active and passive health checks, retries and failover
 * Response cache with a cache lock, so a burst of misses hits your app once

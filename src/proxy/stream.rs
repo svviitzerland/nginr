@@ -42,8 +42,8 @@ const SILENCE: Duration = Duration::from_secs(3);
 const HELLO_MAX: usize = 64 * 1024;
 
 /// Upstreams and how to choose one, for TCP and UDP.
-pub(super) struct Pool {
-    pub ups: Vec<Upstream>,
+pub struct Pool {
+    pub ups: Arc<Vec<Upstream>>,
     policy: Policy,
     pub dial_timeout: Duration,
     max_fails: u32,
@@ -58,14 +58,14 @@ impl Pool {
         mut more: impl FnMut(&Node) -> Result<bool, String>,
     ) -> Result<Pool, String> {
         let mut specs = n.args.clone();
-        let mut policy_args = vec![];
+        let mut policy = None;
         let mut dial_timeout = Duration::from_secs(5);
         let mut max_fails = 1;
         let mut fail_duration = Duration::from_secs(10);
         for c in n.children() {
             match c.name.as_str() {
                 "to" => specs.extend(c.args.iter().cloned()),
-                "lb_policy" => policy_args = c.args.clone(),
+                "lb_policy" => policy = Some(c),
                 "dial_timeout" => dial_timeout = c.duration()?,
                 "max_fails" => max_fails = c.number()?,
                 "fail_duration" | "fail_timeout" => fail_duration = c.duration()?,
@@ -97,7 +97,7 @@ impl Pool {
         if ups.is_empty() {
             return Err(format!("{}: proxy needs at least one upstream", n.loc()));
         }
-        let policy = Policy::parse(&policy_args, &ups).map_err(|e| format!("{}: {e}", n.loc()))?;
+        let policy = Policy::of(policy, &ups).map_err(|e| format!("{}: {e}", n.loc()))?;
         if matches!(policy, Policy::Sticky(_)) {
             return Err(format!(
                 "{}: there are no cookies in {kind}, use lb_policy ip_hash",
@@ -105,12 +105,17 @@ impl Pool {
             ));
         }
         Ok(Pool {
-            ups,
+            ups: Arc::new(ups),
             policy,
             dial_timeout,
             max_fails,
             fail_duration,
         })
+    }
+
+    /// What asks the machines of the upstreams how busy they are.
+    pub fn watch(&self) -> Option<impl Future<Output = ()> + Send + use<>> {
+        Some(self.policy.agents()?.watch(self.ups.clone()))
     }
 
     pub fn select(&self, req: &Req, ctx: &Ctx, tried: &[usize]) -> Option<usize> {
@@ -120,6 +125,9 @@ impl Pool {
     pub fn failed(&self, i: usize) {
         let s = &self.ups[i].state;
         s.record_failure(self.max_fails, self.fail_duration);
+        if self.policy.learns() {
+            s.learned.failed();
+        }
     }
 }
 
@@ -315,6 +323,11 @@ impl StreamProxy {
             .map(|(_, r)| r.as_deref())
     }
 
+    pub fn pools(&self) -> impl Iterator<Item = &Pool> {
+        let named = self.names.iter().filter_map(|(_, r)| r.as_deref());
+        named.chain(&self.rest).map(|r| &r.pool)
+    }
+
     /// Whether it has names and nothing for the others.
     pub fn only_names(&self) -> bool {
         self.rest.is_none()
@@ -431,8 +444,12 @@ impl Route {
             };
             tried.push(i);
             let up = &to.pool.ups[i];
+            let t0 = std::time::Instant::now();
             match super::dial::tcp(&up.hostport, to.pool.dial_timeout).await {
                 Ok(mut out) => {
+                    if to.pool.policy.learns() {
+                        up.state.learned.answer(200, Some(t0.elapsed()));
+                    }
                     let _busy = up.state.begin();
                     up.state.requests.inc();
                     // finds peers that vanished without a word
