@@ -472,6 +472,7 @@ pub async fn manage(cfg: AcmeCfg, domains: Vec<String>) {
     // names under one TXT record would undo each other's answer
     let turns = if cfg.dns.is_empty() { AT_ONCE } else { 1 };
     let turns = Arc::new(tokio::sync::Semaphore::new(turns));
+    let _closes = Closes(turns.clone());
     loop {
         let mut orders = Vec::new();
         let mut next = now() + 6 * 3600;
@@ -510,7 +511,9 @@ pub async fn manage(cfg: AcmeCfg, domains: Vec<String>) {
             let turns = turns.clone();
             orders.push(tokio::spawn(async move {
                 let _done = Done(d.clone());
-                let _turn = turns.acquire().await;
+                let Ok(_turn) = turns.acquire().await else {
+                    return;
+                };
                 order(cfg, d, id).await;
             }));
         }
@@ -519,6 +522,14 @@ pub async fn manage(cfg: AcmeCfg, domains: Vec<String>) {
         }
         tokio::time::sleep(Duration::from_secs(5)).await;
         sleep_until(next).await;
+    }
+}
+
+/// A new config starts over, so orders that have not begun are not made with the old one.
+struct Closes(Arc<tokio::sync::Semaphore>);
+impl Drop for Closes {
+    fn drop(&mut self) {
+        self.0.close();
     }
 }
 

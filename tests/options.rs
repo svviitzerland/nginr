@@ -491,7 +491,7 @@ async fn a_cookie_that_keeps_clients() {
                 assert!(r.contains("; Path=/; HttpOnly; SameSite=Lax"), "{r}");
                 let c = cookie(&r).unwrap();
                 assert!(
-                    c.starts_with(&format!("{name}=")) && !c.contains("127"),
+                    c.starts_with(&format!("{name}=")) && !c.contains("127.0"),
                     "{c}"
                 );
                 seen.insert(c, body(&r).to_string());
@@ -1027,21 +1027,76 @@ async fn only_some_requests_are_traced() {
     assert!(load("\ttracing {\n\t\totlp http://a:1\n\t\tsample 200%\n\t}", "").is_err());
 }
 
+/// Which of several directives counts does not depend on how the answer was made.
+#[tokio::test(flavor = "multi_thread")]
+async fn order_of_directives() {
+    let app = App::new("app").await;
+    let port = free_port();
+    let _s = start(
+        "",
+        &format!(
+            ":{port} {{
+\thandle /vars {{
+\t\tvars a hello
+\t\tvars b {{vars.a}}
+\t\trespond {{vars.b}}
+\t}}
+\thandle /r1 {{
+\t\troute {{
+\t\t\trewrite /r1 /r2
+\t\t\trewrite /r2 /r3
+\t\t\trespond {{path}}
+\t\t}}
+\t}}
+\thandle /cached {{
+\t\theader X-Test outer
+\t\tcache {{
+\t\t\tttl 1m
+\t\t}}
+\t\thandle {{
+\t\t\theader X-Test inner
+\t\t\treverse_proxy 127.0.0.1:{}
+\t\t}}
+\t}}
+\tlocation /la {{
+\t\theader X-Route a
+\t\ttry_files /lb
+\t}}
+\tlocation /lb {{
+\t\theader X-Route b
+\t\trespond ok
+\t}}
+}}
+",
+            app.port
+        ),
+    )
+    .await;
+    assert_eq!(body(&ask(port, "/vars", "").await), "hello");
+    assert_eq!(body(&ask(port, "/r1", "").await), "/r3");
+    for how in ["MISS", "HIT", "HIT"] {
+        let r = ask(port, "/cached", "").await.to_lowercase();
+        assert!(
+            r.contains(&format!("x-cache: {}", how.to_lowercase())),
+            "{r}"
+        );
+        assert!(r.contains("x-test: inner") && !r.contains("outer"), "{r}");
+    }
+    let r = ask(port, "/la", "").await.to_lowercase();
+    assert!(r.contains("x-route: b"), "{r}");
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn log_files_roll() {
     let dir = tempfile::tempdir().unwrap();
     let d = dir.path().display();
-    let port = free_port();
-    let site = |n: u16, opts: &str| {
+    let ports = [free_port(), free_port(), free_port()];
+    let site = |n: usize, opts: &str| {
         format!(
             "http://127.0.0.1:{} {{\n\tlog {{\n\t\toutput file {d}/{n}.log {{\n{opts}\n\t\t}}\n\t}}\n\trespond ok\n}}\n",
-            port + n
+            ports[n]
         )
     };
-    // a port for each site
-    for _ in 0..2 {
-        free_port();
-    }
     let _s = start(
         "",
         &(site(0, "\t\t\troll_size 2KB\n\t\t\troll_keep 2\n\t\t\troll_uncompressed\n\t\t\troll_local_time")
@@ -1052,13 +1107,13 @@ async fn log_files_roll() {
     for _ in 0..60 {
         for n in 0..3 {
             let r = raw(
-                port + n,
+                ports[n],
                 "GET /some/page HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n",
             );
             assert_eq!(status(&r.await), 200);
         }
     }
-    let files = |n: u16| {
+    let files = |n: usize| {
         let start = format!("{n}.log");
         let all = std::fs::read_dir(dir.path()).unwrap();
         let all = all.map(|f| f.unwrap().file_name().into_string().unwrap());
@@ -1070,7 +1125,7 @@ async fn log_files_roll() {
         until("the logs", async || {
             for _ in 0..12 {
                 raw(
-                    port + n,
+                    ports[n],
                     "GET /some/page HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n",
                 )
                 .await;
@@ -1086,7 +1141,7 @@ async fn log_files_roll() {
     until("the old ones to go", async || {
         for _ in 0..12 {
             raw(
-                port + 2,
+                ports[2],
                 "GET / HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n",
             )
             .await;

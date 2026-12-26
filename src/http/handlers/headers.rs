@@ -9,6 +9,8 @@ use crate::config::parser::Node;
 use crate::http::placeholder::Template;
 use crate::http::{BoxFut, Ctx, Handler, HandlerResult, Next, Req};
 use http::{HeaderMap, HeaderName, HeaderValue};
+use parking_lot::Mutex;
+use std::sync::Arc;
 
 #[derive(Debug, Clone)]
 pub enum Op {
@@ -104,16 +106,39 @@ pub fn apply(ops: &[Op], h: &mut HeaderMap, req: &Req, ctx: &Ctx) {
 /// The names that `header` directives set, each with a bit of its own. So a request can
 /// carry along at no cost which of them its answer has already. Those after the 64th have
 /// none, and there the outer directive counts.
-#[derive(Default)]
-pub struct Names(Vec<HeaderName>);
+#[derive(Default, Clone)]
+pub struct Names(Arc<Mutex<Vec<HeaderName>>>);
 
 impl Names {
-    fn bit(&mut self, k: &HeaderName) -> u64 {
-        let at = self.0.iter().position(|n| n == k).unwrap_or_else(|| {
-            self.0.push(k.clone());
-            self.0.len() - 1
+    fn bit(&self, k: &HeaderName) -> u64 {
+        let mut all = self.0.lock();
+        let at = all.iter().position(|n| n == k).unwrap_or_else(|| {
+            all.push(k.clone());
+            all.len() - 1
         });
         1u64.checked_shl(at as u32).unwrap_or(0)
+    }
+
+    /// The names behind the bits, for an answer that is kept longer than this config.
+    pub fn of(&self, bits: u64) -> Vec<HeaderName> {
+        if bits == 0 {
+            return Vec::new();
+        }
+        let all = self.0.lock();
+        let set = all.iter().take(64).enumerate();
+        set.filter(|(i, _)| bits >> i & 1 == 1)
+            .map(|(_, n)| n.clone())
+            .collect()
+    }
+
+    pub fn bits(&self, names: &[HeaderName]) -> u64 {
+        if names.is_empty() {
+            return 0;
+        }
+        let all = self.0.lock();
+        let set = all.iter().take(64).enumerate();
+        set.filter(|(_, n)| names.contains(n))
+            .fold(0, |b, (i, _)| b | 1 << i)
     }
 }
 
@@ -131,7 +156,7 @@ pub struct Header {
 }
 
 impl Header {
-    pub fn build(n: &Node, request: bool, names: &mut Names) -> Result<Header, String> {
+    pub fn build(n: &Node, request: bool, names: &Names) -> Result<Header, String> {
         let mut ops = Vec::new();
         if let Some(field) = n.args.first() {
             ops.push(parse_op(field, &n.args[1..], n)?);

@@ -1087,7 +1087,7 @@ fn is_end(e: &sse::Event) -> bool {
     }
     let value = |key: &str| {
         let at = e.data.find(key)? + key.len();
-        Some(e.data[at..].trim_start_matches([' ', ':']))
+        Some(e.data[at..].trim_start_matches([' ', '\t', '\r', '\n', ':']))
     };
     let kind = value("\"type\"").unwrap_or("");
     let kind = kind.strip_prefix('"').and_then(|k| k.split('"').next());

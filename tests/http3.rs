@@ -859,7 +859,10 @@ async fn an_upload_that_asks_first() {
         assert_eq!(s.recv_response().await.unwrap().status(), 100);
         s.send_data(Bytes::from_static(b"hello")).await.unwrap();
         s.finish().await.unwrap();
-        s.recv_response().await.unwrap().status()
+        let r = s.recv_response().await.unwrap().status();
+        // all of it, and nothing waits for room that is there
+        while s.recv_data().await.unwrap().is_some() {}
+        r
     };
     let status = tokio::time::timeout(Duration::from_secs(5), talk).await;
     assert_eq!(status.expect("an answer in time"), 200);

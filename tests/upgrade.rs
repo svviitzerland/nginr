@@ -104,6 +104,15 @@ fn another_upgrade_keeps_them_too() {
     tunnel_through(2);
 }
 
+/// All of a head, however many pieces it comes in.
+fn head(s: &mut TcpStream) -> Vec<u8> {
+    let (mut all, mut b) = (Vec::new(), [0]);
+    while !all.ends_with(b"\r\n\r\n") && matches!(s.read(&mut b), Ok(1)) {
+        all.push(b[0]);
+    }
+    all
+}
+
 fn tunnel_through(upgrades: usize) {
     let d = tempfile::tempdir().unwrap();
     let app = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
@@ -113,7 +122,7 @@ fn tunnel_through(upgrades: usize) {
             let mut s = s.unwrap();
             std::thread::spawn(move || {
                 let mut b = [0; 4096];
-                let _ = s.read(&mut b);
+                head(&mut s);
                 let _ = s.write_all(
                     b"HTTP/1.1 101 Switching Protocols\r\nConnection: upgrade\r\nUpgrade: echo\r\n\r\n",
                 );
@@ -165,9 +174,8 @@ fn tunnel_through(upgrades: usize) {
     c.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
     c.write_all(b"GET / HTTP/1.1\r\nHost: t\r\nConnection: Upgrade\r\nUpgrade: echo\r\n\r\n")
         .unwrap();
-    let mut b = [0; 1024];
-    let n = c.read(&mut b).unwrap();
-    assert!(b[..n].starts_with(b"HTTP/1.1 101"));
+    let mut b = [0; 10];
+    assert!(head(&mut c).starts_with(b"HTTP/1.1 101"));
 
     // a config that does not work: the command says so and nothing has changed
     let good = std::fs::read_to_string(&conf).unwrap();
@@ -185,8 +193,8 @@ fn tunnel_through(upgrades: usize) {
         let over = first.try_wait().unwrap();
         assert!(over.is_none(), "ended with a tunnel open");
         c.write_all(b"still here").unwrap();
-        let n = c.read(&mut b).unwrap();
-        assert_eq!(&b[..n], b"still here");
+        c.read_exact(&mut b).unwrap();
+        assert_eq!(&b, b"still here");
     }
     if upgrades > 1 {
         // nothing is left to wait for

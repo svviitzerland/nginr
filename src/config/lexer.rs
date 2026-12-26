@@ -51,7 +51,8 @@ fn ends_line(rest: &[char]) -> bool {
 
 /// `<<END`, some lines, and `END` at the start of the last one. How far that one is set in is
 /// taken off the others. Returns the text, where it ends and how many lines that was.
-fn heredoc(s: &[char]) -> Option<(String, usize, usize)> {
+/// An error if its end is missing.
+fn heredoc(s: &[char]) -> Option<Result<(String, usize, usize), String>> {
     let first = s.iter().position(|c| *c == '\n')?;
     let head: String = s[..first].iter().collect();
     let mark = head.trim_end().strip_prefix("<<")?;
@@ -74,10 +75,13 @@ fn heredoc(s: &[char]) -> Option<(String, usize, usize)> {
             };
             let text: Vec<String> = lines.iter().map(off).collect();
             let end = at + set_in + mark.chars().count();
-            return Some((text.join("\n"), end, lines.len() + 1));
+            return Some(Ok((text.join("\n"), end, lines.len() + 1)));
         }
         lines.push(line.trim_end_matches('\r').to_string());
-        at += end? + 1;
+        let Some(end) = end else {
+            return Some(Err(format!("<<{mark} without a line {mark} that ends it")));
+        };
+        at += end + 1;
     }
 }
 
@@ -187,7 +191,8 @@ pub fn tokenize(src: &str, file: &str) -> Result<Vec<Token>, LexError> {
                     at: from..i,
                 });
             }
-            '<' if let Some((text, end, lines)) = heredoc(&chars[i..]) => {
+            '<' if let Some(found) = heredoc(&chars[i..]) => {
+                let (text, end, lines) = found.map_err(|e| err(line, &e))?;
                 i += end;
                 out.push(Token {
                     kind: Kind::Word,

@@ -76,6 +76,9 @@ static FILE: OnceLock<PathBuf> = OnceLock::new();
 
 type Saved = HashMap<String, (u64, u64)>;
 
+/// Before the id of a count from later than now, next to the one of today.
+const LATER: &str = "later ";
+
 fn read(file: &Path) -> Saved {
     let b = std::fs::read(file).unwrap_or_default();
     serde_json::from_slice(&b).unwrap_or_default()
@@ -100,10 +103,11 @@ fn this_window(id: &str) -> Option<u64> {
 
 fn merge(saved: &Saved) {
     for (id, (window, used)) in saved {
+        let id = id.strip_prefix(LATER).unwrap_or(id);
         let Some(secs) = seconds(id) else {
             continue;
         };
-        count(id.clone(), secs).with(|s| {
+        count(id.to_string(), secs).with(|s| {
             if s.window == *window {
                 s.used = s.used.max(*used);
             }
@@ -139,9 +143,11 @@ pub fn save() {
         .collect();
     // counts from later than now are from before the clock went wrong
     for (id, (window, used)) in &old {
+        let id = id.strip_prefix(LATER).unwrap_or(id);
         let now = new.get(id).map_or_else(|| this_window(id), |n| Some(n.0));
         if now.is_some_and(|w| w < *window) {
-            new.insert(id.clone(), (*window, *used));
+            let l = new.entry(format!("{LATER}{id}")).or_default();
+            *l = (*l).max((*window, *used));
         }
     }
     if new == old {

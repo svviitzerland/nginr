@@ -353,7 +353,8 @@ impl<'a> Parser<'a> {
         }
         let args = self.line_args();
         // whole directives from an environment variable, or none
-        if !t.quoted && args.is_empty() && self.peek().kind == Kind::Newline {
+        let over = matches!(self.peek().kind, Kind::Newline | Kind::Eof) || self.peek().is("}");
+        if !t.quoted && args.is_empty() && over {
             if t.text.is_empty() {
                 return Ok(vec![]);
             }
@@ -472,13 +473,17 @@ impl<'a> Parser<'a> {
     }
 }
 
+fn chars(s: &str) -> Vec<char> {
+    s.chars().collect()
+}
+
 /// `*` stands for any part of a name and `?` for one character of it.
-fn fits(pat: &[u8], name: &[u8]) -> bool {
+fn fits(pat: &[char], name: &[char]) -> bool {
     match pat {
         [] => name.is_empty(),
-        [b'*', rest @ ..] => (0..=name.len()).any(|i| fits(rest, &name[i..])),
+        ['*', rest @ ..] => (0..=name.len()).any(|i| fits(rest, &name[i..])),
         [c, rest @ ..] => {
-            matches!(name, [n, more @ ..] if (c == n || *c == b'?') && fits(rest, more))
+            matches!(name, [n, more @ ..] if (c == n || *c == '?') && fits(rest, more))
         }
     }
 }
@@ -507,8 +512,7 @@ pub fn glob_paths(path: &Path) -> Vec<PathBuf> {
             .filter(|e| {
                 let name = e.file_name();
                 let name = name.to_string_lossy();
-                name.starts_with('.') == pat.starts_with('.')
-                    && fits(pat.as_bytes(), name.as_bytes())
+                name.starts_with('.') == pat.starts_with('.') && fits(&chars(&pat), &chars(&name))
             })
             .map(|e| e.path())
             .collect();
@@ -586,6 +590,21 @@ mod tests {
         assert_eq!(
             d.sites[0].directives[1].children()[0].args,
             vec!["least_conn"]
+        );
+    }
+
+    #[test]
+    fn small_things() {
+        let c = |s: &str| chars(s);
+        assert!(fits(&c("?.conf"), &c("é.conf")) && !fits(&c("?.conf"), &c("ab.conf")));
+        let p = |s: &str| parse_str(s, "t", ".".as_ref());
+        assert!(p(":80 {\n respond <<END\n}\n").is_err());
+        let d = p(":80 { {$NGINR_NOT_SET:respond ok} }").unwrap();
+        assert_eq!(d.sites[0].directives[0].name, "respond");
+        assert!(
+            p(":80 { {$NGINR_NOT_SET} }").unwrap().sites[0]
+                .directives
+                .is_empty()
         );
     }
 

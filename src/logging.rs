@@ -200,6 +200,8 @@ impl Roll {
 struct LogFile {
     path: PathBuf,
     file: std::fs::File,
+    /// The mode of the folder it is in.
+    folder: Option<u32>,
     size: u64,
     looked: Instant,
     /// When old files were last looked for.
@@ -224,6 +226,7 @@ impl LogFile {
     /// configuration that is turned down in the end must not have changed it, and the file
     /// may be locked by a write that waits for a slow reader.
     fn shared(path: &Path, roll: Option<Roll>) -> std::io::Result<FileSink> {
+        use std::os::unix::fs::MetadataExt;
         if let Some(parent) = path.parent() {
             let _ = std::fs::create_dir_all(parent);
         }
@@ -243,6 +246,7 @@ impl LogFile {
         }
         let f = Arc::new(Mutex::new(LogFile {
             size: file.metadata()?.len(),
+            folder: path.parent().and_then(|d| Some(d.metadata().ok()?.mode())),
             path: path.clone(),
             file,
             looked: Instant::now(),
@@ -286,11 +290,17 @@ impl LogFile {
     /// Open the path again. A file that is not there gets the owner and the mode of the one
     /// before it: who could not read that one can not read this one.
     fn again(&self) -> std::io::Result<std::fs::File> {
-        use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt, fchown};
+        use std::os::unix::fs::{
+            DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt, fchown,
+        };
         let old = self.file.metadata()?;
         let mode = old.mode() & 0o777;
         if let Some(d) = self.path.parent().filter(|d| !d.exists()) {
-            let _ = std::fs::create_dir_all(d);
+            let mut new = std::fs::DirBuilder::new();
+            if let Some(m) = self.folder {
+                new.mode(m & 0o777);
+            }
+            let _ = new.recursive(true).create(d);
         }
         let made = std::fs::OpenOptions::new()
             .create_new(true)

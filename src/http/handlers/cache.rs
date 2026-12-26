@@ -33,6 +33,8 @@ use tokio::sync::RwLock;
 pub struct Entry {
     status: StatusCode,
     headers: HeaderMap,
+    /// The fields that `header` further in has set. One further out leaves them alone.
+    decided: Vec<header::HeaderName>,
     body: Bytes,
     stored: Instant,
     stored_wall: SystemTime,
@@ -300,6 +302,7 @@ pub struct Cache {
     key: Template,
     /// The key is not from the config.
     ours: bool,
+    names: super::headers::Names,
     lock_timeout: Duration,
 }
 
@@ -353,6 +356,7 @@ impl Cache {
             stale,
             max_item,
             ours: key.is_none(),
+            names: b.names_set.clone(),
             key: Template::parse(key.as_deref().unwrap_or(KEY)),
             lock_timeout,
         })
@@ -681,6 +685,7 @@ struct Saved {
     fill: Fill,
     status: StatusCode,
     headers: HeaderMap,
+    decided: Vec<header::HeaderName>,
     policy: Policy,
     /// When the response came. How long the client takes to read it does not make it newer.
     came: (Instant, SystemTime),
@@ -695,6 +700,7 @@ impl Saved {
         self.fill.store(Arc::new(Entry {
             stored,
             stored_wall,
+            decided: self.decided,
             ..e
         }));
     }
@@ -785,6 +791,7 @@ impl Handler for Cache {
                     if age < e.fresh_for {
                         ctx.cache_status = Some("HIT");
                         crate::metrics::CACHE_HITS.inc();
+                        ctx.decided |= self.names.bits(&e.decided);
                         return Ok(Self::respond(&e, "HIT", head, &have));
                     }
                     old = Some(e);
@@ -824,6 +831,7 @@ impl Handler for Cache {
                     && s.stored.elapsed() < s.fresh_for + s.stale_busy
                 {
                     ctx.cache_status = Some("STALE");
+                    ctx.decided |= self.names.bits(&s.decided);
                     return Ok(Self::respond(s, "STALE", head, &have));
                 }
                 let since = passing.map_or(start, |t| t.min(start));
@@ -855,6 +863,7 @@ impl Handler for Cache {
             // An access rule further in is not asked on a hit, so what it let through stays
             // out of the cache.
             let outer = std::mem::replace(&mut ctx.private, false);
+            let before = ctx.decided;
             let resp = next.run(req, ctx).await;
             if let Some(g) = &mut guard {
                 *g.lock = true;
@@ -873,6 +882,7 @@ impl Handler for Cache {
                     && s.stored.elapsed() < s.fresh_for + s.stale_error
                 {
                     ctx.cache_status = Some("STALE");
+                    ctx.decided = before | self.names.bits(&s.decided);
                     return Ok(Self::respond(&s, "STALE", head, &have));
                 }
                 return Ok(resp);
@@ -896,12 +906,10 @@ impl Handler for Cache {
                     headers.remove(header::AGE);
                 }
                 let policy = self.policy(e.status, &headers).filter(|_| keep);
-                let entry = Arc::new(Entry::new(
-                    e.status,
-                    headers,
-                    e.body.clone(),
-                    policy.as_ref(),
-                ));
+                ctx.decided |= self.names.bits(&e.decided);
+                let mut entry = Entry::new(e.status, headers, e.body.clone(), policy.as_ref());
+                entry.decided = self.names.of(ctx.decided);
+                let entry = Arc::new(entry);
                 if let Some(g) = &guard {
                     match policy {
                         Some(_) => g.store(entry.clone()),
@@ -932,7 +940,8 @@ impl Handler for Cache {
             let came = (Instant::now(), SystemTime::now());
             let out = match self.buffer(resp).await {
                 Read::Whole(parts, body) => {
-                    let entry = Entry::whole(parts.status, parts.headers, body, &policy);
+                    let mut entry = Entry::whole(parts.status, parts.headers, body, &policy);
+                    entry.decided = self.names.of(ctx.decided);
                     let entry = Arc::new(entry);
                     if let Some(g) = &guard {
                         g.store(entry.clone());
@@ -954,6 +963,7 @@ impl Handler for Cache {
                             fill,
                             status: parts.status,
                             headers: parts.headers.clone(),
+                            decided: self.names.of(ctx.decided),
                             policy,
                             came,
                             body,
@@ -975,6 +985,7 @@ impl Handler for Cache {
                 Read::Broken => match old {
                     Some(s) if s.stored.elapsed() < s.fresh_for + s.stale_error => {
                         ctx.cache_status = Some("STALE");
+                        ctx.decided = before | self.names.bits(&s.decided);
                         return Ok(Self::respond(&s, "STALE", head, &have));
                     }
                     _ => crate::http::error_response(StatusCode::BAD_GATEWAY),
@@ -991,6 +1002,7 @@ impl Entry {
         Entry {
             status,
             headers,
+            decided: Vec::new(),
             body,
             stored: Instant::now(),
             stored_wall: SystemTime::now(),

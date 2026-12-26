@@ -46,7 +46,7 @@ pub enum Prepared {
 
 /// Take the address of a config. Nothing has changed until this is put to use. An error only
 /// if there is an admin API: without one there is nothing to lose.
-pub async fn prepare(rt: &Runtime) -> Result<Prepared, String> {
+pub async fn prepare(rt: &Runtime, old: Option<&Runtime>) -> Result<Prepared, String> {
     let now = RUNNING.lock().as_ref().map(|(a, _)| a.clone());
     let Some(addr) = &rt.global.admin else {
         return Ok(Prepared::Off);
@@ -59,13 +59,19 @@ pub async fn prepare(rt: &Runtime) -> Result<Prepared, String> {
         return Ok(Prepared::Stay);
     }
     let port = |a: &str| a.rsplit(':').next().map(str::to_string);
+    // a site that is gone with this config gives its port up right after
+    let freed = old.is_some_and(|o| {
+        let mut gone = o.listeners.keys().filter(|k| !rt.listeners.contains_key(k));
+        gone.any(|k| Some(k.port().to_string()) == port(&bind))
+    });
     match tokio::net::TcpListener::bind(&bind).await {
         Ok(l) => Ok(Prepared::On(bind, Some(l))),
         // The one before has the same port, or, during an upgrade, the old process has the
         // address until it starts to drain.
         Err(e)
             if e.kind() == std::io::ErrorKind::AddrInUse
-                && (now.as_deref().and_then(port) == port(&bind)
+                && (freed
+                    || now.as_deref().and_then(port) == port(&bind)
                     || now.is_none()
                         && std::env::var_os(crate::server::listener::PARENT_ENV).is_some()) =>
         {

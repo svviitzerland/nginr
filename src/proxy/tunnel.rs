@@ -9,6 +9,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::sync::Notify;
+use tokio::time::Instant;
 
 /// How long one side may do nothing after the other has ended.
 const HALF_CLOSED: Duration = Duration::from_secs(60);
@@ -33,14 +34,18 @@ impl End {
         step: impl Future<Output = Result<T>>,
     ) -> Result<T> {
         tokio::pin!(step);
+        let mut due = limit.map(|l| Instant::now() + l);
         loop {
             let over = self.over();
-            let limit = if over { Some(half) } else { limit };
+            if over {
+                let end = Instant::now() + half;
+                due = Some(due.map_or(end, |d| d.min(end)));
+            }
             tokio::select! {
                 biased;
                 r = &mut step => return r,
                 _ = self.told.notified(), if !over => {}
-                _ = async { tokio::time::sleep(limit.unwrap()).await }, if limit.is_some() => {
+                _ = async { tokio::time::sleep_until(due.unwrap()).await }, if due.is_some() => {
                     return Err(ErrorKind::TimedOut.into());
                 }
             }

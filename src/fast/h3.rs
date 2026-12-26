@@ -813,7 +813,11 @@ impl Conn {
             if std::mem::take(&mut s.expects) {
                 let mut b = Back::begin();
                 qpack::put_status(&mut b, 100);
-                s.out.push_back(framed(b).into());
+                let b: Bytes = framed(b).into();
+                if let Some(sh) = &s.shared {
+                    sh.add(b.len());
+                }
+                s.out.push_back(b);
                 self.pump(q, now, id);
             }
             return;

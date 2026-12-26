@@ -176,7 +176,7 @@ impl Server {
         #[cfg(unix)]
         listener::close_unused();
         self.start_tasks(&rt);
-        match crate::admin::prepare(&rt).await {
+        match crate::admin::prepare(&rt, None).await {
             Ok(a) => a.commit(self.clone()),
             Err(e) => tracing::warn!("{e}"),
         }
@@ -539,7 +539,10 @@ impl Server {
             let site = match hello.client_hello().server_name() {
                 Some(n) => crate::http::host_name(n).and_then(|n| router.route(&n)),
                 // a client sends none for an address
-                None => router.route(&local.ip().to_canonical().to_string()),
+                None => router.route(&match local.ip().to_canonical() {
+                    std::net::IpAddr::V6(a) => format!("[{a}]"),
+                    a => a.to_string(),
+                }),
             };
             let Some(auth) = site.and_then(|s| s.client_auth.as_ref()) else {
                 let s = hello.into_stream(crate::tls::server_config(h2)).await?;
@@ -810,7 +813,7 @@ impl Server {
 
     async fn switch(self: &Arc<Self>, rt: Runtime) -> Result<(), String> {
         let certs = crate::tls::prepare(&rt, Some(&self.current.load()))?;
-        let admin = crate::admin::prepare(&rt).await?;
+        let admin = crate::admin::prepare(&rt, Some(&self.current.load_full())).await?;
         let rt = Arc::new(rt);
         self.sync_listeners(&rt, || {
             self.current.store(rt.clone());

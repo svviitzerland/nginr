@@ -189,6 +189,15 @@ fn status_matches(pat: &str, s: StatusCode) -> bool {
     pat == code
 }
 
+/// The upstreams in one argument. The path of a socket may have spaces in it.
+fn several(s: &str) -> Vec<&str> {
+    let more = |w: &str| w.starts_with("unix/") || w.contains([':', '=']);
+    if s.starts_with("unix/") && !s.split_whitespace().skip(1).any(more) {
+        return vec![s];
+    }
+    s.split_whitespace().collect()
+}
+
 impl ReverseProxy {
     pub fn build(n: &Node, b: &mut BuildCtx) -> Result<ReverseProxy, String> {
         let loc = n.loc();
@@ -346,7 +355,7 @@ impl ReverseProxy {
         // Upstream list; `weight=N` / `max_conns=N` modify the preceding upstream (nginx style).
         let mut ups: Vec<Upstream> = Vec::new();
         // an environment variable may hold several
-        for s in specs.iter().flat_map(|s| s.split_whitespace()) {
+        for s in specs.iter().flat_map(|s| several(s)) {
             if let Some((k, v)) = s.split_once('=') {
                 let last = ups
                     .last_mut()

@@ -99,7 +99,7 @@ async fn goes_to_the_next_app_when_one_is_down() {
     let (dead, p) = (free_port(), free_port());
     let _s = start(
         "",
-        &format!(":{p} {{\n\treverse_proxy 127.0.0.1:{dead} 127.0.0.1:{app}\n}}\n"),
+        &format!(":{p} {{\n\treverse_proxy 127.0.0.1:{dead} 127.0.0.1:{app} {{\n\t\tlb_policy first\n\t}}\n}}\n"),
     )
     .await;
     for _ in 0..3 {

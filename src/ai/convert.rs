@@ -362,20 +362,26 @@ pub fn messages_to_chat(r: &Value, openai: bool, gemini: bool) -> Res<Value> {
 /// Gemini wants a signature back with each tool call, which the Messages API has no place
 /// for. The client returns the id of a call as it is, so the signature travels in there.
 const SIGNED: &str = "_sig_";
+/// What it begins with, since the id of a provider may look like that by itself.
+const OURS: &str = "sig:";
 
 fn signed(call: &Value) -> String {
     let id = text(&call["id"]);
     match text(&call["extra_content"]["google"]["thought_signature"]) {
         "" => id.into(),
-        s => format!("{id}{SIGNED}{}", URL_SAFE_NO_PAD.encode(s)),
+        s => format!(
+            "{id}{SIGNED}{}",
+            URL_SAFE_NO_PAD.encode(format!("{OURS}{s}"))
+        ),
     }
 }
 
 /// The id as the provider gave it, and the signature if there is one.
 fn unsign(id: &str) -> (&str, Option<String>) {
-    let found = id.split_once(SIGNED).and_then(|(id, s)| {
-        let s = String::from_utf8(URL_SAFE_NO_PAD.decode(s).ok()?).ok()?;
-        Some((id, Some(s)))
+    let found = id.match_indices(SIGNED).find_map(|(at, _)| {
+        let s = URL_SAFE_NO_PAD.decode(&id[at + SIGNED.len()..]).ok()?;
+        let s = String::from_utf8(s).ok()?;
+        Some((&id[..at], Some(s.strip_prefix(OURS)?.to_string())))
     });
     found.unwrap_or((id, None))
 }
@@ -706,12 +712,13 @@ impl ToMessages {
             let id = text(&t["id"]);
             let args = text(&f["arguments"]);
             let same = |i2: u64, id2: &str| i2 == i && (id.is_empty() || id == unsign(id2).0);
+            // the last one with this index
+            if let Some(l) = self.later.iter_mut().rev().find(|l| same(l.0, &l.1)) {
+                l.3 += args;
+                continue;
+            }
             let ours = matches!(self.open, Some(Some(o)) if same(o, &self.call));
             if !ours {
-                if let Some(l) = self.later.iter_mut().rev().find(|l| same(l.0, &l.1)) {
-                    l.3 += args;
-                    continue;
-                }
                 let name = text(&f["name"]).to_string();
                 if let Some(Some(_)) = self.open {
                     self.later.push((i, signed(t), name, args.into()));
@@ -829,6 +836,37 @@ mod tests {
             s.contains("\"text\":\"no\"") && s.contains("\"stop_reason\":\"refusal\""),
             "{s}"
         );
+    }
+
+    #[test]
+    fn ids_that_look_signed() {
+        let call =
+            |id: &str| json!({"id": id, "extra_content": {"google": {"thought_signature": "s/1"}}});
+        for id in ["call_1", "call_sig_eA", "a_sig_b_sig_eA"] {
+            assert_eq!(unsign(id), (id, None));
+            assert_eq!(unsign(&signed(&call(id))), (id, Some("s/1".into())));
+        }
+    }
+
+    #[test]
+    fn a_second_call_with_the_same_index() {
+        let mut m = ToMessages::default();
+        let mut out = Vec::new();
+        for (id, args, stop) in [
+            (json!("x"), "{}", Value::Null),
+            (json!("y"), "", Value::Null),
+            (Value::Null, "{\"b\":2}", json!("tool_calls")),
+        ] {
+            let v = json!({"id": "c", "model": "m", "choices": [{"finish_reason": stop, "delta":
+                {"tool_calls": [{"index": 0, "id": id, "function": {"name": "f", "arguments": args}}]}}]});
+            m.event(&v, &mut out);
+        }
+        assert!(m.end(&mut out));
+        let all: Vec<u8> = out.concat();
+        let all = String::from_utf8(all).unwrap();
+        let (x, y) = all.split_once("\"y\"").unwrap();
+        assert!(!x.contains("{\\\"b"), "{all}");
+        assert!(y.contains("{\\\"b\\\":2}"), "{all}");
     }
 
     #[test]

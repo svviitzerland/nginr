@@ -196,7 +196,14 @@ impl Saved {
                 match serde_json::from_slice(&b).inspect(|_| SEEN.store(true, Ordering::Relaxed)) {
                     Err(e) if STARTING.load(Ordering::Relaxed) => {
                         // every other site can still be served
-                        let to = storage.join(format!("{FILE}.broken"));
+                        // one from before may hold something that is still missed
+                        let to = (1..)
+                            .map(|n| match n {
+                                1 => storage.join(format!("{FILE}.broken")),
+                                n => storage.join(format!("{FILE}.broken.{n}")),
+                            })
+                            .find(|t| !t.exists())
+                            .unwrap();
                         std::fs::rename(&p, &to).map_err(|e| format!("{}: {e}", p.display()))?;
                         tracing::error!(
                             "{} can not be read ({e}). Going on without the sites, providers and keys \

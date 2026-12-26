@@ -1553,6 +1553,8 @@ pub struct Rewind<S> {
     waiting: bool,
     quiet: std::sync::Arc<crate::server::quiet::Quiet>,
     turn: Turn,
+    /// How much of `PRI ` came so far, which HTTP/2 begins with. None: something else came.
+    pri: Option<usize>,
     /// Requests that were answered when `turn` was set.
     seen: usize,
     turn_sleep: Option<Pin<Box<tokio::time::Sleep>>>,
@@ -1587,6 +1589,7 @@ impl<S> Rewind<S> {
             waiting: false,
             quiet,
             turn: Turn::Head(Some(Instant::now())),
+            pri: Some(0),
             seen: 0,
             turn_sleep: None,
             closed: None,
@@ -1595,9 +1598,17 @@ impl<S> Rewind<S> {
 
     /// Something was read.
     fn got(&mut self, b: &[u8]) {
-        if self.seen == 0 && b.starts_with(b"PRI ") {
-            self.turn = Turn::Free;
-        } else if let Turn::Next = self.turn {
+        if let Some(n) = self.pri {
+            let left = &b"PRI "[n..];
+            let some = left.len().min(b.len());
+            self.pri = (left[..some] == b[..some]).then_some(n + some);
+            if self.pri == Some(4) {
+                self.pri = None;
+                self.turn = Turn::Free;
+                return;
+            }
+        }
+        if let Turn::Next = self.turn {
             self.turn = Turn::Head(None);
         }
     }

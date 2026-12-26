@@ -169,6 +169,11 @@ fn first_that_fits(items: &mut [&Node], b: &BuildCtx) {
         };
         let len = items[from..].iter().take_while(|n| is(n, name)).count();
         let run = &mut items[from..from + len];
+        // of two that are for the same the last one written counts here
+        let last = matches!(*name, "root" | "vars");
+        if last {
+            run.reverse();
+        }
         run.sort_by_key(|n| !first_arg_is_matcher(n) || n.args[0] == "*");
         // the places of those with a path stay where they are among those with a name
         let path = |n: &Node| only_path(n, b, &mut None);
@@ -178,7 +183,7 @@ fn first_that_fits(items: &mut [&Node], b: &BuildCtx) {
         for (i, n) in at.into_iter().zip(paths) {
             run[i] = n;
         }
-        if matches!(*name, "root" | "vars") {
+        if last {
             run.reverse();
         }
     }
@@ -318,7 +323,7 @@ pub fn compile_block(nodes: &[Node], b: &mut BuildCtx, sorted: bool) -> Result<V
                     });
                     i += 1;
                 }
-                "rewrite" if items.get(i + 1).is_some_and(|n| n.name == "rewrite") => {
+                "rewrite" if sorted && items.get(i + 1).is_some_and(|n| n.name == "rewrite") => {
                     let mut group = Vec::new();
                     while i < items.len() && items[i].name == "rewrite" {
                         let (matcher, rest) = take_matcher(items[i], b)?;
@@ -635,7 +640,7 @@ impl Handler for LocationGroup {
                 if !outer {
                     return self.blocks[i].handle(req, ctx, next).await;
                 }
-                let root = ctx.root.clone();
+                let (root, decided) = (ctx.root.clone(), ctx.decided);
                 ctx.location = Some((self.pick.clone(), i));
                 let r = self.blocks[i].handle(req, ctx, next).await;
                 ctx.location = None;
@@ -644,6 +649,8 @@ impl Handler for LocationGroup {
                 };
                 req = *moved;
                 ctx.root = root;
+                // that answer is not sent
+                ctx.decided = decided;
             }
             Ok(super::error_response(
                 http::StatusCode::INTERNAL_SERVER_ERROR,

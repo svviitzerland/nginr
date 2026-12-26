@@ -53,8 +53,9 @@ enum Cmd {
     Reload {
         #[arg(short, long, env = "NGINR_CONFIG")]
         config: Option<PathBuf>,
-        #[arg(long, default_value = "localhost:2019")]
-        address: String,
+        /// Where the admin API is, if not where the config says
+        #[arg(long)]
+        address: Option<String>,
     },
     /// Gracefully stop a running server via the admin API
     Stop {
@@ -324,7 +325,7 @@ fn main() {
                 std::process::exit(2);
             };
             match std::fs::read_to_string(&path) {
-                Ok(src) => reload(&path, &address, src),
+                Ok(src) => reload(&path, address.as_deref(), src),
                 Err(e) => {
                     eprintln!("reading {}: {e}", path.display());
                     1
@@ -582,11 +583,11 @@ async fn watch_file(server: std::sync::Arc<nginr::server::Server>, path: PathBuf
 
 /// Hand the config to the running server. Where that listens is in the config itself. If its
 /// admin API is off, systemd has said which process it is, and a signal does it too.
-fn reload(path: &std::path::Path, address: &str, src: String) -> i32 {
+fn reload(path: &std::path::Path, address: Option<&str>, src: String) -> i32 {
     const USUAL: &str = "localhost:2019";
-    let mut ask = vec![address.to_string()];
+    let mut ask = vec![address.unwrap_or(USUAL).to_string()];
     let mut off = false;
-    if address == USUAL
+    if address.is_none()
         && let Ok(doc) = nginr::config::parser::parse_file(path)
         && let Some(n) = doc.global.iter().find(|n| n.name == "admin")
         && let Some(a) = n.args.first()

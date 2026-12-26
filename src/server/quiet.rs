@@ -108,6 +108,7 @@ impl Open {
         r.map(|body| {
             let b = Watched {
                 body,
+                rest: Bytes::new(),
                 open: self,
                 stuck: true,
             };
@@ -123,8 +124,13 @@ impl Drop for Open {
     }
 }
 
+/// The most of an answer that is handed on at once. hyper forgets an answer when it has the
+/// last of it, however long the client takes to read that.
+const PIECE: usize = 64 * 1024;
+
 struct Watched {
     body: Body,
+    rest: Bytes,
     open: Open,
     stuck: bool,
 }
@@ -149,7 +155,18 @@ impl http_body::Body for Watched {
         mut self: Pin<&mut Self>,
         cx: &mut Context<'_>,
     ) -> Poll<Option<Result<Frame<Bytes>, BoxError>>> {
-        let r = Pin::new(&mut self.body).poll_frame(cx);
+        let r = match self.rest.is_empty() {
+            true => Pin::new(&mut self.body).poll_frame(cx),
+            false => Poll::Ready(Some(Ok(Frame::data(std::mem::take(&mut self.rest))))),
+        };
+        let r = r.map_ok(|f| match f.into_data() {
+            Ok(mut b) if b.len() > PIECE && !self.open.0.h1.load(Relaxed) => {
+                self.rest = b.split_off(PIECE);
+                Frame::data(b)
+            }
+            Ok(b) => Frame::data(b),
+            Err(f) => f,
+        });
         self.open.0.touch();
         // with data in hand it is the client's turn, without it is the app's
         self.turn(r.is_ready());
@@ -157,16 +174,46 @@ impl http_body::Body for Watched {
     }
 
     fn is_end_stream(&self) -> bool {
-        self.body.is_end_stream()
+        self.rest.is_empty() && self.body.is_end_stream()
     }
 
     fn size_hint(&self) -> SizeHint {
-        self.body.size_hint()
+        let (mut h, more) = (self.body.size_hint(), self.rest.len() as u64);
+        if let Some(most) = h.upper() {
+            h.set_upper(most + more);
+        }
+        h.set_lower(h.lower() + more);
+        h
     }
 }
 
 impl Drop for Watched {
     fn drop(&mut self) {
         self.turn(false);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use http_body::Body as _;
+
+    #[tokio::test]
+    async fn a_large_answer_goes_on_in_pieces() {
+        let q = Quiet::new();
+        let all = Bytes::from((0..200_000u32).map(|i| i as u8).collect::<Vec<_>>());
+        let r = hyper::Response::new(crate::http::full_body(all.clone()));
+        let mut b = q.open().watch(r).into_body();
+        let mut got = Vec::new();
+        while !b.is_end_stream() {
+            assert_eq!(b.size_hint().exact(), Some((all.len() - got.len()) as u64));
+            assert!(q.between().is_none());
+            let f = b.frame().await.unwrap().unwrap().into_data().unwrap();
+            assert!(f.len() <= PIECE);
+            got.extend_from_slice(&f);
+        }
+        assert!(got == all);
+        drop(b);
+        assert!(q.between().is_some());
     }
 }

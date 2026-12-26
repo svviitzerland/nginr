@@ -361,6 +361,8 @@ struct Inh {
     autoindex: bool,
     headers: Vec<(String, String)>,
     hide: Vec<String>,
+    /// client_max_body_size, where the block around had to take a higher one.
+    body: Option<String>,
     connect: Option<String>, // proxy_connect_timeout
     read: Option<String>,    // proxy_read_timeout
     /// The server runs PHP, so its scripts must never be sent as text.
@@ -1128,9 +1130,45 @@ fn emit_block(
     if !hide.is_empty() {
         inh.hide = hide;
     }
+    // The limit of the outer block is checked first, so it can not be below the inner ones.
+    // Those without one of their own get the limit it had.
+    let own = dirs.iter().find(|d| d.name == "client_max_body_size");
+    let limit = match own {
+        Some(d) => Some(size(d.args.first().map_or("", String::as_str))),
+        None => inh.body.take().map(Some),
+    };
+    let mut most = None;
+    if let Some(limit) = limit {
+        most = limit.clone();
+        for v in body_sizes(dirs) {
+            let bytes = |s: &str| crate::util::parse_size(s).unwrap_or(0);
+            most = match (most, size(&v)) {
+                (Some(a), Some(b)) => Some(if bytes(&b) > bytes(&a) { b } else { a }),
+                _ => None,
+            };
+        }
+        inh.body = limit.filter(|l| most.as_ref() != Some(l));
+        if own.is_none()
+            && let Some(s) = &most
+        {
+            out.push(ind(n, &format!("request_body {s}")));
+        }
+    } else {
+        inh.body = None;
+    }
     if loc.is_none() {
         ctx.server = inh.clone();
     }
+    // nginx goes on with the next `rewrite` unless there is a flag
+    let plain = |d: &&Dir| d.name == "rewrite" && d.args.len() == 2;
+    let chain = dirs.iter().filter(plain).count() > 1
+        && dirs.iter().filter(|d| d.name == "rewrite").all(|d| {
+            plain(&d)
+                || matches!(
+                    d.args.get(2).map(String::as_str),
+                    Some("redirect" | "permanent")
+                )
+        });
     let (mut strong, mut tried, mut errs) = (false, false, false);
     // something that kept people out could not be converted
     let mut close = false;
@@ -1237,7 +1275,7 @@ fn emit_block(
                 out.push(ind(n, &format!("try_files {}", args.join(" "))));
                 tried = true;
             }
-            "rewrite" => emit_rewrite(ctx, d, loc.is_some(), n, out),
+            "rewrite" => emit_rewrite(ctx, d, loc.is_some() || chain, n, out),
             "add_header" if a.len() >= 2 => {
                 let v = map_vars(ctx, &a[1], &Caps::Vars);
                 // the same field again is one more, as for `Link`
@@ -1314,18 +1352,7 @@ fn emit_block(
                 close = true;
             }
             "client_max_body_size" => {
-                // the limit of the site is checked first, so it can not be below the others
-                let mut most = size(a0);
-                if loc.is_none() {
-                    for v in body_sizes(dirs) {
-                        let bytes = |s: &str| crate::util::parse_size(s).unwrap_or(0);
-                        most = match (most, size(&v)) {
-                            (Some(a), Some(b)) => Some(if bytes(&b) > bytes(&a) { b } else { a }),
-                            _ => None,
-                        };
-                    }
-                }
-                if let Some(s) = most {
+                if let Some(s) = &most {
                     out.push(ind(n, &format!("request_body {s}")));
                 }
             }
@@ -1472,6 +1499,17 @@ fn emit_block(
     }
 }
 
+/// Whether not everybody gets what is in there.
+fn keeps_out(d: &Dir) -> bool {
+    let a = d.args.first().map_or("", String::as_str);
+    match d.name.as_str() {
+        "deny" | "internal" | "auth_basic_user_file" | "auth_jwt" | "secure_link" => true,
+        "auth_basic" | "auth_request" => a != "off",
+        "return" => a.starts_with('4'),
+        _ => d.block.iter().flatten().any(keeps_out),
+    }
+}
+
 /// What the locations in `dirs` say about the size of a body.
 fn body_sizes(dirs: &[Dir]) -> Vec<String> {
     let mut out = Vec::new();
@@ -1531,6 +1569,18 @@ fn emit_location(
     if modi.starts_with('~')
         && let Err(e) = regex::Regex::new(path)
     {
+        let dots = path.trim_start_matches('^').starts_with("/\\.");
+        if !dots && keeps_out(d) {
+            // without it everybody could read what is in there
+            ctx.warn(format!(
+                "line {}: location {path} keeps people out and can not be converted. nginr does not start until you have changed the expression, or removed it",
+                d.line
+            ));
+            out.push(ind(n, &format!("location {modi} {} {{", q(path))));
+            out.push(ind(n + 1, "respond 403"));
+            out.push(ind(n, "}"));
+            return;
+        }
         ctx.warn(format!(
             "line {}: location {path} can not be converted ({}), left out. Files and folders that start with a dot are never sent by nginr",
             d.line,
@@ -2284,6 +2334,40 @@ mod tests {
     }
 
     #[test]
+    fn what_a_review_found() {
+        // each rewrite sees what the one before it made
+        let c = conv("server { listen 80; rewrite ^/a$ /b; rewrite ^/b$ /c; }");
+        assert!(
+            c.nginrfile.contains("try_files @rewrite1 /b"),
+            "{}",
+            c.nginrfile
+        );
+        assert!(
+            c.nginrfile.contains("try_files @rewrite2 /c"),
+            "{}",
+            c.nginrfile
+        );
+        // rules that keep people out are not lost on the way
+        let src = "server { listen 80; root /srv; location ~ ^/private/(?!public) { deny all; } }";
+        let c = conv(src);
+        assert!(c.nginrfile.contains("(?!public)"), "{}", c.nginrfile);
+        assert!(crate::config::build::load_str(&c.nginrfile, "t").is_err());
+        let c =
+            conv(r"server { listen 80; root /srv; location ~ /\.(?!well-known) { deny all; } }");
+        assert!(!c.nginrfile.contains("\tlocation ~"), "{}", c.nginrfile);
+        // only the location that asks for more gets more
+        let c = conv(
+            "server { listen 80; client_max_body_size 1m;
+             location /upload { client_max_body_size 50m; proxy_pass http://127.0.0.1:1; }
+             location /api { proxy_pass http://127.0.0.1:1; } }",
+        );
+        let o = &c.nginrfile;
+        assert_eq!(o.matches("request_body 50MB").count(), 2, "{o}");
+        let api = o.split("location /api {").nth(1).unwrap();
+        assert!(api.trim_start().starts_with("request_body 1MB"), "{o}");
+    }
+
+    #[test]
     fn rewrites() {
         let c = conv("server { listen 80; rewrite ^/old/(.*)$ /new/$1 permanent;
                        rewrite ^/a/(.*)$ /b/$1 last; rewrite ^/x$ https://other.example/ redirect; }");
@@ -2378,13 +2462,13 @@ mod tests {
         let c = conv(
             "server { root /a; location /a { internal; } location /b { auth_request /x; }
                location /c { auth_basic x; auth_basic_user_file f; }
-               location ~ /(?!x) { deny all; } client_max_body_size 1m;
+               location ~ /(?!x) { proxy_pass http://a; } client_max_body_size 1m;
                location /up { client_max_body_size 50m; } }",
         );
         let o = &c.nginrfile;
         assert_eq!(o.matches("\t\tdeny all\n").count(), 3, "{o}");
         assert!(o.contains("# TODO nginx: location ~"), "{o}");
-        assert!(!o.contains("\trequest_body 1MB"), "{o}");
+        assert!(!o.contains("\n\trequest_body 1MB"), "{o}");
         crate::config::build::load_str(o, "t").unwrap();
     }
 
