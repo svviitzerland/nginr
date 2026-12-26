@@ -240,7 +240,7 @@ pub fn show(server: &Server) -> Result<Value, String> {
             let what: Vec<&str> = s.directives.iter().map(|d| d.name.as_str()).collect();
             json!({"address": a, "has": what, "certificate": has(a),
                 "url": crate::ai::manage::url(&rt, a),
-                "from": if s.line == 0 { "docker" } else { "config" }})
+                "from": if s.line == 0 { &*s.file } else { "config" }})
         })
         .collect();
     Ok(json!({"sites": mine, "others": file, "ai": with_ai(&rt)}))

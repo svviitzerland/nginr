@@ -84,6 +84,12 @@ fn names(c: &crate::config::build::CertPlan) -> impl Iterator<Item = &String> {
     manual.chain(&c.acme).chain(&c.internal)
 }
 
+/// Whether the certificates that are files can be used.
+pub fn check(rt: &Runtime) -> Result<(), String> {
+    let mut files = rt.certs.manual.iter();
+    files.try_for_each(|(_, cert, key)| load_manual(cert, key).map(drop))
+}
+
 /// Load the certificates `rt` needs. `old` is the config in use so far.
 pub fn prepare(rt: &Runtime, old: Option<&Runtime>) -> Result<Prepared, String> {
     let certs = &rt.certs;

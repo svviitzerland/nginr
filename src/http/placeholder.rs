@@ -16,6 +16,7 @@ enum Var {
     Query,
     Uri,
     OrigUri,
+    OrigUriEscaped,
     OrigPath,
     Method,
     Scheme,
@@ -165,6 +166,7 @@ fn parse_var(name: &str) -> Option<Var> {
         "query" | "uri.query" => Var::Query,
         "uri" => Var::Uri,
         "orig_uri" | "http.request.orig_uri" | "request_uri" => Var::OrigUri,
+        "orig_uri_escaped" => Var::OrigUriEscaped,
         "orig_path" | "orig_uri.path" => Var::OrigPath,
         "method" => Var::Method,
         "scheme" => Var::Scheme,
@@ -285,6 +287,15 @@ fn render_var(v: &Var, req: &Req, ctx: &Ctx, out: &mut String) {
                 .map(|p| p.as_str())
                 .unwrap_or("/"),
         ),
+        // for the query of another address
+        Var::OrigUriEscaped => {
+            let u = ctx
+                .original_uri
+                .path_and_query()
+                .map_or("/", |p| p.as_str());
+            let all = percent_encoding::NON_ALPHANUMERIC;
+            out.extend(percent_encoding::utf8_percent_encode(u, all));
+        }
         Var::OrigPath => out.push_str(ctx.original_uri.path()),
         Var::Method => out.push_str(req.method().as_str()),
         Var::Scheme => out.push_str(ctx.scheme()),

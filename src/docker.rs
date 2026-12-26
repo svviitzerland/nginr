@@ -94,7 +94,7 @@ pub fn version() -> u64 {
     VERSION.load(Ordering::Acquire)
 }
 
-fn list(v: &str) -> Vec<String> {
+pub(crate) fn list(v: &str) -> Vec<String> {
     v.split([',', ' '])
         .filter(|s| !s.is_empty())
         .map(str::to_string)
@@ -185,7 +185,7 @@ impl Container {
     }
 }
 
-fn node(name: &str, args: &[&str], block: Option<Vec<Node>>) -> Node {
+pub(crate) fn node(name: &str, args: &[&str], block: Option<Vec<Node>>) -> Node {
     Node {
         name: name.into(),
         args: args.iter().map(|a| a.to_string()).collect(),
@@ -220,7 +220,7 @@ pub fn sites(snippets: &Snippets) -> Vec<SiteBlock> {
 }
 
 /// A config as the file has it, without the sites of containers.
-fn without(doc: &Document) -> Document {
+pub(crate) fn without(doc: &Document) -> Document {
     let mut doc = doc.clone();
     doc.sites.retain(|s| s.line > 0);
     doc

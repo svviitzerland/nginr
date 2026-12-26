@@ -45,6 +45,7 @@ pub struct GlobalOptions {
     /// Balancers that start each connection with a PROXY header.
     pub proxy_protocol: Vec<Cidr>,
     pub docker: Option<crate::docker::Cfg>,
+    pub kubernetes: Option<crate::kubernetes::Cfg>,
     pub dynamic_dns: Option<crate::plugins::dyndns::Cfg>,
     pub crowdsec: Option<crate::crowdsec::Cfg>,
     pub geoip: Option<Arc<crate::geoip::Geo>>,
@@ -111,6 +112,7 @@ impl Default for GlobalOptions {
             trusted_proxies: vec![],
             proxy_protocol: vec![],
             docker: None,
+            kubernetes: None,
             dynamic_dns: None,
             crowdsec: None,
             geoip: None,
@@ -232,6 +234,7 @@ fn parse_global(nodes: &[Node]) -> Result<GlobalOptions, String> {
             "trusted_proxies" => g.trusted_proxies.extend(n.networks()?),
             "proxy_protocol" => g.proxy_protocol.extend(n.networks()?),
             "dynamic_dns" => g.dynamic_dns = Some(crate::plugins::dyndns::Cfg::build(n)?),
+            "kubernetes" => g.kubernetes = Some(crate::kubernetes::Cfg::build(n)?),
             "docker" => g.docker = Some(crate::docker::Cfg::build(n)?),
             "crowdsec" => g.crowdsec = Some(crate::crowdsec::Cfg::build(n)?),
             "debug" => {
@@ -752,10 +755,14 @@ fn site_tls(site: &SiteBlock) -> Result<Option<SiteTls>, String> {
 
 pub fn build(mut doc: Document, source: String) -> Result<Runtime, String> {
     let global = parse_global(&doc.global)?;
-    let containers = crate::docker::version();
+    let containers = crate::docker::version() + crate::kubernetes::version();
     if global.docker.is_some() {
         // last: a host the file serves stays with the file
         let found = crate::docker::sites(&doc.snippets);
+        doc.sites.extend(found);
+    }
+    if global.kubernetes.is_some() {
+        let found = crate::kubernetes::sites(&doc.snippets, global.http_port);
         doc.sites.extend(found);
     }
     let mut b = BuildCtx::new(global.clone());

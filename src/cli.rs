@@ -519,9 +519,10 @@ pub fn site(c: Site) -> i32 {
                 println!("  {:<32} {to}{off}", s["url"].as_str().unwrap_or(""));
             }
             for s in v["others"].as_array().into_iter().flatten() {
-                let from = match s["from"] == "docker" {
-                    true => "(container)",
-                    false => "(Nginrfile)",
+                let from = match s["from"].as_str() {
+                    Some("docker") => "(container)",
+                    Some("kubernetes") => "(Ingress)",
+                    _ => "(Nginrfile)",
                 };
                 println!("  {:<32} {from}", s["url"].as_str().unwrap_or(""));
             }

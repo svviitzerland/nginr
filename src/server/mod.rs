@@ -191,6 +191,7 @@ impl Server {
             }
         });
         crate::docker::start(self, rt.global.docker.as_ref());
+        crate::kubernetes::start(self, rt.global.kubernetes.as_ref());
         for (addr, l) in &rt.listeners {
             let kind = match (&l.kind, l.tls) {
                 (ListenerKind::Tcp(_), _) => "tcp",
@@ -830,7 +831,9 @@ impl Server {
 
     async fn go_on_with(self: &Arc<Self>, rt: Runtime) -> Result<(), String> {
         // containers came or went since this was built
-        let rt = match rt.global.docker.is_some() && rt.containers != crate::docker::version() {
+        let version = crate::docker::version() + crate::kubernetes::version();
+        let follows = rt.global.docker.is_some() || rt.global.kubernetes.is_some();
+        let rt = match follows && rt.containers != version {
             true => crate::docker::again(&rt)?,
             false => rt,
         };
@@ -858,6 +861,7 @@ impl Server {
         self.start_tasks(&rt);
         admin.commit(self.clone());
         crate::docker::start(self, rt.global.docker.as_ref());
+        crate::kubernetes::start(self, rt.global.kubernetes.as_ref());
         metrics::CONFIG_RELOADS.inc();
         tracing::info!("configuration reloaded");
         Ok(())

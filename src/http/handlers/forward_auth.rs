@@ -5,6 +5,7 @@
 //! forward_auth authelia:9091 {
 //!     uri /api/authz/forward-auth
 //!     copy_headers Remote-User Remote-Groups
+//!     login https://auth.example.com/?rd={scheme}://{host}{orig_uri_escaped}
 //! }
 //! ```
 //!
@@ -25,11 +26,13 @@ pub struct ForwardAuth {
     uri: Template,
     /// (field of the answer, field of the request)
     copy: Vec<(HeaderName, HeaderName)>,
+    /// Where to send somebody who has to log in first, on a 401.
+    login: Option<Template>,
 }
 
 impl ForwardAuth {
     pub fn build(n: &Node, b: &mut BuildCtx) -> Result<ForwardAuth, String> {
-        let mut uri = None;
+        let (mut uri, mut login) = (None, None);
         let mut copy = Vec::new();
         let mut rest = Vec::new();
         for c in n.children() {
@@ -37,6 +40,10 @@ impl ForwardAuth {
                 "uri" => match c.args.as_slice() {
                     [u] if u.starts_with('/') => uri = Some(Template::parse(u)),
                     _ => return Err(format!("{}: uri needs a path", c.loc())),
+                },
+                "login" => match c.args.as_slice() {
+                    [to] => login = Some(Template::parse(to)),
+                    _ => return Err(format!("{}: login needs an address", c.loc())),
                 },
                 "copy_headers" => {
                     for f in c.args.iter().chain(c.children().iter().map(|l| &l.name)) {
@@ -58,6 +65,7 @@ impl ForwardAuth {
             uri: uri
                 .ok_or_else(|| format!("{}: forward_auth needs a uri, the path to ask", n.loc()))?,
             copy,
+            login,
         })
     }
 
@@ -135,6 +143,19 @@ impl Handler for ForwardAuth {
             };
             let upstream = ctx.upstream.clone();
             let answer = self.proxy.handle(q, ctx, Next::empty()).await?;
+            if answer.status() == http::StatusCode::UNAUTHORIZED
+                && let Some(to) = &self.login
+                && let Ok(to) = HeaderValue::from_str(&to.render(&req, ctx))
+            {
+                let mut r = http::Response::new(crate::http::empty_body());
+                *r.status_mut() = http::StatusCode::FOUND;
+                r.headers_mut().insert(header::LOCATION, to);
+                // such as the one that remembers where the login was asked for
+                for c in answer.headers().get_all(header::SET_COOKIE) {
+                    r.headers_mut().append(header::SET_COOKIE, c.clone());
+                }
+                return Ok(r);
+            }
             if !answer.status().is_success() {
                 return Ok(answer);
             }

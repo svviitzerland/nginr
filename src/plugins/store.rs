@@ -16,6 +16,7 @@ const BUILT_IN: &[(&str, &str)] = &[
         "write `crowdsec <url> <key>` in the global options",
     ),
     ("docker", "write `docker` in the global options"),
+    ("kubernetes", "write `kubernetes` in the global options"),
     ("cache", "write `cache` in a site"),
     ("rate-limit", "write `rate_limit 100r/s` in a site"),
     (

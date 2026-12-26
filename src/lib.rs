@@ -14,6 +14,7 @@ pub mod fast;
 pub mod fetch;
 pub mod geoip;
 pub mod http;
+pub mod kubernetes;
 pub mod limits;
 pub mod logging;
 pub mod manage;
