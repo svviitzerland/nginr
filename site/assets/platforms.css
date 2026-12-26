@@ -5,7 +5,7 @@
 .kube .band { margin-top: clamp(84px, 11vw, 136px); }
 .kube .say { margin-top: 16px; max-width: 38em; color: var(--soft); }
 .kube a:not(.btn) { color: var(--rust); }
-.kube a:not(.btn):hover { text-decoration: underline; }
+.kube a:not(.btn):hover { color: var(--ink); }
 .kube .flag { font-size: 14px; padding: 6px 12px; margin: 0 0 18px; }
 
 .dock { display: grid; grid-template-columns: minmax(0, 5fr) minmax(0, 7fr); gap: 28px; align-items: center; padding-top: 44px; }
