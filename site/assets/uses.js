@@ -144,11 +144,13 @@
     ['Go to a folder and show it', [['Terminal', 'nginr file-server --root . --browse']]],
     ['Open it', [['Browser', 'http://localhost:8080']]],
   ];
+  // the last word of each says on which machine it is done
+  const [FRONT, APPS] = ['nginr server', 'each app server'];
   const AGENT = [
-    ['Make a key', [['Terminal', 'openssl rand -hex 32']]],
-    ['Run this on each machine of the app', [['Terminal', 'NGINR_AGENT_KEY=<the key> nginr agent']]],
-    ['Name the key in the Nginrfile', [['Nginrfile', 'app.example.com {\n\treverse_proxy app1:3000 app2:3000 app3:3000 {\n\t\tlb_policy smart {\n\t\t\tagent {$NGINR_AGENT_KEY}\n\t\t}\n\t}\n}', ['agent']]]],
-    ['Open the port for nginr only', [['Firewall', 'UDP 7401']]],
+    ['Make a key', [['Terminal', 'openssl rand -hex 32']], null, FRONT],
+    ['Install nginr, start the agent', [['Terminal', `${INSTALL[1][0][1]}\n\nNGINR_AGENT_KEY=<the key> nginr agent`, ['NGINR_AGENT_KEY=<the key>']]], null, APPS],
+    ['Write the key into the Nginrfile', [['Nginrfile', 'app.example.com {\n\treverse_proxy 10.0.0.11:3000 10.0.0.12:3000 {\n\t\tlb_policy smart {\n\t\t\tagent <the key>\n\t\t}\n\t}\n}', ['agent']]], null, FRONT],
+    ['Let only nginr ask the agent', [['Terminal', '# 10.0.0.2 is the nginr server\nsudo ufw allow from 10.0.0.2 \\\n  to any port 7401 proto udp']], null, APPS],
   ];
 
   const paint = (code, text, hot = []) => {
@@ -162,10 +164,11 @@
   const cards = (to, steps) => {
     to.replaceChildren();
     const after = [];
-    steps.forEach(([title, files, names], i) => {
+    steps.forEach(([title, files, names, where], i) => {
       const box = make('div');
       const h = make('h3');
       h.append(make('b', '', String(i + 1)), title);
+      if (where) h.append(make('span', where === APPS ? 'at far' : 'at', where));
       const paper = make('div', 'paper');
       const file = make('div', 'file');
       const top = make('header');

@@ -45,23 +45,54 @@ A visitor gave up after 3 seconds, and there were no health checks. Run it yours
 
 ## CPU and memory (experimental)
 
-nginr can also ask the machines of your apps how busy they are. Make a key with `openssl rand -hex 32` and start this on each of them, with the same nginr program:
+nginr can also ask your app servers how busy they are. Then nginr is installed on both sides, with a different job on each:
 
-```sh
-NGINR_AGENT_KEY=<the key> nginr agent
+| Where | What it does | What you do there |
+|---|---|---|
+| The nginr server | Takes the visitors and asks the agents | Write the key into the Nginrfile |
+| Each app server | Runs your app, and next to it `nginr agent` | Install nginr and start the agent. No Nginrfile |
+
+Without this only the nginr server needs nginr, and `smart` works as well.
+
+1. **On the nginr server** make a key, the same for all: `openssl rand -hex 32`
+2. **On each app server** [install nginr](install.md) and start the agent:
+
+   ```sh
+   NGINR_AGENT_KEY=<the key> nginr agent
+   ```
+
+3. **On the nginr server** write the key into the Nginrfile and run `nginr reload`:
+
+   ```
+   reverse_proxy 10.0.0.11:3000 10.0.0.12:3000 {
+   	lb_policy smart {
+   		agent <the key>
+   	}
+   }
+   ```
+
+4. **On each app server** open UDP port 7401 for the nginr server only
+
+If an agent does not answer, the log of nginr says so after a few seconds. To keep the key out of the file, write `{$NGINR_AGENT_KEY}` and set it in the environment of nginr.
+
+To start the agent with the machine, put this into `/etc/systemd/system/nginr-agent.service` on each app server and run `sudo systemctl enable --now nginr-agent`:
+
+```ini
+[Service]
+ExecStart=/usr/local/bin/nginr agent
+Environment=NGINR_AGENT_KEY=<the key>
+Restart=always
+DynamicUser=yes
+
+[Install]
+WantedBy=multi-user.target
 ```
 
-```
-reverse_proxy 10.0.0.5:3000 10.0.0.6:3000 {
-	lb_policy smart {
-		agent {$NGINR_AGENT_KEY}
-	}
-}
-```
+If your app runs in a container with an address of its own, run the agent inside that container, since nginr asks at the address of the app.
 
 From 70% CPU or 90% memory on, a machine gets less. If the agent does not answer, `smart` goes on without it.
 
-It answers on UDP port 7401, or what you set with `--listen` and `agent <key> <port>`. Only nginr has to reach it.
+The port is 7401, or what you set with `--listen` and `agent <key> <port>`.
 
 * It tells two numbers and can do nothing else. There is no command it takes
 * Questions and answers are encrypted with the key. Without it there is no answer at all, so a scan finds nothing

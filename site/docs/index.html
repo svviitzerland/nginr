@@ -338,11 +338,20 @@ respond /health "ok" 200</code></pre>
 <p>What it knows gets old in seconds. A copy that is well again gets its part back.</p>
 </details>
 <details id="load-balancing-cpu-and-memory-of-the-machines"><summary>CPU and memory of the machines</summary>
-<pre><code>NGINR_AGENT_KEY=&lt;key&gt; nginr agent</code></pre>
-<pre><code>lb_policy smart {
-	agent {$NGINR_AGENT_KEY}
+<p>nginr is installed on both sides and does two different jobs. Make one key for all with <code>openssl rand -hex 32</code>.</p>
+<div class="tscroll"><table><tr><th>Where</th><th>What to do</th></tr>
+<tr><td>The nginr server, which takes the visitors</td><td>Write <code>agent</code> and the key into the Nginrfile</td></tr>
+<tr><td>Each app server</td><td>Install nginr and run only the agent, without an Nginrfile</td></tr>
+</table></div>
+<p>On the nginr server:</p>
+<pre><code>reverse_proxy 10.0.0.11:3000 10.0.0.12:3000 {
+	lb_policy smart {
+		agent &lt;the key&gt;
+	}
 }</code></pre>
-<p>The first line runs on each machine of the app, with the key that nginr has too, such as from <code>openssl rand -hex 32</code>. It answers on UDP port 7401 and only to who has the key. Without an answer <code>smart</code> goes on without it.</p>
+<p>On each app server:</p>
+<pre><code>NGINR_AGENT_KEY=&lt;the key&gt; nginr agent</code></pre>
+<p>The agent answers on UDP port 7401 and only to who has the key. Without an answer <code>smart</code> goes on without it.</p>
 </details>
 <details id="load-balancing-when-one-does-not-answer"><summary>When one does not answer</summary>
 <div class="tscroll"><table><tr><th>Option</th><th>Effect</th></tr>
