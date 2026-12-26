@@ -71,7 +71,7 @@ notify telegram {$BOT_TOKEN} {$CHAT_ID} {
 
 `errors` are answers with a status of 500 and above, `bans` are visitors that `ban` shut out, and `waf` is what the firewall refused. `after` is how long something has to be down first.
 
-Several things at once are one message. After a restart of nginr you hear again about what is still wrong, after a reload you do not. If a message does not arrive, nginr tries four more times within about 13 minutes and writes to its log.
+Several things at once are one message. After a restart of nginr you hear again about what is still wrong, after a reload you do not. If the service can not be reached or has a problem of its own, nginr tries four more times within about 13 minutes. What fails is in its log.
 
 ## Do something about it
 

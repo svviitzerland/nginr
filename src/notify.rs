@@ -314,12 +314,12 @@ impl Target {
         let limit = Duration::from_secs(15);
         let r = crate::fetch::fetch(Method::POST, &url, &headers, body, limit).await;
         // the address is a secret
-        let (status, body) = r.map_err(|e| (e.replace(&url, "it"), true))?;
+        let (status, body) = r.map_err(|e| (without(&e, &url), true))?;
         if status.is_success() {
             return Ok(());
         }
         let said = String::from_utf8_lossy(&body);
-        let said = cut(said.trim(), 200).replace(&url, "it");
+        let said = cut(&without(said.trim(), &url), 200);
         let again = status.is_server_error() || status.as_u16() == 429;
         Err((format!("it answers {status}: {said}"), again))
     }
@@ -495,7 +495,24 @@ fn id(t: &Target) -> u64 {
         chat.hash(&mut h);
     }
     t.after.hash(&mut h);
+    // one address can be there twice, for different things
+    t.on.iter().for_each(|k| k.name().hash(&mut h));
+    for o in &t.often {
+        (o.kind.name(), o.n, o.within).hash(&mut h);
+    }
     h.finish()
+}
+
+/// An answer often repeats what was asked for, and the address is a secret.
+fn without(said: &str, url: &str) -> String {
+    let said = said.replace(url, "it");
+    let path = url.split_once("://").and_then(|(_, r)| r.split_once('/'));
+    let Some((_, path)) = path else { return said };
+    // also without what comes after the `?`, or only its last part
+    let short = path.split('?').next().unwrap_or("");
+    let last = short.rsplit('/').next().unwrap_or("");
+    let parts = [path, short, last].into_iter().filter(|p| p.len() > 5);
+    parts.fold(said, |s, p| s.replace(p, "..."))
 }
 
 /// How near its end a certificate is: 0 is far, 3 is over.
@@ -692,13 +709,17 @@ pub async fn follow(server: Arc<Server>, targets: Vec<Target>) {
         let has = |i: &u64| ids.iter().any(|(id, _)| id == i);
         k.ends.retain(|(i, _), _| has(i));
         k.failed.retain(|(i, _)| has(i));
-        k.counts.clear();
+        k.counts.retain(|(i, _), _| has(i));
         k.down.values_mut().for_each(|(_, told)| told.retain(has));
     }
     let mut tick = tokio::time::interval(every);
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     loop {
         tick.tick().await;
+        // Several of us in a cluster see the same, and one of them is enough. The others keep
+        // in mind what is down, but not that they told somebody.
+        let ours = crate::kubernetes::share::ours();
+        let tell = |to: &[(u64, Duration)]| if ours { to.to_vec() } else { vec![] };
         let (apps, tunnels) = (wants(Kind::App), wants(Kind::Tunnel));
         let mut news: Vec<(u64, News)> = Vec::new();
         if !apps.is_empty() {
@@ -707,7 +728,7 @@ pub async fn follow(server: Arc<Server>, targets: Vec<Target>) {
             news.extend(
                 KNOWN
                     .lock()
-                    .presence(Kind::App, Instant::now(), &seen, &apps),
+                    .presence(Kind::App, Instant::now(), &seen, &tell(&apps)),
             );
         }
         if !tunnels.is_empty() {
@@ -715,13 +736,14 @@ pub async fn follow(server: Arc<Server>, targets: Vec<Target>) {
                 .into_iter()
                 .map(|(n, is)| (n, (!is).then(|| "the other side is not connected".into())))
                 .collect();
-            news.extend(
-                KNOWN
-                    .lock()
-                    .presence(Kind::Tunnel, Instant::now(), &seen, &tunnels),
-            );
+            news.extend(KNOWN.lock().presence(
+                Kind::Tunnel,
+                Instant::now(),
+                &seen,
+                &tell(&tunnels),
+            ));
         }
-        let certs = wants(Kind::Certificate);
+        let certs = tell(&wants(Kind::Certificate));
         if !certs.is_empty() {
             let all = crate::tls::STORE.lives();
             let failing = acme::failing(&server.current.load_full().certs.acme);
@@ -730,8 +752,7 @@ pub async fn follow(server: Arc<Server>, targets: Vec<Target>) {
                 news.extend(n.into_iter().map(|n| (id, n)));
             }
         }
-        // several of us in a cluster see the same, and one of them is enough
-        if !crate::kubernetes::share::ours() {
+        if !ours {
             news.clear();
         }
         for (t, (id, _)) in targets.iter().zip(&ids) {
@@ -852,6 +873,24 @@ mod tests {
         assert_eq!(b, r#"{"text":"&lt;!channel&gt;"}"#);
         let (_, t, b) = body("notify ntfy https://a.test/x secret", "hi");
         assert_eq!((t.as_deref(), b.as_str()), (Some("secret"), "hi"));
+    }
+
+    #[test]
+    fn no_secret_in_the_log() {
+        let u = "https://a.test/hook/s3cretpart?x=1";
+        for said in [
+            "Cannot POST /hook/s3cretpart",
+            "no hook/s3cretpart?x=1",
+            "s3cretpart is gone",
+            u,
+        ] {
+            assert!(!without(said, u).contains("s3cret"), "{said}");
+        }
+        assert_eq!(without("Not Found", u), "Not Found");
+        assert_eq!(without("Not Found", "https://a.test"), "Not Found");
+        // the same address for two things
+        let t = build("notify slack https://a.test/x {\non app\n}\nnotify slack https://a.test/x {\non certificate\n}").unwrap();
+        assert_ne!(id(&t[0]), id(&t[1]));
     }
 
     #[test]

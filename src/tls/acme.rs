@@ -527,6 +527,8 @@ pub async fn manage(cfg: AcmeCfg, domains: Vec<String>) {
                 known = p.window.is_some();
                 PLANS.lock().insert(d.clone(), p);
                 if at > now() {
+                    // also if another one of the cluster got it
+                    FAILED.lock().remove(d);
                     next = next.min(at).min(ask);
                     continue;
                 }
