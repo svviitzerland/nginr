@@ -11,6 +11,7 @@
 use crate::config::parser::Node;
 use crate::fetch::fetch;
 use crate::tls::dns::Dns;
+use crate::util::public;
 use http::Method;
 use std::net::IpAddr;
 use std::sync::Arc;
@@ -26,27 +27,6 @@ pub struct Cfg {
     v4: Vec<String>,
     v6: Vec<String>,
     every: Duration,
-}
-
-/// Whether an address can be reached from the internet.
-fn public(ip: IpAddr) -> bool {
-    match ip {
-        IpAddr::V4(i) => {
-            let o = i.octets();
-            !(i.is_private()
-                || i.is_loopback()
-                || i.is_link_local()
-                || i.is_unspecified()
-                || i.is_multicast()
-                || i.is_broadcast()
-                || i.is_documentation()
-                || (o[0] == 100 && o[1] & 0xc0 == 64)
-                || o[0] == 0
-                || o[0] >= 240)
-        }
-        // 2000::/3 without the range for documentation
-        IpAddr::V6(i) => i.segments()[0] & 0xe000 == 0x2000 && i.segments()[..2] != [0x2001, 0xdb8],
-    }
 }
 
 impl Cfg {

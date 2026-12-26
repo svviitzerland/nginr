@@ -310,7 +310,10 @@ impl StreamProxy {
 
 /// The name that a TLS client asks for. None if it does not speak TLS, gives none, or waits
 /// for the server to begin. What was read of it is in `said` and has to go to the upstream.
-async fn hello(s: &mut TcpStream, said: &mut Vec<u8>) -> std::io::Result<Option<String>> {
+pub(super) async fn hello(
+    s: &mut (impl tokio::io::AsyncRead + Unpin),
+    said: &mut Vec<u8>,
+) -> std::io::Result<Option<String>> {
     let mut tls = rustls::server::Acceptor::default();
     let end = tokio::time::Instant::now() + HELLO;
     loop {

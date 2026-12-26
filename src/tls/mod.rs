@@ -94,7 +94,7 @@ pub fn check(rt: &Runtime) -> Result<(), String> {
 pub fn prepare(rt: &Runtime, old: Option<&Runtime>) -> Result<Prepared, String> {
     let certs = &rt.certs;
     let needs_internal = !certs.internal.is_empty() || !certs.acme.is_empty();
-    if needs_internal || rt.listeners.values().any(|l| l.tls) {
+    if needs_internal || rt.listeners.values().any(|l| l.tls || l.signs()) {
         internal::init(&rt.global.storage)?;
     }
     let mut ready = Vec::new();

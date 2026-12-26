@@ -410,6 +410,9 @@ fn status_page(server: &Server) -> String {
     for (addr, l) in &rt.listeners {
         let (kind, labels) = match &l.kind {
             crate::config::build::ListenerKind::Tcp(_) => ("tcp", vec!["tcp proxy".to_string()]),
+            crate::config::build::ListenerKind::Egress(_) => {
+                ("egress", vec!["proxy for the way out".to_string()])
+            }
             crate::config::build::ListenerKind::Http(r) => {
                 let mut v: Vec<String> = r.sites().iter().map(|s| s.label.clone()).collect();
                 v.sort();

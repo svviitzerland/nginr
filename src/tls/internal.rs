@@ -207,6 +207,11 @@ fn old(at: SystemTime, now: SystemTime) -> bool {
     now.duration_since(at).map_or(true, |d| d >= RENEW_AFTER)
 }
 
+/// The certificate that programs have to trust.
+pub fn root() -> Option<String> {
+    CA.lock().as_ref().map(|c| c.cert_pem.clone())
+}
+
 /// The certificate for a name that is not in the config, kept for the next connection.
 pub fn on_demand(name: &str) -> Option<Arc<CertifiedKey>> {
     let name = name.to_ascii_lowercase();

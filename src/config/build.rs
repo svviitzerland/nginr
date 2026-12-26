@@ -4,6 +4,7 @@ use super::parser::{Document, Node, SiteBlock};
 use crate::http::matcher::{HostPattern, MatcherSet};
 use crate::http::route::{Entry, compile_block};
 use crate::logging::AccessLog;
+use crate::proxy::egress::Egress;
 use crate::proxy::stream::StreamProxy;
 use crate::proxy::udp::UdpProxy;
 use crate::tls::client_auth::ClientAuth;
@@ -502,12 +503,20 @@ pub struct Site {
 pub enum ListenerKind {
     Http(HostRouter),
     Tcp(Arc<StreamProxy>),
+    Egress(Arc<Egress>),
 }
 
 pub struct ListenerCfg {
     pub addr: SocketAddr,
     pub tls: bool,
     pub kind: ListenerKind,
+}
+
+impl ListenerCfg {
+    /// Whether it needs the local authority even without a certificate of its own.
+    pub fn signs(&self) -> bool {
+        matches!(&self.kind, ListenerKind::Egress(e) if e.signs())
+    }
 }
 
 #[derive(Default)]
@@ -605,6 +614,8 @@ pub struct Address {
     pub port: Option<u16>,
     pub tcp: bool,
     pub udp: bool,
+    /// The way out. It is TCP as well.
+    pub egress: bool,
 }
 
 pub fn parse_address(a: &str) -> Result<Address, String> {
@@ -612,8 +623,8 @@ pub fn parse_address(a: &str) -> Result<Address, String> {
         let rest = a.strip_prefix(k)?;
         rest.strip_prefix("://").or_else(|| rest.strip_prefix('/'))
     };
-    let (tcp, udp) = (of("tcp"), of("udp"));
-    if let Some(rest) = tcp.or(udp) {
+    let (tcp, udp, egress) = (of("tcp"), of("udp"), of("egress"));
+    if let Some(rest) = tcp.or(udp).or(egress) {
         let (h, p) = rest
             .rsplit_once(':')
             .ok_or_else(|| format!("address '{a}' needs a port"))?;
@@ -621,8 +632,9 @@ pub fn parse_address(a: &str) -> Result<Address, String> {
             scheme: None,
             host: h.to_string(),
             port: Some(p.parse().map_err(|_| format!("bad port in '{a}'"))?),
-            tcp: tcp.is_some(),
+            tcp: udp.is_none(),
             udp: udp.is_some(),
+            egress: egress.is_some(),
         });
     }
     let (scheme, rest) = match a.split_once("://") {
@@ -665,6 +677,7 @@ pub fn parse_address(a: &str) -> Result<Address, String> {
         port,
         tcp: false,
         udp: false,
+        egress: false,
     })
 }
 
@@ -801,9 +814,10 @@ pub fn build(mut doc: Document, source: String) -> Result<Runtime, String> {
 
         // L4 servers
         if addrs.iter().any(|a| a.tcp || a.udp) {
-            if !addrs.iter().all(|a| a.tcp) && !addrs.iter().all(|a| a.udp) {
+            let kind = |a: &Address| (a.tcp, a.udp, a.egress);
+            if !addrs.iter().all(|a| kind(a) == kind(&addrs[0])) {
                 return Err(format!(
-                    "{}:{}: tcp/, udp/ and HTTP addresses can't be mixed in one site",
+                    "{}:{}: tcp/, udp/, egress/ and HTTP addresses can't be mixed in one site",
                     site.file, site.line
                 ));
             }
@@ -812,12 +826,14 @@ pub fn build(mut doc: Document, source: String) -> Result<Runtime, String> {
             enum L4 {
                 Tcp(Arc<StreamProxy>),
                 Udp(Arc<UdpProxy>),
+                Egress(Arc<Egress>),
             }
-            let sp = match addrs[0].udp {
-                true => L4::Udp(Arc::new(
+            let sp = match (addrs[0].udp, addrs[0].egress) {
+                (_, true) => L4::Egress(Arc::new(Egress::build(&site.directives).map_err(at)?)),
+                (true, _) => L4::Udp(Arc::new(
                     UdpProxy::build(&site.directives, geo).map_err(at)?,
                 )),
-                false => L4::Tcp(Arc::new(
+                _ => L4::Tcp(Arc::new(
                     StreamProxy::build(&site.directives, geo).map_err(at)?,
                 )),
             };
@@ -831,17 +847,17 @@ pub fn build(mut doc: Document, source: String) -> Result<Runtime, String> {
                         .map_err(|_| format!("{} is no IP address to listen on", a.host))?
                 };
                 let sa = SocketAddr::new(ip, a.port.unwrap());
+                let mut tcp = |kind| {
+                    let l = ListenerCfg {
+                        addr: sa,
+                        tls: false,
+                        kind,
+                    };
+                    listeners.insert(sa, l).is_some()
+                };
                 let taken = match &sp {
-                    L4::Tcp(sp) => listeners
-                        .insert(
-                            sa,
-                            ListenerCfg {
-                                addr: sa,
-                                tls: false,
-                                kind: ListenerKind::Tcp(sp.clone()),
-                            },
-                        )
-                        .is_some(),
+                    L4::Tcp(sp) => tcp(ListenerKind::Tcp(sp.clone())),
+                    L4::Egress(e) => tcp(ListenerKind::Egress(e.clone())),
                     L4::Udp(up) => udp.insert(sa, up.clone()).is_some(),
                 };
                 if taken {
@@ -1079,9 +1095,9 @@ pub fn build(mut doc: Document, source: String) -> Result<Runtime, String> {
                         }
                         r.add(site_obj.clone(), any)
                     }
-                    ListenerKind::Tcp(_) => {
+                    ListenerKind::Tcp(_) | ListenerKind::Egress(_) => {
                         return Err(format!(
-                            "{}:{}: port {port} already used by a tcp server",
+                            "{}:{}: port {port} already used by a tcp/ or egress/ server",
                             site.file, site.line
                         ));
                     }

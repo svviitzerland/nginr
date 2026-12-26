@@ -56,7 +56,7 @@ pub async fn tcp(hostport: &str, limit: Duration) -> Result<TcpStream> {
 }
 
 /// The first address that answers.
-async fn first(mut addrs: impl Iterator<Item = SocketAddr>) -> Result<TcpStream> {
+pub(super) async fn first(mut addrs: impl Iterator<Item = SocketAddr>) -> Result<TcpStream> {
     let mut tries = FuturesUnordered::new();
     let mut failed = Error::new(ErrorKind::NotFound, "the name has no address");
     let mut more = true;

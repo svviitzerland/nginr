@@ -3,6 +3,7 @@
 //! per-worker connection pool (see h1pool), the rest go through hyper's client.
 
 pub mod dial;
+pub mod egress;
 pub mod fast;
 pub mod fastcgi;
 pub mod h1pool;

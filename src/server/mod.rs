@@ -195,6 +195,7 @@ impl Server {
         for (addr, l) in &rt.listeners {
             let kind = match (&l.kind, l.tls) {
                 (ListenerKind::Tcp(_), _) => "tcp",
+                (ListenerKind::Egress(_), _) => "egress",
                 (_, true) if rt.global.h3 => "https (and HTTP/3)",
                 (_, true) => "https",
                 _ => "http",
@@ -515,6 +516,16 @@ impl Server {
                 Box::pin(async {
                     tokio::select! {
                         _ = sp.serve(stream, remote, local) => {}
+                        _ = me.shutdown_deadline() => {}
+                    }
+                })
+                .await;
+            }
+            ListenerKind::Egress(e) => {
+                let e = e.clone();
+                Box::pin(async {
+                    tokio::select! {
+                        _ = e.serve(stream, remote) => {}
                         _ = me.shutdown_deadline() => {}
                     }
                 })
