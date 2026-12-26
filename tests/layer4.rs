@@ -337,6 +337,15 @@ async fn https_beside_other_names() {
                 assert_eq!(r.unwrap().text().await.unwrap(), want);
             }
         }
+        // a name that nobody has does not get the certificate of another
+        let c = reqwest::Client::builder()
+            .no_proxy()
+            .danger_accept_invalid_certs(true)
+            .resolve("no.test", ([127, 0, 0, 1], port).into())
+            .build()
+            .unwrap();
+        let r = c.get(format!("https://no.test:{port}/")).send().await;
+        assert!(r.is_err());
         // the hello comes in pieces
         let slow = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let at = slow.local_addr().unwrap();

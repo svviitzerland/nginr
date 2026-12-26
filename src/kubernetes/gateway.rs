@@ -848,11 +848,16 @@ fn serve(
     if rules.next().is_some() {
         return Err("only one rule can be meant here".into());
     }
-    if let Some(proxy) = pods(&b, "", vec![], "proxy") {
+    // a name without pods is not a name for somebody else
+    let none = || (r.kind == Kind::Tls).then(|| set("close", &[]));
+    if let Some(proxy) = pods(&b, "", vec![], "proxy").or_else(none) {
         let udp = r.kind == Kind::Udp;
         for h in hosts {
             let address = format!("{}/:{}", if udp { "udp" } else { "tcp" }, l.port);
             let sni = h.clone().filter(|_| r.kind == Kind::Tls);
+            if sni.is_none() && proxy.name == "close" {
+                continue;
+            }
             // the first one is the oldest
             let had = f
                 .streams

@@ -1,5 +1,5 @@
 //! `basic_auth [<matcher>] [bcrypt] [<realm>] { <user> <hash> }`
-//! Hashes are bcrypt (create with `nginr hash-password`). Successful verifications are
+//! Hashes are bcrypt (create with `nginr hash-password`), or what `htpasswd` made before. Successful verifications are
 //! memoized so bcrypt's deliberate slowness isn't paid on every request.
 
 use crate::config::parser::Node;
@@ -43,9 +43,9 @@ impl BasicAuth {
                 .args
                 .first()
                 .ok_or_else(|| format!("{}: user '{}' needs a bcrypt hash", c.loc(), c.name))?;
-            if !hash.starts_with("$2") {
+            if !super::htpasswd::known(hash) {
                 return Err(format!(
-                    "{}: password for '{}' must be a bcrypt hash (use `nginr hash-password`)",
+                    "{}: password for '{}' must be a hash (make one with `nginr hash-password`)",
                     c.loc(),
                     c.name
                 ));
@@ -94,7 +94,7 @@ impl BasicAuth {
         let ok = tokio::task::spawn_blocking(move || {
             // held here, because the run goes on when the client gives up
             let _turn = turn;
-            bcrypt::verify(pass, &hash).unwrap_or(false)
+            super::htpasswd::verify(&pass, &hash)
         })
         .await
         .unwrap_or(false);

@@ -75,7 +75,7 @@ If PHP runs inside Apache (`mod_php`), install PHP-FPM first, for example with `
 | `apachectl configtest` | `nginr validate` |
 | `apachectl graceful` | `nginr reload` |
 
-Passwords made by `htpasswd -B` are bcrypt and can be copied. Others have to be set again with `nginr hash-password`.
+Hashes made by `htpasswd` can be copied. The old kinds are easier to guess, so use `nginr hash-password` for new ones.
 
 ## WordPress
 

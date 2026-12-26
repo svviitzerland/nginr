@@ -158,9 +158,15 @@ impl Route {
     }
 }
 
+pub enum Asks {
+    Through,
+    Https,
+    Nobody,
+}
+
 pub struct StreamProxy {
-    /// By the name that a TLS client asks for.
-    names: Vec<(String, Arc<Route>)>,
+    /// By the name that a TLS client asks for. None closes the connection.
+    names: Vec<(String, Option<Arc<Route>>)>,
     rest: Option<Route>,
     rules: Access,
     geo: Option<Arc<crate::geoip::Geo>>,
@@ -172,7 +178,7 @@ impl StreamProxy {
         geo: Option<Arc<crate::geoip::Geo>>,
     ) -> Result<StreamProxy, String> {
         let mut rest = None;
-        let mut names: Vec<(String, Arc<Route>)> = Vec::new();
+        let mut names: Vec<(String, Option<Arc<Route>>)> = Vec::new();
         for d in directives {
             match d.name.as_str() {
                 "proxy" | "reverse_proxy" if rest.is_none() => rest = Some(Route::build(d)?),
@@ -186,13 +192,18 @@ impl StreamProxy {
                             d.loc()
                         ));
                     };
-                    if !matches!(n.name.as_str(), "proxy" | "reverse_proxy") || d.args.is_empty() {
-                        return Err(format!(
-                            "{}: usage: sni <name...> {{ proxy <to> }}",
-                            d.loc()
-                        ));
-                    }
-                    let to = Arc::new(Route::build(n)?);
+                    let to = match n.name.as_str() {
+                        "proxy" | "reverse_proxy" if !d.args.is_empty() => {
+                            Some(Arc::new(Route::build(n)?))
+                        }
+                        "close" if !d.args.is_empty() && n.args.is_empty() => None,
+                        _ => {
+                            return Err(format!(
+                                "{}: usage: sni <name...> {{ proxy <to> }}",
+                                d.loc()
+                            ));
+                        }
+                    };
                     for name in &d.args {
                         let name = name.trim_end_matches('.').to_ascii_lowercase();
                         let plain = name.strip_prefix("*.").unwrap_or(&name);
@@ -228,14 +239,18 @@ impl StreamProxy {
     }
 
     fn route(&self, name: Option<&str>) -> Option<&Route> {
+        self.named(name).unwrap_or(self.rest.as_ref())
+    }
+
+    /// Where a connection for this name goes, if it is one of ours.
+    fn named(&self, name: Option<&str>) -> Option<Option<&Route>> {
         let name = name.map(|n| n.trim_end_matches('.').to_ascii_lowercase());
         let fits = |p: &str, n: &str| match p.strip_prefix('*') {
             Some(end) => n.len() > end.len() && n.ends_with(end),
             None => p == n,
         };
         name.and_then(|n| self.names.iter().find(|(p, _)| fits(p, &n)))
-            .map(|(_, r)| &**r)
-            .or(self.rest.as_ref())
+            .map(|(_, r)| r.as_deref())
     }
 
     /// Whether it has names and nothing for the others.
@@ -243,17 +258,18 @@ impl StreamProxy {
         self.rest.is_none()
     }
 
-    /// Whether the client asks for one of the names. Nothing is taken from the connection.
-    pub async fn takes(&self, s: &TcpStream) -> bool {
+    /// Who the connection is for, on a port with HTTPS too. Nothing is taken from it.
+    /// Names that nobody has would get a certificate that is not theirs, so they are closed.
+    pub async fn asks(&self, s: &TcpStream, https: impl Fn(&str) -> bool) -> Asks {
         let mut b = vec![0; 4096];
         let end = tokio::time::Instant::now() + HELLO;
         let mut had = 0;
         loop {
             let Ok(Ok(n)) = tokio::time::timeout_at(end, s.peek(&mut b)).await else {
-                return false;
+                return Asks::Https;
             };
             if n == 0 || b[0] != 22 {
-                return false;
+                return Asks::Https;
             }
             if n > had {
                 let mut tls = rustls::server::Acceptor::default();
@@ -263,21 +279,28 @@ impl StreamProxy {
                         break;
                     }
                     match tls.accept() {
-                        Ok(Some(a)) => return self.route(a.client_hello().server_name()).is_some(),
+                        Ok(Some(a)) => {
+                            let hello = a.client_hello();
+                            return match hello.server_name() {
+                                n if self.named(n).is_some() => Asks::Through,
+                                Some(n) if !https(&n.to_ascii_lowercase()) => Asks::Nobody,
+                                _ => Asks::Https,
+                            };
+                        }
                         Ok(None) => {}
-                        Err(_) => return false,
+                        Err(_) => return Asks::Https,
                     }
                 }
             }
             if n == b.len() {
                 if n >= HELLO_MAX {
-                    return false;
+                    return Asks::Https;
                 }
                 b.resize(2 * n, 0);
             } else {
                 // the rest is on its way, and what is there already would wake us at once
                 if tokio::time::Instant::now() >= end {
-                    return false;
+                    return Asks::Https;
                 }
                 tokio::time::sleep(Duration::from_millis(3)).await;
             }
@@ -425,6 +448,8 @@ mod tests {
             assert_eq!(to(other), "r:1");
         }
         assert!(site(all).unwrap().route(Some("c.com")).is_none());
+        let shut = site("sni a.com {\nclose\n}\nproxy r:1").unwrap();
+        assert!(shut.route(Some("a.com")).is_none() && shut.route(Some("b.com")).is_some());
         for bad in [
             "",
             "allow 10.0.0.0/8",
@@ -433,6 +458,7 @@ mod tests {
             "sni {\nproxy a:1\n}",
             "sni a.*.com {\nproxy a:1\n}",
             "sni a.com {\nrespond ok\n}",
+            "sni a.com {\nclose now\n}",
             "sni a.com A.com {\nproxy a:1\n}",
             "proxy a:1 {\nresponses 1\n}",
         ] {

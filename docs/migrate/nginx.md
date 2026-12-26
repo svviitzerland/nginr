@@ -64,7 +64,7 @@ The redirect, the certificate and its renewal, HTTP/2, the forwarded headers and
 | `client_max_body_size 10m;` | `request_body { max_size 10MB }` |
 | `limit_req_zone` and `limit_req` | `rate_limit 10r/s burst 20` |
 | `limit_conn` | `max_connections_per_ip 50` in the global options |
-| `auth_basic` | `basic_auth { alice <hash> }`, hash from `nginr hash-password` |
+| `auth_basic` | `basic_auth { alice <hash> }`, with the hash from your password file |
 | `auth_request /auth;` | `forward_auth auth:4180 { uri /auth }` |
 | `allow 10.0.0.0/8; deny all;` | `allow 10.0.0.0/8` and `deny all` |
 | `geoip2` module and a `map` over countries | `geoip` in the global options and `deny country RU` |

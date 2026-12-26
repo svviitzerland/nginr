@@ -742,12 +742,21 @@ pub fn start(server: &Arc<Server>, want: Option<&Cfg>) {
     let Some(cfg) = want.cloned() else { return };
     let tok = CancellationToken::new();
     *cur = Some((cfg.clone(), tok.clone()));
-    let work: std::pin::Pin<Box<dyn Future<Output = ()> + Send>> =
-        Box::pin(follow(server.clone(), cfg));
+    let server = server.clone();
     tokio::spawn(async move {
-        tokio::select! {
-            _ = tok.cancelled() => {}
-            _ = work => {}
+        loop {
+            let work: std::pin::Pin<Box<dyn Future<Output = ()> + Send>> =
+                Box::pin(follow(server.clone(), cfg.clone()));
+            let mut work = tokio::spawn(work);
+            tokio::select! {
+                _ = tok.cancelled() => return work.abort(),
+                _ = &mut work => {}
+            }
+            // the sites stay as they are until it has read the cluster again
+            tracing::error!(
+                "kubernetes: a bug in nginr has stopped it, please report. Trying again"
+            );
+            tokio::time::sleep(Duration::from_secs(5)).await;
         }
     });
 }
@@ -1135,7 +1144,7 @@ fn since(new: &mut Value, old: &Value, now: &str) -> bool {
     match new {
         Value::Object(n) if n.contains_key("reason") && n.contains_key("type") => {
             let same = ["status", "reason", "message", "observedGeneration"];
-            let same = same.iter().all(|k| n[*k] == old[*k]);
+            let same = same.iter().all(|k| n.get(*k) == old.get(*k));
             let time = match n["status"] == old["status"] {
                 true => old["lastTransitionTime"].as_str().unwrap_or(now),
                 false => now,
@@ -1184,6 +1193,15 @@ async fn publish(sh: &Shared, status: Vec<gateway::Status>, silent: &mut bool) -
             let Some(v) = c.get(kind, &ns, &name) else {
                 continue;
             };
+            // others may have something to say there too
+            if let Some(ours) = new.get_mut("conditions").and_then(Value::as_array_mut) {
+                let all = v["status"]["conditions"].as_array().into_iter().flatten();
+                for c in all {
+                    if !ours.iter().any(|o| o["type"] == c["type"]) {
+                        ours.push(c.clone());
+                    }
+                }
+            }
             if !since(&mut new, &v["status"], &time) {
                 continue;
             }

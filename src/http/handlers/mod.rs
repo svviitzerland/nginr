@@ -8,6 +8,7 @@ pub mod encode;
 pub mod file_server;
 pub mod forward_auth;
 pub mod headers;
+pub mod htpasswd;
 pub mod limits;
 pub mod plugin;
 pub mod rewrite;

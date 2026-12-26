@@ -1338,8 +1338,19 @@ fn emit_block(
                 if realm.as_deref() == Some("off") {
                     continue;
                 }
+                if let Some(users) = password_file(a0) {
+                    let realm = realm.as_deref().unwrap_or("");
+                    // a path would be taken for a matcher
+                    let realm = realm.trim_start_matches(['/', '@', '*']);
+                    out.push(ind(n, &format!("basic_auth * {} {{", q(realm))));
+                    for (user, hash) in users {
+                        out.push(ind(n, &format!("\t{} {}", q(&user), q(&hash))));
+                    }
+                    out.push(ind(n, "}"));
+                    continue;
+                }
                 ctx.warn(format!(
-                    "line {}: auth_basic_user_file {a0} not imported (htpasswd apr1/MD5 hashes unsupported); add bcrypt users to the commented basic_auth block",
+                    "line {}: the users of auth_basic_user_file {a0} are not imported, nginr can not read it or a hash in it; add them to the commented basic_auth block",
                     d.line
                 ));
                 out.push(ind(
@@ -2222,6 +2233,26 @@ pub fn convert_in(src: &str, base: Option<&Path>) -> Result<Converted, String> {
     })
 }
 
+/// The users of a file made by `htpasswd`. None if one of them would not get in.
+fn password_file(path: &str) -> Option<Vec<(String, String)>> {
+    if !path.starts_with('/') {
+        return None;
+    }
+    let text = std::fs::read_to_string(path).ok()?;
+    let lines = text.lines().map(str::trim);
+    let users = lines.filter(|l| !l.is_empty() && !l.starts_with('#'));
+    let users: Option<Vec<_>> = users
+        .map(|l| {
+            // a remark can follow the hash
+            let mut parts = l.split(':');
+            let (user, hash) = (parts.next()?, parts.next()?);
+            let good = !user.is_empty() && crate::http::handlers::htpasswd::known(hash);
+            good.then(|| (user.to_string(), hash.to_string()))
+        })
+        .collect();
+    users.filter(|u| !u.is_empty())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2243,6 +2274,28 @@ mod tests {
         assert!(o.starts_with(HEADER), "{o}");
         assert!(o.contains("http://example.com {\n\tlocation / {\n\t\treverse_proxy 127.0.0.1:3000 {\n\t\t\theader_up X-Real-IP {remote_host}\n\t\t}\n\t}\n}"), "{o}");
         assert!(!o.contains("Host $") && !o.contains("X-Forwarded"), "{o}");
+    }
+
+    #[test]
+    fn users_come_along() {
+        crate::init_crypto();
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("users");
+        let src = format!(
+            "server {{ listen 8080; auth_basic \"/Staff only\"; auth_basic_user_file {}; location / {{ proxy_pass http://b; }} }}",
+            file.display()
+        );
+        let good = "# staff\nbob:$apr1$x$UKuMBND8xlxT5G/AErCfs.\nal:$2y$05$abc:a remark\n";
+        std::fs::write(&file, good).unwrap();
+        let o = conv(&src).nginrfile;
+        let want = "basic_auth * \"Staff only\" {\n\t\tbob $apr1$x$UKuMBND8xlxT5G/AErCfs.\n\t\tal $2y$05$abc\n\t}";
+        assert!(o.contains(want), "{o}");
+        crate::config::build::load_str(&o, "test").unwrap();
+        // one that can not get in is said, and nobody is let in
+        std::fs::write(&file, format!("{good}eve:plain\n")).unwrap();
+        let c = conv(&src);
+        assert!(!c.nginrfile.contains("bob") && c.nginrfile.contains("deny all"));
+        assert!(c.warnings.iter().any(|w| w.contains("users")));
     }
 
     #[test]

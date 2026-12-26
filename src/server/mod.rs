@@ -534,17 +534,22 @@ impl Server {
             ListenerKind::Http(router) => {
                 let fast = router.fast;
                 if lcfg.tls {
-                    if let Some(sp) = &lcfg.through
-                        && sp.takes(&stream).await
-                    {
-                        let sp = sp.clone();
-                        return Box::pin(async {
-                            tokio::select! {
-                                _ = sp.serve(stream, remote, local) => {}
-                                _ = me.shutdown_deadline() => {}
+                    if let Some(sp) = &lcfg.through {
+                        use crate::proxy::stream::Asks;
+                        match sp.asks(&stream, |n| router.route(n).is_some()).await {
+                            Asks::Https => {}
+                            Asks::Nobody => return,
+                            Asks::Through => {
+                                let sp = sp.clone();
+                                return Box::pin(async {
+                                    tokio::select! {
+                                        _ = sp.serve(stream, remote, local) => {}
+                                        _ = me.shutdown_deadline() => {}
+                                    }
+                                })
+                                .await;
                             }
-                        })
-                        .await;
+                        }
                     }
                     let server = me.clone();
                     Box::pin(server.tls_connection(stream, key, remote, local, rt, slot)).await;

@@ -634,7 +634,8 @@ async fn annotations_of_ingress_nginx() {
     let b64 = |s: &str| base64::engine::general_purpose::STANDARD.encode(s);
     for (name, text) in [
         ("users", format!("bob:{hash}")),
-        ("old", "bob:$apr1$x$y".into()),
+        ("old", "bob:$apr1$x$UKuMBND8xlxT5G/AErCfs.".into()),
+        ("plain", "bob:hunter2".into()),
     ] {
         api.put(
             SECRET,
@@ -688,6 +689,12 @@ async fn annotations_of_ingress_nginx() {
     put(
         "basic",
         &[("auth-type", "basic"), ("auth-secret", "users")],
+        "/",
+        "one",
+    );
+    put(
+        "plain",
+        &[("auth-type", "basic"), ("auth-secret", "plain")],
         "/",
         "one",
     );
@@ -791,7 +798,15 @@ async fn annotations_of_ingress_nginx() {
 
     assert_eq!(up.ask("basic.test", "/").await.0, 401);
     // what can not be done is not left out
-    for host in ["apr1.test", "snippet.test", "reads.test", "sneaky.test"] {
+    // what `htpasswd` makes without -B
+    assert_eq!(up.ask("apr1.test", "/").await.0, 401);
+    let auth = |p: &str| format!("Basic {}", b64(&format!("bob:{p}")));
+    for (p, want) in [("hunter2", 200), ("hunter3", 401)] {
+        let user = auth(p);
+        let head = [("authorization", &*user)];
+        assert_eq!(up.get("apr1.test", "/", &head, "x").await.0, want);
+    }
+    for host in ["plain.test", "snippet.test", "reads.test", "sneaky.test"] {
         assert_eq!(up.ask(host, "/").await.0, 503, "{host}");
     }
     assert_eq!(up.ask("ignored.test", "/").await.0, 200);
@@ -837,7 +852,7 @@ async fn gateway_api() {
     let (web, raw) = (free_port(), free_port());
     let meta = |ns: &str, name: &str| json!({"namespace": ns, "name": name, "generation": 3, "creationTimestamp": "2026-01-01T00:00:00Z"});
     api.put(list("gatewayclasses"), json!({"metadata": {"name": "nginr", "generation": 1}, "spec": {"controllerName": "svviitzerland.github.io/nginr"}}));
-    api.put(list("gateways"), json!({"metadata": meta("d", "gw"), "spec": {"gatewayClassName": "nginr", "listeners": [
+    api.put(list("gateways"), json!({"metadata": meta("d", "gw"), "status": {"conditions": [{"type": "Theirs", "status": "True", "reason": "So", "message": "", "lastTransitionTime": "2026-01-01T00:00:00Z"}]}, "spec": {"gatewayClassName": "nginr", "listeners": [
         {"name": "web", "port": web, "protocol": "HTTP", "hostname": "*.test"},
         {"name": "raw", "port": raw, "protocol": "TCP"},
         {"name": "safe", "port": 8443, "protocol": "HTTPS", "tls": {"certificateRefs": [{"name": "nope"}]}}]}}));
@@ -965,6 +980,7 @@ async fn gateway_api() {
         "True Accepted"
     );
     let gw = said("gateways", "d", "gw").await;
+    assert_eq!(cond(&gw, "Theirs"), "True So");
     assert_eq!(cond(&gw, "Programmed"), "True Programmed");
     assert_eq!(
         gw["addresses"][0],

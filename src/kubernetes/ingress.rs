@@ -421,9 +421,9 @@ fn common(
             let mut users = Vec::new();
             for l in lines.lines().map(str::trim).filter(|l| !l.is_empty()) {
                 let (user, hash) = l.split_once(':').unwrap_or((l, ""));
-                if !hash.starts_with("$2") {
+                if !crate::http::handlers::htpasswd::known(hash) {
                     return Err(format!(
-                        "the password of {user} is not a bcrypt hash. Make one with `htpasswd -B`"
+                        "the password of {user} is no hash nginr knows. Make one with `htpasswd -B`"
                     ));
                 }
                 users.push(set(user, &[hash]));
