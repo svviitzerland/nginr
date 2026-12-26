@@ -89,6 +89,13 @@ jobs:
         with:
           persist-credentials: false
       - run: docker build -t nginr:ci .
+      - name: What the Helm chart makes is a config that loads
+        run: |
+          helm lint charts/nginr
+          helm template nginr charts/nginr --set-string config.global="email a@example.com" \
+            --show-only templates/config.yaml | sed '1,/Nginrfile:/d;s/^    //' > Nginrfile.chart
+          cat Nginrfile.chart
+          docker run --rm -e KUBERNETES_SERVICE_HOST=10.0.0.1 -e KUBERNETES_SERVICE_PORT=443 -v "$PWD/Nginrfile.chart:/f:ro" nginr:ci validate --config /f
       - name: Runs without root, privileges or a writable disk
         run: |
           docker run -d --name web --read-only --cap-drop ALL --security-opt no-new-privileges -p 8080:80 nginr:ci

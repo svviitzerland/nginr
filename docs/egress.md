@@ -1,0 +1,50 @@
+# The way out
+
+An AI agent, a build or a plugin runs code you have not read. The egress proxy lets it reach only the names on your list, and adds API keys on the way so that the program never has them. This is experimental.
+
+```nginr
+egress/:3128 {
+	allow api.github.com *.npmjs.org
+	header api.openai.com Authorization "Bearer {$OPENAI_API_KEY}"
+}
+```
+
+Tell the program about it:
+
+```sh
+export HTTPS_PROXY=http://nginr:3128 HTTP_PROXY=http://nginr:3128
+```
+
+Most tools and SDKs follow these variables. Block every other way out with your firewall or a NetworkPolicy, because a program can ignore them.
+
+| Directive | Meaning |
+|---|---|
+| `allow <names>` | `example.com`, `*.example.com` or `*`. Ports 80 and 443, or the one you name as in `db.example.com:5432` |
+| `header <name> <header> <value>` | Set this header for requests to that name. It is allowed as well |
+| `private <networks>` | Private addresses that may be reached, such as `10.0.0.0/8` |
+| `clients <networks>` | Who may use the proxy. Private networks if not set |
+| `ca <file>` | One more authority to trust for the servers outside |
+| `log` | Write down every connection. Refused ones always are |
+
+## Keys the program never sees
+
+To add a header nginr has to read the request, so for these names it answers with a certificate of its own authority. Give the program that authority:
+
+```sh
+curl http://nginr:3128/ca.crt -o nginr.crt
+export SSL_CERT_FILE=$PWD/nginr.crt         # curl, OpenSSL, Go
+export NODE_EXTRA_CA_CERTS=$PWD/nginr.crt   # Node
+export REQUESTS_CA_BUNDLE=$PWD/nginr.crt    # Python requests
+```
+
+`SSL_CERT_FILE` and `REQUESTS_CA_BUNDLE` replace the usual authorities. Add yours to a copy of the usual file if the program also talks to names without a key.
+
+SDKs often want some key. Give them any text, nginr puts the real one in its place. The key only goes over HTTPS, only to that exact name, and never shows up in the log. All other connections pass through unread.
+
+## What it stops
+
+* Names that are not on the list
+* Private addresses, also when a public name leads there, such as the metadata service of a cloud
+* A connection that says one name to the proxy and another one in TLS
+
+A name on the list can still take data out, so keep it short. `*.example.com` includes every name that somebody else can get there.

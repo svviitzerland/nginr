@@ -19,6 +19,8 @@ What nginr has built in. How to configure each part is in the [docs](https://svv
 * UDP proxy with `udp/` site addresses
 * PROXY protocol, in both directions
 * Sites from container labels
+* Sites from [Kubernetes](kubernetes.md), with Ingress, the Gateway API and the annotations of ingress-nginx, experimental
+* [Egress proxy](egress.md) with a list of names and keys that programs never see, experimental
 
 ## AI (experimental)
 

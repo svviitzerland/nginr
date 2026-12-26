@@ -47,7 +47,7 @@
 <main id="main" class="wrap">
   <button class="btn plain doc-menu" type="button" aria-expanded="false">Sections</button>
   <div class="docs">
-    <aside class="side" aria-label="Docs"><h2>Start</h2><a href="#introduction">Introduction</a><a href="#install">Install</a><a href="#quick-start">Quick start</a><a href="#with-an-ai">Let an AI write it</a><a href="../architecture/">Architecture</a><h2>Config</h2><a href="#nginrfile">The Nginrfile</a><a href="#addresses">Site addresses</a><a href="#matchers">Matchers and routing</a><h2>Serving</h2><a href="#static-files">Static files</a><a href="#compression">Compression</a><a href="#redirects">Redirects and rewrites</a><a href="#headers">Headers</a><h2>Proxy</h2><a href="#reverse-proxy">Reverse proxy</a><a href="#load-balancing">Load balancing</a><a href="#health-checks">Health checks</a><a href="#php">PHP</a><a href="#containers">Container labels</a><a href="#cache">Response cache</a><a href="#tcp">TCP and UDP proxy</a><h2>AI <sup class="flag ai">Experimental</sup></h2><a href="#ai">One address for AI</a><a href="#ai-names">Names and limits</a><h2>Security</h2><a href="#https">Automatic HTTPS</a><a href="#security">Security model</a><a href="#access">Access control and limits</a><a href="#waf">Firewall and bans</a><h2>Operate</h2><a href="#interface">Web interface <sup class="flag">Experimental</sup></a><a href="#site-command">Sites by command</a><a href="#placeholders">Placeholders</a><a href="#logging">Logging</a><a href="#global-options">Global options</a><a href="#admin">Admin API and metrics</a><a href="#zero-downtime">Zero downtime</a><h2>More</h2><a href="#plugins">Plugins <sup class="flag">Experimental</sup></a><a href="#migrate">Move to nginr</a><a href="#benchmarks">Benchmarks</a><a href="#cli">CLI reference</a></aside>
+    <aside class="side" aria-label="Docs"><h2>Start</h2><a href="#introduction">Introduction</a><a href="#install">Install</a><a href="#quick-start">Quick start</a><a href="#with-an-ai">Let an AI write it</a><a href="../architecture/">Architecture</a><h2>Config</h2><a href="#nginrfile">The Nginrfile</a><a href="#addresses">Site addresses</a><a href="#matchers">Matchers and routing</a><h2>Serving</h2><a href="#static-files">Static files</a><a href="#compression">Compression</a><a href="#redirects">Redirects and rewrites</a><a href="#headers">Headers</a><h2>Proxy</h2><a href="#reverse-proxy">Reverse proxy</a><a href="#load-balancing">Load balancing</a><a href="#health-checks">Health checks</a><a href="#php">PHP</a><a href="#containers">Container labels</a><a href="#kubernetes">Kubernetes</a><a href="#cache">Response cache</a><a href="#tcp">TCP and UDP proxy</a><h2>AI <sup class="flag ai">Experimental</sup></h2><a href="#egress">The way out</a><a href="#ai">One address for AI</a><a href="#ai-names">Names and limits</a><h2>Security</h2><a href="#https">Automatic HTTPS</a><a href="#security">Security model</a><a href="#access">Access control and limits</a><a href="#waf">Firewall and bans</a><h2>Operate</h2><a href="#interface">Web interface <sup class="flag">Experimental</sup></a><a href="#site-command">Sites by command</a><a href="#placeholders">Placeholders</a><a href="#logging">Logging</a><a href="#global-options">Global options</a><a href="#admin">Admin API and metrics</a><a href="#zero-downtime">Zero downtime</a><h2>More</h2><a href="#plugins">Plugins <sup class="flag">Experimental</sup></a><a href="#migrate">Move to nginr</a><a href="#benchmarks">Benchmarks</a><a href="#cli">CLI reference</a></aside>
     <article class="prose"><section id="introduction">
 <h1>nginr docs</h1>
 <p class="lead">nginr is a web server, reverse proxy, load balancer and AI gateway in Rust. These docs are short on purpose. Each section shows the config you need and nothing more.</p>
@@ -136,6 +136,7 @@ nginr fmt --overwrite</code></pre>
 <tr><td><code>:8080</code></td><td>Any host on port 8080, plain HTTP</td></tr>
 <tr><td><code>tcp/:5432</code></td><td>A TCP proxy, see <a href="#tcp">TCP and UDP proxy</a></td></tr>
 <tr><td><code>udp/:53</code></td><td>A UDP proxy</td></tr>
+<tr><td><code>egress/:3128</code></td><td>A proxy for <a href="#egress">the way out</a></td></tr>
 </table></div>
 </section><section id="matchers"><h2>Matchers and routing</h2>
 <p>Most directives take an optional matcher to limit them to some requests.</p>
@@ -304,6 +305,16 @@ services:
 </table></div>
 <p>Containers with the same host share the load. A host that is in the Nginrfile stays with the Nginrfile. A container has one port and one path. One that asks for a snippet that does not exist, or that clashes with another site, is not served. The log says why, and the others keep running.</p>
 <div class="note"><p>Access to the Docker socket is control over the machine. If nginr runs in a container, put a socket proxy in between and use <code>docker tcp://docker:2375</code>. The <a href="https://github.com/svviitzerland/nginr/blob/main/docker/compose.labels.yaml">compose file</a> does that. If nginr runs as a <a href="#service">service</a>, add <code>SupplementaryGroups=docker</code> with <code>sudo systemctl edit nginr</code>, under <code>[Service]</code>.</p></div>
+</section><section id="kubernetes"><h2>Kubernetes <sup class="flag">Experimental</sup></h2>
+<p>nginr serves Ingresses, the Gateway API and plain Services from one small program.</p>
+<pre><code>helm install nginr oci://ghcr.io/svviitzerland/charts/nginr -n nginr --create-namespace \
+  --set-string config.global="email you@example.com"</code></pre>
+<p>Then one annotation puts an app online, with a certificate. You need no Ingress and no cert-manager for it.</p>
+<pre><code>kubectl annotate service my-app nginr/host=app.example.com</code></pre>
+<p>Ingresses with <code>ingressClassName: nginr</code> work as well, and so do Gateways with routes for HTTP, gRPC, TLS, TCP and UDP. Several replicas share their certificates through Secrets.</p>
+<h3>Coming from ingress-nginx</h3>
+<p>nginr reads its annotations, so your Ingresses can stay as they are. Install it beside ingress-nginx with <code>--set "ingressClass.names={nginr,nginx}"</code>, try your sites against its address, and then move your DNS. If a path has an annotation that protects it and nginr can not do it, the path answers 503 and the log says why.</p>
+<p>The <a href="https://github.com/svviitzerland/nginr/blob/main/docs/kubernetes.md">Kubernetes guide</a> has every annotation and what is missing.</p>
 </section><section id="cache"><h2>Response cache</h2>
 <pre><code>cache {
 	ttl 1m            # for responses without cache headers
@@ -345,6 +356,14 @@ reverse_proxy app:8080</code></pre>
 	deny all
 }</code></pre>
 <p>Each client keeps its upstream until nothing has come from either side for <code>idle_timeout</code>, 60 seconds if you do not set it. <code>responses 1</code> ends that after one answer, which fits DNS. The source of a UDP packet can be forged, so a site keeps at most 10,000 clients at a time. <code>max_sessions</code> changes that. After <code>nginr upgrade</code> clients get a new place at the upstream, and most games and tunnels carry on by themselves.</p>
+</section><section id="egress"><h2>The way out <sup class="flag">Experimental</sup></h2>
+<p>An AI agent or a build runs code you have not read. This proxy lets it reach only the names on your list, and adds API keys on the way so that the program never has them.</p>
+<pre><code>egress/:3128 {
+	allow api.github.com *.npmjs.org
+	header api.openai.com Authorization "Bearer {$OPENAI_API_KEY}"
+}</code></pre>
+<p>Give the program <code>HTTPS_PROXY=http://nginr:3128</code> and the certificate from <code>http://nginr:3128/ca.crt</code>. nginr reads only what goes to names with a <code>header</code>. Everything else passes through as it is.</p>
+<p>Private addresses are refused, also when a public name leads there. <code>private 10.0.0.0/8</code> allows some. Only clients in private networks may use the proxy unless you set <code>clients</code>. Block every other way out with your firewall, because a program can ignore the variable. More in the <a href="https://github.com/svviitzerland/nginr/blob/main/docs/egress.md">guide</a>.</p>
 </section><section id="ai"><h2>One address for AI <sup class="flag ai">Experimental</sup></h2>
 <p>Your apps talk to nginr, and nginr talks to Claude, GPT, Gemini or the model on your own machine.</p>
 <pre><code>ai.example.com {
@@ -482,7 +501,7 @@ reverse_proxy app:8080 {
 	}
 	reverse_proxy localhost:3000
 }</code></pre>
-<p>The service is asked before every request. If it answers with 2xx the request goes on, with the headers in <code>copy_headers</code> added. Any other answer goes to the browser, usually a redirect to the login page. Headers with those names that a client sends itself are removed. If the service is down nobody gets in.</p>
+<p>The service is asked before every request. If it answers with 2xx the request goes on, with the headers in <code>copy_headers</code> added. Any other answer goes to the browser, usually a redirect to the login page. Headers with those names that a client sends itself are removed. If the service is down nobody gets in. With <code>login https://auth.example.com/?rd={scheme}://{host}{orig_uri_escaped}</code> a 401 becomes a redirect to that address.</p>
 <h3 id="login">Login with Google, Keycloak and others</h3>
 <p>Without a service of your own, the plugin <code>oidc</code> does the login. <a href="#plugins">Plugins</a> are experimental.</p>
 <pre><code>sudo nginr add oidc</code></pre>
@@ -771,7 +790,7 @@ tcp/:5432 {
 <tr><td><code>nginr reload</code></td><td>Apply the config file to a running server</td></tr>
 <tr><td><code>nginr upgrade</code></td><td>Replace the running binary with zero downtime</td></tr>
 <tr><td><code>nginr stop</code></td><td>Stop gracefully</td></tr>
-<tr><td><code>nginr health</code></td><td>Exit with 0 when a server is up</td></tr>
+<tr><td><code>nginr health</code></td><td>Exit with 0 when a server is up. With <code>--ready</code> also that it has read the Kubernetes cluster</td></tr>
 <tr><td><code>nginr file-server</code></td><td>Serve a folder with no config</td></tr>
 <tr><td><code>nginr reverse-proxy</code></td><td>Proxy with no config</td></tr>
 <tr><td><code>nginr adapt</code></td><td>Convert an nginx config</td></tr>
