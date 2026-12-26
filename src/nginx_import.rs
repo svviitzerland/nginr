@@ -33,6 +33,11 @@ const INHERITED: &[&str] = &[
     "proxy_read_timeout",
     "add_header",
     "limit_req",
+    "allow",
+    "deny",
+    "auth_basic",
+    "auth_basic_user_file",
+    "error_page",
 ];
 
 /// Directives with no Nginrfile equivalent (tuning, TLS details handled automatically).
@@ -304,6 +309,8 @@ struct Ctx {
     server: Inh,
     /// A plain listener speaks HTTP/2.
     h2c: bool,
+    /// Names that a server with TLS has.
+    tls_names: BTreeSet<String>,
 }
 
 /// Who answers on a port when no name fits. Servers go by their number.
@@ -467,7 +474,7 @@ fn todo(d: &Dir) -> String {
 fn var(ctx: &mut Ctx, name: &str) -> String {
     match name {
         "host" | "http_host" | "server_name" => "{host}".into(),
-        "request_uri" => "{uri}".into(),
+        "request_uri" => "{orig_uri}".into(),
         "uri" | "document_uri" => "{path}".into(),
         "args" | "query_string" => "{query}".into(),
         "is_args" => "?".into(),
@@ -488,6 +495,91 @@ fn var(ctx: &mut Ctx, name: &str) -> String {
     }
 }
 
+/// `if ($ssl_client_verify != SUCCESS) { return 403; }`
+fn asks_for_certificate(d: &Dir) -> bool {
+    d.name == "if" && d.args == ["($ssl_client_verify", "!=", "SUCCESS)"] && keeps_out(d)
+}
+
+/// The condition of an `if` as the lines of a matcher. None if there is no such matcher.
+fn condition(ctx: &mut Ctx, args: &[String]) -> Option<String> {
+    let all = args.join(" ");
+    let all = all.trim().strip_prefix('(')?.strip_suffix(')')?.trim();
+    let mut words = all.splitn(3, ' ');
+    let (var, op, v) = (words.next()?, words.next()?, words.next()?.trim());
+    let var = var.strip_prefix('$')?;
+    let (not, op) = match op.strip_prefix('!') {
+        Some(o) => ("not ", o),
+        None => ("", op),
+    };
+    if v.is_empty() || v.contains(['$', '{', '}']) && op == "=" {
+        return None;
+    }
+    let field = match var {
+        "http_cookie" => "Cookie".to_string(),
+        "ssl_client_verify" if op == "=" && v == "SUCCESS" => {
+            return Some(format!("{not}tls_client_subject ^"));
+        }
+        "host" | "http_host" if op == "=" => return Some(format!("{not}host {}", q(v))),
+        "request_method" if op == "=" => return Some(format!("{not}method {}", q(v))),
+        "request_method" => {
+            // `^(GET|HEAD|POST)$`
+            let all = v.strip_prefix("^(")?.strip_suffix(")$")?;
+            let fine = |c: char| c.is_ascii_uppercase() || c == '|';
+            return all
+                .chars()
+                .all(fine)
+                .then(|| format!("{not}method {}", all.replace('|', " ")));
+        }
+        "scheme" if op == "=" => return Some(format!("{not}protocol {}", q(v))),
+        "host" | "http_host" => "Host".to_string(),
+        n => title(n.strip_prefix("http_")?),
+    };
+    let re = match op {
+        "=" if !v.contains('*') => return Some(format!("{not}header {field} {}", q(v))),
+        "~" => v.to_string(),
+        "~*" => format!("(?i){v}"),
+        _ => return None,
+    };
+    if let Err(e) = regex::Regex::new(&re) {
+        ctx.warn(format!(
+            "the expression {v} of an `if` can not be used: {e}"
+        ));
+        return None;
+    }
+    Some(format!("{not}header_regexp {field} {}", q(&re)))
+}
+
+/// `if (...) { return ...; }` as a matcher and one line. False if it is more than that.
+fn emit_if(ctx: &mut Ctx, d: &Dir, n: usize, first: usize, out: &mut Vec<String>) -> bool {
+    let Some([one]) = d.block.as_deref() else {
+        return false;
+    };
+    if one.name != "return" {
+        return false;
+    }
+    let Some(cond) = condition(ctx, &d.args) else {
+        return false;
+    };
+    ctx.matchers += 1;
+    let name = format!("@if{}", ctx.matchers);
+    let code = one.args.first().map_or("", String::as_str);
+    let line = return_line(ctx, one);
+    if line.starts_with('#') {
+        return false;
+    }
+    let (what, rest) = line.split_once(' ').unwrap_or((&line, ""));
+    let (matcher, rest) = (ind(n, &format!("{name} {cond}")), rest.trim());
+    if code.starts_with('4') {
+        // looked at before everything else, as in nginx, and before any `allow`
+        out.insert(first, ind(n, &format!("deny {name} all")));
+        out.insert(first, matcher);
+        return true;
+    }
+    out.push(matcher);
+    out.push(ind(n, format!("{what} {name} {rest}").trim_end()));
+    true
+}
+
 /// `ssl_verify_client` with its authority, as the block of `tls`.
 fn client_auth(dirs: &[Dir]) -> (String, Option<String>) {
     let of = |n: &str| dirs.iter().find(|d| d.name == n);
@@ -498,6 +590,7 @@ fn client_auth(dirs: &[Dir]) -> (String, Option<String>) {
     let ca = of("ssl_client_certificate").map(first);
     let mode = match first(d).as_str() {
         "off" => return (String::new(), None),
+        "optional" if dirs.iter().any(asks_for_certificate) => "require_and_verify",
         "optional" => "verify_if_given",
         // also what nginr has no word for: better too strict than open
         _ => "require_and_verify",
@@ -800,15 +893,25 @@ fn addresses(listens: &[Listen], names: &[String]) -> Vec<String> {
     out
 }
 
-fn https_return(d: &Dir) -> bool {
-    d.name == "return"
+/// A redirect to HTTPS of the same name.
+fn https_return(d: &Dir, names: &[String]) -> bool {
+    let to = d.args.get(1).and_then(|a| a.strip_prefix("https://"));
+    let host = to.map(|t| t.split(['/', '?']).next().unwrap_or(""));
+    // a variable can follow the host without a slash
+    let host = host.map(|h| h.split("$request_uri").next().unwrap_or(h));
+    let same = |h: &str| {
+        ["$host", "$server_name", "$http_host"].contains(&h)
+            || names.len() == 1 && names[0].eq_ignore_ascii_case(h)
+    };
+    host.is_some_and(same)
+        && d.name == "return"
         && d.args.len() == 2
         && matches!(d.args[0].as_str(), "301" | "302" | "307" | "308")
-        && d.args[1].starts_with("https://")
 }
 
 /// A plain-HTTP server whose only job is redirecting to HTTPS (incl. the certbot pattern).
-fn is_redirect_only(dirs: &[Dir]) -> bool {
+fn is_redirect_only(dirs: &[Dir], names: &[String]) -> bool {
+    let https_return = |d: &Dir| https_return(d, names);
     let mut found = false;
     for d in dirs {
         match d.name.as_str() {
@@ -817,7 +920,7 @@ fn is_redirect_only(dirs: &[Dir]) -> bool {
             "if" | "location" => match &d.block {
                 Some(b)
                     if !b.is_empty()
-                        && b.iter().all(https_return)
+                        && b.iter().all(&https_return)
                         && (d.name == "if" || d.args == ["/"]) =>
                 {
                     found = true
@@ -843,30 +946,72 @@ fn nested(d: &Dir, f: &dyn Fn(&Dir) -> bool) -> Option<usize> {
         .or_else(|| inner.iter().find_map(|d| nested(d, f)))
 }
 
+/// Move these directives into the locations that have none of their own, which is what nginx
+/// means with them. One of the locations is `/`, so that none is lost.
+fn push_down(dirs: &mut Vec<Dir>, names: &[&str]) {
+    let is = |d: &Dir| names.contains(&d.name.as_str());
+    let outer: Vec<Dir> = dirs.iter().filter(|d| is(d)).cloned().collect();
+    for d in dirs.iter_mut().filter(|d| d.name == "location") {
+        let Some(inner) = &mut d.block else { continue };
+        let lists = names.contains(&"allow");
+        // a list is replaced as a whole, a login one directive at a time
+        let more = outer.iter().filter(|o| match lists {
+            true => !inner.iter().any(is),
+            false => !inner.iter().any(|i| i.name == o.name),
+        });
+        let more: Vec<Dir> = more.cloned().collect();
+        inner.splice(0..0, more);
+    }
+    dirs.retain(|d| !is(d));
+}
+
 fn http_server(ctx: &mut Ctx, own: &[Dir], inherited: &[Dir]) -> Option<String> {
+    ctx.servers_seen += 1;
+    let me = ctx.http_seen;
+    ctx.http_seen += 1;
+    // one group: a list of its own takes the place of the outer one
+    let group = |n: &str| match n {
+        "deny" => "allow".to_string(),
+        n => n.to_string(),
+    };
+    let mut dirs: Vec<Dir> = inherited
+        .iter()
+        .filter(|i| !own.iter().any(|d| group(&d.name) == group(&i.name)))
+        .cloned()
+        .collect();
+    dirs.extend(own.iter().cloned());
+    // nginx answers with it before it looks for a location
+    if dirs.iter().any(|d| d.name == "return") && dirs.iter().any(|d| d.name == "location") {
+        dirs.retain(|d| d.name != "location");
+        ctx.warn("a server with a `return` of its own never gets to its locations, left out");
+    }
+    for names in [
+        &["allow", "deny"][..],
+        &["auth_basic", "auth_basic_user_file"],
+    ] {
+        // only where an inner one lets more people in
+        let opens = |d: &Dir| names.contains(&d.name.as_str()) && d.name != "deny";
+        let outer = dirs.iter().any(|d| names.contains(&d.name.as_str()));
+        let all = dirs.iter().any(|d| d.name == "location" && d.args == ["/"]);
+        if outer && all && dirs.iter().any(|d| nested(d, &opens).is_some()) {
+            push_down(&mut dirs, names);
+        }
+    }
     // nginx drops the outer list where an inner one begins, nginr applies both
     for (names, what) in [
         (&["allow", "deny"][..], "allow and deny list"),
+        (&["auth_basic", "auth_basic_user_file"][..], "auth_basic"),
         (&["limit_req"][..], "limit_req"),
     ] {
         let rules = |d: &Dir| names.contains(&d.name.as_str());
-        if own.iter().chain(inherited).any(rules)
-            && let Some(l) = own.iter().find_map(|d| nested(d, &rules))
+        if dirs.iter().any(rules)
+            && let Some(l) = dirs.iter().find_map(|d| nested(d, &rules))
         {
             ctx.warn(format!(
                 "line {l}: this location has its own {what}. nginx uses it instead of the outer one, nginr applies both"
             ));
         }
     }
-    ctx.servers_seen += 1;
-    let me = ctx.http_seen;
-    ctx.http_seen += 1;
-    let mut dirs: Vec<Dir> = inherited
-        .iter()
-        .filter(|i| !own.iter().any(|d| d.name == i.name))
-        .cloned()
-        .collect();
-    dirs.extend(own.iter().cloned());
     let ssl_on = dirs
         .iter()
         .any(|d| d.name == "ssl" && d.args.first().is_some_and(|a| a == "on"));
@@ -931,7 +1076,10 @@ fn http_server(ctx: &mut Ctx, own: &[Dir], inherited: &[Dir]) -> Option<String> 
             }
         }
     }
-    if !listens.iter().any(|l| l.ssl) && is_redirect_only(own) {
+    let known = |n: &String| {
+        ctx.tls_names.iter().any(|t| crate::apps::wildcard(t, n)) || ctx.tls_names.contains("")
+    };
+    if !listens.iter().any(|l| l.ssl) && is_redirect_only(own, &names) && names.iter().all(known) {
         let label = if names.is_empty() {
             "(default)".to_string()
         } else {
@@ -1029,7 +1177,15 @@ fn php_site(dirs: &[Dir]) -> Option<Vec<Dir>> {
     for (i, d) in dirs.iter().enumerate() {
         let b = d.block.as_deref().unwrap_or(&[]);
         if i == php {
-            out.push(pass.clone());
+            let mut pass = pass.clone();
+            // `\.php$` takes no `/a.php/more`
+            if d.args
+                .last()
+                .is_some_and(|a| a.trim_end_matches(')').ends_with("\\.php$"))
+            {
+                pass.block = Some(vec![]);
+            }
+            out.push(pass);
         } else if d.name == "index" {
             let mut d = d.clone();
             d.args.retain(|a| !a.ends_with(".php"));
@@ -1108,6 +1264,7 @@ fn emit_block(
     n: usize,
     out: &mut Vec<String>,
 ) {
+    let first = out.len();
     let mut inh = parent.clone();
     let (mut hdrs, mut hide) = (None::<Vec<(String, String)>>, Vec::new());
     for d in dirs {
@@ -1171,7 +1328,7 @@ fn emit_block(
                     Some("redirect" | "permanent")
                 )
         });
-    let (mut strong, mut tried, mut errs) = (false, false, false);
+    let (mut strong, mut tried, mut tls) = (false, false, false);
     // something that kept people out could not be converted
     let mut close = false;
     for d in dirs {
@@ -1214,6 +1371,16 @@ fn emit_block(
             "location" => emit_location(ctx, d, dirs, &inh, n, out),
             "proxy_pass" => {
                 emit_proxy(ctx, d, &inh, loc, n, out);
+                strong = true;
+            }
+            // the locations in here come first
+            "return" if loc.is_some() && dirs.iter().any(|x| x.name == "location") => {
+                let l = return_line(ctx, d);
+                let loc = loc.expect("just looked");
+                let how = if loc.regex { "~ " } else { "" };
+                out.push(ind(n, &format!("location {how}{} {{", q(&loc.path))));
+                out.push(ind(n + 1, &l));
+                out.push(ind(n, "}"));
                 strong = true;
             }
             "return" => {
@@ -1259,6 +1426,15 @@ fn emit_block(
                 out.push(ind(n, "}"));
                 strong = true;
             }
+            // php_fastcgi only runs files that exist
+            "try_files"
+                if dirs.iter().any(|x| x.name == "fastcgi_pass")
+                    && a.split_last().is_some_and(|(end, files)| {
+                        end.starts_with('=')
+                            && files
+                                .iter()
+                                .all(|f| f == "$uri" || f == "$fastcgi_script_name")
+                    }) => {}
             "try_files" => {
                 let mut args = Vec::new();
                 for x in a {
@@ -1335,7 +1511,8 @@ fn emit_block(
                     .find(|x| x.name == "auth_basic")
                     .and_then(|x| x.args.first())
                     .cloned();
-                if realm.as_deref() == Some("off") {
+                // a file alone asks nobody
+                if realm.as_deref().is_none_or(|r| r == "off") {
                     continue;
                 }
                 if let Some(users) = password_file(a0) {
@@ -1401,6 +1578,10 @@ fn emit_block(
             }
             // a part of `tls`, see `client_auth`
             "ssl_verify_client" if dirs.iter().any(|x| x.name == "ssl_certificate") => {}
+            "ssl_certificate" if std::mem::replace(&mut tls, true) => ctx.warn(format!(
+                "line {}: nginr uses one certificate for a site, so {a0} is left out",
+                d.line
+            )),
             "ssl_certificate" => match dirs
                 .iter()
                 .find(|x| x.name == "ssl_certificate_key")
@@ -1425,18 +1606,13 @@ fn emit_block(
                 ));
                 out.push(ind(n, &todo(d)));
             }
-            "error_page" if errs => {
-                ctx.warn(format!(
-                    "line {}: additional error_page {} ignored (one handle_errors per block)",
-                    d.line,
-                    a.join(" ")
-                ));
-            }
-            "error_page" => {
-                errs = true;
-                emit_error_page(ctx, d, dirs, &inh, n, out);
-            }
+            "error_page" => emit_error_page(ctx, d, dirs, &inh, n, out),
+            "if" if asks_for_certificate(d)
+                && dirs.iter().any(|x| x.name == "ssl_verify_client") => {}
+            "if" if emit_if(ctx, d, n, first, out) => {}
             "if" => {
+                // it lets in only those that show something
+                close |= keeps_out(d) && d.args.iter().any(|a| a.starts_with('!'));
                 ctx.warn(format!(
                     "line {}: `if` blocks are not supported; emitted as a comment",
                     d.line
@@ -1460,7 +1636,15 @@ fn emit_block(
                     strong = true;
                     continue;
                 }
-                out.push(ind(n, &format!("php_fastcgi {}", quoted(&ups))));
+                let all = quoted(&ups);
+                match d.block {
+                    Some(_) => {
+                        out.push(ind(n, &format!("php_fastcgi {all} {{")));
+                        out.push(ind(n + 1, "path_info off"));
+                        out.push(ind(n, "}"));
+                    }
+                    None => out.push(ind(n, &format!("php_fastcgi {all}"))),
+                }
                 // the files next to the scripts are still to be served
                 strong |= loc.is_some();
             }
@@ -1475,6 +1659,28 @@ fn emit_block(
             // the way to a script is `try_files`, from another location
             "internal" if dirs.iter().any(|x| x.name == "fastcgi_pass") => {}
             "internal" => close = true,
+            "limit_except" => {
+                let all = d.block.as_deref().unwrap_or(&[]);
+                if all.iter().all(|x| x.name == "deny" && x.args == ["all"]) && !all.is_empty() {
+                    ctx.matchers += 1;
+                    let name = format!("@except{}", ctx.matchers);
+                    let head = match a.iter().any(|m| m == "GET") {
+                        true => " HEAD",
+                        false => "",
+                    };
+                    out.insert(first, ind(n, &format!("deny {name} all")));
+                    let line = format!("{name} not method {}{head}", a.join(" "));
+                    out.insert(first, ind(n, &line));
+                    continue;
+                }
+                out.push(ind(n, &ctx.unsupported(d)));
+                close = true;
+            }
+            "auth_jwt" if a0 == "off" => {}
+            "auth_jwt" | "secure_link" => {
+                out.push(ind(n, &ctx.unsupported(d)));
+                close = true;
+            }
             "auth_request" if a0 == "off" => {}
             "auth_request" => {
                 out.push(ind(n, &ctx.unsupported(d)));
@@ -1846,12 +2052,22 @@ fn emit_error_page(
         out.push(ind(n, &todo(d)));
         return;
     }
-    ctx.warn(format!(
-        "line {}: error_page {} approximated with handle_errors (applies to every error status)",
-        d.line,
-        d.args.join(" ")
-    ));
-    out.push(ind(n, "handle_errors {"));
+    let codes = d.args[..d.args.len().saturating_sub(1)].iter();
+    let codes: Vec<&str> = codes
+        .map(String::as_str)
+        .filter(|c| c.parse().is_ok_and(|c: u16| (400..600).contains(&c)))
+        .collect();
+    if codes.is_empty() {
+        return out.push(ind(n, &ctx.unsupported(d)));
+    }
+    if d.args.iter().any(|a| a.starts_with('=')) {
+        ctx.warn(format!(
+            "line {}: error_page {}: the status stays the one of the error",
+            d.line,
+            d.args.join(" ")
+        ));
+    }
+    out.push(ind(n, &format!("handle_errors {} {{", codes.join(" "))));
     if target.starts_with('/') {
         // Use the root of a matching `location = /50x.html { root ...; }` if present.
         let root = dirs
@@ -2160,7 +2376,25 @@ pub fn convert_in(src: &str, base: Option<&Path>) -> Result<Converted, String> {
             _ => vec![],
         };
         for s in all {
-            collect_ports(&mut ctx.ports, n, s.block.as_deref().unwrap_or(&[]));
+            let own = s.block.as_deref().unwrap_or(&[]);
+            collect_ports(&mut ctx.ports, n, own);
+            let on = |d: &Dir| {
+                d.name == "listen" && d.args.iter().any(|a| a == "ssl" || a.ends_with("443"))
+                    || d.name == "ssl" && d.args.first().is_some_and(|a| a == "on")
+            };
+            if own.iter().any(on) {
+                let names = own.iter().filter(|d| d.name == "server_name");
+                let names: Vec<_> = names.flat_map(|d| &d.args).filter(|n| *n != "_").collect();
+                if names.is_empty() {
+                    ctx.tls_names.insert(String::new());
+                }
+                for n in names {
+                    match n.strip_prefix('.') {
+                        Some(r) => ctx.tls_names.extend([r.to_string(), format!("*.{r}")]),
+                        None => ctx.tls_names.extend([n.clone()]),
+                    }
+                }
+            }
             n += 1;
         }
     }
@@ -2329,7 +2563,7 @@ mod tests {
                       upstream h { ip_hash; server z:1; }
                       server { location /a { proxy_pass http://a; } location /b { proxy_pass https://b; } location /h { proxy_pass http://h; } }");
         assert!(
-            c.nginrfile.contains("lb_policy ketama {uri}"),
+            c.nginrfile.contains("lb_policy ketama {orig_uri}"),
             "{}",
             c.nginrfile
         );
@@ -2381,10 +2615,11 @@ mod tests {
     fn certbot_redirect_pattern_dropped() {
         let c = conv(
             "server { if ($host = example.com) { return 301 https://$host$request_uri; }
-                        listen 80; server_name example.com; return 404; }",
+                        listen 80; server_name example.com; return 404; }
+             server { listen 443 ssl; server_name example.com; root /a; }",
         );
         assert!(c.warnings.iter().any(|w| w.contains("only redirected")));
-        assert!(!c.nginrfile.contains("example.com {"));
+        assert!(!c.nginrfile.contains("http://"));
     }
 
     #[test]
@@ -2618,7 +2853,9 @@ mod tests {
         );
         let o = &c.nginrfile;
         assert!(
-            o.contains("\n\tphp_fastcgi unix:/run/php.sock\n\tfile_server\n"),
+            o.contains(
+                "\n\tphp_fastcgi unix:/run/php.sock {\n\t\tpath_info off\n\t}\n\tfile_server\n"
+            ),
             "{o}"
         );
         assert!(
@@ -2660,6 +2897,141 @@ mod tests {
         crate::config::build::load_str(o, "t").unwrap();
     }
 
+    /// Each of these once let somebody in, or lost a site.
+    #[test]
+    fn what_another_review_found() {
+        let has = |src: &str, want: &[&str]| {
+            let c = conv(src);
+            for w in want {
+                assert!(c.nginrfile.contains(w), "no {w:?} in\n{}", c.nginrfile);
+            }
+            let r = crate::config::build::load_str(&c.nginrfile, "t");
+            assert!(r.is_ok(), "{:?}\n{}", r.err(), c.nginrfile);
+            c.nginrfile
+        };
+        // another name is another site
+        has(
+            "http { server { listen 80; server_name old.com; return 301 https://new.com$request_uri; }
+             server { listen 443 ssl; server_name new.com; root /a; } }",
+            &["http://old.com {\n\tredir https://new.com{orig_uri} 301"],
+        );
+        // nobody serves it with TLS here
+        has(
+            "server { listen 80; server_name a.com; return 301 https://$host$request_uri; }",
+            &["http://a.com {\n\tredir "],
+        );
+        // rules around all servers
+        let o = has(
+            "http { deny 1.2.3.4; server { listen 81; root /a; } server { listen 82; root /a; allow all; } }",
+            &[],
+        );
+        assert_eq!(o.matches("deny 1.2.3.4").count(), 1, "{o}");
+        // who may do what
+        has(
+            "server { listen 81; location / { limit_except GET POST { deny all; } proxy_pass http://a; } }",
+            &["@except1 not method GET POST HEAD\n\t\tdeny @except1 all"],
+        );
+        has(
+            r#"server { listen 81; allow 10.0.0.0/8; deny all; if ($http_x_key != "abc") { return 403; } root /a; }"#,
+            &[
+                "@if1 not header X-Key abc\n\tdeny @if1 all\n\t",
+                "allow 10.0.0.0/8",
+            ],
+        );
+        has(
+            "server { listen 81; if ($request_method !~ ^(GET|HEAD)$) { return 405; } if ($host = b.com) { return 301 http://c.com; } root /a; }",
+            &[
+                "not method GET HEAD",
+                "host b.com",
+                "redir @if2 http://c.com 301",
+            ],
+        );
+        for shut in [
+            "auth_jwt x;",
+            "secure_link $arg_a;",
+            "if ($arg_key != abc) { return 403; }",
+            "if ($http_x_key != abc) { set $a 1; return 403; }",
+            "limit_except GET { allow 10.0.0.0/8; deny all; }",
+        ] {
+            has(
+                &format!("server {{ listen 81; location / {{ {shut} proxy_pass http://a; }} }}"),
+                &["\t\tdeny all"],
+            );
+        }
+        // one certificate, and a client that has to show one
+        let c = conv(
+            "server { listen 443 ssl; server_name a.com; ssl_certificate r.pem; ssl_certificate_key r.key;
+             ssl_certificate e.pem; ssl_certificate_key e.key; ssl_client_certificate ca.pem; ssl_verify_client optional;
+             if ($ssl_client_verify != SUCCESS) { return 403; } }",
+        );
+        assert_eq!(c.nginrfile.matches("\ttls ").count(), 1, "{}", c.nginrfile);
+        assert!(
+            c.nginrfile.contains("mode require_and_verify"),
+            "{}",
+            c.nginrfile
+        );
+        // a server that only answers, and a location that does beside those in it
+        let o = has(
+            "server { listen 81; return 403; location /pub { proxy_pass http://a; } }",
+            &["respond 403"],
+        );
+        assert!(!o.contains("/pub"), "{o}");
+        has(
+            "server { listen 81; location ^~ /w { location = /w/dav { return 301 /dav; } return 301 /index.php; } }",
+            &[
+                "location = /w/dav {",
+                "location /w {\n\t\t\tredir /index.php 301",
+            ],
+        );
+        // PHP: only what the pattern takes, and the check that the file is there
+        let o = has(
+            r"server { listen 81; root /a; location ~ \.php(?:$|/) { try_files $fastcgi_script_name =404; fastcgi_pass p:9000; } }",
+            &["php_fastcgi p:9000"],
+        );
+        assert!(
+            !o.contains("try_files $") && !o.contains("path_info"),
+            "{o}"
+        );
+        // a page for each status
+        has(
+            "server { listen 81; root /a; error_page 404 /404.html; error_page 500 502 /50x.html; }",
+            &[
+                "handle_errors 404 {\n\t\trewrite /404.html",
+                "handle_errors 500 502 {\n\t\trewrite /50x.html",
+            ],
+        );
+    }
+
+    #[test]
+    fn an_open_place_in_a_closed_site() {
+        crate::init_crypto();
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("users");
+        std::fs::write(&file, "al:$2y$05$abc\n").unwrap();
+        let f = file.display();
+        let c = conv(&format!(
+            "server {{ listen 81; auth_basic x; auth_basic_user_file {f}; location / {{ proxy_pass http://a; }}
+             location /open {{ auth_basic off; proxy_pass http://a; }} location /b {{ proxy_pass http://b; }} }}"
+        ));
+        let o = &c.nginrfile;
+        assert_eq!(o.matches("\t\tbasic_auth").count(), 2, "{o}");
+        let open = o.split("location /open {").nth(1).unwrap();
+        assert!(
+            !open.split("location").next().unwrap().contains("auth"),
+            "{o}"
+        );
+        // without `location /` nothing may be lost
+        let c = conv(&format!(
+            "server {{ listen 81; root /a; auth_basic x; auth_basic_user_file {f}; location /open {{ auth_basic off; }} }}"
+        ));
+        assert!(c.nginrfile.contains("\n\tbasic_auth") && !c.warnings.is_empty());
+        // a file alone asks nobody
+        let c = conv(&format!(
+            "server {{ listen 81; root /a; auth_basic_user_file {f}; location /admin {{ auth_basic x; }} }}"
+        ));
+        assert!(!c.nginrfile.contains("\n\tbasic_auth"), "{}", c.nginrfile);
+    }
+
     #[test]
     fn unknown_and_unsupported_directives() {
         let c = conv(
@@ -2680,13 +3052,12 @@ mod tests {
             "{o}"
         );
         assert!(
-            o.contains("# TODO nginx: if ($http_user_agent ~ bot) { return 403; }"),
+            o.contains("\t@if1 header_regexp User-Agent bot\n\tdeny @if1 all\n"),
             "{o}"
         );
         for w in [
             "proxy_cache_valid",
             "@fallback",
-            "`if`",
             "include snippets/ssl.conf",
         ] {
             assert!(
@@ -2780,12 +3151,11 @@ mod tests {
             "\trate_limit 10r/s burst 20",
             "\tallow 10.0.0.0/8\n\tdeny all",
             "\tlog {\n\t\toutput file /var/log/x.log\n\t}",
-            "\thandle_errors {\n\t\troot * /usr/share/nginx/html\n\t\trewrite /50x.html\n\t\tfile_server\n\t}",
+            "\thandle_errors 500 502 {\n\t\troot * /usr/share/nginx/html\n\t\trewrite /50x.html\n\t\tfile_server\n\t}",
         ] {
             assert!(o.contains(l), "missing {l:?} in\n{o}");
         }
         assert!(c.warnings.iter().any(|w| w.contains("htpasswd")));
-        assert!(c.warnings.iter().any(|w| w.contains("error_page")));
         assert!(!c.warnings.iter().any(|w| w.contains("applies both")));
         let c =
             conv("server { listen 80; deny all; location /a { location /a/b { allow all; } } }");
