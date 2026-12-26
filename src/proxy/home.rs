@@ -125,6 +125,31 @@ impl Allowed {
         let name = name.clone();
         Ok(Allowed { name, key })
     }
+
+    /// One that was made by a command. None if the file does not hold what it should.
+    pub fn saved(t: &crate::saved::Tunnel) -> Option<Allowed> {
+        let h = t.hash.strip_prefix("sha256:").filter(|h| h.is_ascii())?;
+        let mut key = Digest::default();
+        if h.len() != 2 * key.len() || !good_name(&t.name) {
+            return None;
+        }
+        for (i, b) in key.iter_mut().enumerate() {
+            *b = u8::from_str_radix(&h[2 * i..2 * i + 2], 16).ok()?;
+        }
+        let name = t.name.clone();
+        Some(Allowed { name, key })
+    }
+}
+
+/// A new key, and what is saved of it.
+pub fn create(name: &str) -> Result<(String, crate::saved::Tunnel), String> {
+    let mut b = [0u8; 32];
+    aws_lc_rs::rand::fill(&mut b).map_err(|_| "no random numbers")?;
+    let hex = |b: &[u8]| b.iter().map(|b| format!("{b:02x}")).collect::<String>();
+    let key = hex(&b);
+    let hash = format!("sha256:{}", hex(&hash(&key)));
+    let name = name.to_string();
+    Ok((key, crate::saved::Tunnel { name, hash }))
 }
 
 /// A connection from home.
@@ -713,6 +738,20 @@ mod tests {
         ] {
             assert!(home(server, name, to, key).is_err(), "{server} {name} {to}");
         }
+    }
+
+    #[test]
+    fn a_made_key_is_the_saved_one() {
+        let (key, mut t) = create("home").unwrap();
+        assert!(good_key(&key).is_ok() && !t.hash.contains(&key));
+        assert!(Allowed::saved(&t).unwrap().key == hash(&key));
+        for bad in ["", "sha256:", "sha256:zz", &t.hash[..70], &t.hash[7..]] {
+            let hash = bad.to_string();
+            let name = t.name.clone();
+            assert!(Allowed::saved(&crate::saved::Tunnel { name, hash }).is_none());
+        }
+        t.name = "a b".into();
+        assert!(Allowed::saved(&t).is_none());
     }
 
     #[test]

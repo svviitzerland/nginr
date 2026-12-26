@@ -8,27 +8,41 @@ This is experimental, so how it is set up may still change.
 
 You install [nginr on both machines](install.md), and `cloud.example.com` points at the server.
 
-1. **On the server** make a key with `openssl rand -hex 32` and write it into the Nginrfile, then run `nginr reload`:
+1. **On the server**, where nginr is running, add the site:
 
-   ```nginr
-   {
-   	tunnel home 0123456789abcdef0123456789abcdef
-   }
-
-   cloud.example.com {
-   	reverse_proxy tunnel/home
-   }
+   ```sh
+   nginr site add cloud.example.com tunnel/home
    ```
 
-   Use your own key. To keep it out of the file, write `{$TUNNEL_KEY}` and set it in the environment of nginr.
+   It makes a key and shows the command for the other side. The key is only shown then.
 
-2. **At home** say where the app is. There is no Nginrfile:
+2. **At home** run that command with the port of your app. There is no Nginrfile:
 
    ```sh
    NGINR_TUNNEL_KEY=<the key> nginr tunnel cloud.example.com --name home --to localhost:8080
    ```
 
 It says `connected` and the site is online. `--to` can also be another machine at home, such as `192.168.1.20:8123`.
+
+If you lost the key, remove the site with `nginr site remove cloud.example.com` and add it again. The key ends with the last site that was added for it.
+
+### In the Nginrfile
+
+The same without `nginr site add`, for example to add a login or limits. Make a key with `openssl rand -hex 32`, write it into the Nginrfile and run `nginr reload`:
+
+```nginr
+{
+	tunnel home 0123456789abcdef0123456789abcdef
+}
+
+cloud.example.com {
+	reverse_proxy tunnel/home
+}
+```
+
+Use your own key. To keep it out of the file, write `{$TUNNEL_KEY}` and set it in the environment of nginr. The command at home is the same.
+
+### Start it with the machine
 
 To start it with the machine at home, put this into `/etc/systemd/system/nginr-tunnel.service` and run `sudo systemctl enable --now nginr-tunnel`:
 
@@ -59,7 +73,7 @@ reverse_proxy tunnel/home tunnel/office {
 
 * Visitors see the address of the server and never the one at home. The app finds the address of the visitor in `X-Forwarded-For`
 * The way between both machines is encrypted. The server opens HTTPS to pass a request on, so it can read what goes through, like any reverse proxy. Use a server that you trust
-* Whoever has the key can answer for the app, so treat it like a password. A key that you change or take out ends its connections with the next reload
+* Whoever has the key can answer for the app, so treat it like a password. A key that you change or take out ends its connections, with the next reload if it is in the Nginrfile
 * The server can only reach what `--to` names, and nothing else at home
 * The tunnel uses the HTTPS port of the server, so there is no other port to open
 * If the connection is lost, home connects again by itself. Until then visitors get an error, after a few seconds or up to 25 if the line went silent, and [`notify`](notify.md) can tell you

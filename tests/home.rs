@@ -537,3 +537,64 @@ fn what_a_config_may_not_say() {
         "{{\n\ttunnel {KEY}\n}}\n:8080 {{\n\trespond hi\n}}"
     ));
 }
+
+/// One command on the server and the one it shows at home. The Nginrfile knows neither.
+#[tokio::test(flavor = "multi_thread")]
+async fn by_command() {
+    let out = Outside::start("", "\trespond \"the file\"").await;
+    let port = free_port();
+    let _app = app(port).await;
+    let site = |args: &[&str]| {
+        let mut c = nginr();
+        c.arg("site").args(args);
+        c.arg("--address").arg(format!("localhost:{}", out.admin));
+        let o = c.output().unwrap();
+        let said = [o.stdout, o.stderr].concat();
+        (o.status.success(), String::from_utf8(said).unwrap())
+    };
+    // on ports that nothing listened on until now
+    let https = free_port();
+    let name = format!("https://localhost:{https}");
+    let (ok, said) = site(&["add", &name, "tunnel/home"]);
+    assert!(ok, "{said}");
+    let line = said.lines().find(|l| l.contains("NGINR_TUNNEL_KEY="));
+    let line = line.unwrap_or_else(|| panic!("{said}")).trim();
+    let line = line.strip_prefix("NGINR_TUNNEL_KEY=").unwrap();
+    let (key, rest) = line.split_once(' ').unwrap();
+    let want = format!("nginr tunnel localhost:{https} --name home --to localhost:3000");
+    assert_eq!(rest, want);
+    let saved = || std::fs::read_to_string(out.path("data/saved.json")).unwrap();
+    assert!(!saved().contains(key) && saved().contains("sha256:"));
+
+    let _home = out.home("home", key, port);
+    let ca = std::fs::read(out.path("data/pki/authorities/local/root.crt")).unwrap();
+    let ca = reqwest::Certificate::from_pem(&ca).unwrap();
+    let web = reqwest::Client::builder().add_root_certificate(ca);
+    let web = web.pool_max_idle_per_host(0).build().unwrap();
+    let is = async |text: &str| match web.get(&name).send().await {
+        Ok(r) => r.text().await.is_ok_and(|t| t == text),
+        Err(_) => false,
+    };
+    wait("the app at home", async || is("hello from home").await).await;
+    out.command("reload");
+    assert!(is("hello from home").await, "{}", out.said());
+
+    // a second site takes the same tunnel, and there is no new key to show
+    let second = format!("http://localhost:{}", free_port());
+    let (ok, said) = site(&["add", &second, "tunnel/home"]);
+    assert!(ok && !said.contains("KEY"), "{said}");
+    let (ok, said) = site(&["add", "http://x.localhost", "tunnel/Home"]);
+    assert!(!ok && said.contains("name of a tunnel"), "{said}");
+
+    // the key ends with the last site that uses it
+    assert!(site(&["remove", &name]).0);
+    assert!(saved().contains("sha256:"));
+    let r = web.get(&second).send().await.unwrap();
+    assert_eq!(r.text().await.unwrap(), "hello from home");
+    assert!(site(&["remove", &second]).0);
+    assert!(!saved().contains("sha256:"));
+    wait("the end of the key", async || {
+        out.said().contains("its key is not in the config anymore")
+    })
+    .await;
+}

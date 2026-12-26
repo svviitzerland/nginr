@@ -16,6 +16,18 @@
   const RUN = ['Start it', [['Terminal', 'nginr run']]];
   const site = (text, hot = 'reverse_proxy') => ['Write the Nginrfile', [['Nginrfile', text, [hot]]]];
 
+  // one app can be added by a command or in the file. The command needs an nginr that runs,
+  // so what comes before it is another list, and the card with the choice stays where it is
+  const CHOICE = ['Command', 'Nginrfile'];
+  const START = 'touch Nginrfile\nnginr run';
+  const either = (names, command, file) => {
+    const files = [['Terminal', `# in another terminal\n${command}`, ['nginr site add']], ['Nginrfile', file, ['reverse_proxy']]];
+    return [
+      [['Install nginr and start it', [['Terminal', `${INSTALL[1][0][1]}\n\n${START}`]]], dns(...names), [names[1] ? 'Add your apps' : 'Add your app', files, CHOICE]],
+      [INSTALL, dns(...names), [names[1] ? 'Add your apps' : 'Add your app', files, CHOICE], RUN],
+    ];
+  };
+
   // the same choice in the three places it can be written
   const share = (line, label, value, hot) => [['Say how to share', [
     ['Nginrfile', `app.example.com {\n\treverse_proxy app1:3000 app2:3000 app3:3000 {\n\t\tlb_policy ${line}\n\t\thealth_uri /health\n\t}\n}`, ['lb_policy'], 'nginr reload'],
@@ -101,14 +113,14 @@
         names: [null, 'app', null], deeds: ['plain', 'chat'],
         says: 'The certificate comes by itself and renews itself.',
         pick: up => up[0],
-        steps: [INSTALL, dns('app.example.com'), site('app.example.com {\n\treverse_proxy localhost:3000\n}'), RUN],
+        either: either(['app.example.com'], 'nginr site add \\\n  app.example.com localhost:3000', 'app.example.com {\n\treverse_proxy localhost:3000\n}'),
       },
       more: {
         lede: 'Any number of apps on one server. Each has its own name and its own certificate.',
         names: ['app', 'blog', 'wiki'], deeds: ['plain', 'chat'], paint: true,
         says: 'The name in the address says which app it is.',
         pick: (up, v, me) => up[(me.turn += 1) % up.length],
-        steps: [INSTALL, dns('app.example.com', 'blog.example.com', 'wiki.example.com'), site('app.example.com {\n\treverse_proxy localhost:3000\n}\n\nblog.example.com {\n\treverse_proxy localhost:4000\n}\n\nwiki.example.com {\n\treverse_proxy localhost:5000\n}'), RUN],
+        either: either(['app.example.com', 'blog.example.com', 'wiki.example.com'], 'nginr site add \\\n  app.example.com localhost:3000\n\nnginr site add \\\n  blog.example.com localhost:4000\n\nnginr site add \\\n  wiki.example.com localhost:5000', 'app.example.com {\n\treverse_proxy localhost:3000\n}\n\nblog.example.com {\n\treverse_proxy localhost:4000\n}\n\nwiki.example.com {\n\treverse_proxy localhost:5000\n}'),
       },
       path: {
         lede: 'One name for everything. What comes after the slash decides which app answers.',
@@ -121,14 +133,26 @@
         lede: 'Your app runs at home, behind a router. Visitors reach it through your server, and you open no port.',
         names: [], deeds: ['knock', 'cut'], home: true, docs: 'tunnel',
         says: 'Home calls your server and stays connected. Visitors come in through that line.',
-        steps: [
-          [...INSTALL, null, BOTH],
-          [...dns('app.example.com'), null, SERVER],
-          ['Make a key', [['Terminal', 'openssl rand -hex 32']], null, SERVER],
-          ['Write the Nginrfile', [['Nginrfile', '{\n\ttunnel home <the key>\n}\n\napp.example.com {\n\treverse_proxy tunnel/home\n}', ['tunnel', 'reverse_proxy']]], null, SERVER],
-          [...RUN, null, SERVER],
-          ['Connect from home', [['Terminal', 'NGINR_TUNNEL_KEY=<the key> \\\n  nginr tunnel app.example.com \\\n  --name home --to localhost:8080', ['nginr tunnel']]], null, HOME],
-        ],
+        either: (files => [
+          [
+            [...INSTALL, null, BOTH],
+            [...dns('app.example.com'), null, SERVER],
+            ['Start it', [['Terminal', START]], null, SERVER],
+            ['Add the tunnel', files, CHOICE, SERVER],
+            ['Run what it shows you', [['Terminal', 'NGINR_TUNNEL_KEY=<the key> \\\n  nginr tunnel app.example.com \\\n  --name home --to localhost:3000', ['nginr tunnel']]], null, HOME],
+          ],
+          [
+            [...INSTALL, null, BOTH],
+            [...dns('app.example.com'), null, SERVER],
+            ['Make a key', [['Terminal', 'openssl rand -hex 32']], null, SERVER],
+            ['Add the tunnel', files, CHOICE, SERVER],
+            [...RUN, null, SERVER],
+            ['Connect from home', [['Terminal', 'NGINR_TUNNEL_KEY=<the key> \\\n  nginr tunnel app.example.com \\\n  --name home --to localhost:3000', ['nginr tunnel']]], null, HOME],
+          ],
+        ])([
+          ['Terminal', '# in another terminal\nnginr site add \\\n  app.example.com tunnel/home', ['nginr site add']],
+          ['Nginrfile', '{\n\ttunnel home <the key>\n}\n\napp.example.com {\n\treverse_proxy tunnel/home\n}', ['tunnel', 'reverse_proxy']],
+        ]),
       },
     },
     'ai-gateway': {
@@ -175,7 +199,7 @@
     });
   };
   let kind = 0;
-  const cards = (to, steps) => {
+  const cards = (to, steps, again) => {
     to.replaceChildren();
     const after = [];
     steps.forEach(([title, files, names, where], i) => {
@@ -217,7 +241,16 @@
         const all = names.map((n, k) => {
           const b = make('button', '', n);
           b.type = 'button';
-          b.addEventListener('click', () => { kind = k; press(all, b); put(k); });
+          b.addEventListener('click', () => {
+            const before = b.getBoundingClientRect().top;
+            kind = k;
+            if (!again) { press(all, b); put(k); return; }
+            // other steps around it, and the button stays under the finger
+            again();
+            const me = [...to.querySelectorAll('.paper .tabs button')].find(x => x.textContent === n);
+            me.focus({ preventScroll: true });
+            scrollBy({ top: me.getBoundingClientRect().top - before, behavior: 'instant' });
+          });
           return b;
         });
         tabs.append(...all);
@@ -568,7 +601,8 @@
     buttons(me);
     says.textContent = use.says;
     $('[data-lede]').textContent = use.lede;
-    cards($('[data-steps]'), use.steps);
+    const list = () => cards($('[data-steps]'), use.either ? use.either[Math.min(kind, 1)] : use.steps, use.either && list);
+    list();
     document.querySelectorAll('[data-only]').forEach(e => { e.hidden = !e.dataset.only.split(' ').includes(name); });
     const docs = $('[data-docs]');
     if (docs) docs.href = `../docs/#${use.docs || page.dataset.use}`;

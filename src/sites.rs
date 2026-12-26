@@ -4,9 +4,10 @@
 //! are and never read as text, so nothing somebody types becomes another directive.
 
 use crate::ai::manage::sites as with_ai;
-use crate::config::build::{Runtime, parse_address};
+use crate::config::build::{GlobalOptions, Runtime, parse_address};
 use crate::config::parser::{Node, SiteBlock};
-use crate::saved::{Login, Site, change};
+use crate::proxy::home;
+use crate::saved::{Login, Saved, Site, change};
 use crate::server::Server;
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -50,10 +51,19 @@ fn clean(s: &str) -> String {
     s.escape_debug().to_string()
 }
 
-/// `localhost:3000` or `https://10.0.0.5:8443`. No path and no unix socket: behind one of
+/// `localhost:3000`, `https://10.0.0.5:8443` or `tunnel/home`. No path and no unix socket: behind one of
 /// those can be the whole machine.
 fn good_upstream(u: &str, admin: Option<&str>) -> Result<(), String> {
     let bad = || format!("'{}' is not an address such as localhost:3000", clean(u));
+    if let Some(name) = u.strip_prefix(home::PREFIX) {
+        return match home::good_name(name) {
+            true => Ok(()),
+            false => Err(format!(
+                "'{}' can not be the name of a tunnel. It takes small letters, digits and -",
+                clean(name)
+            )),
+        };
+    }
     let host = u.strip_prefix("http://").or(u.strip_prefix("https://"));
     let host = host.unwrap_or(u);
     let fits = |c: char| c.is_ascii_alphanumeric() || ".-_:[]".contains(c);
@@ -99,6 +109,10 @@ pub fn good_user(u: &str) -> Result<(), String> {
 }
 
 impl Site {
+    fn tunnels(&self) -> impl Iterator<Item = &str> {
+        self.to.iter().filter_map(|u| u.strip_prefix(home::PREFIX))
+    }
+
     pub fn check(&self, admin: Option<&str>) -> Result<(), String> {
         good_address(&self.address)?;
         match self.kind.as_str() {
@@ -200,7 +214,12 @@ fn host_of(a: &str) -> String {
 }
 
 /// The saved sites as a config has them. One whose address the file has too is left out.
-pub fn blocks(all: &[Site], doc: &[SiteBlock], admin: Option<&str>) -> Vec<SiteBlock> {
+pub fn blocks(all: &[Site], doc: &[SiteBlock], global: &GlobalOptions) -> Vec<SiteBlock> {
+    let missing = |s: &Site| {
+        let mut names = s.tunnels();
+        let gone = names.find(|n| !global.tunnels.iter().any(|t| t.name == *n));
+        gone.map(str::to_string)
+    };
     let taken: Vec<String> = doc
         .iter()
         .flat_map(|s| s.addresses.iter().map(|a| host_of(a)))
@@ -212,8 +231,13 @@ pub fn blocks(all: &[Site], doc: &[SiteBlock], admin: Option<&str>) -> Vec<SiteB
                 "the saved site {} is in the Nginrfile too, that one counts",
                 s.address
             );
-        } else if let Err(e) = s.check(admin) {
+        } else if let Err(e) = s.check(global.admin.as_deref()) {
             tracing::error!("the saved site {} is left out: {e}", s.address);
+        } else if let Some(t) = missing(s) {
+            tracing::error!(
+                "the saved site {} is left out: there is no tunnel {t} anymore",
+                s.address
+            );
         } else {
             out.push(s.block());
         }
@@ -280,6 +304,9 @@ struct New {
     login: Option<NewLogin>,
     #[serde(default)]
     off: bool,
+    /// Whoever asks shows the key of a new tunnel, which nobody can read again.
+    #[serde(default)]
+    shows_key: bool,
     /// The address it had until now. Without it this is a new site.
     #[serde(default)]
     was: Option<String>,
@@ -339,7 +366,8 @@ pub async fn put(server: &Arc<Server>, body: &[u8]) -> Result<Value, String> {
     }
     let address = new.address.clone();
     let was = n.was;
-    change(server, |s, _| {
+    let shows = n.shows_key;
+    let made = change(server, |s, _| {
         s.sites.retain(|o| Some(&o.address) != was.as_ref());
         if s.sites
             .iter()
@@ -350,13 +378,37 @@ pub async fn put(server: &Arc<Server>, body: &[u8]) -> Result<Value, String> {
         if s.sites.len() >= 1000 {
             return Err("that are too many sites".into());
         }
+        let mut made = Vec::new();
+        for name in new.tunnels() {
+            let has = s.tunnels.iter().any(|t| t.name == name);
+            if has || rt.global.tunnels.iter().any(|t| t.name == name) {
+                continue;
+            }
+            if !shows {
+                return Err(format!(
+                    "there is no tunnel {name}. `nginr site add {} tunnel/{name}` on the server makes one and shows its key",
+                    new.address
+                ));
+            }
+            let (key, t) = home::create(name)?;
+            s.tunnels.push(t);
+            made.push(json!({"name": name, "key": key}));
+        }
         s.sites.push(new);
         s.sites.sort_by(|a, b| a.address.cmp(&b.address));
-        Ok(())
+        tidy(s);
+        Ok(made)
     })
     .await?;
     let rt = server.current.load();
-    Ok(json!({"url": crate::ai::manage::url(&rt, &address)}))
+    Ok(json!({"url": crate::ai::manage::url(&rt, &address), "tunnels": made}))
+}
+
+/// The key of a tunnel ends with the last site that it was made for.
+fn tidy(s: &mut Saved) {
+    let sites = &s.sites;
+    s.tunnels
+        .retain(|t| sites.iter().any(|o| o.tunnels().any(|n| n == t.name)));
 }
 
 pub async fn remove(server: &Arc<Server>, address: &str) -> Result<Value, String> {
@@ -364,7 +416,10 @@ pub async fn remove(server: &Arc<Server>, address: &str) -> Result<Value, String
         let n = s.sites.len();
         s.sites.retain(|o| o.address != address);
         match n != s.sites.len() {
-            true => Ok(json!({"removed": address})),
+            true => {
+                tidy(s);
+                Ok(json!({"removed": address}))
+            }
             false => Err(format!(
                 "there is no site {} that was added by a command. What the Nginrfile has is changed there",
                 clean(address)
@@ -424,10 +479,15 @@ mod tests {
             "10.0.0.5:8080",
             "[::1]:3000",
             "https://a.com",
+            "tunnel/home",
         ] {
             assert_eq!(good_upstream(u, admin), Ok(()), "{u}");
         }
         for u in [
+            "tunnel/",
+            "tunnel/a b",
+            "tunnel/../x",
+            "tunnel/home:80",
             "",
             "app",
             "unix//var/run/docker.sock",

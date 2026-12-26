@@ -80,6 +80,8 @@ nginr site list
 nginr site remove app.example.com
 ```
 
+`nginr site add cloud.example.com tunnel/home` shows [an app at home](tunnel.md).
+
 ## What keeps it safe
 
 - It works only with HTTPS, or on the machine itself.

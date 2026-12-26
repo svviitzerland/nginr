@@ -37,6 +37,9 @@ pub struct Saved {
     pub models: Vec<Model>,
     #[serde(default)]
     pub sites: Vec<Site>,
+    /// Those that came with a site. They go with the last one that uses them.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tunnels: Vec<Tunnel>,
     /// Who may use the web interface.
     #[serde(default)]
     pub people: Vec<Person>,
@@ -107,6 +110,13 @@ pub struct Site {
     pub login: Option<Login>,
     #[serde(default)]
     pub off: bool,
+}
+
+/// Only the hash of the key is here.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Tunnel {
+    pub name: String,
+    pub hash: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

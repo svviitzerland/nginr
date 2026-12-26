@@ -76,6 +76,7 @@ pub enum Site {
     /// Put an app on the internet: `nginr site add app.example.com localhost:3000`
     ///
     /// The certificate comes by itself. Several apps share the work.
+    /// `tunnel/home` is an app at home, and this says what to run there (experimental).
     Add {
         site: String,
         /// Where the app is
@@ -501,9 +502,14 @@ pub fn site(c: Site) -> i32 {
         } => {
             let kind = if redirect { "redirect" } else { "proxy" };
             let body = json!({"address": site, "kind": kind, "to": to, "firewall": waf,
-                "allow": allow, "rate": rate});
-            ask(&address, "POST", "/sites", body)
-                .map(|v| println!("✓ {}", v["url"].as_str().unwrap_or("")))
+                "allow": allow, "rate": rate, "shows_key": true});
+            ask(&address, "POST", "/sites", body).map(|v| {
+                let url = v["url"].as_str().unwrap_or("");
+                println!("✓ {url}");
+                for t in v["tunnels"].as_array().into_iter().flatten() {
+                    at_home(url, t);
+                }
+            })
         }
         Site::Remove { site, address } => {
             let path = format!("/sites?name={}", encoded(&site));
@@ -529,6 +535,18 @@ pub fn site(c: Site) -> i32 {
             }
         }),
     })
+}
+
+/// What to run where the app is.
+fn at_home(url: &str, t: &Value) {
+    let [name, key] = ["name", "key"].map(|k| t[k].as_str().unwrap_or(""));
+    // it calls over HTTPS, and a name for many is none to call
+    let server = url.strip_prefix("https://").filter(|h| !h.contains('*'));
+    let server = server.unwrap_or("<a name of this server>");
+    println!(
+        "\nRun this at home, with the port of your app. The key is only shown now.\n\n  \
+         NGINR_TUNNEL_KEY={key} nginr tunnel {server} --name {name} --to localhost:3000\n"
+    );
 }
 
 pub fn ui(c: Ui) -> i32 {

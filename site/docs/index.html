@@ -238,19 +238,23 @@ reverse_proxy unix//run/app.sock</code></pre>
 </details>
 </section><section id="tunnel" data-also="tunnel home router nat cgnat cloudflared ngrok frp vps homelab"><h2>Tunnel to an app at home <sup class="flag">Experimental</sup></h2>
 <p class="lead">Show an app that runs behind your router. You open no port at home.</p>
-<p>You need nginr on a server that everybody can reach, and nginr at home. Make one key for both with <code>openssl rand -hex 32</code>.</p>
-<p>On the server:</p>
+<p>You need nginr on a server that everybody can reach, and nginr at home.</p>
+<p>On the server, where nginr is running:</p>
+<pre><code>nginr site add cloud.example.com tunnel/home</code></pre>
+<p>It makes a key and shows the command for the other side. Run that at home, with the port of your app:</p>
+<pre><code>NGINR_TUNNEL_KEY=&lt;the key&gt; nginr tunnel cloud.example.com --name home --to localhost:8080</code></pre>
+<details id="tunnel-nginrfile"><summary>In the Nginrfile</summary>
+<p>Make a key with <code>openssl rand -hex 32</code> and write it down here. The command at home is the same.</p>
 <pre><code>{
 	tunnel home {$TUNNEL_KEY}
 }
 cloud.example.com {
 	reverse_proxy tunnel/home
 }</code></pre>
-<p>At home:</p>
-<pre><code>NGINR_TUNNEL_KEY=&lt;the key&gt; nginr tunnel cloud.example.com --name home --to localhost:8080</code></pre>
+</details>
 <details id="tunnel-good-to-know"><summary>Good to know</summary>
 <p>Visitors see the address of the server and never the one at home. The server passes requests on and can read them, like any reverse proxy, so use one that you trust.</p>
-<p>The server reaches only what <code>--to</code> names. A key that you change or take out ends its connections with the next reload.</p>
+<p>The server reaches only what <code>--to</code> names. The key is only shown once. If you lost it, remove the site with <code>nginr site remove</code> and add it again.</p>
 <p>HTTP and WebSockets go through it. <code>tcp/</code> and <code>udp/</code> sites do not (yet).</p>
 </details>
 <p><a href="../reverse-proxy/?with=tunnel">See how it works</a> or read the <a href="https://github.com/svviitzerland/nginr/blob/main/docs/tunnel.md">full guide</a></p>
@@ -993,7 +997,7 @@ nginr ui list</code></pre>
 nginr site list
 nginr site remove app.example.com</code></pre>
 <details id="site-command-options"><summary>Options</summary>
-<p>Name several apps and they share the work. <code>--waf</code> turns the firewall on, <code>--rate 20r/s</code> sets a limit, <code>--allow 10.0.0.0/8</code> lets only that network in and <code>--redirect</code> sends visitors to a URL. If the Nginrfile has the same address, the Nginrfile counts.</p>
+<p>Name several apps and they share the work. <code>--waf</code> turns the firewall on, <code>--rate 20r/s</code> sets a limit, <code>--allow 10.0.0.0/8</code> lets only that network in and <code>--redirect</code> sends visitors to a URL. If the Nginrfile has the same address, the Nginrfile counts. With <code>tunnel/home</code> as the app it shows <a href="#tunnel">an app at home</a>.</p>
 </details>
 </section><section id="plugins" data-also="extension wasm webassembly add"><h2>Plugins <sup class="flag">Experimental</sup></h2>
 <p class="lead">What only some people need comes as a plugin.</p>

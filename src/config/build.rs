@@ -839,14 +839,28 @@ fn site_tls(site: &SiteBlock) -> Result<Option<SiteTls>, String> {
 }
 
 pub fn build(mut doc: Document, source: String) -> Result<Runtime, String> {
-    let global = parse_global(&doc.global)?;
+    let mut global = parse_global(&doc.global)?;
+    let saved = crate::saved::Saved::load(&global.storage)?;
+    for t in &saved.tunnels {
+        // the key in the file counts
+        if global.tunnels.iter().any(|g| g.name == t.name) {
+            continue;
+        }
+        match crate::proxy::home::Allowed::saved(t) {
+            Some(a) => global.tunnels.push(a),
+            None => tracing::error!(
+                "the saved tunnel {:?} is left out, its key is broken",
+                t.name
+            ),
+        }
+    }
     let apps = crate::apps::version();
     // last: a host the file serves stays with the file
     let found = crate::apps::sites(&global, &doc.snippets, &doc.sites);
     doc.sites.extend(found);
     let mut b = BuildCtx::new(global.clone());
-    b.saved = crate::saved::Saved::load(&global.storage)?;
-    let more = crate::sites::blocks(&b.saved.sites, &doc.sites, global.admin.as_deref());
+    b.saved = saved;
+    let more = crate::sites::blocks(&b.saved.sites, &doc.sites, &global);
     doc.sites.extend(more);
     let mut listeners: BTreeMap<SocketAddr, ListenerCfg> = BTreeMap::new();
     let mut udp: BTreeMap<SocketAddr, Arc<UdpProxy>> = BTreeMap::new();
