@@ -353,7 +353,7 @@ fn listeners<'a>(
             }
             tls = Some(good).filter(|g| !g.is_empty());
         }
-        let mut client_ca = None;
+        let (mut client_ca, mut nobody_known) = (None, None);
         if protocol == "HTTPS" {
             let front = &g["spec"]["tls"]["frontend"];
             let one = items(&front["perPort"]).find(|p| p["port"] == l["port"]);
@@ -379,7 +379,10 @@ fn listeners<'a>(
                     }
                     Ok(f) if !good.is_empty() => client_ca = Some((f, "require_and_verify")),
                     // nobody gets in rather than everybody
-                    _ => tls = None,
+                    _ => {
+                        tls = None;
+                        nobody_known = Some("no authority for clients can be used".to_string());
+                    }
                 }
             }
         }
@@ -418,7 +421,7 @@ fn listeners<'a>(
         } else if host.as_deref().is_some_and(|h| check_host(h).is_err()) {
             Some(("UnsupportedValue", "that is no hostname".into()))
         } else {
-            None
+            nobody_known.map(|e| ("NoValidCACertificate", e))
         };
         let good = accepted.is_none() && tls.is_some();
         let name = l["name"].as_str().unwrap_or("");
@@ -605,6 +608,13 @@ fn options(b: &Backend, l: &Listener, mut opts: Vec<Node>, transport: &[Node]) -
         if let Some(Tls::Files(c, k)) = &l.client {
             let (c, k) = (c.to_string_lossy(), k.to_string_lossy());
             all.push(set("tls_client_auth", &[&c, &k]));
+        }
+        // the app hears the name that was asked for, and not the address of its pod
+        if !opts
+            .iter()
+            .any(|o| o.name == "header_up" && o.args.first().is_some_and(|a| a == "Host"))
+        {
+            opts.push(set("header_up", &["Host", "{hostport}"]));
         }
     }
     if !all.is_empty() {
@@ -1005,6 +1015,12 @@ fn http(
     Ok(out)
 }
 
+/// Whether nginr ends the TLS of a listener.
+fn ends(l: &Listener) -> bool {
+    let all = l.tls.as_deref().unwrap_or_default();
+    all.iter().any(|t| !matches!(t, Tls::None))
+}
+
 /// The certificate for a name, among those of a listener.
 fn fitting<'a>(all: &'a [Tls], host: Option<&str>) -> Option<&'a Tls> {
     let (Some(host), [_, _, ..]) = (host, all) else {
@@ -1203,7 +1219,7 @@ pub(super) fn found(c: &Cluster, cfg: &Cfg, dir: &Path) -> Found {
         let programmed = match (good, may) {
             (true, _) => "Programmed",
             (_, true) => "ListenersNotValid",
-            _ => "Invalid",
+            _ => "NotAllowed",
         };
         let all: Vec<Value> = own.iter().map(|l| tell(l)).collect();
         f.status.push((
@@ -1240,8 +1256,16 @@ pub(super) fn found(c: &Cluster, cfg: &Cfg, dir: &Path) -> Found {
                 None => json!({"type": "Hostname", "value": v["hostname"]}),
             })
             .collect();
+        let params = !g["spec"]["infrastructure"]["parametersRef"].is_null();
+        let accepted = match params {
+            true => {
+                let e = "nginr has no parameters for a Gateway";
+                condition("Accepted", false, "InvalidParameters", e, g)
+            }
+            false => condition("Accepted", good || all, why, "", g),
+        };
         let mut conditions = vec![
-            condition("Accepted", good || all, why, "", g),
+            accepted,
             condition(
                 "Programmed",
                 good,
@@ -1432,10 +1456,23 @@ fn serve(
     }
     let mut rules = items(&r.v["spec"]["rules"]);
     let all = backends(e, r.kind, &r.key.0, rules.next().unwrap_or(&Value::Null));
+    let mut plain = false;
     let shares: Vec<Share> = all
         .into_iter()
-        .filter_map(|(w, _, b)| Some((w, b.ok()?.ups)))
+        .filter_map(|(w, _, b)| {
+            let b = b.ok()?;
+            // what nginr has opened never goes on in the clear if a policy asks for TLS
+            let secret = l.protocol == "TLS" && b.scheme == "https://" && ends(l);
+            plain |= secret;
+            (!secret).then_some((w, b.ups))
+        })
         .collect();
+    if plain {
+        f.errors.push(format!(
+            "{}/{}: nginr can not ask an app over TLS (yet) where a TLSRoute ends TLS, so it is not asked at all",
+            r.key.0, r.key.1
+        ));
+    }
     if rules.next().is_some() {
         return Err("only one rule can be meant here".into());
     }

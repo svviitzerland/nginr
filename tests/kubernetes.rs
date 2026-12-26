@@ -1384,6 +1384,18 @@ async fn more_of_the_gateway_api() {
     let about = |s: &str| json!([{"group": "", "kind": "Service", "name": s}]);
     api.put(list("backendtlspolicies"), json!({"metadata": meta("trust"), "spec": {"targetRefs": about("secure"), "validation": how("s1", json!([]))}}));
     api.put(list("backendtlspolicies"), json!({"metadata": meta("untrust"), "spec": {"targetRefs": about("shut"), "validation": how("nope", json!([]))}}));
+    // without another name the app hears the one that was asked for
+    api.put(list("httproutes"), json!({"metadata": meta("asis"), "spec": {"parentRefs": [{"name": "gw"}], "hostnames": ["s1.test"], "rules": [{"backendRefs": [to("secure")]}]}}));
+    // the policy wants TLS, which nginr can not do behind a TLSRoute
+    api.service("clear", &[b]);
+    api.put(list("backendtlspolicies"), json!({"metadata": meta("clear"), "spec": {"targetRefs": about("clear"), "validation": how("s1", json!([]))}}));
+    api.put(list("tlsroutes"), json!({"metadata": meta("clear"), "spec": {"parentRefs": [{"name": "more", "kind": "ListenerSet", "sectionName": "ends"}],
+        "hostnames": ["s3.test"], "rules": [{"backendRefs": [to("clear")]}]}}));
+    let nobody = json!({"default": {"validation": {"caCertificateRefs": [{"group": "", "kind": "ConfigMap", "name": "nope"}]}}});
+    api.put(list("gateways"), json!({"metadata": meta("front"), "spec": {"gatewayClassName": "nginr", "tls": {"frontend": nobody},
+        "listeners": [{"name": "in", "port": free_port(), "protocol": "HTTPS", "tls": {"certificateRefs": [{"name": "s1"}]}}]}}));
+    api.put(list("gateways"), json!({"metadata": meta("params"), "spec": {"gatewayClassName": "nginr",
+        "infrastructure": {"parametersRef": {"group": "x", "kind": "y", "name": "z"}}, "listeners": [{"name": "in", "port": free_port(), "protocol": "HTTP"}]}}));
     let mut late = meta("late");
     late["creationTimestamp"] = "2026-02-01T00:00:00Z".into();
     api.put(list("backendtlspolicies"), json!({"metadata": late, "spec": {"targetRefs": about("secure"), "validation": how("s2", json!([]))}}));
@@ -1476,6 +1488,8 @@ async fn more_of_the_gateway_api() {
     assert!(b_has("/?v=12&w=x").await && !b_has("/?v=12").await && !b_has("/?v=a&w=y").await);
     // over TLS with the authority of the policy, and the older one counts
     up.gives(h("tls"), "/x", 200, "a /x host=s1.test").await;
+    let s1 = format!("s1.test:{web}");
+    up.gives(&s1, "/y", 200, "a /y host=s1.test").await;
     assert!(up.ask(h("shut"), "/").await.0 >= 500);
     let (s, _, _) = up.get(h("ask"), "/z", &[], "x").await;
     assert_eq!(s, 401);
@@ -1530,6 +1544,18 @@ async fn more_of_the_gateway_api() {
         }
     }
 
+    let c = reqwest::Client::builder()
+        .no_proxy()
+        .danger_accept_invalid_certs(true)
+        .resolve(
+            "s3.test",
+            std::net::SocketAddr::from(([127, 0, 0, 1], ends)),
+        )
+        .build()
+        .unwrap();
+    let r = c.get(format!("https://s3.test:{ends}/q")).send().await;
+    assert!(r.is_err(), "sent in the clear");
+
     let said = async |kind: &str, ns: &str, name: &str| -> Value {
         let at = format!("{G}/namespaces/{ns}/{kind}/{name}/status");
         for _ in 0..50 {
@@ -1552,10 +1578,15 @@ async fn more_of_the_gateway_api() {
     let gw = said("gateways", "d", "gw").await;
     assert_eq!(gw["attachedListenerSets"], 1);
     assert_eq!(gw["listeners"].as_array().unwrap().len(), 1);
+    let front = said("gateways", "d", "front").await;
+    let why = "False NoValidCACertificate";
+    assert_eq!(cond(&front["listeners"][0], "Accepted"), why);
+    let params = said("gateways", "d", "params").await;
+    assert_eq!(cond(&params, "Accepted"), "False InvalidParameters");
     let more = said("listenersets", "d", "more").await;
     assert_eq!(cond(&more, "Accepted"), "True Accepted");
     assert_eq!(more["listeners"][0]["attachedRoutes"], 1);
-    assert_eq!(more["listeners"][1]["attachedRoutes"], 1);
+    assert_eq!(more["listeners"][1]["attachedRoutes"], 2);
     assert_eq!(
         cond(&more["listeners"][2], "Conflicted"),
         "True HostnameConflict"

@@ -175,7 +175,7 @@ All Gateways share the address of nginr, so you pay for one load balancer. The o
 
 A CORS filter that allows every origin with `*` never allows credentials, whatever `allowCredentials` says.
 
-Copies of requests, ListenerSet, BackendTLSPolicy, client certificates, filters for a single backend and TLSRoute that ends TLS work too. An external login works over HTTP and not over gRPC. The options of nginr go on an HTTPRoute or a GRPCRoute as well, but not those for what the route says itself, such as `strip-path`, `canary` and `backend-protocol`.
+Copies of requests, ListenerSet, BackendTLSPolicy, client certificates, filters for a single backend and TLSRoute that ends TLS work too. A TLSRoute that ends TLS can not ask its app over TLS (yet). If a BackendTLSPolicy wants that, the connection is closed and nothing goes out in the clear. An external login works over HTTP and not over gRPC. The options of nginr go on an HTTPRoute or a GRPCRoute as well, but not those for what the route says itself, such as `strip-path`, `canary` and `backend-protocol`.
 
 Not there (yet) is ExtensionRef. A route that uses it is refused.
 
