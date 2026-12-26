@@ -222,8 +222,6 @@
   const ice = page.dataset.use === 'ai-gateway';
   const [Y, top] = [i => 1.35 + i * 3, 0.8];
   const [IN, OUT, X] = [-2.6, 2.4, 4.4];
-  // beside the name on the machine, not across it
-  const D = i => Y(i) + 0.6;
   let now = null;
   const stage = use => {
     const s = window.Iso(svg, 19);
@@ -233,7 +231,7 @@
       if (!n) return;
       const g = s.group('server');
       s.block(3.6, i * 3, 0, 3.6, 2.7, top, '', g);
-      s.paint(g, 3.6, i * 3 + 0.2, 0.25, 0.46, n);
+      s.paint(g, 3.6, Y(i), 0.26, 0.46, n).firstChild.setAttribute('text-anchor', 'middle');
     });
     const wire = (pts, cls = 'wire') => s.path(pts, cls);
     [0, 1, 2].forEach(i => wire([[-4, Y(i), 0], [IN, Y(i), 0], [IN, Y(1), 0]]));
@@ -241,7 +239,7 @@
     wire([[1, Y(1), 0], [OUT, Y(1), 0]]);
     use.names.forEach((n, i) => {
       if (!n) return;
-      wire([[OUT, Y(1), 0], [OUT, D(i), 0], [3.6, D(i), 0], [3.6, D(i), top], [X, D(i), top]]);
+      wire([[OUT, Y(1), 0], [OUT, Y(i), 0], [3.6, Y(i), 0]]);
     });
     use.names.forEach((n, i) => {
       if (!n) return;
@@ -255,7 +253,7 @@
         s.block(X + 1.3 - Math.floor(k / 2) * 0.58, Y(i) - 0.6 + (k % 2) * 0.68, top + 1.35, 0.44, 0.44, 0.44, 'open', c);
         return c;
       });
-      const c = { i, g, cubes, up: true, open: 0, here: 0, ms: 900, passed: 0, pile, busy: false, to: [[1, Y(1), 0], [OUT, Y(1), 0], [OUT, D(i), 0], [3.6, D(i), 0], [3.6, D(i), top], [X, D(i), top]] };
+      const c = { i, g, cubes, up: true, open: 0, here: 0, ms: 900, passed: 0, pile, busy: false, to: [[1, Y(1), 0], [OUT, Y(1), 0], [OUT, Y(i), 0], [3.6, Y(i), 0]] };
       me.all.push(c);
     });
     me.mid = s.group();
@@ -271,7 +269,7 @@
       const l = s.group(use.own ? `c${i}` : '');
       if (ice) {
         s.block(-6, Y(i) - 0.8, 0, 1.6, 1.6, 1.2, 'open', l);
-        s.paint(l, -6, Y(i) - 0.52, 0.42, 0.5, 'app');
+        s.paint(l, -6, Y(i), 0.42, 0.5, 'app').firstChild.setAttribute('text-anchor', 'middle');
       } else s.laptop(-6, Y(i) - 1.3, l);
       // what it asks for stands on its screen
       if (use.files) me.asks.push(s.paint(l, -4.52, Y(i) - 1.02, 0.95, 0.44, use.asks[i][0]).firstChild);
