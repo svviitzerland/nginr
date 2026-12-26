@@ -16,7 +16,7 @@ on:
   workflow_dispatch:
     inputs:
       version:
-        description: Version to copy, such as 0.7.2
+        description: Version to copy, such as 0.8.0
         type: string
         required: true
 
