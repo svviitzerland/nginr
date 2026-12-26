@@ -31,7 +31,7 @@ use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 use tokio::io::Interest;
 use tokio::net::UdpSocket;
-use tokio::sync::mpsc;
+use tokio::sync::{Notify, mpsc};
 use tokio_util::sync::CancellationToken;
 
 /// Buffers filled by one system call, each large enough for the largest datagram and for
@@ -116,6 +116,8 @@ struct Session {
     moved: AtomicU64,
     /// Answers so far.
     count: AtomicU32,
+    /// A packet came back: nobody listens at the upstream.
+    refused: Notify,
 }
 
 /// One socket and the sessions of the clients that the kernel brings to it.
@@ -251,6 +253,7 @@ impl Port {
             waiting: tx,
             moved: AtomicU64::new(now_ms()),
             count: AtomicU32::new(0),
+            refused: Notify::new(),
         });
         self.sessions.lock().insert(key, s.clone());
         crate::metrics::CONNECTIONS_ACTIVE.inc();
@@ -301,11 +304,11 @@ impl Port {
         up.state.requests.inc();
         let sock = s.out.get_or_init(|| sock);
         while let Ok(d) = rx.try_recv() {
-            let _ = sock.try_send(&d);
+            s.to(sock, &d);
         }
         rx.close();
         while let Ok(d) = rx.try_recv() {
-            let _ = sock.try_send(&d);
+            s.to(sock, &d);
         }
         loop {
             let quiet = Duration::from_millis(now_ms().saturating_sub(s.moved.load(Relaxed)));
@@ -313,11 +316,27 @@ impl Port {
                 return;
             };
             // not one buffer for each of ten thousand sessions
-            match tokio::time::timeout(left, sock.readable()).await {
+            // Linux tells that nobody listens as an error, and does not call that readable
+            let news = async {
+                tokio::select! {
+                    r = sock.ready(Interest::READABLE | Interest::ERROR) => r.map(|_| false),
+                    _ = s.refused.notified() => Ok(true),
+                }
+            };
+            let refused = match tokio::time::timeout(left, news).await {
                 Err(_) => continue,
                 Ok(Err(_)) => return,
-                Ok(Ok(())) => {}
+                Ok(Ok(r)) => r || matches!(sock.take_error(), Ok(Some(_))),
+            };
+            if refused {
+                tracing::debug!(upstream = %up.hostport, "udp: nobody listens");
+                p.pool.failed(tried[tried.len() - 1]);
+                return;
             }
+            // seen, or the next wait would end at once
+            let _ = sock.try_io(Interest::ERROR, || {
+                Err::<(), _>(std::io::Error::from(ErrorKind::WouldBlock))
+            });
             let got = BUF.with_borrow_mut(|b| {
                 b.resize(READ_SIZE, 0);
                 let n = sock.try_recv(b)?;
@@ -375,17 +394,25 @@ impl Drop for Place {
 }
 
 impl Session {
+    /// To the upstream. The error about an earlier packet is told only once, so it may be here
+    /// and not where answers are read.
+    fn to(&self, o: &UdpSocket, d: &[u8]) {
+        if o.try_send(d)
+            .is_err_and(|e| e.kind() == ErrorKind::ConnectionRefused)
+        {
+            self.refused.notify_one();
+        }
+    }
+
     fn pass(&self, d: &[u8]) {
         match self.out.get() {
-            Some(o) => {
-                let _ = o.try_send(d);
-            }
+            Some(o) => self.to(o, d),
             None => {
                 // if the upstream was found just now, the queue is closed
                 if self.waiting.try_send(d.into()).is_err()
                     && let Some(o) = self.out.get()
                 {
-                    let _ = o.try_send(d);
+                    self.to(o, d);
                 }
             }
         }
