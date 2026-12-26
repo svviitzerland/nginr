@@ -371,7 +371,7 @@ async fn php_runs_what_exists() {
     start(
         "",
         &format!(
-            ":{port} {{\n\troot * {}\n\tphp_fastcgi 127.0.0.1:{php} {{\n\t\tenv APP_ENV prod\n\t}}\n\tfile_server\n}}\n",
+            ":{port} {{\n\troot * {}\n\tphp_fastcgi 127.0.0.1:{php} {{\n\t\tenv APP_ENV prod\n\t\tpath_info on\n\t}}\n\tfile_server\n}}\n",
             dir.path().display()
         ),
     )
@@ -535,6 +535,11 @@ async fn containers_become_sites() {
                     let _ = s.write_all(r.as_bytes()).await;
                     return;
                 }
+                if b[..n].starts_with(b"GET /info ") {
+                    let r = reply("403 Forbidden", "", "");
+                    let _ = s.write_all(r.as_bytes()).await;
+                    return;
+                }
                 assert!(b[..n].starts_with(b"GET /events?"));
                 let _ = s
                     .write_all(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n")
@@ -621,7 +626,8 @@ async fn containers_become_sites() {
     assert!(ask("app.test", "/apix").await.contains("GET /apix "));
     assert!(ask("mine.test", "/").await.ends_with("file"));
     assert!(ask("upper.test", "/").await.starts_with("HTTP/1.1 200"));
-    for host in ["bad.test", "typo.test", "clash.test"] {
+    assert!(ask("typo.test", "/").await.starts_with("HTTP/1.1 503"));
+    for host in ["bad.test", "clash.test"] {
         let r = ask(host, "/").await;
         assert!(r.starts_with("HTTP/1.1 404"), "{host}: {r}");
     }

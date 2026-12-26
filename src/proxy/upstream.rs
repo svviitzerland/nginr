@@ -1,6 +1,8 @@
 //! Upstream state (shared across reloads, like Caddy's usage pool) and load balancing.
 
 use super::ketama::Continuum;
+use super::smart::Agents;
+use crate::config::parser::Node;
 use crate::http::placeholder::Template;
 use crate::http::{Ctx, Req};
 use parking_lot::Mutex;
@@ -38,6 +40,10 @@ pub struct UpstreamState {
     /// passive health: recent failures and down-until (ms since process start)
     fails: Mutex<Vec<Instant>>,
     down_until_ms: AtomicU64,
+    /// When it was first heard of, or found well again.
+    up_since_ms: AtomicU64,
+    /// For `lb_policy smart`.
+    pub learned: super::smart::Learned,
     pub last_latency_us: AtomicU64,
     pub consecutive_ok: AtomicU32,
 }
@@ -46,8 +52,21 @@ static START: LazyLock<Instant> = LazyLock::new(Instant::now);
 static REGISTRY: LazyLock<Mutex<HashMap<String, Weak<UpstreamState>>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
 
-fn now_ms() -> u64 {
+pub(super) fn now_ms() -> u64 {
     START.elapsed().as_millis() as u64
+}
+
+/// The upstreams that each server of this process uses now. A worker without requests keeps
+/// the config it had, and with it upstreams that are gone.
+static LIVE: LazyLock<Mutex<HashMap<u64, Vec<Arc<UpstreamState>>>>> =
+    LazyLock::new(Default::default);
+
+/// What a server uses from now on. Nothing when it ends.
+pub fn live(server: u64, ups: Vec<Arc<UpstreamState>>) {
+    match ups.is_empty() {
+        true => LIVE.lock().remove(&server),
+        false => LIVE.lock().insert(server, ups),
+    };
 }
 
 impl UpstreamState {
@@ -64,6 +83,8 @@ impl UpstreamState {
             healthy: AtomicBool::new(true),
             fails: Mutex::new(Vec::new()),
             down_until_ms: AtomicU64::new(0),
+            up_since_ms: AtomicU64::new(now_ms()),
+            learned: Default::default(),
             last_latency_us: AtomicU64::new(0),
             consecutive_ok: AtomicU32::new(0),
         });
@@ -73,11 +94,10 @@ impl UpstreamState {
     }
 
     pub fn all() -> Vec<Arc<UpstreamState>> {
-        REGISTRY
-            .lock()
-            .values()
-            .filter_map(|w| w.upgrade())
-            .collect()
+        let mut seen = std::collections::HashSet::new();
+        let live = LIVE.lock();
+        let all = live.values().flatten();
+        all.filter(|u| seen.insert(&u.addr)).cloned().collect()
     }
 
     /// Count a request in flight until the returned guard is dropped. A guard, because a
@@ -93,6 +113,21 @@ impl UpstreamState {
 
     pub fn available(&self) -> bool {
         self.healthy.load(Ordering::Relaxed) && !self.passive_down()
+    }
+
+    /// The verdict of a health check, and whether it is news.
+    pub fn check(&self, ok: bool) -> bool {
+        let news = self.healthy.swap(ok, Ordering::Relaxed) != ok;
+        if news && ok {
+            self.up_since_ms.store(now_ms(), Ordering::Relaxed);
+        }
+        news
+    }
+
+    /// For how many milliseconds it has been in use without a break.
+    pub fn up_for(&self) -> u64 {
+        let since = self.up_since_ms.load(Ordering::Relaxed);
+        now_ms().saturating_sub(since.max(self.down_until_ms.load(Ordering::Relaxed)))
     }
 
     /// nginx `max_fails` / `fail_timeout` semantics.
@@ -156,6 +191,12 @@ pub struct UpstreamStatus {
     pub total_requests: u64,
     pub fails: u64,
     pub last_latency_ms: f64,
+    /// What `lb_policy smart` knows: the usual time to the first byte, and the share of
+    /// failures lately. The rest is from `nginr agent`.
+    pub answer_ms: Option<f64>,
+    pub errors: f64,
+    pub cpu: Option<f32>,
+    pub memory: Option<f32>,
 }
 
 pub fn status_all() -> Vec<UpstreamStatus> {
@@ -169,6 +210,10 @@ pub fn status_all() -> Vec<UpstreamStatus> {
             total_requests: s.requests.get(),
             fails: s.failures_total.load(Ordering::Relaxed),
             last_latency_ms: s.last_latency_us.load(Ordering::Relaxed) as f64 / 1000.0,
+            answer_ms: s.learned.usual_ms(),
+            errors: s.learned.failing(),
+            cpu: s.learned.load().map(|l| l.0),
+            memory: s.learned.load().map(|l| l.1),
         })
         .collect();
     v.sort_by(|a, b| a.address.cmp(&b.address));
@@ -178,6 +223,7 @@ pub fn status_all() -> Vec<UpstreamStatus> {
 /// What the address of an upstream on a unix socket starts with, before the path.
 pub const UNIX: &str = "unix/";
 
+#[derive(Clone)]
 pub struct Upstream {
     pub scheme: Scheme,
     /// host:port as dialed, or `unix//path`
@@ -273,6 +319,37 @@ impl Upstream {
         })
     }
 
+    /// The same app at one address of its name.
+    pub fn at(&self, a: std::net::SocketAddr) -> Upstream {
+        let hostport = a.to_string();
+        Upstream {
+            state: UpstreamState::get(&format!("{}://{hostport}", self.scheme.as_str())),
+            authority: hostport.as_str().into(),
+            hostport: hostport.into(),
+            ..self.clone()
+        }
+    }
+
+    /// What an app behind HTTPS is called, where the address does not say it.
+    pub fn name_beside(&self) -> Option<String> {
+        let at = crate::http::strip_port(&self.authority);
+        if self.scheme != Scheme::Https
+            || at == self.host
+            || at.trim_matches(['[', ']']) == self.host
+        {
+            return None;
+        }
+        let port = self
+            .hostport
+            .rsplit(':')
+            .next()
+            .filter(|p| !self.is_unix() && *p != "443");
+        Some(match port {
+            Some(p) => format!("{}:{p}", self.host),
+            None => self.host.clone(),
+        })
+    }
+
     pub fn is_unix(&self) -> bool {
         self.hostport.starts_with(UNIX)
     }
@@ -301,6 +378,8 @@ pub enum Policy {
     LeastConn,
     PowerOfTwo,
     First,
+    /// The one that will answer soonest.
+    Smart(Option<Agents>),
     /// consistent hash on a key template (ip_hash, uri_hash, header, cookie, ketama)
     Hash(Template, Continuum),
     /// By a cookie of our own that names the upstream.
@@ -312,9 +391,54 @@ pub struct Sticky {
     name: String,
     /// What stands for each upstream. It does not tell its address.
     marks: Vec<String>,
+    /// What comes after the value.
+    end: String,
+    /// `Secure`: always, never, or if the client came over TLS.
+    secure: Option<bool>,
 }
 
 impl Sticky {
+    /// `{ max_age 1h; path /app; domain example.com; same_site none; secure }`
+    fn options(&mut self, n: &Node) -> Result<(), String> {
+        let (mut path, mut same, mut more) = ("/", "Lax", String::new());
+        for c in n.children() {
+            let bad = || format!("{}: {} can not be '{}'", c.loc(), c.name, c.args.join(" "));
+            let plain = |v: &str| {
+                let odd = |b: u8| b.is_ascii_control() || b" ;,\"".contains(&b) || !b.is_ascii();
+                !v.is_empty() && !v.bytes().any(odd)
+            };
+            match (c.name.as_str(), c.args.as_slice()) {
+                ("path", [v]) if v.starts_with('/') && plain(v) => path = v,
+                ("domain", [v])
+                    if crate::http::valid_host(v.trim_start_matches('.').as_bytes()) =>
+                {
+                    more += &format!("; Domain={v}")
+                }
+                ("max_age", [_]) => more += &format!("; Max-Age={}", c.duration()?.as_secs()),
+                ("same_site", [v]) => {
+                    same = match v.to_ascii_lowercase().as_str() {
+                        "lax" => "Lax",
+                        "strict" => "Strict",
+                        "none" => "None",
+                        _ => return Err(bad()),
+                    }
+                }
+                ("secure", []) => self.secure = Some(true),
+                ("secure", [v]) if v == "on" || v == "off" => self.secure = Some(v == "on"),
+                ("path" | "domain" | "max_age" | "secure", _) => return Err(bad()),
+                _ => {
+                    return Err(format!(
+                        "{}: a cookie has path, domain, max_age, same_site and secure, no {}",
+                        c.loc(),
+                        c.name
+                    ));
+                }
+            }
+        }
+        self.end = format!("; Path={path}; HttpOnly; SameSite={same}{more}");
+        Ok(())
+    }
+
     /// `sticky [name [secret]]`
     fn new(args: &[String], ups: &[Upstream]) -> Result<Sticky, String> {
         let (name, secret) = match args {
@@ -340,11 +464,27 @@ impl Sticky {
             cookie: Template::parse(&format!("{{cookie.{name}}}")),
             name: name.into(),
             marks: ups.iter().map(mark).collect(),
+            end: "; Path=/; HttpOnly; SameSite=Lax".into(),
+            secure: None,
         })
     }
 }
 
 impl Policy {
+    /// `lb_policy <name> <args> { the cookie of sticky }`
+    pub fn of(n: Option<&Node>, ups: &[Upstream]) -> Result<Policy, String> {
+        let mut p = Policy::parse(n.map_or(&[], |n| &n.args), ups)?;
+        match (&mut p, n) {
+            (Policy::Sticky(s), Some(n)) if !n.children().is_empty() => s.options(n)?,
+            (Policy::Smart(a), Some(n)) => *a = Agents::of(n)?,
+            (_, Some(n)) if !n.children().is_empty() => {
+                return Err("only `lb_policy sticky` and `smart` have options in braces".into());
+            }
+            _ => {}
+        }
+        Ok(p)
+    }
+
     pub fn parse(args: &[String], ups: &[Upstream]) -> Result<Policy, String> {
         let ring = || {
             Continuum::new(
@@ -372,6 +512,7 @@ impl Policy {
             Some("least_conn") => Policy::LeastConn,
             Some("random_choose") | Some("p2c") => Policy::PowerOfTwo,
             Some("first") => Policy::First,
+            Some("smart") => Policy::Smart(None),
             Some("ip_hash") | Some("client_ip_hash") => {
                 Policy::Hash(Template::parse("{client_ip}"), ring())
             }
@@ -415,6 +556,19 @@ impl Policy {
         matches!(self, Policy::Hash(..) | Policy::Sticky(_))
     }
 
+    /// Whether it wants to know how each request went.
+    pub fn learns(&self) -> bool {
+        matches!(self, Policy::Smart(_))
+    }
+
+    /// Those to ask about the machines of the apps.
+    pub fn agents(&self) -> Option<Agents> {
+        match self {
+            Policy::Smart(a) => a.clone(),
+            _ => None,
+        }
+    }
+
     /// The cookie that keeps a client at upstream `i`, unless it has it already.
     pub fn cookie(&self, i: usize, req: &Req, ctx: &Ctx) -> Option<http::HeaderValue> {
         let Policy::Sticky(s) = self else {
@@ -424,8 +578,11 @@ impl Policy {
         if s.cookie.render(req, ctx) == *mark {
             return None;
         }
-        let secure = if ctx.tls { "; Secure" } else { "" };
-        let v = format!("{}={mark}; Path=/; HttpOnly; SameSite=Lax{secure}", s.name);
+        let secure = match s.secure.unwrap_or(ctx.tls) {
+            true => "; Secure",
+            false => "",
+        };
+        let v = format!("{}={mark}{}{secure}", s.name, s.end);
         http::HeaderValue::from_str(&v).ok()
     }
 
@@ -501,6 +658,10 @@ impl Policy {
                     hit
                 })
             }
+            Policy::Smart(_) => {
+                let c: Vec<usize> = (0..ups.len()).filter(|&i| cand(i)).collect();
+                super::smart::pick(c, ups)
+            }
             Policy::RoundRobin(cw) => {
                 let mut cw = cw[crate::metrics::shard() % RR_SHARDS].0.lock();
                 if cw.len() != ups.len() {
@@ -548,7 +709,7 @@ fn turn(cw: &mut [i64], ups: &[Upstream], cand: impl Fn(usize) -> bool) -> Optio
     best
 }
 
-fn weighted_random(c: &[usize], ups: &[Upstream]) -> Option<usize> {
+pub(super) fn weighted_random(c: &[usize], ups: &[Upstream]) -> Option<usize> {
     if c.is_empty() {
         return None;
     }

@@ -5,6 +5,7 @@
 
 use super::STORE;
 use super::dns::Dns;
+use crate::kubernetes::share;
 use instant_acme::{
     Account, AccountCredentials, AuthorizationStatus, CertificateIdentifier, ChallengeType,
     Identifier, NewAccount, NewOrder, Order, OrderStatus, RetryPolicy,
@@ -22,7 +23,8 @@ pub static CHALLENGES: LazyLock<RwLock<HashMap<String, String>>> =
 
 pub fn challenge_response(path: &str) -> Option<String> {
     let token = path.strip_prefix("/.well-known/acme-challenge/")?;
-    CHALLENGES.read().get(token).cloned()
+    let own = CHALLENGES.read().get(token).cloned();
+    own.or_else(|| share::answer(token))
 }
 
 #[derive(Clone)]
@@ -74,6 +76,9 @@ impl Stored {
     }
 }
 
+/// Where certificates and accounts are, below the storage.
+pub const FOLDER: &str = "certificates";
+
 fn ca_dir(cfg: &AcmeCfg) -> PathBuf {
     let host = cfg
         .ca
@@ -84,15 +89,23 @@ fn ca_dir(cfg: &AcmeCfg) -> PathBuf {
         .next()
         .unwrap_or("ca")
         .replace(':', "-");
-    cfg.storage.join("certificates").join(host)
+    cfg.storage.join(FOLDER).join(host)
 }
 
-fn cert_paths(cfg: &AcmeCfg, domain: &str) -> (PathBuf, PathBuf) {
+pub fn cert_paths(cfg: &AcmeCfg, domain: &str) -> (PathBuf, PathBuf) {
     let d = ca_dir(cfg).join(domain.replace('*', "wildcard_"));
     (
         d.join(format!("{domain}.crt")),
         d.join(format!("{domain}.key")),
     )
+}
+
+/// Until when a certificate is good.
+pub fn until(pem: &[u8]) -> Option<i64> {
+    use rustls::pki_types::pem::PemObject;
+    let der = rustls::pki_types::CertificateDer::from_pem_slice(pem).ok()?;
+    let (_, x) = x509_parser::parse_x509_certificate(&der).ok()?;
+    Some(x.validity().not_after.timestamp())
 }
 
 /// Put a stored certificate to use, unless it has run out.
@@ -153,6 +166,7 @@ async fn account(cfg: &AcmeCfg) -> Result<Account, String> {
     std::fs::create_dir_all(ca_dir(cfg)).map_err(|e| e.to_string())?;
     let s = serde_json::to_string_pretty(&creds).map_err(|e| e.to_string())?;
     super::internal::write_private(&path, &s)?;
+    let _ = share::keep(cfg, &[&path]).await;
     Ok(acct)
 }
 
@@ -231,6 +245,9 @@ pub async fn obtain(
             c.remove(t);
         }
     }
+    for t in &tokens {
+        share::forget(t).await;
+    }
     if let Some(d) = &dns {
         for r in records {
             if let Err(e) = d.cleanup(r).await {
@@ -251,6 +268,8 @@ pub async fn obtain(
         }
         return Err(e);
     }
+    // if that fails, `left` gives it to the others later
+    let _ = share::keep(cfg, &[&cp, &kp]).await;
     tracing::info!(%domain, "certificate obtained");
     Ok(())
 }
@@ -296,10 +315,11 @@ async fn issue(
             }
             None => {
                 let token = ch.token.clone();
-                CHALLENGES
-                    .write()
-                    .insert(token.clone(), ch.key_authorization().as_str().to_string());
-                tokens.push(token);
+                let answer = ch.key_authorization().as_str().to_string();
+                CHALLENGES.write().insert(token.clone(), answer.clone());
+                tokens.push(token.clone());
+                // the CA may ask another one than us
+                share::tell(&token, &answer).await?;
             }
         }
         let ready = async { ch.set_ready().await.map_err(|e| format!("set_ready: {e}")) };
@@ -500,6 +520,11 @@ pub async fn manage(cfg: AcmeCfg, domains: Vec<String>) {
                 .is_some_and(|(at, w)| at.elapsed() < *w);
             if waiting {
                 next = next.min(now() + 60);
+                continue;
+            }
+            if !share::ours() {
+                // another one does it, and it comes to us from there
+                next = next.min(now() + 3);
                 continue;
             }
             next = next.min(now() + 60);

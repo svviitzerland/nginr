@@ -56,6 +56,14 @@ impl Drop for ConnSlot {
 }
 
 impl ConnSlot {
+    /// What the config in use now says about the proxy at `key`.
+    pub fn egress(&self, key: SocketAddr) -> Option<Arc<crate::proxy::egress::Egress>> {
+        match &self.server.current.load().listeners.get(&key)?.kind {
+            ListenerKind::Egress(e) => Some(e.clone()),
+            _ => None,
+        }
+    }
+
     /// Read the PROXY header of a balancer we trust and take the client's place in the
     /// limits. A connection without one is refused: it would count as the balancer's.
     async fn client(
@@ -108,6 +116,8 @@ pub struct Server {
     listeners: Mutex<HashMap<SocketAddr, ListenerHandle>>,
     /// The UDP side of HTTPS listeners, when HTTP/3 is on.
     quic: Mutex<HashMap<SocketAddr, CancellationToken>>,
+    /// `udp/` sites.
+    udp: Mutex<HashMap<SocketAddr, CancellationToken>>,
     pub config_path: Option<PathBuf>,
     shutdown: CancellationToken,
     /// True once shutdown has started. Connections ask this on every poll, so it is a
@@ -132,6 +142,7 @@ impl Server {
             current: ArcSwap::from_pointee(rt),
             listeners: Mutex::new(HashMap::new()),
             quic: Mutex::new(HashMap::new()),
+            udp: Mutex::new(HashMap::new()),
             config_path,
             shutdown: CancellationToken::new(),
             stopping: std::sync::atomic::AtomicBool::new(false),
@@ -173,6 +184,7 @@ impl Server {
         crate::ai::keys::restore(&rt.global.storage);
         crate::admin::serve_status(self);
         self.sync_listeners(&rt, || {})?;
+        crate::proxy::upstream::live(self.id, rt.ups.clone());
         #[cfg(unix)]
         listener::close_unused();
         self.start_tasks(&rt);
@@ -187,15 +199,20 @@ impl Server {
                 crate::ai::keys::save();
             }
         });
-        crate::docker::start(self, rt.global.docker.as_ref());
+        crate::apps::start(self, &rt.global);
+        crate::proxy::names::start(self, &rt.resolve);
         for (addr, l) in &rt.listeners {
             let kind = match (&l.kind, l.tls) {
                 (ListenerKind::Tcp(_), _) => "tcp",
+                (ListenerKind::Egress(_), _) => "egress",
                 (_, true) if rt.global.h3 => "https (and HTTP/3)",
                 (_, true) => "https",
                 _ => "http",
             };
             tracing::info!("listening on {kind}://{addr}");
+        }
+        for addr in rt.udp.keys() {
+            tracing::info!("listening on udp://{addr}");
         }
         Ok(())
     }
@@ -326,7 +343,27 @@ impl Server {
                 udp.push((*addr, h3::bind(*addr, n).map_err(|e| e.to_string())?));
             }
         }
+        let mut ports = self.udp.lock();
+        let mut fresh_udp = Vec::new();
+        for addr in rt.udp.keys() {
+            if !ports.contains_key(addr) {
+                fresh_udp.push((*addr, h3::bind(*addr, n).map_err(|e| e.to_string())?));
+            }
+        }
         commit();
+        ports.retain(|a, c| {
+            let keep = rt.udp.contains_key(a);
+            if !keep {
+                c.cancel();
+            }
+            keep
+        });
+        for (addr, socks) in fresh_udp {
+            let cancel = CancellationToken::new();
+            ports.insert(addr, cancel.clone());
+            crate::proxy::udp::serve(self, addr, socks, &cancel);
+        }
+        drop(ports);
         quic.retain(|a, c| {
             let keep = wanted(a);
             if !keep {
@@ -493,9 +530,38 @@ impl Server {
                 })
                 .await;
             }
+            ListenerKind::Egress(e) => {
+                let (e, server) = (e.clone(), me.clone());
+                // a tunnel has a task of its own, and its place stays taken there
+                let place = Arc::new(slot);
+                Box::pin(async {
+                    tokio::select! {
+                        _ = e.serve(stream, remote, key, place) => {}
+                        _ = server.shutdown_deadline() => {}
+                    }
+                })
+                .await;
+            }
             ListenerKind::Http(router) => {
                 let fast = router.fast;
                 if lcfg.tls {
+                    if let Some(sp) = &lcfg.through {
+                        use crate::proxy::stream::Asks;
+                        match sp.asks(&stream, |n| router.route(n).is_some()).await {
+                            Asks::Https => {}
+                            Asks::Nobody => return,
+                            Asks::Through => {
+                                let sp = sp.clone();
+                                return Box::pin(async {
+                                    tokio::select! {
+                                        _ = sp.serve(stream, remote, local) => {}
+                                        _ = me.shutdown_deadline() => {}
+                                    }
+                                })
+                                .await;
+                            }
+                        }
+                    }
                     let server = me.clone();
                     Box::pin(server.tls_connection(stream, key, remote, local, rt, slot)).await;
                     return;
@@ -764,6 +830,15 @@ impl Server {
         }
     }
 
+    /// When a socket for UDP has to go: at once, or `after` a new process has taken over.
+    pub async fn udp_deadline(&self, after: Duration) {
+        let _open = self.conns.token();
+        self.shutdown.cancelled().await;
+        if self.handing_over.load(Ordering::Acquire) {
+            tokio::time::sleep(after).await;
+        }
+    }
+
     async fn shutdown_deadline(&self) {
         self.shutdown.cancelled().await;
         tokio::time::sleep(self.grace()).await;
@@ -794,9 +869,11 @@ impl Server {
     }
 
     async fn go_on_with(self: &Arc<Self>, rt: Runtime) -> Result<(), String> {
-        // containers came or went since this was built
-        let rt = match rt.global.docker.is_some() && rt.containers != crate::docker::version() {
-            true => crate::docker::again(&rt)?,
+        // apps came or went since this was built
+        let old = (crate::apps::any(&rt.global) || !rt.resolve.is_empty())
+            && rt.apps != crate::apps::version();
+        let rt = match old {
+            true => crate::apps::again(&rt)?,
             false => rt,
         };
         // a new config may have fixed what kept a certificate from being issued
@@ -804,10 +881,10 @@ impl Server {
         self.switch(rt).await
     }
 
-    /// The current config again, with the containers that run now.
+    /// The current config again, with the apps that run now.
     pub async fn rebuild(self: &Arc<Self>) -> Result<(), String> {
         let _g = self.reload_lock.lock().await;
-        let rt = crate::docker::again(&self.current.load_full())?;
+        let rt = crate::apps::again(&self.current.load_full())?;
         self.switch(rt).await
     }
 
@@ -820,9 +897,11 @@ impl Server {
             self.cfg_gen.fetch_add(1, Ordering::Release);
             certs.commit();
         })?;
+        crate::proxy::upstream::live(self.id, rt.ups.clone());
         self.start_tasks(&rt);
         admin.commit(self.clone());
-        crate::docker::start(self, rt.global.docker.as_ref());
+        crate::apps::start(self, &rt.global);
+        crate::proxy::names::start(self, &rt.resolve);
         metrics::CONFIG_RELOADS.inc();
         tracing::info!("configuration reloaded");
         Ok(())
@@ -866,6 +945,7 @@ impl Server {
         // the flag first: the token wakes the connections, which then read the flag
         self.stopping.store(true, Ordering::Release);
         self.shutdown.cancel();
+        crate::proxy::upstream::live(self.id, vec![]);
     }
 
     /// Stop accepting, let in-flight requests finish (bounded by grace_period), then return.
@@ -874,6 +954,7 @@ impl Server {
         self.generation.lock().cancel();
         crate::admin::stop();
         self.conns.close();
+        let left = tokio::spawn(crate::kubernetes::share::leave());
         let grace = self.grace();
         let n = self.active.load(Ordering::Relaxed);
         if n > 0 {
@@ -892,6 +973,8 @@ impl Server {
         if late {
             tracing::warn!("grace period elapsed; closing remaining connections");
         }
+        // without connections there was no time for it yet
+        let _ = tokio::time::timeout(Duration::from_secs(2), left).await;
         crate::http::handlers::ban::save();
         crate::ai::keys::save();
         if let Some(c) = &self.current.load_full().global.tracing {

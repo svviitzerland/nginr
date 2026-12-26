@@ -1,0 +1,472 @@
+// The pages about what nginr is for: a picture that plays it, and the steps to set it up.
+(() => {
+  const $ = (q, of = document) => of.querySelector(q);
+  const make = (tag, cls, text) => {
+    const e = document.createElement(tag);
+    if (cls) e.className = cls;
+    if (text !== undefined) e.textContent = text;
+    return e;
+  };
+  const wait = ms => new Promise(r => setTimeout(r, ms));
+  const calm = matchMedia('(prefers-reduced-motion: reduce)').matches;
+  const page = $('[data-use]');
+
+  const INSTALL = ['Install nginr', [['Terminal', 'curl -fsSL https://raw.githubusercontent.com/svviitzerland/nginr/main/install.sh | sh']]];
+  const dns = (...names) => ['Point the name at your server', [['DNS', names.map(n => `${n.padEnd(18)}A   203.0.113.7`).join('\n')]]];
+  const RUN = ['Start it', [['Terminal', 'nginr run']]];
+  const site = (text, hot = 'reverse_proxy') => ['Write the Nginrfile', [['Nginrfile', text, [hot]]]];
+
+  // the same choice in the three places it can be written
+  const share = (line, label, value, hot) => [['Say how to share', [
+    ['Nginrfile', `app.example.com {\n\treverse_proxy app1:3000 app2:3000 app3:3000 {\n\t\tlb_policy ${line}\n\t\thealth_uri /health\n\t}\n}`, ['lb_policy'], 'nginr reload'],
+    ['compose.yaml', `services:\n  app:\n    image: my/app\n    deploy:\n      replicas: 3\n    labels:\n      nginr: app.example.com\n      nginr.port: "3000"\n      nginr.${label}: ${value}`, [hot], 'docker compose up -d'],
+    ['service.yaml', `apiVersion: v1\nkind: Service\nmetadata:\n  name: app\n  annotations:\n    nginr/host: app.example.com\n    nginr/${label}: ${value}\nspec:\n  selector:\n    app: app\n  ports:\n    - port: 80\n      targetPort: 3000`, [hot], 'kubectl apply -f service.yaml'],
+  ], ['Nginrfile', 'Compose', 'Kubernetes']], ['Turn it on', [['Terminal', '']]]];
+
+  const AI = ['Open an address for AI', [['Nginrfile', 'ai.example.com {\n\tai\n}', ['ai']]]];
+  const app = model => ['Tell your app', [
+    ['Terminal', `export OPENAI_BASE_URL=https://ai.example.com/v1\nexport OPENAI_API_KEY=nginr-...\n\n# the model to ask for\n${model}`],
+    ['Terminal', `export ANTHROPIC_BASE_URL=https://ai.example.com\nexport ANTHROPIC_API_KEY=nginr-...\n\n# the model to ask for\n${model}`],
+  ], ['OpenAI SDK', 'Anthropic SDK']];
+
+  // `pick` says which one gets the next visitor, `v` is who asks
+  const least = all => all.reduce((a, b) => ((b.open + 1) * b.ms < (a.open + 1) * a.ms ? b : a));
+  const USES = {
+    // `files` says what lies on each row, `asks` what is asked for and which row has it
+    'web-server': {
+      static: {
+        lede: 'Put your files in a folder. nginr shows them to the world, with HTTPS.',
+        names: ['pages', 'styles', 'images'], files: true, deeds: ['again', 'missing'],
+        asks: [['/', 0], ['/style.css', 1], ['/cat.jpg', 2]],
+        says: 'Pages and styles get smaller on the way. Images are small already.',
+        steps: [INSTALL, dns('example.com'), site('example.com {\n\troot * /srv/www\n\tencode\n\tfile_server\n}', 'file_server'), RUN],
+      },
+      app: {
+        lede: 'For React, Vue and the like. Every address of the app leads to the same page.',
+        names: ['page', 'scripts', 'images'], files: true, deeds: ['again', 'hidden'],
+        asks: [['/', 0], ['/about', 0], ['/cart', 0], ['/app.js', 1], ['/about', 0], ['/logo.png', 2]],
+        says: 'There is no file for /about or /cart, so index.html answers. The app does the rest.',
+        steps: [INSTALL, dns('example.com'), site('example.com {\n\troot * /srv/app\n\tencode\n\ttry_files {path} /index.html\n\tfile_server\n}', 'try_files'), RUN],
+      },
+      php: {
+        lede: 'For WordPress, Laravel and your own scripts. PHP makes the pages, nginr does the rest.',
+        names: ['PHP', null, 'images'], files: true, deeds: ['hidden'],
+        asks: [['/', 0], ['/blog', 0], ['/cat.jpg', 2]],
+        says: 'Pages go through PHP. Images come straight from the disk.',
+        steps: [INSTALL, dns('example.com'), site('example.com {\n\troot * /var/www/html\n\tencode\n\tphp_fastcgi unix//run/php/php-fpm.sock\n\tfile_server\n}', 'php_fastcgi'), RUN],
+      },
+    },
+    'load-balancer': {
+      smart: {
+        lede: 'The copy that answers soonest gets the next visitor. A slow one gets fewer, and one that fails gets none.',
+        names: ['copy 1', 'copy 2', 'copy 3'], deeds: ['slow', 'lose'],
+        says: 'nginr counts what is open and how long answers take.',
+        slow: 'Copy 2 got slow. The visitors go to the other two.',
+        pick: up => {
+          const best = least(up);
+          // one that nobody asks is tried again now and then
+          const idle = up.find(c => c !== best && !c.open && c.passed > 7);
+          up.forEach(c => { c.passed += 1; });
+          (idle || best).passed = 0;
+          return idle || best;
+        },
+        steps: share('smart', 'load-balance', 'smart', 'load-balance'),
+      },
+      turns: {
+        lede: 'Every copy gets its turn, one after the other. Good if all of them are the same.',
+        names: ['copy 1', 'copy 2', 'copy 3'], deeds: ['slow', 'lose'],
+        says: 'One, two, three, and again from the start.',
+        slow: 'Copy 2 got slow, and still gets every third visitor. They have to wait.',
+        pick: (up, v, me) => up[(me.turn += 1) % up.length],
+        steps: share('round_robin', 'load-balance', 'round_robin', 'load-balance'),
+      },
+      stay: {
+        lede: 'A visitor always comes back to the same copy. For apps that keep a login or a cart in memory.',
+        names: ['copy 1', 'copy 2', 'copy 3'], deeds: ['lose'], own: true,
+        says: 'A cookie remembers where each visitor belongs.',
+        pick: (up, v, me) => {
+          const at = me.home[v];
+          if (!up.includes(at)) me.home[v] = up[(v * 2 + 1) % up.length];
+          return me.home[v];
+        },
+        steps: share('sticky', 'affinity', 'cookie', 'affinity'),
+      },
+    },
+    'reverse-proxy': {
+      one: {
+        lede: 'nginr stands in front of your app. Visitors get HTTPS, and your app stays as it is.',
+        names: [null, 'app', null], deeds: ['plain', 'chat'],
+        says: 'The certificate comes by itself and renews itself.',
+        pick: up => up[0],
+        steps: [INSTALL, dns('app.example.com'), site('app.example.com {\n\treverse_proxy localhost:3000\n}'), RUN],
+      },
+      more: {
+        lede: 'Any number of apps on one server. Each has its own name and its own certificate.',
+        names: ['app', 'blog', 'wiki'], deeds: ['plain', 'chat'], paint: true,
+        says: 'The name in the address says which app it is.',
+        pick: (up, v, me) => up[(me.turn += 1) % up.length],
+        steps: [INSTALL, dns('app.example.com', 'blog.example.com', 'wiki.example.com'), site('app.example.com {\n\treverse_proxy localhost:3000\n}\n\nblog.example.com {\n\treverse_proxy localhost:4000\n}\n\nwiki.example.com {\n\treverse_proxy localhost:5000\n}'), RUN],
+      },
+      path: {
+        lede: 'One name for everything. What comes after the slash decides which app answers.',
+        names: ['/', '/api', '/docs'], deeds: ['plain', 'chat'], paint: true,
+        says: 'The path in the address says which app it is.',
+        pick: (up, v, me) => up[(me.turn += 1) % up.length],
+        steps: [INSTALL, dns('example.com'), site('example.com {\n\thandle_path /api/* {\n\t\treverse_proxy localhost:4000\n\t}\n\thandle_path /docs/* {\n\t\treverse_proxy localhost:5000\n\t}\n\thandle {\n\t\treverse_proxy localhost:3000\n\t}\n}'), RUN],
+      },
+    },
+    'ai-gateway': {
+      any: {
+        lede: 'One address for all your models. Your apps never see the real keys.',
+        names: ['Claude', 'GPT', 'Gemini'], deeds: [],
+        says: 'Your app names a model, and nginr knows where it is.',
+        pick: (up, v, me) => up[(me.turn += 1) % up.length],
+        steps: [AI, ['Add your providers', [['Terminal', 'nginr ai add anthropic\nnginr ai add openai\nnginr ai add gemini']]], ['Make a key for your app', [['Terminal', 'nginr ai key web --limit 1M/day']]], app('anthropic/claude-opus-5-6')],
+      },
+      next: {
+        lede: 'If a provider is down or refuses, the next one answers.',
+        names: ['Claude', 'GPT', 'local'], deeds: ['lose'], first: true,
+        says: 'All go to the first one, as long as it answers.',
+        lost: 'The first one is down. The next one answers.', back: 'It is back, and gets all requests again.',
+        pick: up => up[0],
+        steps: [AI, ['Add your providers', [['Terminal', 'nginr ai add anthropic\nnginr ai add openai\nnginr ai add ollama']]], ['Give them one name', [['Terminal', 'nginr ai model smart \\\n  anthropic/claude-opus-5-6 \\\n  openai/gpt-4o \\\n  ollama/qwen3\n\nnginr ai key web --models smart']]], app('smart')],
+      },
+      own: {
+        lede: 'Your own machines and the big providers behind one address.',
+        names: ['gpu 1', 'gpu 2', 'Claude'], deeds: ['lose'],
+        says: 'The machine that has the least to do gets the next request.',
+        pick: (up, v, me) => ((me.turn += 1) % 4 ? least(up.filter(c => c.i < 2)) : up[up.length - 1]),
+        steps: [AI, ['Add your machines', [['Terminal', 'nginr ai add gpu \\\n  http://10.0.0.5:8000 \\\n  http://10.0.0.6:8000\n\nnginr ai add anthropic']]], ['Make a key for your app', [['Terminal', 'nginr ai key web']]], app('gpu/qwen3')],
+      },
+    },
+  };
+  const FOLDER = [
+    ['Go to a folder and show it', [['Terminal', 'nginr file-server --root . --browse']]],
+    ['Open it', [['Browser', 'http://localhost:8080']]],
+  ];
+  const AGENT = [
+    ['Make a key', [['Terminal', 'openssl rand -hex 32']]],
+    ['Run this on each machine of the app', [['Terminal', 'NGINR_AGENT_KEY=<the key> nginr agent']]],
+    ['Name the key in the Nginrfile', [['Nginrfile', 'app.example.com {\n\treverse_proxy app1:3000 app2:3000 app3:3000 {\n\t\tlb_policy smart {\n\t\t\tagent {$NGINR_AGENT_KEY}\n\t\t}\n\t}\n}', ['agent']]]],
+    ['Open the port for nginr only', [['Firewall', 'UDP 7401']]],
+  ];
+
+  const paint = (code, text, hot = []) => {
+    code.textContent = '';
+    text.split('\n').forEach((l, i) => {
+      if (i) code.append('\n');
+      code.append(hot.some(h => `${l.trim()} `.startsWith(`${h} `) || l.includes(`nginr.${h}`) || l.includes(`nginr/${h}`)) ? make('span', 'k', l) : l.startsWith('#') ? make('span', 'c', l) : l);
+    });
+  };
+  let kind = 0;
+  const cards = (to, steps) => {
+    to.replaceChildren();
+    const after = [];
+    steps.forEach(([title, files, names], i) => {
+      const box = make('div');
+      const h = make('h3');
+      h.append(make('b', '', String(i + 1)), title);
+      const paper = make('div', 'paper');
+      const file = make('div', 'file');
+      const top = make('header');
+      const copy = make('button', 'copy', 'Copy');
+      copy.type = 'button';
+      const code = make('code');
+      const pre = make('pre');
+      pre.append(code);
+      const name = make('b');
+      top.append(name, copy);
+      file.append(top, pre);
+      copy.addEventListener('click', e => {
+        e.stopPropagation();
+        navigator.clipboard?.writeText(code.textContent).then(() => {
+          copy.textContent = 'Copied';
+          copy.classList.add('done');
+          setTimeout(() => { copy.textContent = 'Copy'; copy.classList.remove('done'); }, 1400);
+        });
+      });
+      const put = n => {
+        const [f, text, hot, then] = files[n];
+        name.textContent = f;
+        paint(code, text, hot);
+        if (then) after.forEach(a => a(then));
+      };
+      after.push(then => { if (!files[0][1]) paint(code, then); });
+      paper.append(file);
+      if (names) {
+        const tabs = make('div', 'tabs');
+        tabs.setAttribute('role', 'group');
+        tabs.setAttribute('aria-label', title);
+        const all = names.map((n, k) => {
+          const b = make('button', '', n);
+          b.type = 'button';
+          b.addEventListener('click', () => { kind = k; press(all, b); put(k); });
+          return b;
+        });
+        tabs.append(...all);
+        paper.append(tabs);
+        press(all, all[Math.min(kind, all.length - 1)]);
+      }
+      box.append(h, paper);
+      to.append(box);
+      box.put = () => put(names ? Math.min(kind, files.length - 1) : 0);
+    });
+    [...to.children].reverse().forEach(b => b.put());
+  };
+  const press = (list, one) => list.forEach(b => b.setAttribute('aria-pressed', String(b === one)));
+
+  // Visitors on the left, nginr in the middle, and who answers on the right. What waits at one
+  // of them lies on its roof.
+  const svg = $('[data-scene]');
+  const says = $('[data-says]');
+  const ice = page.dataset.use === 'ai-gateway';
+  const [Y, top] = [i => 1.35 + i * 3, 0.8];
+  const [IN, OUT, X] = [-2.6, 2.4, 4.4];
+  // beside the name on the machine, not across it
+  const D = i => Y(i) + 0.6;
+  let now = null;
+  const stage = use => {
+    const s = window.Iso(svg, 19);
+    const me = { use, s, turn: -1, home: [], all: [], asks: [] };
+    s.block(-6.5, -0.7, -0.35, 14.3, 10.1, 0.35, 'ground');
+    use.names.forEach((n, i) => {
+      if (!n) return;
+      const g = s.group('server');
+      s.block(3.6, i * 3, 0, 3.6, 2.7, top, '', g);
+      s.paint(g, 3.6, i * 3 + 0.2, 0.25, 0.46, n);
+    });
+    const wire = (pts, cls = 'wire') => s.path(pts, cls);
+    [0, 1, 2].forEach(i => wire([[-4, Y(i), 0], [IN, Y(i), 0], [IN, Y(1), 0]]));
+    wire([[IN, Y(1), 0], [-0.8, Y(1), 0]]);
+    wire([[1, Y(1), 0], [OUT, Y(1), 0]]);
+    use.names.forEach((n, i) => {
+      if (!n) return;
+      wire([[OUT, Y(1), 0], [OUT, D(i), 0], [3.6, D(i), 0], [3.6, D(i), top], [X, D(i), top]]);
+    });
+    use.names.forEach((n, i) => {
+      if (!n) return;
+      const g = s.group(`pod${use.paint ? ` c${i}` : ''}`);
+      const pile = use.files && n !== 'PHP';
+      if (pile) [0, 1, 2, 3].forEach(k => s.block(X + (k % 2) * 0.12, Y(i) - 0.85 + (k % 2) * 0.1, top + k * 0.3, 1.9, 1.6, 0.17, k === 3 ? 'open' : 'warm', g));
+      else s.block(X, Y(i) - 0.85, top, 2, 1.7, 1.35, ice ? 'frost' : 'warm', g);
+      const cubes = pile ? [] : [0, 1, 2, 3, 4, 5].map(k => {
+        const c = s.group('wait');
+        g.append(c);
+        s.block(X + 1.3 - Math.floor(k / 2) * 0.58, Y(i) - 0.6 + (k % 2) * 0.68, top + 1.35, 0.44, 0.44, 0.44, 'open', c);
+        return c;
+      });
+      const c = { i, g, cubes, up: true, open: 0, here: 0, ms: 900, passed: 0, pile, busy: false, to: [[1, Y(1), 0], [OUT, Y(1), 0], [OUT, D(i), 0], [3.6, D(i), 0], [3.6, D(i), top], [X, D(i), top]] };
+      me.all.push(c);
+    });
+    me.mid = s.group();
+    const g = s.group('desk');
+    s.block(-0.8, Y(1) - 0.95, 0, 1.9, 1.9, 2.1, 'lit', g);
+    s.sign(g, -0.82, Y(1) - 0.7, 0.36, 1.4, '../assets/logo-dark.svg');
+    if (use.files) {
+      me.kept = s.group('wait');
+      s.block(-0.35, Y(1) - 0.5, 2.1, 1, 1, 0.17, 'open', me.kept);
+    }
+    me.front = s.group();
+    [0, 1, 2].forEach(i => {
+      const l = s.group(use.own ? `c${i}` : '');
+      if (ice) {
+        s.block(-6, Y(i) - 0.8, 0, 1.6, 1.6, 1.2, 'open', l);
+        s.paint(l, -6, Y(i) - 0.52, 0.42, 0.5, 'app');
+      } else s.laptop(-6, Y(i) - 1.3, l);
+      // what it asks for stands on its screen
+      if (use.files) me.asks.push(s.paint(l, -4.52, Y(i) - 1.02, 0.95, 0.44, use.asks[i][0]).firstChild);
+    });
+    s.fit(6);
+    svg.getAnimations().forEach(a => a.cancel());
+    if (!calm && now) svg.animate([{ opacity: 0, transform: 'translateY(14px)' }, { opacity: 1, transform: 'none' }], { duration: 420, easing: 'cubic-bezier(0.16, 1, 0.3, 1)' });
+    now = me;
+    me.show = c => c.cubes.forEach((q, k) => q.classList.toggle('on', c.up && k < c.here));
+    me.come = v => [[-4.2, Y(v), 0], [IN, Y(v), 0], [IN, Y(1), 0], [-0.8, Y(1), 0]];
+    // one after the other, as an app with one worker
+    const work = async c => {
+      if (c.busy) return;
+      c.busy = true;
+      while (c.here > 0 && now === me) {
+        await wait(c.ms);
+        c.here = Math.max(0, c.here - 1);
+        c.open = Math.max(0, c.open - 1);
+        me.show(c);
+      }
+      c.busy = false;
+    };
+    let v = 0;
+    const ask = async () => {
+      const who = v % 3;
+      const [path, row] = use.asks[(v += 1, v - 1) % use.asks.length];
+      if (me.held) return;
+      me.asks[who].textContent = path;
+      await go(me, me.come(who), { v: 9, under: me.front });
+      const c = me.all.find(q => q.i === row);
+      await go(me, c.to, { v: 10, under: me.mid });
+      if (now !== me) return;
+      if (!c.pile) {
+        c.here += 1;
+        me.show(c);
+        await wait(700);
+        c.here -= 1;
+        me.show(c);
+      }
+      await sheet(me, c, who, use.names[row] !== 'images');
+    };
+    me.visit = use.files ? ask : async () => {
+      const who = (v += 1) % 3;
+      const tone = `${ice ? 'ice ' : ''}${use.own ? `c${who}` : ''}`;
+      await s.run(me.come(who), { v: 8, tone, under: me.front });
+      const up = me.all.filter(c => c.up);
+      if (now !== me || !up.length) return;
+      const c = use.pick(up, who, me);
+      c.open += 1;
+      await s.run(c.to, { v: 9, tone: use.paint ? `c${c.i}` : tone, under: me.mid });
+      if (now !== me) return;
+      if (!c.up) { c.open = 0; return; }
+      c.here = Math.min(6, c.here + 1);
+      me.show(c);
+      work(c);
+    };
+    return me;
+  };
+
+  // a file on its way back, `c` is where from, or nothing if nginr still has it
+  const sheet = (me, c, who, pack) => {
+    if (now !== me) return null;
+    const home = [...me.come(who)].reverse();
+    return me.s.parcel(c ? [...c.to].reverse().concat(home) : home, {
+      v: 9, tone: 'open', shape: [0.95, 0.95, 0.16], size: c || !pack ? 1 : 0.5,
+      // out of sight once another picture is up
+      layer: x => (now === me ? [me.s.svg, x > 0 ? me.mid : me.front] : [me.mid]),
+      at: pack ? [[0, g => { g.size = 0.5; }]] : [],
+    });
+  };
+  // nobody else asks while one is shown
+  const alone = async (me, path) => {
+    me.held = true;
+    me.asks[1].textContent = path;
+    await go(me, me.come(1), { v: 8, under: me.front });
+  };
+  const no = async (me, say, text) => {
+    say(text);
+    await go(me, [...me.come(1)].reverse(), { v: 7, tone: 'evil', under: me.front });
+    await wait(1600);
+    me.held = false;
+  };
+  const go = (me, pts, at) => (now === me ? me.s.run(pts, at) : null);
+  // each ends early if somebody has moved on to another picture
+  const DEEDS = {
+    again: ['Ask again', async (me, say) => {
+      say('The first time, the page comes from the disk.');
+      await alone(me, '/');
+      await go(me, me.all[0].to, { v: 9, under: me.mid });
+      if (now !== me) return;
+      me.kept.classList.add('on');
+      await sheet(me, me.all[0], 1, true);
+      await wait(500);
+      if (now !== me) return;
+      say('Now nginr has it in memory, and answers right away.');
+      for (let k = 0; k < 3 && now === me; k++) {
+        await go(me, me.come(1), { v: 11, under: me.front });
+        await sheet(me, null, 1, true);
+      }
+      await wait(1200);
+      me.kept.classList.remove('on');
+      me.held = false;
+    }],
+    missing: ['Ask for a missing page', async (me, say) => {
+      say('Somebody asks for a page that is not there.');
+      await alone(me, '/old');
+      await no(me, say, 'There is no such file, so nginr answers 404.');
+    }],
+    hidden: ['Ask for a hidden file', async (me, say) => {
+      say('Somebody asks for .env, where apps keep their passwords.');
+      await alone(me, '/.env');
+      await no(me, say, 'nginr answers 404, even if the file is there.');
+    }],
+    slow: ['Slow one down', async (me, say, b) => {
+      const c = me.all[1];
+      const slow = c.ms < 1000;
+      c.ms = slow ? 3400 : 700;
+      c.g.classList.toggle('slow', slow);
+      b.textContent = slow ? 'Make it fast again' : 'Slow one down';
+      say(slow ? me.use.slow : me.use.says);
+    }],
+    lose: [ice ? 'Lose one' : 'Lose a copy', async (me, say) => {
+      const c = me.all[me.use.first ? 0 : 2];
+      if (me.use.own) c.was = [...me.home];
+      Object.assign(c, { up: false, open: 0, here: 0 });
+      c.g.classList.add('gone');
+      me.show(c);
+      say(me.use.lost || (me.use.own ? 'A copy is gone. Its visitors move to another one and stay there.' : 'One is gone. The others have all visitors.'));
+      await wait(5200);
+      c.up = true;
+      c.g.classList.remove('gone');
+      say(me.use.back || 'It is back, and gets visitors again.');
+      await wait(1600);
+    }],
+    plain: ['Visit without HTTPS', async (me, say) => {
+      say('Somebody comes without HTTPS. nginr sends them back to the safe address.');
+      const to = me.come(0);
+      await go(me, to, { v: 7, tone: 'evil', under: me.front });
+      await go(me, [...to].reverse(), { v: 7, tone: 'evil', under: me.front });
+      if (now !== me) return;
+      say('The browser comes again, this time encrypted.');
+      await go(me, to, { v: 7, under: me.front });
+      if (now === me) await go(me, me.all[0].to, { v: 8, under: me.mid, tone: me.use.paint ? 'c0' : '' });
+    }],
+    chat: ['Open a chat', async (me, say) => {
+      const c = me.all[me.all.length > 1 ? 1 : 0];
+      say('A WebSocket stays open both ways. There is nothing to set up.');
+      const all = [me.come(1), c.to];
+      const lines = all.map(q => { const l = me.s.path(q, 'wire live'); me.s.svg.insertBefore(l, me.mid); return l; });
+      for (let k = 0; k < 4 && now === me; k++) {
+        const back = k % 2 === 1;
+        const [a, b] = back ? [[...c.to].reverse(), [...me.come(1)].reverse()] : all;
+        await go(me, a, { v: 14, under: back ? me.mid : me.front });
+        await go(me, b, { v: 14, under: back ? me.front : me.mid });
+      }
+      lines.forEach(l => l.remove());
+    }],
+  };
+  const deeds = $('[data-deeds]');
+  const buttons = me => {
+    deeds.replaceChildren(...me.use.deeds.map(d => {
+      const b = make('button', '', DEEDS[d][0]);
+      b.type = 'button';
+      b.addEventListener('click', async () => {
+        const all = [...deeds.children];
+        all.forEach(x => { x.disabled = true; });
+        await DEEDS[d][1](me, t => { if (now === me) says.textContent = t; }, b);
+        all.forEach(x => { x.disabled = false; });
+        if (now === me && document.activeElement === document.body) b.focus({ preventScroll: true });
+      });
+      return b;
+    }));
+    deeds.hidden = !me.use.deeds.length;
+  };
+
+  const ways = [...document.querySelectorAll('[data-way]')];
+  const all = USES[page.dataset.use];
+  const move = (name, keep) => {
+    press(ways, ways.find(b => b.dataset.way === name));
+    const use = all[name];
+    const me = stage(use);
+    buttons(me);
+    says.textContent = use.says;
+    $('[data-lede]').textContent = use.lede;
+    cards($('[data-steps]'), use.steps);
+    document.querySelectorAll('[data-only]').forEach(e => { e.hidden = e.dataset.only !== name; });
+    if (keep) history.replaceState(null, '', `?with=${name}${location.hash}`);
+  };
+  if ($('[data-agent]')) cards($('[data-agent]'), AGENT);
+  if ($('[data-folder]')) cards($('[data-folder]'), FOLDER);
+  ways.forEach(b => b.addEventListener('click', () => move(b.dataset.way, true)));
+  const asked = new URLSearchParams(location.search).get('with');
+  move(Object.hasOwn(all, asked || '') ? asked : Object.keys(all)[0]);
+  let seen = false;
+  new IntersectionObserver(e => { seen = e[e.length - 1].isIntersecting; }).observe(svg);
+  if (calm) now.visit();
+  else setInterval(() => { if (seen && !document.hidden) now.visit(); }, all[Object.keys(all)[0]].files ? 1300 : 800);
+})();

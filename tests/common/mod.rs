@@ -28,7 +28,7 @@ pub fn free_port() -> u16 {
     let v6 = std::net::TcpListener::bind(("::1", 0)).is_ok();
     for _ in 0..100 {
         let n = NEXT.fetch_add(1, Ordering::Relaxed);
-        let port = (10_000 + (std::process::id() % 200) * 100 + n % 100) as u16;
+        let port = (10_000 + (std::process::id() % 50) * 400 + n % 400) as u16;
         if (!v6 || std::net::TcpListener::bind(("::", port)).is_ok())
             && std::net::TcpListener::bind(("127.0.0.1", port)).is_ok()
         {

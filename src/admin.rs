@@ -226,11 +226,19 @@ async fn route(req: http::Request<Incoming>, server: Arc<Server>) -> Resp {
             serde_json::json!({
                 "server": "nginr", "version": env!("CARGO_PKG_VERSION"),
                 "endpoints": ["GET /config", "GET /config.json", "POST /load", "POST /reload", "POST /stop", "POST /upgrade",
-                              "GET /metrics", "GET /upstreams", "GET /certificates", "DELETE /cache", "GET /bans", "DELETE /bans?ip=<address>", "GET /status", "GET /health",
+                              "GET /metrics", "GET /upstreams", "GET /certificates", "DELETE /cache", "GET /bans", "DELETE /bans?ip=<address>", "GET /status", "GET /health", "GET /ready",
                               "GET /ai", "POST and DELETE /ai/providers, /ai/keys, /ai/models", "POST /ai/check?name=<provider>",
                               "GET, POST and DELETE /sites", "GET, POST and DELETE /ui/people"]
             }),
         ),
+        (Method::GET, "/ready") => match crate::apps::ready(crate::apps::By::Kubernetes) {
+            true => text(StatusCode::OK, "ok\n", "text/plain"),
+            false => text(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "the cluster is not read yet\n",
+                "text/plain",
+            ),
+        },
         (Method::GET, "/health") => text(StatusCode::OK, "ok\n", "text/plain"),
         (Method::GET, "/config") => text(
             StatusCode::OK,
@@ -402,6 +410,9 @@ fn status_page(server: &Server) -> String {
     for (addr, l) in &rt.listeners {
         let (kind, labels) = match &l.kind {
             crate::config::build::ListenerKind::Tcp(_) => ("tcp", vec!["tcp proxy".to_string()]),
+            crate::config::build::ListenerKind::Egress(_) => {
+                ("egress", vec!["proxy for the way out".to_string()])
+            }
             crate::config::build::ListenerKind::Http(r) => {
                 let mut v: Vec<String> = r.sites().iter().map(|s| s.label.clone()).collect();
                 v.sort();
@@ -417,6 +428,9 @@ fn status_page(server: &Server) -> String {
                 .collect::<Vec<_>>()
                 .join("<br>")
         ));
+    }
+    for addr in rt.udp.keys() {
+        sites.push_str(&format!("<tr><td>udp://{addr}</td><td>udp proxy</td></tr>"));
     }
     let mut ups = String::new();
     for u in crate::proxy::upstream::status_all() {

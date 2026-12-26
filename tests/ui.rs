@@ -404,6 +404,105 @@ async fn sites_without_the_config() {
     );
 }
 
+/// An app that says its name on every request.
+async fn named(name: &'static str) -> String {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let to = l.local_addr().unwrap().to_string();
+    tokio::spawn(async move {
+        while let Ok((mut s, _)) = l.accept().await {
+            tokio::spawn(async move {
+                let mut b = [0u8; 4096];
+                while s.read(&mut b).await.is_ok_and(|n| n > 0) {
+                    let r = format!("HTTP/1.1 200 OK\r\ncontent-length: 1\r\n\r\n{name}");
+                    let _ = s.write_all(r.as_bytes()).await;
+                }
+            });
+        }
+    });
+    to
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn how_apps_share_the_requests() {
+    let n = Real::new().await;
+    assert!(n.command(&["ui", "password"], PASSWORD).0);
+    let cookie = n.cookie().await;
+    let (a, b) = (named("a").await, named("b").await);
+    let site = format!("http://two.localhost:{}", n.port);
+    let put = async |to: &[&String], balance: Value, new: bool| {
+        let mut v = json!({"address": site, "kind": "proxy", "to": to, "balance": balance});
+        if !new {
+            v["was"] = json!(site);
+        }
+        let r = n.api(Method::POST, "/sites", &cookie, v).await;
+        (r.status().as_u16(), r.text().await.unwrap())
+    };
+    let saved = async || {
+        let r = n.api(Method::GET, "/sites", &cookie, Value::Null).await;
+        let v: Value = serde_json::from_str(&r.text().await.unwrap()).unwrap();
+        assert_eq!(v["balance"], json!(["smart", "round_robin", "sticky"]));
+        v["sites"][0]["balance"].clone()
+    };
+    let first = async || {
+        let r = n.http.get(format!("http://localhost:{}/", n.port));
+        let r = r.header("host", format!("two.localhost:{}", n.port));
+        r.send().await.unwrap()
+    };
+
+    let (code, text) = put(&[&a, &b], "random {".into(), true).await;
+    assert_eq!(code, 400);
+    assert!(text.contains("is not a way to share requests"), "{text}");
+    assert_eq!(put(&[&a], "least_conn".into(), true).await.0, 400);
+
+    // none is as before
+    assert_eq!(put(&[&a, &b], Value::Null, true).await.0, 200);
+    assert_eq!(saved().await, Value::Null);
+    assert!(!first().await.headers().contains_key("set-cookie"));
+
+    assert_eq!(put(&[&a, &b], "round_robin".into(), false).await.0, 200);
+    assert_eq!(saved().await, "round_robin");
+    let mut seen = std::collections::HashSet::new();
+    for _ in 0..8 {
+        seen.insert(first().await.text().await.unwrap());
+    }
+    assert_eq!(seen.len(), 2);
+
+    assert_eq!(put(&[&a, &b], "sticky".into(), false).await.0, 200);
+    assert_eq!(saved().await, "sticky");
+    let r = first().await;
+    let c = r.headers()["set-cookie"].to_str().unwrap().to_string();
+    let c = c.split(';').next().unwrap().to_string();
+    let same = r.text().await.unwrap();
+    for _ in 0..8 {
+        let r = n.http.get(format!("http://localhost:{}/", n.port));
+        let r = r.header("host", format!("two.localhost:{}", n.port));
+        let r = r.header("cookie", &c).send().await.unwrap();
+        assert_eq!(r.text().await.unwrap(), same);
+    }
+
+    // one app shares with nobody
+    assert_eq!(put(&[&a], "sticky".into(), false).await.0, 200);
+    assert_eq!(saved().await, Value::Null);
+    assert!(!first().await.headers().contains_key("set-cookie"));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn apps_share_the_requests_smart() {
+    let n = Real::new().await;
+    assert!(n.command(&["ui", "password"], PASSWORD).0);
+    let cookie = n.cookie().await;
+    let site = format!("http://two.localhost:{}", n.port);
+    let to = [named("a").await, named("b").await];
+    let v = json!({"address": site, "kind": "proxy", "to": to, "balance": "smart"});
+    let r = n.api(Method::POST, "/sites", &cookie, v).await;
+    assert_eq!(r.status(), 200, "{}", r.text().await.unwrap());
+    let r = n.api(Method::GET, "/sites", &cookie, Value::Null).await;
+    let v: Value = serde_json::from_str(&r.text().await.unwrap()).unwrap();
+    assert_eq!(v["sites"][0]["balance"], "smart");
+    assert_eq!(n.get("two.localhost").await.0, 200);
+}
+
 #[test]
 fn a_plugin_with_pages_has_no_code() {
     let about = |hosts: &str| format!(r#"{{"api":1,"name":"ui","version":"1","hosts":[{hosts}]}}"#);

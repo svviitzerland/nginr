@@ -14,13 +14,13 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent.parent
 SITE = "https://svviitzerland.github.io/nginr/"
 RAW = "https://raw.githubusercontent.com/svviitzerland/nginr/main/"
-GUIDES = ["ai", "ui", "plugins", "security", "commands", "migrate/nginx", "migrate/caddy"]
+GUIDES = ["platforms", "load-balancing", "ai", "ui", "plugins", "security", "commands", "migrate/nginx", "migrate/caddy"]
 
 
 class Markdown(HTMLParser):
     """The article of the docs. A tag it does not know is an error and not a gap."""
 
-    PLAIN = {"section", "div", "span", "table", "ul"}
+    PLAIN = {"section", "div", "span", "table", "ul", "details"}
 
     def __init__(self):
         super().__init__()
@@ -37,6 +37,8 @@ class Markdown(HTMLParser):
             pass
         elif re.fullmatch("h[1-4]", tag):
             self.put("\n\n" + "#" * int(tag[1]) + " ")
+        elif tag == "summary":
+            self.put("\n\n### ")
         elif tag == "p":
             self.put("\n\n")
         elif tag == "li":
@@ -80,6 +82,8 @@ class Markdown(HTMLParser):
                 to = SITE + "docs/" + to
             elif to.startswith("../"):
                 to = SITE + to[3:]
+            elif "://" not in to:
+                to = SITE + "docs/" + to
             self.put(f"]({to})")
         elif tag in ("td", "th"):
             kind, start = self.row[-1]

@@ -10,7 +10,7 @@ curl -fsSL https://raw.githubusercontent.com/svviitzerland/nginr/main/install.sh
 
 It picks the right binary, checks its SHA-256 checksum and installs it to `/usr/local/bin`. On Linux it also lets nginr bind ports 80 and 443 without root.
 
-Set `NGINR_VERSION=v0.6.0` for a certain version, or `NGINR_INSTALL_DIR=$HOME/.local/bin` for another folder.
+Set `NGINR_VERSION=v0.7.0` for a certain version, or `NGINR_INSTALL_DIR=$HOME/.local/bin` for another folder.
 
 ## Docker
 
@@ -24,7 +24,7 @@ docker run -d --name nginr -p 80:80 -p 443:443 \
 
 Keep the `/data` volume, it holds your certificates. After you change the config run `docker exec nginr nginr reload`. There is a [compose file](../docker/compose.yaml) to copy from. The same image is on GitHub as `ghcr.io/svviitzerland/nginr`.
 
-nginr can also find your containers by itself, see [sites from container labels](containers.md).
+nginr can also find your containers by itself, see [where your apps run](platforms.md).
 
 ## Start with the machine
 
@@ -53,9 +53,9 @@ Then `sudo systemctl restart nginr`.
 Download a binary from [Releases](https://github.com/svviitzerland/nginr/releases), check where it was built and put it on your `PATH`.
 
 ```sh
-gh attestation verify nginr-v0.6.0-x86_64-unknown-linux-gnu.tar.gz --repo svviitzerland/nginr
-tar xzf nginr-v0.6.0-x86_64-unknown-linux-gnu.tar.gz
-sudo install -m 755 nginr-v0.6.0-x86_64-unknown-linux-gnu/nginr /usr/local/bin/
+gh attestation verify nginr-v0.7.0-x86_64-unknown-linux-gnu.tar.gz --repo svviitzerland/nginr
+tar xzf nginr-v0.7.0-x86_64-unknown-linux-gnu.tar.gz
+sudo install -m 755 nginr-v0.7.0-x86_64-unknown-linux-gnu/nginr /usr/local/bin/
 sudo setcap cap_net_bind_service=+ep /usr/local/bin/nginr
 ```
 

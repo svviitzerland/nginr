@@ -1,6 +1,6 @@
 [package]
 name = "nginr"
-version = "0.6.0"
+version = "0.7.0"
 license = "Apache-2.0"
 description = "Fast as nginx. Easy as Caddy. Secure for web and AI."
 repository = "https://github.com/svviitzerland/nginr"
@@ -31,6 +31,7 @@ hyper-rustls = { version = "0.27.11", default-features = false, features = ["htt
 hyper-util = { version = "0.1.22", features = ["full"] }
 instant-acme = { version = "0.8.6", default-features = false, features = ["hyper-rustls", "rcgen", "aws-lc-rs", "time", "x509-parser"] }
 libc = "0.2.192"
+md5 = "0.8"
 maxminddb = "0.34.1"
 mimalloc = "0.1.52"
 mime_guess = "2.0.5"

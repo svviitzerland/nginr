@@ -161,6 +161,16 @@ pub struct UpstreamTls {
     client: Option<(Vec<CertificateDer<'static>>, PrivateKeyDer<'static>)>,
     /// The name to ask for, if it is not that of the address.
     name: Option<ServerName<'static>>,
+    /// The certificate has to be for one of these, and not for the name asked for.
+    sans: Vec<San>,
+    /// Only TLS 1.2 (false) or only 1.3.
+    only: Option<bool>,
+}
+
+#[derive(Clone, Debug)]
+enum San {
+    Dns(ServerName<'static>),
+    Uri(String),
 }
 
 impl PartialEq for UpstreamTls {
@@ -197,14 +207,50 @@ impl UpstreamTls {
                 self.name = Some(name.map_err(|e| at(e.to_string()))?);
             }
             ("tls_server_name", _) => return Err(at("usage: tls_server_name <name>".into())),
+            ("tls_verify_names", all) if !all.is_empty() => {
+                for s in all {
+                    self.sans.push(match s.contains(':') {
+                        true => San::Uri(s.clone()),
+                        false => {
+                            let name = ServerName::try_from(s.clone());
+                            San::Dns(name.map_err(|e| at(e.to_string()))?)
+                        }
+                    });
+                }
+            }
+            ("tls_protocols", all) if !all.is_empty() => {
+                let has = |v: &str| all.iter().any(|a| a == v);
+                let known = |a: &String| a == "tls1.2" || a == "tls1.3";
+                if !all.iter().all(known) {
+                    return Err(at("tls_protocols takes tls1.2 and tls1.3".into()));
+                }
+                self.only = (has("tls1.2") != has("tls1.3")).then(|| has("tls1.3"));
+            }
+            ("tls_verify_names" | "tls_protocols", _) => {
+                return Err(at(format!("{} needs a value", n.name)));
+            }
             _ => self.roots.extend(pool(n)?),
+        }
+        Ok(())
+    }
+
+    /// The name in the certificate, unless an option says another.
+    pub fn for_name(&mut self, name: &str) -> Result<(), String> {
+        if self.name.is_none() {
+            let name = ServerName::try_from(name.to_string());
+            self.name = Some(name.map_err(|e| e.to_string())?);
         }
         Ok(())
     }
 
     /// Nothing, if there was no option.
     pub fn done(mut self) -> Option<Arc<UpstreamTls>> {
-        if self.roots.is_empty() && self.client.is_none() && self.name.is_none() {
+        if self.roots.is_empty()
+            && self.client.is_none()
+            && self.name.is_none()
+            && self.sans.is_empty()
+            && self.only.is_none()
+        {
             return None;
         }
         use aws_lc_rs::digest;
@@ -225,6 +271,7 @@ impl UpstreamTls {
             .as_ref()
             .map_or("".into(), |n| n.to_str())
             .as_bytes());
+        add(format!("{:?} {:?}", self.sans, self.only).as_bytes());
         self.id = c.finish().as_ref().try_into().expect("32 bytes");
         Some(Arc::new(self))
     }
@@ -349,9 +396,14 @@ pub fn untouched(e: &(dyn std::error::Error + 'static)) -> bool {
 pub fn tls_client_config(cfg: &TransportCfg) -> Result<rustls::ClientConfig, rustls::Error> {
     let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
     let own = cfg.tls.as_deref();
+    let versions: &[&rustls::SupportedProtocolVersion] = match own.and_then(|t| t.only) {
+        None => rustls::DEFAULT_VERSIONS,
+        Some(true) => &[&rustls::version::TLS13],
+        Some(false) => &[&rustls::version::TLS12],
+    };
     let builder = rustls::ClientConfig::builder_with_provider(provider.clone())
-        .with_safe_default_protocol_versions()
-        .expect("ring supports default TLS versions");
+        .with_protocol_versions(versions)
+        .expect("the provider has both versions");
     let builder = if cfg.insecure {
         builder
             .dangerous()
@@ -366,12 +418,104 @@ pub fn tls_client_config(cfg: &TransportCfg) -> Result<rustls::ClientConfig, rus
             }
             None => roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned()),
         }
-        builder.with_root_certificates(roots)
+        match own.filter(|t| !t.sans.is_empty()) {
+            None => builder.with_root_certificates(roots),
+            Some(t) => {
+                let inner = rustls::client::WebPkiServerVerifier::builder_with_provider(
+                    Arc::new(roots),
+                    provider,
+                );
+                let inner = inner
+                    .build()
+                    .map_err(|e| rustls::Error::General(e.to_string()))?;
+                let sans = t.sans.clone();
+                builder
+                    .dangerous()
+                    .with_custom_certificate_verifier(Arc::new(OneOf { inner, sans }))
+            }
+        }
     };
     // ALPN is filled in by hyper-rustls from the enabled HTTP versions.
     match own.and_then(|t| t.client.as_ref()) {
         Some((certs, key)) => builder.with_client_auth_cert(certs.clone(), key.clone_key()),
         None => Ok(builder.with_no_client_auth()),
+    }
+}
+
+/// Checks the chain as always, and that the certificate has one of these names.
+#[derive(Debug)]
+struct OneOf {
+    inner: Arc<rustls::client::WebPkiServerVerifier>,
+    sans: Vec<San>,
+}
+
+impl OneOf {
+    fn has_uri(cert: &CertificateDer, want: &str) -> bool {
+        use x509_parser::extensions::GeneralName;
+        let Ok((_, c)) = x509_parser::parse_x509_certificate(cert) else {
+            return false;
+        };
+        let Ok(Some(names)) = c.subject_alternative_name() else {
+            return false;
+        };
+        let is = |n: &GeneralName| matches!(n, GeneralName::URI(u) if *u == want);
+        names.value.general_names.iter().any(is)
+    }
+}
+
+impl rustls::client::danger::ServerCertVerifier for OneOf {
+    fn verify_server_cert(
+        &self,
+        cert: &CertificateDer<'_>,
+        others: &[CertificateDer<'_>],
+        _name: &ServerName<'_>,
+        ocsp: &[u8],
+        now: rustls::pki_types::UnixTime,
+    ) -> Result<rustls::client::danger::ServerCertVerified, rustls::Error> {
+        use rustls::CertificateError::{NotValidForName, NotValidForNameContext};
+        let wrong = rustls::Error::InvalidCertificate(NotValidForName);
+        for s in &self.sans {
+            // for a URI the name is not looked at, but the rest is all the same
+            let any = ServerName::try_from("san.invalid").expect("a name");
+            let name = match s {
+                San::Dns(n) => n,
+                San::Uri(_) => &any,
+            };
+            match self.inner.verify_server_cert(cert, others, name, ocsp, now) {
+                Ok(v) => return Ok(v),
+                Err(rustls::Error::InvalidCertificate(
+                    NotValidForName | NotValidForNameContext { .. },
+                )) => {
+                    if matches!(s, San::Uri(u) if Self::has_uri(cert, u)) {
+                        return Ok(rustls::client::danger::ServerCertVerified::assertion());
+                    }
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        Err(wrong)
+    }
+
+    fn verify_tls12_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &rustls::DigitallySignedStruct,
+    ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+        self.inner.verify_tls12_signature(message, cert, dss)
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &rustls::DigitallySignedStruct,
+    ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+        self.inner.verify_tls13_signature(message, cert, dss)
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
+        self.inner.supported_verify_schemes()
     }
 }
 

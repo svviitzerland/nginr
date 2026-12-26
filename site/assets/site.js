@@ -31,18 +31,95 @@
     });
   }
 
-  // docs: mark the section being read
-  const sections = [...document.querySelectorAll('.prose section[id]')];
-  if (sections.length && side) {
-    const links = [...side.querySelectorAll('a')];
-    const spy = new IntersectionObserver(entries => {
-      entries.forEach(en => {
-        if (!en.isIntersecting) return;
-        links.forEach(a => a.classList.toggle('on', a.getAttribute('href') === '#' + en.target.id));
-      });
-    }, { rootMargin: '-15% 0px -75% 0px' });
-    sections.forEach(s => spy.observe(s));
-  }
+  // docs: one topic at a time. Without this script all of them are on the page.
+  const topics = [...document.querySelectorAll('.prose section[id]')];
+  if (!side || !topics.length) return;
+  const links = [...side.querySelectorAll('a')];
+  const name = t => t.querySelector('h1, h2').firstChild.textContent.trim();
+  const node = (tag, cls, text = '') => {
+    const e = document.createElement(tag);
+    if (cls) e.className = cls;
+    e.textContent = text;
+    return e;
+  };
+  document.documentElement.classList.add('one');
+  const next = node('nav', 'onto');
+  next.setAttribute('aria-label', 'More topics');
+  document.querySelector('.prose').append(next);
+  const order = links.map(a => topics.find(t => `#${t.id}` === a.hash)).filter(Boolean);
+  const show = first => {
+    let at = null;
+    try { at = document.getElementById(decodeURIComponent(location.hash.slice(1))); } catch { /* not one of ours */ }
+    const topic = at?.closest('.prose section') || topics[0];
+    topics.forEach(t => t.classList.toggle('here', t === topic));
+    links.forEach(a => (a.hash === `#${topic.id}` ? a.setAttribute('aria-current', 'page') : a.removeAttribute('aria-current')));
+    if (menu) menu.textContent = topic === topics[0] ? 'All topics' : name(topic);
+    document.title = topic === topics[0] ? 'Docs | nginr' : `${name(topic)} | nginr`;
+    const i = order.indexOf(topic);
+    next.replaceChildren(...(i > 0 ? [[order[i - 1], 'Before'], [order[i + 1], 'Next']] : []).filter(([t]) => t && t !== topics[0]).map(([t, word]) => {
+      const a = node('a', word.toLowerCase());
+      a.href = `#${t.id}`;
+      a.append(node('span', '', word), node('b', '', name(t)));
+      return a;
+    }));
+    const part = at?.closest('details');
+    if (part) part.open = true;
+    if (part) part.scrollIntoView({ behavior: 'instant' });
+    else if (!first || location.hash) scrollTo({ top: 0, behavior: 'instant' });
+    links.find(a => a.hasAttribute('aria-current'))?.scrollIntoView({ block: 'nearest' });
+  };
+  addEventListener('hashchange', () => show());
+
+  // docs: search in all topics and their folded parts
+  const entries = topics.slice(1).flatMap(t => [
+    { id: t.id, title: name(t), of: '', words: `${t.dataset.also || ''} ${t.textContent}`.toLowerCase(), also: (t.dataset.also || '').split(' ') },
+    ...[...t.querySelectorAll('details')].map(d => ({ id: d.id, title: d.firstElementChild.textContent, of: name(t), words: d.textContent.toLowerCase(), also: [] })),
+  ]);
+  const search = text => {
+    const want = text.toLowerCase().split(/\s+/).filter(Boolean);
+    return entries.map(e => {
+      const title = e.title.toLowerCase();
+      const all = `${title} ${e.of.toLowerCase()} ${e.words}`;
+      if (!want.every(w => all.includes(w))) return [0, e];
+      return [want.reduce((n, w) => n + (title.startsWith(w) ? 9 : title.includes(w) ? 6 : e.also.some(a => a.startsWith(w)) ? 7 : 1), e.of ? 0 : 0.5), e];
+    }).filter(([n]) => n).sort((a, b) => b[0] - a[0]).slice(0, 8).map(([, e]) => e);
+  };
+  const box = (place, hides) => {
+    const input = node('input', 'search');
+    Object.assign(input, { type: 'search', placeholder: 'Search the docs', autocomplete: 'off', spellcheck: false });
+    input.setAttribute('aria-label', 'Search the docs');
+    const out = node('div', 'results');
+    out.setAttribute('aria-live', 'polite');
+    place.after(input, out);
+    const list = () => {
+      const q = input.value.trim();
+      const found = q ? search(q) : [];
+      hides().forEach(e => e.classList.toggle('away', Boolean(q)));
+      out.replaceChildren(...found.map(e => {
+        const a = node('a');
+        a.href = `#${e.id}`;
+        a.append(node('b', '', e.title), node('span', '', e.of));
+        return a;
+      }));
+      if (q && !found.length) out.append(node('p', '', 'Nothing found. Try one word.'));
+    };
+    input.addEventListener('input', list);
+    input.addEventListener('keydown', e => {
+      if (e.key === 'Enter') out.querySelector('a')?.click();
+      if (e.key === 'Escape') { input.value = ''; list(); }
+    });
+    out.addEventListener('click', e => { if (e.target.closest('a')) { input.value = ''; list(); show(); } });
+    return input;
+  };
+  const top = topics[0];
+  const main = box(top.querySelector('.lead'), () => [top.querySelector('.tasks')]);
+  const small = box(links[0], () => [...side.querySelectorAll('h2, a:not(.first, .results a)')]);
+  document.addEventListener('keydown', e => {
+    if (e.key !== '/' || e.ctrlKey || e.metaKey || e.target.closest('input, textarea')) return;
+    e.preventDefault();
+    (top.classList.contains('here') ? main : small).focus();
+  });
+  show(true);
 })();
 
 // JSON from GitHub, kept for an hour because it answers only so often
@@ -80,23 +157,23 @@ window.remember = async (url, pick = x => x) => {
 (() => {
   const nav = document.querySelector('.nav nav');
   if (!nav) return;
-  const links = [...nav.querySelectorAll('a')];
+  const links = [...nav.querySelectorAll(':scope > a, .usedrop > button')];
   const i = document.createElement('i');
   nav.prepend(i);
   const put = a => {
     nav.style.setProperty('--o', a ? 1 : 0);
     if (!a) return;
-    nav.style.setProperty('--x', `${a.offsetLeft}px`);
+    nav.style.setProperty('--x', `${a.offsetLeft + (a.parentElement === nav ? 0 : a.parentElement.offsetLeft)}px`);
     nav.style.setProperty('--w', `${a.offsetWidth}px`);
   };
-  const here = () => links.find(a => a.hasAttribute('aria-current'));
+  const here = () => links.find(a => a.hasAttribute('aria-current') || a.hasAttribute('data-here'));
   links.forEach(a => ['pointerenter', 'focus'].forEach(e => a.addEventListener(e, () => put(a))));
   nav.addEventListener('pointerleave', () => put(here()));
   nav.addEventListener('focusout', () => put(here()));
   addEventListener('resize', () => put(here()));
   document.fonts?.ready.then(() => put(here()));
   put(here());
-  const parts = links.filter(a => a.getAttribute('href').startsWith('#')).map(a => [a, document.querySelector(a.hash)]);
+  const parts = links.filter(a => a.getAttribute('href')?.startsWith('#')).map(a => [a, document.querySelector(a.hash)]);
   if (!parts.length) return;
   const spy = new IntersectionObserver(es => es.forEach(e => {
     const a = parts.find(p => p[1] === e.target)[0];
@@ -104,6 +181,45 @@ window.remember = async (url, pick = x => x) => {
     put(here());
   }), { rootMargin: '-45% 0px -54% 0px' });
   parts.forEach(p => spy.observe(p[1]));
+})();
+
+// the menu in the bar: a mouse opens it by being there, the rest with a click
+(() => {
+  const drop = document.querySelector('.usedrop');
+  if (!drop) return;
+  const button = drop.querySelector('button');
+  let mouse = false;
+  let away = 0;
+  const set = on => {
+    clearTimeout(away);
+    drop.classList.toggle('open', on);
+    button.setAttribute('aria-expanded', String(on));
+  };
+  const open = () => drop.classList.contains('open');
+  drop.addEventListener('pointerenter', e => { if (e.pointerType === 'mouse') set(true); });
+  drop.addEventListener('pointerleave', e => { if (e.pointerType === 'mouse') away = setTimeout(set, 160, false); });
+  button.addEventListener('pointerdown', e => { mouse = e.pointerType === 'mouse'; });
+  button.addEventListener('click', e => {
+    // it is open already because the mouse is there. A key press has no `detail`
+    set(mouse && e.detail ? true : !open());
+  });
+  drop.addEventListener('keydown', e => {
+    const all = [button, ...drop.querySelectorAll('.usemenu a')].filter(a => a.offsetParent);
+    const at = all.indexOf(document.activeElement);
+    if (e.key === 'ArrowDown' || (e.key === 'ArrowUp' && at > 0)) {
+      e.preventDefault();
+      set(true);
+      const to = all[Math.min(all.length - 1, at + (e.key === 'ArrowDown' ? 1 : -1))];
+      requestAnimationFrame(() => to.focus());
+    }
+  });
+  drop.addEventListener('focusout', e => { if (e.relatedTarget && !drop.contains(e.relatedTarget)) set(false); });
+  document.addEventListener('keydown', e => {
+    if (e.key !== 'Escape' || !open()) return;
+    if (drop.contains(document.activeElement)) button.focus();
+    set(false);
+  });
+  document.addEventListener('pointerdown', e => { if (!drop.contains(e.target)) set(false); });
 })();
 
 // the name in the footer, a field of blocks that rise under the pointer

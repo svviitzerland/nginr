@@ -60,6 +60,34 @@ impl Cidr {
     }
 }
 
+/// Whether an address can be reached from the internet.
+pub fn public(ip: IpAddr) -> bool {
+    match ip.to_canonical() {
+        IpAddr::V4(i) => {
+            let o = i.octets();
+            !(i.is_private()
+                || i.is_loopback()
+                || i.is_link_local()
+                || i.is_unspecified()
+                || i.is_multicast()
+                || i.is_broadcast()
+                || i.is_documentation()
+                || (o[0] == 100 && o[1] & 0xc0 == 64)
+                || o[0] == 0
+                // for tests of networks, and for protocols
+                || (o[0] == 198 && o[1] & 0xfe == 18)
+                || o[..3] == [192, 0, 0]
+                || o[0] >= 240)
+        }
+        // 2000::/3 without the range for documentation, and without 6to4 and Teredo, which
+        // carry an IPv4 address that can be any
+        IpAddr::V6(i) => {
+            let s = i.segments();
+            s[0] & 0xe000 == 0x2000 && s[0] != 0x2002 && !matches!(s[..2], [0x2001, 0xdb8 | 0])
+        }
+    }
+}
+
 /// How many letters have to change to get from one word to the other.
 pub fn distance(a: &str, b: &str) -> usize {
     let mut row: Vec<usize> = (0..=b.len()).collect();

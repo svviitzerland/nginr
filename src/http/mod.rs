@@ -90,6 +90,8 @@ pub struct Ctx {
     /// The answer depends on who asks: a `cache` around the handler that said so must not
     /// keep it.
     pub private: bool,
+    /// It is left out of the access log.
+    pub quiet: bool,
     /// The `location` the request is in.
     pub location: Option<(std::sync::Arc<route::Selector>, usize)>,
     /// The request, on its way to another `location`.
@@ -118,6 +120,7 @@ impl Ctx {
             user: None,
             peer: None,
             private: false,
+            quiet: false,
             location: None,
             moved: None,
             decided: 0,
@@ -175,6 +178,10 @@ impl<'a> Next<'a> {
         })
     }
 }
+
+/// What has to stay for as long as a request goes on, also as a tunnel.
+#[derive(Clone, Default)]
+pub struct Held(pub Vec<std::sync::Arc<dyn std::any::Any + Send + Sync>>);
 
 /// A request body with the `read_body` timeout: a client that stops sending in the middle
 /// of a body fails the request instead of holding it open. The timer is created the first

@@ -401,3 +401,4 @@ input[type="range"]::-moz-range-thumb { width: 28px; height: 28px; border: 0; bo
 .kinds .of-ai input:checked + span small { color: #1d3a46; }
 .kinds .of-ai input:checked + span .lit .t { fill: #eef9fd; } .kinds .of-ai input:checked + span .lit .l { fill: #7fb2c7; } .kinds .of-ai input:checked + span .lit .r { fill: #4f7f94; }
 @media (max-width: 900px) { .kinds .of-ai { grid-column: 1 / -1; } }
+@media (max-width: 760px) { .key .face { flex-wrap: wrap; } }

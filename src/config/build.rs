@@ -4,7 +4,9 @@ use super::parser::{Document, Node, SiteBlock};
 use crate::http::matcher::{HostPattern, MatcherSet};
 use crate::http::route::{Entry, compile_block};
 use crate::logging::AccessLog;
+use crate::proxy::egress::Egress;
 use crate::proxy::stream::StreamProxy;
+use crate::proxy::udp::UdpProxy;
 use crate::tls::client_auth::ClientAuth;
 use crate::tls::dns::Dns;
 use crate::util::{Cidr, parse_duration};
@@ -43,7 +45,10 @@ pub struct GlobalOptions {
     pub trusted_proxies: Vec<Cidr>,
     /// Balancers that start each connection with a PROXY header.
     pub proxy_protocol: Vec<Cidr>,
-    pub docker: Option<crate::docker::Cfg>,
+    pub docker: Option<crate::apps::docker::Cfg>,
+    pub kubernetes: Option<crate::kubernetes::Cfg>,
+    pub nomad: Option<crate::apps::nomad::Cfg>,
+    pub apps: Option<crate::apps::list::Cfg>,
     pub dynamic_dns: Option<crate::plugins::dyndns::Cfg>,
     pub crowdsec: Option<crate::crowdsec::Cfg>,
     pub geoip: Option<Arc<crate::geoip::Geo>>,
@@ -110,6 +115,9 @@ impl Default for GlobalOptions {
             trusted_proxies: vec![],
             proxy_protocol: vec![],
             docker: None,
+            kubernetes: None,
+            nomad: None,
+            apps: None,
             dynamic_dns: None,
             crowdsec: None,
             geoip: None,
@@ -231,7 +239,10 @@ fn parse_global(nodes: &[Node]) -> Result<GlobalOptions, String> {
             "trusted_proxies" => g.trusted_proxies.extend(n.networks()?),
             "proxy_protocol" => g.proxy_protocol.extend(n.networks()?),
             "dynamic_dns" => g.dynamic_dns = Some(crate::plugins::dyndns::Cfg::build(n)?),
-            "docker" => g.docker = Some(crate::docker::Cfg::build(n)?),
+            "kubernetes" => g.kubernetes = Some(crate::kubernetes::Cfg::build(n)?),
+            "nomad" => g.nomad = Some(crate::apps::nomad::Cfg::build(n)?),
+            "apps" => g.apps = Some(crate::apps::list::Cfg::build(n)?),
+            "docker" => g.docker = Some(crate::apps::docker::Cfg::build(n)?),
             "crowdsec" => g.crowdsec = Some(crate::crowdsec::Cfg::build(n)?),
             "debug" => {
                 n.at_most(0)?;
@@ -352,6 +363,9 @@ pub struct BuildCtx {
     pub zones: HashMap<String, Arc<crate::http::handlers::cache::Store>>,
     pub saved: crate::saved::Saved,
     pub ai: Vec<Arc<crate::ai::Ai>>,
+    pub resolve: crate::proxy::names::Names,
+    /// Every upstream there is.
+    pub ups: Vec<Arc<crate::proxy::upstream::UpstreamState>>,
     pub names_set: crate::http::handlers::headers::Names,
 }
 
@@ -368,6 +382,8 @@ impl BuildCtx {
             zones: HashMap::new(),
             saved: Default::default(),
             ai: vec![],
+            resolve: Default::default(),
+            ups: vec![],
             names_set: Default::default(),
         }
     }
@@ -443,7 +459,7 @@ pub struct ErrorRoute {
 }
 
 impl ErrorRoute {
-    fn build(d: &Node, b: &mut BuildCtx) -> Result<ErrorRoute, String> {
+    pub(crate) fn build(d: &Node, b: &mut BuildCtx) -> Result<ErrorRoute, String> {
         let codes = d
             .args
             .iter()
@@ -457,8 +473,9 @@ impl ErrorRoute {
                     .map(|c| (c, c))
                     .ok_or_else(|| {
                         format!(
-                            "{}: handle_errors takes codes such as 404, 4xx or 5xx, not '{a}'",
-                            d.loc()
+                            "{}: {} takes codes such as 404, 4xx or 5xx, not '{a}'",
+                            d.loc(),
+                            d.name
                         )
                     }),
             })
@@ -498,12 +515,22 @@ pub struct Site {
 pub enum ListenerKind {
     Http(HostRouter),
     Tcp(Arc<StreamProxy>),
+    Egress(Arc<Egress>),
 }
 
 pub struct ListenerCfg {
     pub addr: SocketAddr,
     pub tls: bool,
     pub kind: ListenerKind,
+    /// Names on an HTTPS port whose connections go elsewhere unread.
+    pub through: Option<Arc<StreamProxy>>,
+}
+
+impl ListenerCfg {
+    /// Whether it needs the local authority even without a certificate of its own.
+    pub fn signs(&self) -> bool {
+        matches!(&self.kind, ListenerKind::Egress(e) if e.signs())
+    }
 }
 
 #[derive(Default)]
@@ -531,9 +558,14 @@ impl HostRouter {
                 HostPattern::Exact(e) => {
                     self.exact.entry(e.clone()).or_insert_with(|| site.clone());
                 }
-                HostPattern::Wildcard(_) => self.wildcard.push((h.clone(), site.clone())),
+                _ => self.wildcard.push((h.clone(), site.clone())),
             }
         }
+        // the one that says most comes first
+        self.wildcard.sort_by_key(|(h, _)| match h {
+            HostPattern::Deep(w) => (std::cmp::Reverse(w.len()), 1),
+            HostPattern::Wildcard(w) | HostPattern::Exact(w) => (std::cmp::Reverse(w.len()), 0),
+        });
     }
     pub fn route(&self, host: &str) -> Option<&Arc<Site>> {
         if let Some(s) = self.exact.get(host) {
@@ -551,6 +583,10 @@ impl HostRouter {
                 .wildcard
                 .iter()
                 .any(|(o, _)| matches!(o, HostPattern::Wildcard(o) if o == w)),
+            HostPattern::Deep(w) => self
+                .wildcard
+                .iter()
+                .any(|(o, _)| matches!(o, HostPattern::Deep(o) if o == w)),
         }
     }
     /// Whether every site passes all its requests on.
@@ -583,11 +619,17 @@ pub struct CertPlan {
 pub struct Runtime {
     pub global: GlobalOptions,
     pub listeners: BTreeMap<SocketAddr, ListenerCfg>,
+    /// `udp/` sites. The same number is another port there.
+    pub udp: BTreeMap<SocketAddr, Arc<UdpProxy>>,
     pub certs: CertPlan,
     pub tasks: Mutex<Vec<Task>>,
     pub source: String,
-    /// The state of the containers this was built with.
-    pub containers: u64,
+    /// The state of the apps this was built with.
+    pub apps: u64,
+    /// Names of upstreams that are looked up again and again.
+    pub resolve: crate::proxy::names::Names,
+    /// Every upstream there is, to show how they are.
+    pub ups: Vec<Arc<crate::proxy::upstream::UpstreamState>>,
     pub ai: Vec<Arc<crate::ai::Ai>>,
     pub doc: Document,
 }
@@ -598,18 +640,28 @@ pub struct Address {
     pub host: String,
     pub port: Option<u16>,
     pub tcp: bool,
+    pub udp: bool,
+    /// The way out. It is TCP as well.
+    pub egress: bool,
 }
 
 pub fn parse_address(a: &str) -> Result<Address, String> {
-    if let Some(rest) = a.strip_prefix("tcp/").or_else(|| a.strip_prefix("tcp://")) {
+    let of = |k: &str| {
+        let rest = a.strip_prefix(k)?;
+        rest.strip_prefix("://").or_else(|| rest.strip_prefix('/'))
+    };
+    let (tcp, udp, egress) = (of("tcp"), of("udp"), of("egress"));
+    if let Some(rest) = tcp.or(udp).or(egress) {
         let (h, p) = rest
             .rsplit_once(':')
-            .ok_or_else(|| format!("tcp address '{a}' needs a port"))?;
+            .ok_or_else(|| format!("address '{a}' needs a port"))?;
         return Ok(Address {
             scheme: None,
             host: h.to_string(),
             port: Some(p.parse().map_err(|_| format!("bad port in '{a}'"))?),
-            tcp: true,
+            tcp: udp.is_none(),
+            udp: udp.is_some(),
+            egress: egress.is_some(),
         });
     }
     let (scheme, rest) = match a.split_once("://") {
@@ -651,6 +703,8 @@ pub fn parse_address(a: &str) -> Result<Address, String> {
         host: host.to_ascii_lowercase(),
         port,
         tcp: false,
+        udp: false,
+        egress: false,
     })
 }
 
@@ -678,11 +732,49 @@ struct SiteTls {
     open: bool,
 }
 
-fn site_tls(site: &SiteBlock) -> Result<Option<SiteTls>, String> {
-    for d in &site.directives {
-        if d.name != "tls" {
+/// All `tls` lines of a site as one. A snippet can bring the second one, with who may come in.
+fn one_tls(site: &SiteBlock) -> Result<Option<Node>, String> {
+    let mut one: Option<Node> = None;
+    for d in site.directives.iter().filter(|d| d.name == "tls") {
+        let Some(o) = &mut one else {
+            one = Some(d.clone());
             continue;
+        };
+        let source =
+            |n: &Node| !n.args.is_empty() || n.children().iter().any(|c| c.name != "client_auth");
+        let unused = source(o) && source(d) && o.args != d.args;
+        if unused {
+            tracing::warn!(
+                "{}: this site has a certificate from {} already, so this one is not used",
+                d.loc(),
+                o.loc()
+            );
         }
+        if !source(o) {
+            o.args = d.args.clone();
+        }
+        let more = |c: &&Node| !unused || c.name == "client_auth";
+        for c in d.children().iter().filter(more) {
+            let same = o.children().iter().find(|b| b.name == c.name);
+            match same {
+                None => o.block.get_or_insert_default().push(c.clone()),
+                Some(b) if serde_json::to_value(b).ok() == serde_json::to_value(c).ok() => {}
+                Some(b) => {
+                    return Err(format!(
+                        "{}: this site has another {} at {}",
+                        c.loc(),
+                        c.name,
+                        b.loc()
+                    ));
+                }
+            }
+        }
+    }
+    Ok(one)
+}
+
+fn site_tls(site: &SiteBlock) -> Result<Option<SiteTls>, String> {
+    if let Some(d) = one_tls(site)? {
         // An option that is skipped in silence can be the one that keeps people out.
         if let Some(c) = d
             .children()
@@ -741,17 +833,16 @@ fn site_tls(site: &SiteBlock) -> Result<Option<SiteTls>, String> {
 
 pub fn build(mut doc: Document, source: String) -> Result<Runtime, String> {
     let global = parse_global(&doc.global)?;
-    let containers = crate::docker::version();
-    if global.docker.is_some() {
-        // last: a host the file serves stays with the file
-        let found = crate::docker::sites(&doc.snippets);
-        doc.sites.extend(found);
-    }
+    let apps = crate::apps::version();
+    // last: a host the file serves stays with the file
+    let found = crate::apps::sites(&global, &doc.snippets, &doc.sites);
+    doc.sites.extend(found);
     let mut b = BuildCtx::new(global.clone());
     b.saved = crate::saved::Saved::load(&global.storage)?;
     let more = crate::sites::blocks(&b.saved.sites, &doc.sites, global.admin.as_deref());
     doc.sites.extend(more);
     let mut listeners: BTreeMap<SocketAddr, ListenerCfg> = BTreeMap::new();
+    let mut udp: BTreeMap<SocketAddr, Arc<UdpProxy>> = BTreeMap::new();
     let mut certs = CertPlan::default();
     let mut redirect_hosts: Vec<(String, u16)> = Vec::new();
     let mut explicit_http_hosts: Vec<String> = Vec::new();
@@ -781,17 +872,51 @@ pub fn build(mut doc: Document, source: String) -> Result<Runtime, String> {
             .map_err(|e| format!("{}:{}: {e}", site.file, site.line))?;
 
         // L4 servers
-        if addrs.iter().any(|a| a.tcp) {
-            if !addrs.iter().all(|a| a.tcp) {
+        if addrs.iter().any(|a| a.tcp || a.udp) {
+            let kind = |a: &Address| (a.tcp, a.udp, a.egress);
+            if !addrs.iter().all(|a| kind(a) == kind(&addrs[0])) {
                 return Err(format!(
-                    "{}:{}: tcp/ addresses can't be mixed with HTTP addresses",
+                    "{}:{}: tcp/, udp/, egress/ and HTTP addresses can't be mixed in one site",
                     site.file, site.line
                 ));
             }
-            let sp = Arc::new(
-                StreamProxy::build(&site.directives, global.geoip.clone())
-                    .map_err(|e| format!("{}:{}: {e}", site.file, site.line))?,
-            );
+            let geo = global.geoip.clone();
+            let at = |e: String| format!("{}:{}: {e}", site.file, site.line);
+            enum L4 {
+                Tcp(Arc<StreamProxy>),
+                Udp(Arc<UdpProxy>),
+                Egress(Arc<Egress>),
+            }
+            let sp = match (addrs[0].udp, addrs[0].egress) {
+                (_, true) => L4::Egress(Arc::new(Egress::build(&site.directives).map_err(at)?)),
+                (true, _) => L4::Udp(Arc::new(
+                    UdpProxy::build(&site.directives, geo).map_err(at)?,
+                )),
+                _ => L4::Tcp(Arc::new(
+                    StreamProxy::build(&site.directives, geo).map_err(at)?,
+                )),
+            };
+            let pools: Vec<_> = match &sp {
+                L4::Tcp(sp) => sp.pools().collect(),
+                L4::Udp(up) => vec![&up.pool],
+                L4::Egress(_) => vec![],
+            };
+            for p in pools {
+                b.ups.extend(p.ups.iter().map(|u| u.state.clone()));
+                if let Some(w) = p.watch() {
+                    b.spawn(w);
+                }
+            }
+            if let L4::Tcp(sp) = &sp {
+                for (all, new) in [
+                    (&mut certs.acme, &sp.certs.order),
+                    (&mut certs.internal, &sp.certs.sign),
+                ] {
+                    let new = new.iter().filter(|n| !all.contains(n)).cloned();
+                    let new: Vec<String> = new.collect();
+                    all.extend(new);
+                }
+            }
             for a in &addrs {
                 let ip = if a.host.is_empty() {
                     unspecified(&global)
@@ -799,23 +924,40 @@ pub fn build(mut doc: Document, source: String) -> Result<Runtime, String> {
                     a.host
                         .trim_matches(|c| c == '[' || c == ']')
                         .parse()
-                        .map_err(|_| format!("tcp bind must be an IP: {}", a.host))?
+                        .map_err(|_| format!("{} is no IP address to listen on", a.host))?
                 };
                 let sa = SocketAddr::new(ip, a.port.unwrap());
-                if listeners.contains_key(&sa) {
+                let mut tcp = |kind| {
+                    let l = ListenerCfg {
+                        addr: sa,
+                        tls: false,
+                        kind,
+                        through: None,
+                    };
+                    match listeners.get_mut(&sa) {
+                        None => listeners.insert(sa, l).is_some(),
+                        // the names of `sni`, and HTTPS for all others
+                        Some(o) if o.tls && o.through.is_none() => match l.kind {
+                            ListenerKind::Tcp(sp) if sp.only_names() => {
+                                o.through = Some(sp);
+                                false
+                            }
+                            _ => true,
+                        },
+                        Some(_) => true,
+                    }
+                };
+                let taken = match &sp {
+                    L4::Tcp(sp) => tcp(ListenerKind::Tcp(sp.clone())),
+                    L4::Egress(e) => tcp(ListenerKind::Egress(e.clone())),
+                    L4::Udp(up) => udp.insert(sa, up.clone()).is_some(),
+                };
+                if taken {
                     return Err(format!(
                         "{}:{}: address {sa} already in use by another server",
                         site.file, site.line
                     ));
                 }
-                listeners.insert(
-                    sa,
-                    ListenerCfg {
-                        addr: sa,
-                        tls: false,
-                        kind: ListenerKind::Tcp(sp.clone()),
-                    },
-                );
             }
             continue;
         }
@@ -848,7 +990,9 @@ pub fn build(mut doc: Document, source: String) -> Result<Runtime, String> {
         // Group addresses into (port, tls) listeners.
         let mut per_listener: BTreeMap<(u16, bool), (Vec<HostPattern>, bool)> = BTreeMap::new();
         for a in &addrs {
-            let host = a.host.clone();
+            // written for the Gateway API, where a wildcard stands for any depth
+            let deep = a.host.strip_prefix("*").filter(|h| h.starts_with("*."));
+            let host = deep.unwrap_or(&a.host).to_string();
             let has_host = !host.is_empty() && host != "*";
             let mode = if a.scheme.is_none() && a.port == Some(global.http_port) && addrs.len() > 1
             {
@@ -957,7 +1101,10 @@ pub fn build(mut doc: Document, source: String) -> Result<Runtime, String> {
                 ));
             }
             match has_host {
-                true => e.0.push(HostPattern::parse(&host)),
+                true => e.0.push(match deep {
+                    Some(h) => HostPattern::Deep(h[1..].to_ascii_lowercase()),
+                    None => HostPattern::parse(&host),
+                }),
                 false => e.1 = true,
             }
         }
@@ -1026,7 +1173,16 @@ pub fn build(mut doc: Document, source: String) -> Result<Runtime, String> {
                     addr: sa,
                     tls,
                     kind: ListenerKind::Http(HostRouter::default()),
+                    through: None,
                 });
+                if let ListenerKind::Tcp(sp) = &l.kind
+                    && tls
+                    && sp.only_names()
+                {
+                    l.through = Some(sp.clone());
+                    l.kind = ListenerKind::Http(HostRouter::default());
+                    l.tls = true;
+                }
                 if l.tls != tls {
                     return Err(format!(
                         "{}:{}: port {port} is used for both HTTP and HTTPS sites; use a different port or scheme",
@@ -1045,9 +1201,9 @@ pub fn build(mut doc: Document, source: String) -> Result<Runtime, String> {
                         }
                         r.add(site_obj.clone(), any)
                     }
-                    ListenerKind::Tcp(_) => {
+                    ListenerKind::Tcp(_) | ListenerKind::Egress(_) => {
                         return Err(format!(
-                            "{}:{}: port {port} already used by a tcp server",
+                            "{}:{}: port {port} already used by a tcp/ or egress/ server. Next to HTTPS a tcp/ site can only have `sni` with names",
                             site.file, site.line
                         ));
                     }
@@ -1063,6 +1219,7 @@ pub fn build(mut doc: Document, source: String) -> Result<Runtime, String> {
             addr: sa,
             tls: false,
             kind: ListenerKind::Http(HostRouter::default()),
+            through: None,
         });
         if let ListenerKind::Http(r) = &mut l.kind {
             for (host, port) in &redirect_hosts {
@@ -1097,13 +1254,24 @@ pub fn build(mut doc: Document, source: String) -> Result<Runtime, String> {
         }
     }
 
+    // HTTP/3 would share the port and each of the two take a part of the packets
+    let h3 = |a: &&SocketAddr| global.h3 && listeners.get(a).is_some_and(|l| l.tls);
+    if let Some(a) = udp.keys().find(h3) {
+        return Err(format!(
+            "udp/{a}: HTTP/3 uses this port. Turn it off with `servers {{ protocols h1 h2 }}` or choose another one"
+        ));
+    }
+
     Ok(Runtime {
         global,
         listeners,
+        udp,
         certs,
         tasks: Mutex::new(std::mem::take(&mut b.tasks)),
         source,
-        containers,
+        apps,
+        resolve: b.resolve,
+        ups: b.ups,
         ai: b.ai,
         doc,
     })
@@ -1173,6 +1341,7 @@ mod tests {
         let a = parse_address("[::1]:9000").unwrap();
         assert_eq!((a.host.as_str(), a.port), ("[::1]", Some(9000)));
         assert!(parse_address("tcp/:5432").unwrap().tcp);
+        assert!(parse_address("udp://[::1]:53").unwrap().udp);
     }
 
     #[test]

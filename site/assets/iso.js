@@ -63,16 +63,23 @@ window.Iso = (svg, u = 20) => {
     const tail = el('polyline', { class: 'tail' }, g);
     const core = el('circle', { r: u * 0.19 }, g);
     let t0 = 0;
-    const step = t => {
-      t0 = t0 || t;
-      const d = calm ? len : (t - t0) / 1000 * v * u;
+    const put = d => {
       const [x, y] = where(d);
       [halo, core].forEach(c => { c.setAttribute('cx', x); c.setAttribute('cy', y); });
       tail.setAttribute('points', [0, 0.4, 0.8, 1.2].map(b => where(Math.max(0, d - b * u)).join()).join(' '));
+      // it goes in instead of stopping in front
+      if (!calm) g.style.opacity = Math.max(0, Math.min(1, (len - d) / (u * 0.7)));
+    };
+    const step = t => {
+      t0 = t0 || t;
+      const d = calm ? len : (t - t0) / 1000 * v * u;
+      put(d);
       if (d < len && svg.isConnected && g.isConnected) { requestAnimationFrame(step); return; }
       setTimeout(() => g.remove(), calm ? 500 : 0);
       done();
     };
+    // before the first frame, or it shows up in the corner
+    put(0);
     requestAnimationFrame(step);
   });
   s.face = (to, cls, pts) => face(to || svg, cls, pts);
@@ -83,6 +90,21 @@ window.Iso = (svg, u = 20) => {
     const g = el('g', { transform: `matrix(${0.866 * f} ${0.5 * f} 0 ${f} ${ox} ${oy})`, class: 'sign' }, to || svg);
     if (make.endsWith('.svg')) el('image', { href: make, width: 24, height: 24 }, g);
     else el('path', { d: make }, g);
+    return g;
+  };
+  // words painted on that side, `k` units high
+  s.paint = (to, x, y, z, k, str) => {
+    const [ox, oy] = p(x, y, z);
+    const g = el('g', { transform: `matrix(0.866 0.5 0 1 ${ox} ${oy})`, class: 'paint' }, to || svg);
+    el('text', { style: `font-size:${k * u}px` }, g).textContent = str;
+    return g;
+  };
+  // the same on the side that looks down to the left
+  s.flat = (to, x, y, z, k, d) => {
+    const [ox, oy] = p(x, y, z + k);
+    const f = k * u / 24;
+    const g = el('g', { transform: `matrix(${0.866 * f} ${-0.5 * f} 0 ${f} ${ox} ${oy})`, class: 'sign' }, to || svg);
+    el('path', { d }, g);
     return g;
   };
   // a name on a small plate
@@ -124,12 +146,12 @@ window.Iso = (svg, u = 20) => {
   };
   // a parcel that slides along. `layer(x)` says between which things it is drawn,
   // `at` lists places where something happens to it.
-  s.parcel = (pts, { v = 7, tone = 'lit', size = 1, layer, at = [] } = {}) => new Promise(done => {
+  s.parcel = (pts, { v = 7, tone = 'lit', size = 1, shape: [w, d, h] = [0.76, 0.76, 0.76], layer, at = [] } = {}) => new Promise(done => {
     const g = el('g', { class: 'parcel' });
     el('ellipse', { rx: u * 0.95, ry: u * 0.55, class: 'halo' }, g);
     const box1 = el('g', {}, g);
     const keep = box.slice();
-    const cube = s.block(-0.38, -0.38, 0, 0.76, 0.76, 0.76, tone, box1);
+    const cube = s.block(-w / 2, -d / 2, 0, w, d, h, tone, box1);
     keep.forEach((b, i) => { box[i] = b; });
     g.size = size;
     g.tone = t => cube.setAttribute('class', `b ${t}`);
@@ -161,6 +183,9 @@ window.Iso = (svg, u = 20) => {
       done(g);
     };
     if (layer) { const [to, before = null] = layer(pts[0][0]); to.insertBefore(g, before); }
+    // before the first frame, or it shows up in the corner
+    g.setAttribute('transform', `translate(${p(...pts[0]).map(c => c.toFixed(1)).join(' ')})`);
+    box1.setAttribute('transform', `scale(${size})`);
     requestAnimationFrame(step);
   });
   // splinters where something hits

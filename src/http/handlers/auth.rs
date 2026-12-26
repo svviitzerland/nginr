@@ -1,5 +1,5 @@
 //! `basic_auth [<matcher>] [bcrypt] [<realm>] { <user> <hash> }`
-//! Hashes are bcrypt (create with `nginr hash-password`). Successful verifications are
+//! Hashes are bcrypt (create with `nginr hash-password`), or what `htpasswd` made before. Successful verifications are
 //! memoized so bcrypt's deliberate slowness isn't paid on every request.
 
 use crate::config::parser::Node;
@@ -18,6 +18,8 @@ static BCRYPT_SLOTS: LazyLock<tokio::sync::Semaphore> = LazyLock::new(|| {
 });
 
 pub struct BasicAuth {
+    /// The hash that takes longest to check.
+    slowest: String,
     realm: String,
     users: HashMap<String, String>,
     ok_cache: Cache<String, ()>,
@@ -43,9 +45,9 @@ impl BasicAuth {
                 .args
                 .first()
                 .ok_or_else(|| format!("{}: user '{}' needs a bcrypt hash", c.loc(), c.name))?;
-            if !hash.starts_with("$2") {
+            if !super::htpasswd::known(hash) {
                 return Err(format!(
-                    "{}: password for '{}' must be a bcrypt hash (use `nginr hash-password`)",
+                    "{}: password for '{}' must be a hash (make one with `nginr hash-password`)",
                     c.loc(),
                     c.name
                 ));
@@ -55,8 +57,10 @@ impl BasicAuth {
         if users.is_empty() {
             return Err(format!("{}: basic_auth needs at least one user", n.loc()));
         }
+        let slowest = users.values().max_by_key(|h| super::htpasswd::effort(h));
         Ok(BasicAuth {
             realm,
+            slowest: slowest.cloned().unwrap_or_default(),
             users,
             ok_cache: Cache::builder()
                 .max_capacity(10_000)
@@ -82,8 +86,11 @@ impl BasicAuth {
         // tell a guesser which names exist.
         let (hash, known) = match self.users.get(user) {
             Some(h) => (h.clone(), true),
-            None => (self.users.values().next()?.clone(), false),
+            None => (self.slowest.clone(), false),
         };
+        // the same for a user whose own hash is quicker than others
+        let more = super::htpasswd::effort(&hash) < super::htpasswd::effort(&self.slowest);
+        let more = more.then(|| self.slowest.clone());
         let key = cache_key(user, pass);
         if known && self.ok_cache.contains_key(&key) {
             return Some(user.to_string());
@@ -94,7 +101,11 @@ impl BasicAuth {
         let ok = tokio::task::spawn_blocking(move || {
             // held here, because the run goes on when the client gives up
             let _turn = turn;
-            bcrypt::verify(pass, &hash).unwrap_or(false)
+            let ok = super::htpasswd::verify(&pass, &hash);
+            if let Some(slow) = more.filter(|_| !ok) {
+                super::htpasswd::verify(&pass, &slow);
+            }
+            ok
         })
         .await
         .unwrap_or(false);

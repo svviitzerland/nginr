@@ -29,17 +29,25 @@
   <div class="bar">
     <a class="brand" href="../" aria-label="nginr, home"><img src="../assets/logo.svg" alt="" width="22" height="24">nginr</a>
     <nav aria-label="Main">
-      <a href="../architecture/">How it works</a>
-      <a href="../#ai">AI</a>
-      <a class="wide mid" href="../#interface">Interface</a>
-      <a class="wide" href="../#benchmarks">Speed</a>
-      <a class="wide" href="../#security">Security</a>
-      <a class="wide mid" href="../plugins/">Plugins</a>
+      <a href="../architecture/">Architecture</a>
+      <div class="usedrop"><button type="button" aria-expanded="false" aria-controls="uses"><span>Use cases</span><span>Menu</span><svg viewBox="0 0 12 12" width="11" height="11" aria-hidden="true"><path d="M2.500 4.500 6 8l3.500-3.500" fill="none" stroke="currentColor" stroke-width="1.800" stroke-linecap="round" stroke-linejoin="round"/></svg></button>
+        <div class="usemenu" id="uses">
+          <a href="../web-server/"><b>Web server</b><span>Show files, an app or PHP</span></a>
+          <a href="../reverse-proxy/"><b>Reverse proxy</b><span>Put an app online</span></a>
+          <a href="../load-balancer/"><b>Load balancer</b><span>Share the visitors</span></a>
+          <a href="../ai-gateway/"><b>AI gateway</b><span>One address for all models</span></a>
+          <a class="small" href="../architecture/"><b>Architecture</b></a>
+          <a class="small" href="../platforms/"><b>Platforms</b></a>
+          <a class="small" href="../plugins/"><b>Plugins</b></a>
+          <a class="small" href="../docs/" aria-current="page"><b>Docs</b></a>
+        </div>
+      </div>
+      <a href="../platforms/">Platforms</a>
+      <a href="../plugins/">Plugins</a>
       <a href="../docs/" aria-current="page">Docs</a>
     </nav>
     <div class="right">
       <a class="gh" href="https://github.com/svviitzerland/nginr" aria-label="nginr on GitHub"><svg viewBox="0 0 24 24" width="20" height="20" aria-hidden="true"><path fill="currentColor" d="M12 .7a11.500 11.500 0 0 0-3.640 22.410c.580.100.790-.250.790-.550v-2.150c-3.200.700-3.880-1.360-3.880-1.360-.530-1.330-1.280-1.690-1.280-1.690-1.050-.710.080-.700.080-.700 1.160.080 1.770 1.190 1.770 1.190 1.030 1.760 2.700 1.250 3.360.960.100-.750.400-1.250.730-1.540-2.550-.290-5.240-1.280-5.240-5.690 0-1.260.450-2.290 1.190-3.090-.120-.290-.520-1.460.110-3.050 0 0 .970-.310 3.160 1.180a11 11 0 0 1 5.760 0c2.190-1.490 3.150-1.180 3.150-1.180.630 1.590.230 2.760.120 3.050.740.800 1.180 1.830 1.180 3.090 0 4.420-2.690 5.390-5.260 5.680.410.360.780 1.060.780 2.140v3.170c0 .310.210.670.800.550A11.500 11.500 0 0 0 12 .7z"/></svg><span data-stars hidden><svg viewBox="0 0 24 24" width="15" height="15" aria-hidden="true"><path fill="currentColor" d="M12 2l3.100 6.500 7.100.900-5.200 4.900 1.300 7L12 17.900 5.700 21.300l1.300-7L1.800 9.400l7.100-.900z"/></svg><b></b></span></a>
-      <a class="btn" href="../#build">Build a config</a>
     </div>
   </div>
 </header>
@@ -47,186 +55,171 @@
 <main id="main" class="wrap">
   <button class="btn plain doc-menu" type="button" aria-expanded="false">Sections</button>
   <div class="docs">
-    <aside class="side" aria-label="Docs"><h2>Start</h2><a href="#introduction">Introduction</a><a href="#install">Install</a><a href="#quick-start">Quick start</a><a href="#with-an-ai">Let an AI write it</a><a href="../architecture/">Architecture</a><h2>Config</h2><a href="#nginrfile">The Nginrfile</a><a href="#addresses">Site addresses</a><a href="#matchers">Matchers and routing</a><h2>Serving</h2><a href="#static-files">Static files</a><a href="#compression">Compression</a><a href="#redirects">Redirects and rewrites</a><a href="#headers">Headers</a><h2>Proxy</h2><a href="#reverse-proxy">Reverse proxy</a><a href="#load-balancing">Load balancing</a><a href="#health-checks">Health checks</a><a href="#php">PHP</a><a href="#containers">Container labels</a><a href="#cache">Response cache</a><a href="#tcp">TCP proxy</a><h2>AI <sup class="flag ai">Experimental</sup></h2><a href="#ai">One address for AI</a><a href="#ai-names">Names and limits</a><h2>Security</h2><a href="#https">Automatic HTTPS</a><a href="#security">Security model</a><a href="#access">Access control and limits</a><a href="#waf">Firewall and bans</a><h2>Operate</h2><a href="#interface">Web interface <sup class="flag">Experimental</sup></a><a href="#site-command">Sites by command</a><a href="#placeholders">Placeholders</a><a href="#logging">Logging</a><a href="#global-options">Global options</a><a href="#admin">Admin API and metrics</a><a href="#zero-downtime">Zero downtime</a><h2>More</h2><a href="#plugins">Plugins <sup class="flag">Experimental</sup></a><a href="#migrate">Move to nginr</a><a href="#benchmarks">Benchmarks</a><a href="#cli">CLI reference</a></aside>
-    <article class="prose"><section id="introduction">
-<h1>nginr docs</h1>
-<p class="lead">nginr is a web server, reverse proxy, load balancer and AI gateway in Rust. These docs are short on purpose. Each section shows the config you need and nothing more.</p>
-<div class="note"><p>New here? Read <a href='#install'>Install</a> and <a href='#quick-start'>Quick start</a>. That covers most sites in five minutes.</p></div>
-</section><section id="install"><h2>Install</h2>
-<p>One command on Linux and macOS, x86_64 and ARM64.</p>
+    <aside class="side" aria-label="Docs"><a class="first" href="#introduction">All topics</a><h2>Start</h2><a href="#install">Install</a><a href="#quick-start">Your first site</a><a href="#service">Run it as a service</a><a href="#with-an-ai">Let an AI write it</a><a href="#migrate">Move to nginr</a><h2>Sites and apps</h2><a href="#reverse-proxy">Put an app online</a><a href="#static-files">Show files</a><a href="#matchers">Rules for some paths</a><a href="#redirects">Redirects</a><a href="#load-balancing">Several copies of an app</a><a href="#health-checks">Health checks</a><a href="#php">PHP</a><a href="#headers">Headers</a><a href="#compression">Smaller answers</a><a href="#cache">Keep answers</a><a href="#tcp">TCP and UDP</a><h2>Platforms</h2><a href="#kubernetes">Kubernetes</a><a href="#containers">Compose, Swarm and Nomad</a><a href="#options">Options for apps</a><a href="#elsewhere">Somewhere else</a><h2>Safety</h2><a href="#https">HTTPS</a><a href="#access">Limits and passwords</a><a href="#login">Login</a><a href="#countries">Countries</a><a href="#waf">Firewall</a><a href="#bans">Bans and bots</a><a href="#mtls">Client certificates</a><a href="#security">How nginr stays safe</a><h2>AI</h2><a href="#ai">One address for AI</a><a href="#ai-names">Limits and backup models</a><a href="#egress">The way out</a><h2>Day to day</h2><a href="#zero-downtime">Change and update</a><a href="#logging">Logs</a><a href="#admin">Numbers and status</a><a href="#interface">Web interface</a><a href="#site-command">Sites by command</a><a href="#plugins">Plugins</a><h2>Look up</h2><a href="#nginrfile">The Nginrfile</a><a href="#addresses">Site addresses</a><a href="#placeholders">Placeholders</a><a href="#global-options">Global options</a><a href="#cli">Commands</a><a href="#benchmarks">Benchmarks</a></aside>
+    <article class="prose"><section id="introduction"><h1>What do you want to do?</h1>
+<p class="lead">Pick one, or search for a word.</p>
+<ul class="tasks">
+<li><a href="#quick-start"><b>Put my first site online</b> <span>Two blocks, and both have HTTPS</span></a></li>
+<li><a href="#reverse-proxy"><b>Show an app I already have</b> <span>One line with its port</span></a></li>
+<li><a href="#kubernetes"><b>Use it with Kubernetes</b> <span>One annotation on your app</span></a></li>
+<li><a href="#containers"><b>Use it with Docker</b> <span>One label on your container</span></a></li>
+<li><a href="#migrate"><b>Move from nginx, Caddy or Traefik</b> <span>Convert what you have</span></a></li>
+<li><a href="#ai"><b>Give my apps one address for AI</b> <span>Claude, GPT and your own models</span></a></li>
+<li><a href="#login"><b>Put a login in front</b> <span>Google, Keycloak or Authelia</span></a></li>
+<li><a href="#waf"><b>Block attacks</b> <span>One word turns it on</span></a></li>
+<li><a href="#load-balancing"><b>Run several copies</b> <span>Share the visitors between them</span></a></li>
+<li><a href="#logging"><b>See what happens</b> <span>Logs, numbers and tracing</span></a></li>
+</ul>
+<p>Not installed yet? <a href="#install">Start here</a>, it is one command.</p>
+</section><section id="install" data-also="setup download docker binary"><h2>Install</h2>
+<p class="lead">One command on Linux and macOS, x86_64 and ARM64.</p>
 <pre><code>curl -fsSL https://raw.githubusercontent.com/svviitzerland/nginr/main/install.sh | sh</code></pre>
-<p>The script downloads the right binary from GitHub Releases, verifies its SHA-256 checksum and installs it to <code>/usr/local/bin</code>. On Linux it also allows nginr to bind ports 80 and 443 without root.</p>
-<h3>Options</h3>
-<pre><code>NGINR_VERSION=vX.Y.Z sh install.sh          # a specific version
-NGINR_INSTALL_DIR=$HOME/.local/bin sh install.sh   # another folder</code></pre>
-<h3>Docker</h3>
-<p>The image is a download of about 7 MB. It holds one static binary, runs without root and works on a read only disk.</p>
+<p>It checks the download and puts nginr in <code>/usr/local/bin</code>. On Linux it may then use ports 80 and 443 without root.</p>
+<p>Next, make your <a href="#quick-start">first site</a>.</p>
+<details id="install-with-docker"><summary>With Docker</summary>
 <pre><code>docker run -d --name nginr -p 80:80 -p 443:443 \
   -v ./Nginrfile:/etc/nginr/Nginrfile:ro -v ./public:/srv:ro -v nginr:/data \
   nginrhq/nginr</code></pre>
-<p>Keep the <code>/data</code> volume. It holds your certificates, and without it every restart asks Let's Encrypt for new ones until you hit a limit. The admin API stays inside the container, so reload with <code>docker exec nginr nginr reload</code>. nginr starts one worker per CPU the container may use. <code>nginrhq/nginr</code> is the official image. The same image is on GitHub as <code>ghcr.io/svviitzerland/nginr</code>.</p>
+<p>Keep the <code>/data</code> volume, it holds your certificates. Without it every restart asks for new ones until you hit a limit. After a change run <code>docker exec nginr nginr reload</code>.</p>
+<p>The image is a download of about 7 MB, runs without root and works on a read only disk. The same image is on GitHub as <code>ghcr.io/svviitzerland/nginr</code>.</p>
 <div class="note"><p>Mount the folder instead of the file if your editor replaces files when it saves. Docker keeps showing the old one otherwise.</p></div>
-<h3>Manual download</h3>
-<p>Grab a tarball from <a href="https://github.com/svviitzerland/nginr/releases">Releases</a>, check it and copy the binary. Put the number of the release in place of <code>X.Y.Z</code>.</p>
+</details>
+<details id="install-another-version-or-folder"><summary>Another version or folder</summary>
+<pre><code>NGINR_VERSION=vX.Y.Z sh install.sh          # a specific version
+NGINR_INSTALL_DIR=$HOME/.local/bin sh install.sh   # another folder</code></pre>
+</details>
+<details id="install-by-hand"><summary>By hand</summary>
+<p>Take a file from <a href="https://github.com/svviitzerland/nginr/releases">Releases</a> and put its number in place of <code>X.Y.Z</code>.</p>
 <pre><code>tar xzf nginr-vX.Y.Z-x86_64-unknown-linux-gnu.tar.gz
 sudo install -m 755 nginr-vX.Y.Z-x86_64-unknown-linux-gnu/nginr /usr/local/bin/
 sudo setcap cap_net_bind_service=+ep /usr/local/bin/nginr</code></pre>
-<h3>Verify a release</h3>
+</details>
+<details id="install-check-who-made-a-release"><summary>Check who made a release</summary>
 <pre><code>gh attestation verify nginr-vX.Y.Z-x86_64-unknown-linux-gnu.tar.gz --repo svviitzerland/nginr</code></pre>
-</section><section id="quick-start"><h2>Quick start</h2>
-<p>No config needed for the common jobs.</p>
-<pre><code># serve the current folder on :8080
-nginr file-server --browse
-
-# put an app behind HTTPS (point your DNS at this machine first)
-nginr reverse-proxy --from example.com --to localhost:3000</code></pre>
-<p>For anything more, create a file named <code>Nginrfile</code> and run <code>nginr run</code> in the same folder.</p>
+</details>
+</section><section id="quick-start" data-also="begin start hello example"><h2>Your first site</h2>
+<p class="lead">Write a file named <code>Nginrfile</code> and run <code>nginr run</code> in the same folder.</p>
 <pre><code>example.com {
-	encode zstd gzip
 	root * /srv/www
 	file_server
 }
 
-api.example.com {
-	reverse_proxy app1:8080 app2:8080
+app.example.com {
+	reverse_proxy localhost:3000
 }</code></pre>
-<div class="note"><p>Both sites get certificates from Let's Encrypt, renewals, HTTP to HTTPS redirects and HTTP/2. You did not write any of that.</p></div>
-<h3 id="service">Run it as a service</h3>
-<p>On Linux with systemd, copy the <a href="https://github.com/svviitzerland/nginr/blob/main/dist/nginr.service">service file</a> and put your config in <code>/etc/nginr/Nginrfile</code>. nginr then starts with the machine, under a user of its own.</p>
+<p>The first site shows files, the second one is an app. Point the names at your server and both get HTTPS by themselves.</p>
+<p>Keep it running after a restart of the machine with a <a href="#service">service</a>.</p>
+<details id="quick-start-without-a-file"><summary>Without a file</summary>
+<pre><code># serve the current folder on :8080
+nginr file-server --browse
+
+# put an app behind HTTPS
+nginr reverse-proxy --from example.com --to localhost:3000</code></pre>
+</details>
+</section><section id="service" data-also="systemd boot autostart"><h2>Run it as a service</h2>
+<p class="lead">On Linux nginr then starts with the machine, under a user of its own.</p>
 <pre><code>sudo mkdir -p /etc/nginr &amp;&amp; sudo cp Nginrfile /etc/nginr/
 sudo curl -fsSLo /etc/systemd/system/nginr.service \
   https://raw.githubusercontent.com/svviitzerland/nginr/main/dist/nginr.service
 sudo systemctl daemon-reload
-sudo systemctl enable --now nginr
-
-sudo systemctl reload nginr    # after a change
-journalctl -u nginr            # the log</code></pre>
+sudo systemctl enable --now nginr</code></pre>
+<p>After a change run <code>sudo systemctl reload nginr</code>. The log is in <code>journalctl -u nginr</code>.</p>
 <p>Certificates are kept in <code>/var/lib/nginr</code>. The files you serve have to be readable for everybody.</p>
-</section><section id="with-an-ai"><h2>Let an AI write it</h2>
-<p>There is a page made for AI assistants, with the rules, examples and links they need. Paste this into yours and say what you want.</p>
+</section><section id="with-an-ai" data-also="chatgpt claude assistant prompt"><h2>Let an AI write it</h2>
+<p class="lead">Paste this into your assistant and say what you want.</p>
 <pre><code>Read https://svviitzerland.github.io/nginr/llms.txt
 and write an Nginrfile for app.example.com, my app runs on port 3000.</code></pre>
-<p>Check what you get with <code>nginr validate</code>, it finds every directive that does not exist. The whole docs are in <a href="../llms-full.txt">one file</a> too.</p>
-</section><section id="nginrfile"><h2>The Nginrfile</h2>
-<p>A config is a list of sites. Each site starts with one or more addresses and holds directives in braces.</p>
-<pre><code>{
-	email you@example.com      # global options go in a block with no address
-}
+<p>Check the result with <code>nginr validate</code>, it finds every directive that does not exist. The whole docs are in <a href="../llms-full.txt">one file</a> too.</p>
+</section><section id="migrate" data-also="switch convert from nginx caddy traefik apache haproxy npm ingress"><h2>Move to nginr</h2>
+<p class="lead">Open what you use now.</p>
+<details id="from-nginx"><summary>nginx</summary>
+<pre><code>nginr adapt --nginx /etc/nginx/nginx.conf --out Nginrfile
+nginr validate --config Nginrfile</code></pre>
+<p>Your certificates come along as <code>tls cert key</code> lines. Delete those lines to let nginr handle HTTPS. What has no match, like <code>if</code> or <code>map</code>, stays as a <code># TODO nginx:</code> comment.</p>
+<div class="note"><p>In nginx a location with its own <code>allow</code> and <code>deny</code> drops the outer list. nginr applies both, and the converter warns about it.</p></div>
+<p><a href="https://github.com/svviitzerland/nginr/blob/main/docs/migrate/nginx.md">Full guide</a></p>
+</details>
+<details id="from-caddy"><summary>Caddy</summary>
+<p>Your Caddyfile mostly runs as it is.</p>
+<pre><code>nginr validate --config /etc/caddy/Caddyfile</code></pre>
+<p>What nginr does not know it refuses, with file and line. Rate limits, cache, firewall, TCP proxy and Cloudflare DNS are built in, so there is no custom build.</p>
+<p><a href="https://github.com/svviitzerland/nginr/blob/main/docs/migrate/caddy.md">Full guide</a></p>
+</details>
+<details id="from-traefik"><summary>Traefik</summary>
+<pre><code># Traefik
+traefik.enable=true
+traefik.http.routers.app.rule=Host(`app.example.com`)
+traefik.http.routers.app.entrypoints=websecure
+traefik.http.routers.app.tls.certresolver=le
+traefik.http.services.app.loadbalancer.server.port=3000
 
-example.com, www.example.com {
-	root * /srv/www
+# nginr
+nginr: app.example.com
+nginr.port: 3000</code></pre>
+<p>Paste your labels on the <a href="../platforms/#from">platforms page</a> and you get the new ones. <a href="https://github.com/svviitzerland/nginr/blob/main/docs/migrate/traefik.md">Full guide</a></p>
+</details>
+<details id="from-ingress-nginx"><summary>ingress-nginx</summary>
+<p>Your Ingresses can stay as they are, because nginr reads their annotations. Paste one on the <a href="../platforms/#from">platforms page</a> to see what happens to it.</p>
+<p><a href="https://github.com/svviitzerland/nginr/blob/main/docs/platforms.md#coming-from-ingress-nginx">Full guide</a></p>
+</details>
+<details id="from-npm"><summary>Nginx Proxy Manager</summary>
+<pre><code>app.example.com {
+	waf                              # Block Common Exploits
+	reverse_proxy 192.168.1.10:3000  # Forward Hostname and Port
+}</code></pre>
+<p>Let's Encrypt, Force SSL, HTTP/2 and WebSocket are on without asking. If you like to click, add the <a href="#interface">web interface</a>.</p>
+<p><a href="https://github.com/svviitzerland/nginr/blob/main/docs/migrate/nginx-proxy-manager.md">Full guide</a></p>
+</details>
+<details id="from-apache"><summary>Apache</summary>
+<pre><code>example.com, www.example.com {
+	root * /var/www/html
+	php_fastcgi unix//run/php/php-fpm.sock
 	file_server
 }</code></pre>
-<ul>
-<li>Comments start with <code>#</code>.</li>
-<li>Environment variables: <code>{$PORT}</code> or with a default <code>{$PORT:8080}</code>.</li>
-<li>Reuse blocks with snippets: define <code>(name) { ... }</code> and write <code>import name</code>.</li>
-<li>Split big configs with <code>import sites/*.conf</code>.</li>
-<li>A <code>Caddyfile</code> works too. nginr looks for <code>Nginrfile</code> first.</li>
-</ul>
-<p>Check and tidy a config before you ship it.</p>
-<pre><code>nginr validate        # errors show file:line and a hint
-nginr fmt --overwrite</code></pre>
-</section><section id="addresses"><h2>Site addresses</h2>
-<div class="tscroll"><table><tr><th>Address</th><th>Meaning</th></tr>
-<tr><td><code>example.com</code></td><td>HTTPS with a public certificate, plus a redirect from HTTP</td></tr>
-<tr><td><code>*.example.com</code></td><td>Any subdomain</td></tr>
-<tr><td><code>localhost</code>, <code>app.test</code></td><td>HTTPS with the local CA</td></tr>
-<tr><td><code>http://example.com</code></td><td>Plain HTTP only</td></tr>
-<tr><td><code>:8080</code></td><td>Any host on port 8080, plain HTTP</td></tr>
-<tr><td><code>tcp/:5432</code></td><td>A TCP proxy, see <a href="#tcp">TCP proxy</a></td></tr>
-</table></div>
-</section><section id="matchers"><h2>Matchers and routing</h2>
-<p>Most directives take an optional matcher to limit them to some requests.</p>
+<p>nginr does not read <code>.htaccess</code>. Pretty links work without it.</p>
+<p><a href="https://github.com/svviitzerland/nginr/blob/main/docs/migrate/apache.md">Full guide</a></p>
+</details>
+<details id="from-haproxy"><summary>HAProxy</summary>
 <pre><code>example.com {
-	@api path /api/*
-	reverse_proxy @api localhost:9000
-
-	@post {
-		method POST
-		path /upload
+	reverse_proxy 10.0.0.1:3000 10.0.0.2:3000 {
+		lb_policy least_conn
+		health_uri /health
 	}
-	request_body @post {
-		max_size 50MB
-	}
-
-	file_server
-}</code></pre>
-<p>Matchers: <code>path</code>, <code>path_regexp</code>, <code>host</code>, <code>method</code>, <code>header</code>, <code>header_regexp</code>, <code>query</code>, <code>remote_ip</code>, <code>client_ip</code>, <a href="#countries"><code>country</code></a>, <code>protocol</code> and <code>not</code>.</p>
-<p>Paths are compared after decoding. <code>/%61dmin</code>, <code>//admin</code> and <code>/x/../admin</code> all match <code>/admin</code>, so a rule can not be dodged by spelling a path another way. The upstream still gets the path as it was sent. <code>/..;/</code>, which some app servers read as <code>/../</code>, is refused with a 400.</p>
-<h3>handle and handle_path</h3>
-<p><code>handle</code> blocks are exclusive. The most specific one wins. <code>handle_path</code> also strips the matched prefix.</p>
-<pre><code>handle_path /api/* {
-	reverse_proxy localhost:9000    # /api/users arrives as /users
 }
-handle {
-	root * /srv/www
-	file_server
-}</code></pre>
-<h3>location, the nginx way</h3>
-<p>Prefer nginx rules? <code>location</code> follows them. <code>=</code> first, then the longest prefix, <code>^~</code> stops the search, then regex in order.</p>
-<pre><code>location = /health { respond &quot;ok&quot; }
-location ^~ /static/ { file_server }
-location ~ \.php$ { reverse_proxy php:9000 }</code></pre>
-</section><section id="static-files"><h2>Static files</h2>
-<pre><code>example.com {
-	root * /srv/www
-	file_server {
-		browse                      # directory listings
-		precompressed br zstd gzip  # serve app.js.br if present
-		hide *.bak                  # answer 404 for these
+
+tcp/:5432 {
+	proxy 10.0.0.4:5432 {
+		proxy_protocol v2
 	}
 }</code></pre>
-<p>Hidden files such as <code>.git</code> and <code>.env</code> answer 404, except <code>.well-known</code>. Add <code>dotfiles</code> to serve them. With <code>markdown</code>, a client that asks for <code>text/markdown</code>, as AI agents do, gets <code>page.md</code> instead of <code>page.html</code> if there is one. Symbolic links are followed. In a <code>route</code>, <code>pass_thru</code> gives what is not a file to the next handler, and <code>pass_thru dirs</code> gives it directories as well.</p>
-<p>ETag and Last-Modified, 304 responses, byte ranges and an in memory cache for small hot files are automatic.</p>
-<h3>Single page apps</h3>
-<pre><code>try_files {path} /index.html</code></pre>
-<p>Error pages of your own, for every error or for chosen ones:</p>
-<pre><code>handle_errors 404 5xx {
-	rewrite * /error.html
-	file_server
+<p><a href="https://github.com/svviitzerland/nginr/blob/main/docs/migrate/haproxy.md">Full guide</a></p>
+</details>
+<p>To switch without downtime, <a href="https://github.com/svviitzerland/nginr/blob/main/docs/migrate/README.md">run both next to each other first</a>.</p>
+</section><section id="reverse-proxy" data-also="proxy upstream websocket grpc port node"><h2>Put an app online</h2>
+<p class="lead">Say where your app listens. HTTPS and WebSockets work right away.</p>
+<pre><code>app.example.com {
+	reverse_proxy localhost:3000
 }</code></pre>
-</section><section id="compression"><h2>Compression</h2>
-<pre><code>encode zstd br gzip
-encode {
-	gzip
-	level 5
-	minimum_length 1024
-}</code></pre>
-<p>nginr picks the best encoding the client accepts and only compresses text like types. Responses being compressed may use 256 MB together, so slow clients can not fill up the memory. What does not fit is sent as it is.</p>
-</section><section id="redirects"><h2>Redirects and rewrites</h2>
-<pre><code>redir /old /new permanent         # 301
-redir https://new.example.com{uri}  # whole site
-rewrite /app /app/index.html      # internal, the URL stays
-uri strip_prefix /api
-respond /health &quot;ok&quot; 200</code></pre>
-<p>Of several <code>rewrite</code> only the first that fits is used, the longest path first. Use the code <code>308</code> in place of <code>permanent</code> when a form has to be sent on as it is.</p>
-</section><section id="headers"><h2>Headers</h2>
-<pre><code>header {
-	Strict-Transport-Security &quot;max-age=31536000&quot;
-	X-Content-Type-Options nosniff
-	-Server                 # remove
-	?Cache-Control &quot;max-age=60&quot;   # set only if missing
-}
-request_header X-Request-Id {request_id}</code></pre>
-</section><section id="reverse-proxy"><h2>Reverse proxy</h2>
-<pre><code>reverse_proxy localhost:3000
-reverse_proxy https://api.internal:8443
+<details id="reverse-proxy-other-kinds-of-addresses"><summary>Other kinds of addresses</summary>
+<pre><code>reverse_proxy https://api.internal:8443
 reverse_proxy h2c://grpc:50051
 reverse_proxy unix//run/app.sock</code></pre>
-<p>WebSockets just work. nginr keeps the client Host header for HTTP upstreams and sets correct <code>X-Forwarded-For</code>, <code>-Proto</code> and <code>-Host</code> headers. Incoming forwarded headers are only trusted from <code>trusted_proxies</code>.</p>
+</details>
+<details id="reverse-proxy-headers-and-timeouts"><summary>Headers and timeouts</summary>
 <pre><code>reverse_proxy app:8080 {
 	header_up X-Real-IP {remote_host}
 	header_down -X-Powered-By
 	transport http {
 		dial_timeout 3s
-		response_header_timeout 30s
+		response_header_timeout 30s   # starts when the request is sent in full
 		read_idle_timeout 5m
 		keepalive 90s
 	}
 }</code></pre>
-<p>An upstream that sends nothing for <code>read_idle_timeout</code> (5 minutes by default) is given up on, so a hung backend can not pile up connections. If the response had not started the client gets a 504. If it had, the response is cut off there. If the upstream announces its own idle limit with <code>Keep-Alive: timeout=</code>, pooled connections are retired just before it. That removes the random 502 you get when a proxy reuses a connection the backend is closing.</p>
-<h3>Apps with HTTPS</h3>
+<p>The app gets <code>X-Forwarded-For</code>, <code>-Proto</code> and <code>-Host</code>. The ones a client sends itself are only trusted from <code>trusted_proxies</code>.</p>
+<p>An app that sends nothing for <code>read_idle_timeout</code>, 5 minutes by default, is given up on and the visitor gets a 504. An answer that had begun is cut off.</p>
+</details>
+<details id="reverse-proxy-an-app-that-has-https-itself"><summary>An app that has HTTPS itself</summary>
 <pre><code>reverse_proxy https://10.0.0.5:8443 {
 	transport http {
 		tls_trust_pool file /etc/nginr/my-ca.pem    # instead of the public CAs
@@ -235,27 +228,154 @@ reverse_proxy unix//run/app.sock</code></pre>
 	}
 }</code></pre>
 <p>With these there is no need for <code>tls_insecure_skip_verify</code>, which accepts any certificate.</p>
-<p><code>response_header_timeout</code> starts when the request has been sent in full, so a slow upload does not count against the upstream.</p>
-</section><section id="load-balancing"><h2>Load balancing</h2>
+</details>
+<details id="reverse-proxy-a-page-of-your-own-when-the-app-has-an-error"><summary>A page of your own when the app has an error</summary>
+<pre><code>intercept 404 5xx {
+	reverse_proxy error-pages:8080
+}</code></pre>
+<p>The status stays. In the block it is <code>{err.status_code}</code>.</p>
+</details>
+</section><section id="static-files" data-also="static html folder spa single page browse error page"><h2>Show files</h2>
+<p class="lead">Name the folder. Caching in the browser and resumed downloads work by themselves.</p>
+<pre><code>example.com {
+	root * /srv/www
+	file_server
+}</code></pre>
+<details id="static-files-an-app-with-one-page-like-react-or-vue"><summary>An app with one page, like React or Vue</summary>
+<pre><code>try_files {path} /index.html</code></pre>
+</details>
+<details id="static-files-your-own-error-pages"><summary>Your own error pages</summary>
+<pre><code>handle_errors 404 5xx {
+	rewrite * /error.html
+	file_server
+}</code></pre>
+</details>
+<details id="static-files-more-options"><summary>More options</summary>
+<pre><code>file_server {
+	browse                      # show what is in a folder
+	precompressed br zstd gzip  # serve app.js.br if present
+	hide *.bak                  # answer 404 for these
+}</code></pre>
+<p>Hidden files such as <code>.git</code> and <code>.env</code> answer 404, except <code>.well-known</code>. Add <code>dotfiles</code> to serve them. Symbolic links are followed.</p>
+<p>With <code>markdown</code>, a client that asks for <code>text/markdown</code>, as AI agents do, gets <code>page.md</code> if there is one. In a <code>route</code>, <code>pass_thru</code> gives what is not a file to the next handler, and <code>pass_thru dirs</code> gives it folders as well.</p>
+</details>
+</section><section id="matchers" data-also="path routing handle location match method host"><h2>Rules for some paths</h2>
+<p class="lead">Give a path after the directive, or a name for a longer rule.</p>
+<pre><code>example.com {
+	reverse_proxy /api/* localhost:9000
+
+	@upload {
+		method POST
+		path /upload
+	}
+	request_body @upload {
+		max_size 50MB
+	}
+
+	file_server
+}</code></pre>
+<details id="matchers-everything-you-can-ask-for"><summary>Everything you can ask for</summary>
+<p><code>path</code>, <code>path_case</code> where capital letters count, <code>path_regexp</code>, <code>host</code>, <code>method</code>, <code>header</code>, <code>header_regexp</code>, <code>query</code>, <code>remote_ip</code>, <code>client_ip</code>, <a href="#countries"><code>country</code></a>, <code>protocol</code> and <code>not</code>.</p>
+<p>Paths are compared after decoding. <code>/%61dmin</code>, <code>//admin</code> and <code>/x/../admin</code> all match <code>/admin</code>, so a rule can not be dodged by another spelling. <code>/..;/</code> is refused with a 400.</p>
+</details>
+<details id="matchers-one-block-or-the-other"><summary>One block or the other</summary>
+<p>The most specific <code>handle</code> wins. <code>handle_path</code> also takes the matched part off.</p>
+<pre><code>handle_path /api/* {
+	reverse_proxy localhost:9000    # /api/users arrives as /users
+}
+handle {
+	root * /srv/www
+	file_server
+}</code></pre>
+</details>
+<details id="matchers-location-as-in-nginx"><summary>location, as in nginx</summary>
+<p><code>=</code> first, then the longest prefix, <code>^~</code> stops the search, then regex in order.</p>
+<pre><code>location = /health { respond "ok" }
+location ^~ /static/ { file_server }
+location ~ \.php$ { reverse_proxy php:9000 }</code></pre>
+</details>
+</section><section id="redirects" data-also="rewrite redir www url"><h2>Redirects</h2>
+<p class="lead">Send visitors to another address.</p>
+<pre><code>redir /old /new permanent
+redir https://new.example.com{uri}    # the whole site</code></pre>
+<details id="redirects-change-the-path-without-telling-the-visitor"><summary>Change the path without telling the visitor</summary>
+<pre><code>rewrite /app /app/index.html
+uri strip_prefix /api
+respond /health "ok" 200</code></pre>
+<p>Of several <code>rewrite</code> only the first that fits is used, the longest path first.</p>
+</details>
+<details id="redirects-redirect-a-form"><summary>Redirect a form</summary>
+<p>Use the code <code>308</code> in place of <code>permanent</code>, and the browser sends the form again.</p>
+</details>
+</section><section id="load-balancing" data-also="balance upstream sticky session retry canary split mirror"><h2>Several copies of an app</h2>
+<p class="lead">List them and nginr shares the visitors between them.</p>
 <pre><code>reverse_proxy app1:8080 app2:8080 app3:8080 {
-	lb_policy least_conn
+	lb_policy smart
 	lb_retries 2
 }</code></pre>
-<div class="tscroll"><table><tr><th>Policy</th><th>Picks</th></tr>
-<tr><td><code>random</code></td><td>A random healthy upstream (default)</td></tr>
-<tr><td><code>round_robin</code></td><td>Each upstream in turn, honoring <code>weight=N</code></td></tr>
-<tr><td><code>least_conn</code></td><td>The one with fewest requests in flight</td></tr>
-<tr><td><code>p2c</code></td><td>The less busy of two random picks</td></tr>
+<details id="load-balancing-who-gets-the-next-visitor"><summary>Who gets the next visitor</summary>
+<div class="tscroll"><table><tr><th><code>lb_policy</code></th><th>Picks</th></tr>
+<tr><td><code>smart</code></td><td>The one that will answer soonest</td></tr>
+<tr><td><code>random</code></td><td>A random healthy one, the default</td></tr>
+<tr><td><code>round_robin</code></td><td>Each in turn, with <code>weight=N</code> if you want</td></tr>
+<tr><td><code>least_conn</code></td><td>The one with the fewest requests</td></tr>
+<tr><td><code>p2c</code></td><td>The less busy of two random ones</td></tr>
 <tr><td><code>first</code></td><td>The first healthy one, for failover</td></tr>
-<tr><td><code>ip_hash</code>, <code>uri_hash</code></td><td>Sticky by client IP or by URI</td></tr>
-<tr><td><code>sticky</code></td><td>The one from the last visit, remembered in a cookie that nginr sets</td></tr>
-<tr><td><code>header X</code>, <code>cookie X</code></td><td>Sticky by a header or by a cookie of your app. Without one it is random</td></tr>
-<tr><td><code>ketama {key}</code></td><td>Sticky by any placeholder</td></tr>
+<tr><td><code>sticky</code></td><td>The one from the last visit, kept in a cookie</td></tr>
+<tr><td><code>ip_hash</code>, <code>uri_hash</code></td><td>Always the same for an address or a URL</td></tr>
+<tr><td><code>header X</code>, <code>cookie X</code></td><td>Always the same for a header or a cookie of your app</td></tr>
+<tr><td><code>ketama {key}</code></td><td>Always the same for any <a href="#placeholders">placeholder</a></td></tr>
 </table></div>
-<p>The cookie of <code>sticky</code> is called <code>lb</code>, change that with <code>sticky my_cookie</code>. If the upstream is down the client gets another one and stays there.</p>
-<p>Hash policies use Ketama consistent hashing, so adding a server moves as few clients as possible.</p>
-<p>Retries also work with a single upstream. <code>lb_try_duration 5s</code> keeps trying for that long, which covers the restart of an app.</p>
-</section><section id="health-checks"><h2>Health checks</h2>
+<p>The cookie of <code>sticky</code> is called <code>lb</code>, change that with <code>sticky my_cookie</code>. A block after it takes <code>path</code>, <code>domain</code>, <code>max_age</code>, <code>same_site</code> and <code>secure</code>.</p>
+</details>
+<details id="load-balancing-what-smart-looks-at"><summary>What smart looks at</summary>
+<div class="tscroll"><table><tr><th>It knows</th><th>So</th></tr>
+<tr><td>How long a copy takes, and what is open there</td><td>A slow one gets less</td></tr>
+<tr><td>Failures</td><td>One that fails at once gets nearly nothing</td></tr>
+<tr><td>Whether it is new or was down</td><td>It starts slowly for 30 seconds</td></tr>
+<tr><td>CPU and memory, with <code>nginr agent</code></td><td>A machine that is full gets less</td></tr>
+</table></div>
+<p>What it knows gets old in seconds. A copy that is well again gets its part back.</p>
+</details>
+<details id="load-balancing-cpu-and-memory-of-the-machines"><summary>CPU and memory of the machines</summary>
+<pre><code>NGINR_AGENT_KEY=&lt;key&gt; nginr agent</code></pre>
+<pre><code>lb_policy smart {
+	agent {$NGINR_AGENT_KEY}
+}</code></pre>
+<p>The first line runs on each machine of the app, with the key that nginr has too, such as from <code>openssl rand -hex 32</code>. It answers on UDP port 7401 and only to who has the key. Without an answer <code>smart</code> goes on without it.</p>
+</details>
+<details id="load-balancing-when-one-does-not-answer"><summary>When one does not answer</summary>
+<div class="tscroll"><table><tr><th>Option</th><th>Effect</th></tr>
+<tr><td><code>lb_retries 2</code></td><td>Ask up to two more</td></tr>
+<tr><td><code>lb_try_duration 5s</code></td><td>Keep trying that long, also with a single app. Covers a restart</td></tr>
+<tr><td><code>lb_retry_on 502 503</code></td><td>An answer with this status leads to another try</td></tr>
+<tr><td><code>lb_backoff 100ms</code></td><td>Wait before the next try, twice as long each time</td></tr>
+<tr><td><code>request_timeout 30s</code></td><td>The time for all tries together</td></tr>
+<tr><td><code>buffer_requests 1MB</code></td><td>Read a body up to this size first, so that it can be sent again</td></tr>
+</table></div>
+</details>
+<details id="load-balancing-a-name-with-many-addresses"><summary>A name with many addresses</summary>
+<pre><code>reverse_proxy my-app.internal:3000 {
+	resolve
+}</code></pre>
+<p>nginr looks the name up every five seconds and uses all addresses behind it. <code>resolve 30s</code> sets another pace.</p>
+</details>
+<details id="load-balancing-try-a-new-version-with-some-visitors"><summary>Try a new version with some visitors</summary>
+<pre><code>split {
+	9 {
+		reverse_proxy app:8080
+	}
+	1 {
+		reverse_proxy app-new:8080
+	}
+}</code></pre>
+<p>Or send it copies, and nobody sees its answers:</p>
+<pre><code>mirror app-new:8080 {
+	percent 10
+}</code></pre>
+</details>
+</section><section id="health-checks" data-also="alive down probe"><h2>Health checks</h2>
+<p class="lead">nginr asks each copy how it is and leaves out the ones that do not answer.</p>
 <pre><code>reverse_proxy app1:8080 app2:8080 {
 	health_uri /health
 	health_interval 5s
@@ -263,118 +383,407 @@ reverse_proxy unix//run/app.sock</code></pre>
 	max_fails 3
 	fail_duration 30s
 }</code></pre>
-<p>Active checks probe each upstream in the background. Passive checks mark a server down after failed requests. If every upstream is down, nginr still tries them rather than failing fast.</p>
-</section><section id="php"><h2>PHP</h2>
+<p>A copy that fails requests of visitors is left out as well. If all of them are down, nginr still tries.</p>
+</section><section id="php" data-also="wordpress laravel fpm fastcgi"><h2>PHP</h2>
+<p class="lead">This fits WordPress and Laravel.</p>
 <pre><code>example.com {
 	root * /var/www/html
 	encode
 	php_fastcgi unix//run/php/php-fpm.sock
 	file_server
 }</code></pre>
-<p>A path to a <code>.php</code> file that exists runs it. Other files are served as they are. Everything else goes to <code>index.php</code>, which is what WordPress and Laravel expect. An uploaded picture can not be made to run by adding <code>/x.php</code> to its address.</p>
+<p>A <code>.php</code> file that exists runs, other files are served, and everything else goes to <code>index.php</code>.</p>
+<details id="php-options"><summary>Options</summary>
 <div class="tscroll"><table><tr><th>Option</th><th>Effect</th></tr>
-<tr><td><code>root /var/www/html</code></td><td>Where PHP sees the files, if it runs in a container of its own and the path differs</td></tr>
+<tr><td><code>root /var/www/html</code></td><td>Where PHP sees the files, if it runs in a container of its own</td></tr>
 <tr><td><code>env APP_ENV prod</code></td><td>Pass a variable to PHP</td></tr>
 <tr><td><code>index app.php</code></td><td>Another file instead of <code>index.php</code></td></tr>
 <tr><td><code>read_timeout 5m</code></td><td>How long PHP may be silent. The default is a minute</td></tr>
 </table></div>
-<p>Use several addresses to spread the load, for example <code>php_fastcgi php1:9000 php2:9000</code>. nginr needs to see the files too, so share the folder with it.</p>
-</section><section id="containers"><h2>Container labels</h2>
-<pre><code># Nginrfile
-{
-	docker
-}
-
-# compose.yaml
-services:
-  app:
-    image: my/app
-    labels:
-      nginr: app.example.com
-      nginr.port: 3000</code></pre>
-<p>nginr follows Docker and adds the site with its certificate when the container is up. Containers without an <code>nginr</code> label are ignored.</p>
-<div class="tscroll"><table><tr><th>Label</th><th>Meaning</th></tr>
-<tr><td><code>nginr</code></td><td>Host names, separated by commas</td></tr>
-<tr><td><code>nginr.port</code></td><td>Port in the container. The lowest one it exposes if not set</td></tr>
-<tr><td><code>nginr.path</code></td><td>Only this path and what is below it</td></tr>
-<tr><td><code>nginr.strip_path</code></td><td><code>true</code> removes that path from the request</td></tr>
-<tr><td><code>nginr.import</code></td><td>Snippets of the Nginrfile to use</td></tr>
-<tr><td><code>nginr.network</code></td><td>Network to reach it on. Also an option of <code>docker</code> for all</td></tr>
-</table></div>
-<p>Containers with the same host share the load. A host that is in the Nginrfile stays with the Nginrfile. A container has one port and one path. One that asks for a snippet that does not exist, or that clashes with another site, is not served. The log says why, and the others keep running.</p>
-<div class="note"><p>Access to the Docker socket is control over the machine. If nginr runs in a container, put a socket proxy in between and use <code>docker tcp://docker:2375</code>. The <a href="https://github.com/svviitzerland/nginr/blob/main/docker/compose.labels.yaml">compose file</a> does that. If nginr runs as a <a href="#service">service</a>, add <code>SupplementaryGroups=docker</code> with <code>sudo systemctl edit nginr</code>, under <code>[Service]</code>.</p></div>
-</section><section id="cache"><h2>Response cache</h2>
+<p>nginr needs to see the files too, so share the folder with it. Use several addresses to spread the load, as in <code>php_fastcgi php1:9000 php2:9000</code>.</p>
+<p>An uploaded picture can not be made to run by adding <code>/x.php</code> to its address.</p>
+</details>
+</section><section id="headers" data-also="hsts security header csp cors"><h2>Headers</h2>
+<p class="lead">Add, remove or fill in headers of the answer.</p>
+<pre><code>header {
+	Strict-Transport-Security "max-age=31536000"
+	X-Content-Type-Options nosniff
+	-Server                      # remove
+	?Cache-Control "max-age=60"  # set only if missing
+}</code></pre>
+<p><code>request_header X-Request-Id {request_id}</code> changes what the app gets.</p>
+</section><section id="compression" data-also="gzip brotli zstd encode compression"><h2>Smaller answers</h2>
+<p class="lead">One word makes text, code and JSON smaller on the way.</p>
+<pre><code>encode</code></pre>
+<details id="compression-choose-how"><summary>Choose how</summary>
+<pre><code>encode {
+	zstd
+	br
+	gzip
+	level 5
+	minimum_length 1024
+}</code></pre>
+<p>nginr takes the best kind the visitor knows. Answers being compressed may use 256 MB together, and what does not fit is sent as it is.</p>
+</details>
+</section><section id="cache" data-also="cache ttl stale purge"><h2>Keep answers</h2>
+<p class="lead">Keep answers of your app for a while, so it has less to do.</p>
 <pre><code>cache {
-	ttl 1m            # for responses without cache headers
-	stale 5m          # serve stale when the upstream fails
+	ttl 1m            # for answers that do not say how long
+	stale 5m          # serve old ones when the app fails
 	max_size 512MB
 }
 reverse_proxy app:8080</code></pre>
-<p>Cache-Control and Expires are respected. A cache lock lets one request refresh a key while others wait, so a burst of misses hits your app once. Responses carry <code>X-Cache: HIT</code> or <code>MISS</code>. The cache survives a reload. Event streams (<code>text/event-stream</code>) pass through as they come. So does any answer without a length that takes longer than 250 ms, and it is still kept if it ends. Clients that ask for the same page meanwhile wait at most 5 seconds in all, then they go to the app themselves. Line by line formats without a length, like <code>application/x-ndjson</code>, are only cached when the app says for how long.</p>
-<p>An expired response with an ETag or a Last-Modified date is checked with the upstream first and kept if it did not change (<code>X-Cache: REVALIDATED</code>). A successful POST, PUT, PATCH or DELETE removes what is cached for that URL. <code>CDN-Cache-Control</code> is for the cache only, <code>must-revalidate</code> and <code>stale-if-error</code> win over <code>stale</code>.</p>
-</section><section id="tcp"><h2>TCP proxy</h2>
+<p><code>Cache-Control</code> and <code>Expires</code> of your app count. Answers carry <code>X-Cache: HIT</code> or <code>MISS</code>.</p>
+<details id="cache-when-many-ask-at-once"><summary>When many ask at once</summary>
+<p>One request gets the new answer while the others wait, at most 5 seconds. Event streams pass through as they come. So does an answer without a length that takes longer than 250 ms, and it is still kept if it ends. Formats like <code>application/x-ndjson</code> are only kept when the app says for how long.</p>
+</details>
+<details id="cache-when-an-answer-is-old"><summary>When an answer is old</summary>
+<p>One with an ETag or a Last-Modified date is checked with the app first and kept if it did not change, shown as <code>X-Cache: REVALIDATED</code>. A successful POST, PUT, PATCH or DELETE removes what is kept for that URL. <code>CDN-Cache-Control</code> is for the cache only, <code>must-revalidate</code> and <code>stale-if-error</code> win over <code>stale</code>.</p>
+</details>
+<details id="cache-empty-it"><summary>Empty it</summary>
+<pre><code>curl -X DELETE localhost:2019/cache</code></pre>
+<p>The cache survives a reload.</p>
+</details>
+</section><section id="tcp" data-also="database postgres dns game wireguard sni passthrough udp"><h2>TCP and UDP</h2>
+<p class="lead">For databases, game servers and everything that is not a website.</p>
 <pre><code>tcp/:5432 {
-	proxy db1:5432 db2:5432 {
-		lb_policy least_conn
-	}
+	proxy db1:5432 db2:5432
 	allow 10.0.0.0/8
 	deny all
-}</code></pre>
-<p>With <code>proxy_protocol v2</code> inside <code>proxy</code> the upstream learns who the client is. The other way round, <code>proxy_protocol 10.0.0.0/8</code> in the global options reads that header from a load balancer in front of nginr. It has to come with every connection from those addresses and is never read from others.</p>
-</section><section id="ai"><h2>One address for AI <sup class="flag ai">Experimental</sup></h2>
-<p>Your apps talk to nginr, and nginr talks to Claude, GPT, Gemini or the model on your own machine.</p>
-<pre><code>ai.example.com {
-	ai
-}</code></pre>
-<p>That is all the config needs. The rest is a few commands, and each one works at once.</p>
-<pre><code>nginr ai add anthropic      # asks for your key, checks it and keeps it encrypted
-nginr ai add openrouter     # hundreds of models with one key
-nginr ai add ollama         # the model on your own machine
-nginr ai key web            # generates a key for your app and shows how to use it
-nginr ai list               # what there is and whether it works</code></pre>
-<p>Your app needs the address and its key. It works with the SDK of OpenAI and with that of Anthropic, and either one can use every model. nginr translates where it has to.</p>
-<pre><code>export OPENAI_BASE_URL=https://ai.example.com/v1
-export OPENAI_API_KEY=nginr-...
+}
 
-export ANTHROPIC_BASE_URL=https://ai.example.com
-export ANTHROPIC_API_KEY=nginr-...</code></pre>
-<p>A model is <code>&lt;provider&gt;/&lt;model&gt;</code>, such as <code>anthropic/claude-opus-5-6</code> or <code>ollama/qwen3</code>. nginr knows <code>anthropic</code>, <code>openai</code>, <code>openrouter</code>, <code>gemini</code>, <code>groq</code>, <code>mistral</code>, <code>deepseek</code>, <code>xai</code>, <code>together</code> and <code>ollama</code>. Anything else needs its address, as in <code>nginr ai add gpu http://10.0.0.5:8000</code>.</p>
-<div class="note"><p>Leave <a href="#waf"><code>waf</code></a> off for this site, because questions about code can look like an attack. The keys protect it.</p></div>
-</section><section id="ai-names"><h2>Names and limits for AI</h2>
-<p>Give several models one name. They are tried in this order, and your app asks for <code>smart</code>.</p>
-<pre><code>nginr ai model smart anthropic/claude-opus-5-6 openrouter/openai/gpt-4o ollama/qwen3</code></pre>
-<p>The next one is asked when there is no answer, too much traffic, an error at the provider or a refused key. A mistake in the request goes back to the app. An answer that has begun stays where it is.</p>
-<pre><code>nginr ai key web --limit 1M/day --models smart
-nginr ai key web --remove</code></pre>
-<p><code>1M/day</code> are tokens, in and out together. <code>60r/m</code> are requests. A day starts at midnight UTC. Without <code>--models</code> a key can use every model, also the expensive ones.</p>
-<p>The real keys never reach an app, a log or an error message. What people ask and what they get is not logged.</p>
-<div class="next"><a href="https://github.com/svviitzerland/nginr/blob/main/docs/ai.md">Full guide</a><a href="../#ai">Try it in the picture</a></div>
-</section><section id="https"><h2>Automatic HTTPS</h2>
-<p>Every site with a public name gets a Let's Encrypt certificate. nginr renews it when the CA asks for that, or once a third of its lifetime is left, and retries with backoff if the CA is down.</p>
+udp/:53 {
+	proxy 10.0.0.1:53
+}</code></pre>
+<details id="tcp-pass-https-on-by-name"><summary>Pass HTTPS on by name</summary>
+<p>nginr reads the name a TLS client asks for and passes the connection on as it is. The certificate stays with the app.</p>
+<pre><code>tcp/:443 {
+	sni git.example.com {
+		proxy 10.0.0.5:443
+	}
+	sni *.db.example.com {
+		proxy 10.0.0.6:5432
+	}
+	proxy 127.0.0.1:8443
+}</code></pre>
+<p>The last <code>proxy</code> takes all other names. Leave it out, and they go to your own HTTPS sites on that port or are closed. <code>sni old.example.com { close }</code> closes one name.</p>
+<p>Postgres asks for TLS in its own way first, so its client needs <code>sslnegotiation=direct</code>.</p>
+</details>
+<details id="tcp-tell-the-app-who-the-visitor-is"><summary>Tell the app who the visitor is</summary>
+<p><code>proxy_protocol v2</code> inside <code>proxy</code> does that. The other way round, <code>proxy_protocol 10.0.0.0/8</code> in the global options reads that header from a load balancer in front of nginr. It has to come with every connection from those addresses.</p>
+</details>
+<details id="tcp-udp-in-detail"><summary>UDP in detail</summary>
+<pre><code>udp/:53 {
+	proxy 10.0.0.1:53 10.0.0.2:53 {
+		lb_policy ip_hash
+		idle_timeout 30s
+		responses 1      # DNS answers once
+	}
+}</code></pre>
+<p>A client keeps its place until nothing has come for <code>idle_timeout</code>, 60 seconds by default. The sender of a UDP packet can be forged, so a site keeps at most 10,000 clients. <code>max_sessions</code> changes that. After <code>nginr upgrade</code> clients get a new place, and most games and tunnels carry on.</p>
+</details>
+</section><section id="kubernetes" data-also="k8s helm gateway ingress service annotation"><h2>Kubernetes <sup class="flag">Experimental</sup></h2>
+<p class="lead">Install nginr once, then one line puts an app online.</p>
+<pre><code>helm install nginr oci://ghcr.io/svviitzerland/charts/nginr -n nginr --create-namespace \
+  --set-string config.global="email you@example.com"
+
+kubectl annotate service my-app nginr/host=app.example.com</code></pre>
+<p>You need no Ingress and no cert-manager. The <a href="../platforms/">platforms page</a> has more to copy, and <a href="#options">these options</a> go on the Service too.</p>
+<details id="kubernetes-with-the-gateway-api"><summary>With the Gateway API</summary>
+<p>Install the Gateway API and set <code>gatewayApi.createClass: true</code>. HTTPRoute, GRPCRoute, TLSRoute, TCPRoute and UDPRoute work. A listener can leave its certificates to nginr:</p>
+<pre><code>listeners:
+  - name: https
+    port: 443
+    protocol: HTTPS
+    tls:
+      options:
+        svviitzerland.github.io/certificate: auto</code></pre>
+<p>Ports of listeners open by themselves. All Gateways share one address, so you pay for one load balancer. ExtensionRef does not work (yet).</p>
+</details>
+<details id="kubernetes-several-copies-of-nginr"><summary>Several copies of nginr</summary>
+<p>The chart starts two. They share their certificates through Secrets, so there is no shared disk and no database. A new one gets visitors once it has read the cluster.</p>
+</details>
+<details id="kubernetes-who-may-put-an-app-online"><summary>Who may put an app online</summary>
+<p>Everybody who can change a Service. Set <code>serviceAnnotations: false</code> if you do not want that. nginr reads the Secrets of the namespaces it serves, and <code>namespaces</code> limits those.</p>
+</details>
+<p><a href="https://github.com/svviitzerland/nginr/blob/main/docs/platforms.md#kubernetes">Everything about Kubernetes</a></p>
+</section><section id="containers" data-also="docker label podman stack tag container"><h2>Compose, Swarm and Nomad</h2>
+<p class="lead">One line on your app, and nginr finds it.</p>
+<pre><code>services:
+  app:
+    image: my/app
+    networks: [apps]
+    labels:
+      nginr: app.example.com
+      nginr.port: 3000
+networks:
+  apps: { external: true }</code></pre>
+<p>nginr has to share a network with the app. In Swarm the labels go below <code>deploy</code>. In Nomad it is a tag, <code>"nginr=app.example.com"</code>. The <a href="../platforms/?on=compose">platforms page</a> has the files to set it up, and <a href="#options">these options</a> work in all of them. Swarm and Nomad are experimental.</p>
+<details id="containers-without-compose"><summary>Without Compose</summary>
+<pre><code>docker run -d --network apps \
+  --label nginr=app.example.com --label nginr.port=3000 \
+  my/app</code></pre>
+</details>
+<details id="containers-turn-it-on"><summary>Turn it on</summary>
+<p>One word in the global options of nginr.</p>
+<div class="tscroll"><table><tr><th>Global option</th><th>Finds</th></tr>
+<tr><td><code>docker</code></td><td>Containers, and services of Swarm if nginr reaches a manager</td></tr>
+<tr><td><code>docker tcp://docker:2375 { network web }</code></td><td>The same at another address, with the network to use</td></tr>
+<tr><td><code>nomad</code></td><td>Services of Nomad</td></tr>
+<tr><td><code>nomad https://10.0.0.1:4646 { token_file /path }</code></td><td>From outside. <code>ca_file</code> and <code>namespace</code> can be set too</td></tr>
+</table></div>
+</details>
+<details id="containers-keep-the-docker-socket-safe"><summary>Keep the Docker socket safe</summary>
+<p>Whoever can write to the socket controls the machine. If nginr runs in a container, put a small proxy in between that only allows reading. The <a href="https://github.com/svviitzerland/nginr/blob/main/docker/compose.labels.yaml">compose file</a> does that.</p>
+<p>If nginr runs as a <a href="#service">service</a>, add <code>SupplementaryGroups=docker</code> with <code>sudo systemctl edit nginr</code>, under <code>[Service]</code>.</p>
+</details>
+<details id="containers-my-app-does-not-show-up"><summary>My app does not show up</summary>
+<p>The log of nginr says why. Often they do not share a network. A host that is in the Nginrfile stays with the Nginrfile. An app that asks for a snippet that does not exist, or for protection that can not be done, is not served. One with a health check waits until it is healthy.</p>
+</details>
+</section><section id="options" data-also="label annotation tag middleware"><h2>Options for apps</h2>
+<p class="lead">The same everywhere. Write <code>nginr.limit-rps</code> in Compose, Swarm and Nomad, and <code>nginr/limit-rps</code> in Kubernetes.</p>
+<div class="tscroll"><table><tr><th>Option</th><th>Meaning</th></tr>
+<tr><td><code>nginr</code>, in Kubernetes <code>nginr/host</code></td><td>Host names, separated by commas</td></tr>
+<tr><td><code>port</code></td><td>Where the app listens</td></tr>
+<tr><td><code>path</code></td><td>Only this path and what is below it</td></tr>
+<tr><td><code>strip-path</code></td><td><code>true</code> takes that path off the request</td></tr>
+<tr><td><code>tls</code></td><td><code>off</code> for plain HTTP, <code>internal</code> for a certificate nginr signs itself</td></tr>
+<tr><td><code>waf</code></td><td><code>on</code>, or <code>detect</code> to only log</td></tr>
+<tr><td><code>limit-rps</code>, <code>limit-connections</code></td><td>Requests a second, or at the same time, for each visitor</td></tr>
+<tr><td><code>allowlist-source-range</code></td><td>Only these networks</td></tr>
+<tr><td><code>auth-users</code></td><td>Names and passwords as <code>htpasswd -nB</code> makes them</td></tr>
+<tr><td><code>auth-url</code>, <code>auth-signin</code></td><td>A login page such as Authelia or oauth2-proxy</td></tr>
+<tr><td><code>cache</code>, <code>compress</code></td><td>How long answers are kept, and <code>true</code> to make them smaller</td></tr>
+<tr><td><code>proxy-body-size</code></td><td>The largest upload</td></tr>
+<tr><td><code>affinity</code></td><td><code>cookie</code> keeps a visitor at one copy</td></tr>
+<tr><td><code>canary</code>, <code>canary-weight</code></td><td>This is a new version, and its share of requests</td></tr>
+<tr><td><code>mirror-target</code></td><td>A copy of each request goes to a second app</td></tr>
+<tr><td><code>import</code></td><td>Snippets from your Nginrfile, for everything else</td></tr>
+</table></div>
+<details id="options-two-sites-for-one-app"><summary>Two sites for one app</summary>
+<pre><code>labels:
+  nginr: app.example.com
+  nginr.port: 3000
+  nginr.2: admin.example.com
+  nginr.2.port: 9000</code></pre>
+</details>
+<details id="options-two-apps-with-the-same-host"><summary>Two apps with the same host</summary>
+<p>They share the visitors. If their options differ, what keeps people out counts for all of them.</p>
+</details>
+</section><section id="elsewhere" data-also="ecs fly autoscaling script list api apps.json dns"><h2>Somewhere else <sup class="flag">Experimental</sup></h2>
+<p class="lead">nginr can follow a name or read a list, so it fits places it does not know.</p>
+<pre><code>app.example.com {
+	reverse_proxy my-app.internal:3000 {
+		resolve
+	}
+}</code></pre>
+<p>The name leads to every copy of your app, as in ECS and Fly. nginr looks it up every five seconds.</p>
+<details id="elsewhere-a-list-from-your-own-script"><summary>A list from your own script</summary>
+<pre><code>{
+	apps /etc/nginr/apps.json
+}</code></pre>
+<pre><code>[
+  { "host": "app.example.com", "to": ["10.0.0.5:3000", "10.0.0.6:3000"], "limit-rps": 10 }
+]</code></pre>
+<p>A change of the file counts within a second or so. An address works too, as in <code>apps https://10.0.0.1/apps.json</code>, and is asked every ten seconds. <code>every</code>, <code>token_file</code> and <code>ca_file</code> go in a block. If the list can not be read, the last good one stays in use.</p>
+</details>
+</section><section id="https" data-also="ssl tls certificate letsencrypt wildcard acme http3 quic dns"><h2>HTTPS</h2>
+<p class="lead">You do nothing. Every site with a public name gets a certificate and keeps it fresh.</p>
 <pre><code>{
 	email you@example.com
-	# acme_staging           # test against the staging CA
 }</code></pre>
-<div class="tscroll"><table><tr><th>Directive</th><th>Effect</th></tr>
-<tr><td><code>tls internal</code></td><td>Use the local CA, good for internal tools</td></tr>
-<tr><td><code>tls cert.pem key.pem</code></td><td>Use your own certificate</td></tr>
-<tr><td><code>auto_https off</code></td><td>Global option to turn it all off</td></tr>
-</table></div>
-<h3>Wildcards and private servers</h3>
-<p>A certificate for <code>*.example.com</code> needs a DNS record as proof. That also works for a server that can not be reached from the internet.</p>
+<p>The email is for the CA, in case something is wrong with a certificate.</p>
+<details id="https-wildcards-and-servers-without-a-public-address"><summary>Wildcards and servers without a public address</summary>
+<p>The proof is a DNS record then.</p>
 <pre><code>*.example.com {
 	tls {
 		dns cloudflare {$CF_TOKEN}
 	}
 	reverse_proxy localhost:3000
 }</code></pre>
-<p>The token needs the permission to edit DNS of that zone and nothing else. <code>acme_dns cloudflare {$CF_TOKEN}</code> in the global options does the same for all sites. For Hetzner, netcup, Amazon Route 53 and DuckDNS, add a plugin first. Plugins are experimental and may still change.</p>
-<pre><code>sudo nginr add hetzner       # then write: dns hetzner {$HETZNER_TOKEN}
-nginr plugins                # all there are</code></pre>
-<p>A plugin runs in a sandbox and can only reach the API of its provider. <a href="#plugins">More about plugins</a> and how to write one. For any other provider, <code>dns httpreq https://my-service</code> posts the record to a service of your own at <code>/present</code> and <code>/cleanup</code>, as lego does. A record gets 20 seconds to spread, change that with <code>wait 1m</code>.</p>
-<p><code>acme_ca</code> and <code>acme_ca_root</code> point to a CA of your own.</p>
-<p>Run <code>nginr trust</code> once to make your machine trust the local CA.</p>
-<h3 id="mtls">Client certificates (mTLS)</h3>
+<p>The token only needs to edit DNS of that zone. <code>acme_dns cloudflare {$CF_TOKEN}</code> in the global options does it for all sites. For Hetzner, netcup, Amazon Route 53 and DuckDNS add a <a href="#plugins">plugin</a> first:</p>
+<pre><code>sudo nginr add hetzner       # then write: dns hetzner {$HETZNER_TOKEN}</code></pre>
+<p>For any other provider, <code>dns httpreq https://my-service</code> sends the record to a service of your own at <code>/present</code> and <code>/cleanup</code>. A record gets 20 seconds to spread, change that with <code>wait 1m</code>.</p>
+</details>
+<details id="https-a-certificate-of-your-own-or-none"><summary>A certificate of your own, or none</summary>
+<div class="tscroll"><table><tr><th>Directive</th><th>Effect</th></tr>
+<tr><td><code>tls cert.pem key.pem</code></td><td>Use your own certificate</td></tr>
+<tr><td><code>tls internal</code></td><td>nginr signs it, good for internal tools. Run <code>nginr trust</code> once on your machine</td></tr>
+<tr><td><code>auto_https off</code></td><td>Global option to turn it all off</td></tr>
+<tr><td><code>acme_staging</code></td><td>Global option to test without limits</td></tr>
+<tr><td><code>acme_ca</code>, <code>acme_ca_root</code></td><td>Global options for a CA of your own</td></tr>
+</table></div>
+</details>
+<details id="https-http-3"><summary>HTTP/3</summary>
+<pre><code>{
+	servers {
+		protocols h1 h2 h3
+	}
+}</code></pre>
+<p>Open UDP port 443 in the firewall, and in Docker add <code>-p 443:443/udp</code>. Visitors without HTTP/3 stay on HTTP/2. There is no early data (0-RTT), because it can be replayed.</p>
+</details>
+</section><section id="access" data-also="rate limit basic auth allow deny ip block upload size"><h2>Limits and passwords</h2>
+<p class="lead">Decide who gets in and how often.</p>
+<pre><code>allow 192.168.0.0/16 private_ranges
+deny all
+
+basic_auth /admin/* {
+	alice $2b$12$...        # nginr hash-password
+}
+
+rate_limit 100r/s burst 50
+
+request_body {
+	max_size 10MB
+}</code></pre>
+<p>Who asks too often gets a <code>429</code>. <code>limit_conn 20</code> limits requests at the same time.</p>
+<details id="access-count-by-something-else-than-the-address"><summary>Count by something else than the address</summary>
+<pre><code>rate_limit {
+	key {header.X-Api-Key}
+	rate 1000r/m
+}</code></pre>
+</details>
+<details id="access-lists-of-addresses"><summary>Lists of addresses</summary>
+<p>The first rule that fits decides. A nested block can add rules but not lift the ones around it.</p>
+<p><code>deny file /etc/nginr/blocked.txt</code> reads a list with one address or network per line. <code>deny spamhaus-drop</code> uses one that a <a href="#plugins">plugin</a> keeps up to date.</p>
+</details>
+<details id="access-behind-a-cdn-or-a-load-balancer"><summary>Behind a CDN or a load balancer</summary>
+<p>List its addresses in <code>trusted_proxies</code>, or every visitor looks like the proxy and shares one limit. For Cloudflare run <code>nginr add cloudflare-ips</code> and write <code>trusted_proxies cloudflare-ips</code>.</p>
+<p><code>max_connections_per_ip</code> always counts the connecting address, so leave it off behind a proxy.</p>
+</details>
+</section><section id="login" data-also="oauth oidc google keycloak authelia sso forward auth"><h2>Login</h2>
+<p class="lead">Put a login in front of any app.</p>
+<pre><code>app.example.com {
+	forward_auth authelia:9091 {
+		uri /api/authz/forward-auth
+		copy_headers Remote-User Remote-Groups
+	}
+	reverse_proxy localhost:3000
+}</code></pre>
+<p>A service such as Authelia is asked before every request. With a 2xx the visitor goes on, and any other answer goes to the browser. If the service is down nobody gets in.</p>
+<details id="login-with-google-or-keycloak-without-a-service"><summary>With Google or Keycloak, without a service</summary>
+<p>The <a href="#plugins">plugin</a> <code>oidc</code> does the login. Plugins are experimental.</p>
+<pre><code>sudo nginr add oidc</code></pre>
+<pre><code>app.example.com {
+	plugin oidc https://accounts.google.com {$ID} {$SECRET} {
+		allow *@example.com
+	}
+	reverse_proxy localhost:3000
+}</code></pre>
+<p>Register <code>https://app.example.com/.auth/callback</code> as the redirect address at the provider. The app gets who it is in <code>X-Auth-Email</code>.</p>
+</details>
+<details id="login-options-of-forward-auth"><summary>Options of forward_auth</summary>
+<div class="tscroll"><table><tr><th>Option</th><th>Effect</th></tr>
+<tr><td><code>login https://auth.example.com/?rd={scheme}://{host}{orig_uri_escaped}</code></td><td>A 401 becomes a redirect to this address</td></tr>
+<tr><td><code>copy_headers</code></td><td>Headers of the service that the app gets. The same ones from a visitor are removed</td></tr>
+<tr><td><code>copy_cookies</code></td><td>Cookies of the service that the visitor gets</td></tr>
+<tr><td><code>send_headers</code></td><td>The only headers the service sees, beside Host and Authorization</td></tr>
+<tr><td><code>only_200</code></td><td>Refuse every other 2xx</td></tr>
+<tr><td><code>add_path</code></td><td>Ask with the path of the visitor</td></tr>
+</table></div>
+</details>
+</section><section id="countries" data-also="geoip geo block country"><h2>Countries</h2>
+<p class="lead">Let countries in or keep them out.</p>
+<pre><code>{
+	geoip
+}
+
+example.com {
+	deny country RU KP
+	reverse_proxy app:8080
+}</code></pre>
+<p>nginr gets the free <a href="https://db-ip.com">DB-IP</a> Lite database and a new one each month.</p>
+<details id="countries-only-some-countries"><summary>Only some countries</summary>
+<pre><code>allow private_ranges country ID SG
+deny all</code></pre>
+<p>Countries have two letters. <code>unknown</code> stands for public addresses that the database does not have.</p>
+</details>
+<details id="countries-other-answers-for-other-countries"><summary>Other answers for other countries</summary>
+<pre><code>@away not country ID
+redir @away https://global.example.com{uri}
+
+reverse_proxy app:8080 {
+	header_up X-Country {country}
+}</code></pre>
+<p>If you use <code>cache</code> and the app answers differently per country, add <code>{country}</code> to its <code>key</code>.</p>
+</details>
+<details id="countries-good-to-know"><summary>Good to know</summary>
+<p>A country is a good guess and not proof, a VPN gets around it. Private addresses are in no country, so you do not lock out your own network. The same holds for everyone in the first seconds of the very first start, until the download is done. <code>allow</code> with <code>deny all</code> stays closed during that time.</p>
+<p><code>geoip /srv/GeoLite2-Country.mmdb</code> uses another database. An <code>https://</code> address works as well and is fetched once a day.</p>
+<p>DB-IP Lite is licensed under <a href="https://creativecommons.org/licenses/by/4.0/">CC BY 4.0</a>. If your pages show what it says, link to <a href="https://db-ip.com">DB-IP.com</a> on them.</p>
+</details>
+</section><section id="waf" data-also="waf attack sql injection xss modsecurity owasp"><h2>Firewall</h2>
+<p class="lead">One word stops common attacks before they reach your app.</p>
+<pre><code>example.com {
+	waf
+	reverse_proxy localhost:3000
+}</code></pre>
+<p>Start with <code>waf detect</code>, which only logs. Look at what it finds for a few days, then remove the word.</p>
+<p>It is a second line of defence and not a reason to skip updates.</p>
+<details id="waf-it-blocks-something-it-should-not"><summary>It blocks something it should not</summary>
+<p>The answer has a reference that you find in the log, with the number of the rule.</p>
+<pre><code>waf {
+	exclude 1002 xss            # rule numbers or whole categories
+	skip_fields password html   # fields that may hold anything
+	threshold 5                 # one clear attack is 5
+	max_body 1MB                # how much of a body is inspected
+	oversize block              # or pass. what to do with bodies above that
+	block_bots ai               # crawlers that say they collect for AI
+}</code></pre>
+</details>
+<details id="waf-what-it-looks-at"><summary>What it looks at</summary>
+<p>The path, query, cookies, headers, form fields, JSON, XML and names of uploads. It knows SQL and NoSQL injection, XSS, command injection, path traversal, template injection, Log4Shell, XXE, metadata SSRF, probes for secret files and known scanners.</p>
+<p>What is inside uploaded files is not inspected, and neither are bodies sent as images, video or another binary type. So make sure your app checks the <code>Content-Type</code>. A long upload is checked part by part while it passes. A body nginr can not read counts as an attack.</p>
+</details>
+<details id="waf-how-much-it-finds"><summary>How much it finds</summary>
+<div class="tscroll"><table><tr><th>Test set</th><th>Requests</th><th>Blocked</th></tr>
+<tr><td>open-appsec attacks</td><td>73,924</td><td>95.9%</td></tr>
+<tr><td>GoTestWAF attacks, OWASP set</td><td>234</td><td>94.9%</td></tr>
+<tr><td>OWASP CRS regression tests, level 1</td><td>2,085</td><td>27.6%</td></tr>
+<tr><td>open-appsec normal browsing</td><td>104,113</td><td>0.34%</td></tr>
+</table></div>
+<p>The rules were tuned with the first two sets, so expect less on unseen attacks. The CRS tests include many single words that nginr leaves alone on purpose. The normal browsing was not used for tuning, and most of what was blocked there is analytics scripts sending random looking data.</p>
+<p>It is not the OWASP Core Rule Set, and it can not absorb a flood larger than your network link. A CDN can, and <code>waf</code> works well behind one.</p>
+</details>
+<details id="waf-what-it-costs"><summary>What it costs</summary>
+<div class="tscroll"><table><tr><th>4 vCPU Graviton3, 128 connections</th><th>Without</th><th>With <code>waf</code></th></tr>
+<tr><td>Static file 1 KB</td><td>629k</td><td>590k</td></tr>
+<tr><td>Reverse proxy</td><td>260k</td><td>253k</td></tr>
+<tr><td>Reverse proxy, browser headers, cookies and query</td><td>237k</td><td>210k</td></tr>
+<tr><td>Memory after the test</td><td>28 MB</td><td>39 MB</td></tr>
+</table></div>
+<p>Requests per second, median of five runs. Requests with a body cost more. Without <code>waf</code> the rules are never loaded.</p>
+</details>
+</section><section id="bans" data-also="ban fail2ban scraper crawler challenge captcha crowdsec bot"><h2>Bans and bots</h2>
+<p class="lead">Shut out who keeps trying.</p>
+<pre><code>example.com {
+	ban 10 in 1m for 1h
+	reverse_proxy localhost:3000
+}</code></pre>
+<p>Ten answers of 401, 403 or 429 within a minute, and the address stays out for an hour. That covers failed logins, the <a href="#waf">firewall</a> and limits alike.</p>
+<details id="bans-see-and-lift-bans"><summary>See and lift bans</summary>
+<pre><code>curl localhost:2019/bans                          # who is banned
+curl -X DELETE 'localhost:2019/bans?ip=1.2.3.4'   # lift one, or all without ip</code></pre>
+<p>All sites with <code>ban</code> share them, and they survive a restart. Choose other codes with <code>status</code>. IPv6 is banned per /64. <code>trusted_proxies</code> are never banned.</p>
+</details>
+<details id="bans-slow-down-scrapers"><summary>Slow down scrapers</summary>
+<pre><code>@pages path / /blog/* /forum/*
+challenge @pages {
+	difficulty 16
+	valid 24h
+	allow 10.0.0.0/8
+}</code></pre>
+<p>A browser solves a small puzzle once a day, which takes about a second. A scraper has to do the same.</p>
+<div class="note"><p>Search engines, link previews, feed readers and webhooks can not solve it. Use it only for the pages that scrapers hit, and leave out what should be found on Google. Visitors need JavaScript and cookies.</p></div>
+</details>
+<details id="crowdsec"><summary>Use the list of CrowdSec</summary>
+<pre><code>{
+	crowdsec http://localhost:8080 {$CROWDSEC_KEY}
+}</code></pre>
+<p>Who is blocked there is refused on every site and TCP server. Get the key with <code>cscli bouncers add nginr</code>. nginr asks for changes every 10 seconds and keeps the last list while CrowdSec is down.</p>
+</details>
+</section><section id="mtls" data-also="mtls client certificate zero trust"><h2>Client certificates</h2>
+<p class="lead">Only devices with a certificate from you get in.</p>
 <pre><code>internal.example.com {
 	tls {
 		client_auth {
@@ -385,179 +794,100 @@ nginr plugins                # all there are</code></pre>
 		header_up X-Client {tls_client_subject}
 	}
 }</code></pre>
-<p>Only clients with a certificate from that CA get in. With <code>mode verify_if_given</code> the others get in too, and <code>{tls_client_subject}</code> is empty for them. There is also <code>{tls_client_issuer}</code>, <code>{tls_client_serial}</code> and <code>{tls_client_fingerprint}</code>. Such a site works over HTTP/1.1 and HTTP/2, not over HTTP/3 (yet). Lists of revoked certificates are not read (yet).</p>
-<h3>HTTP/3</h3>
-<pre><code>{
-	servers {
-		protocols h1 h2 h3
-	}
-}</code></pre>
-<p>Every HTTPS site then also answers over QUIC, and tells browsers so with an <code>Alt-Svc</code> header. HTTP/3 uses UDP: open UDP port 443 in the firewall, and in Docker add <code>-p 443:443/udp</code>. Clients without it stay on HTTP/2. There is no early data (0-RTT), because it can be replayed. During <code>nginr upgrade</code> open HTTP/3 connections end once their requests are answered, and clients connect again.</p>
-</section><section id="security"><h2>Security model</h2>
-<p>nginr is built so that the default config is the safe config.</p>
+<details id="mtls-options-and-limits"><summary>Options and limits</summary>
+<p>With <code>mode verify_if_given</code> the others get in too, and <code>{tls_client_subject}</code> is empty for them. There is also <code>{tls_client_issuer}</code>, <code>{tls_client_serial}</code> and <code>{tls_client_fingerprint}</code>.</p>
+<p>Such a site works over HTTP/1.1 and HTTP/2, not over HTTP/3 (yet). Lists of revoked certificates are not read (yet).</p>
+</details>
+</section><section id="security" data-also="security model vulnerability smuggling"><h2>How nginr stays safe</h2>
+<p class="lead">The config you get without asking is the safe one.</p>
 <ul>
-<li><b>Memory safe.</b> The server is Rust. Some libraries below it are C, mainly AWS-LC, zstd and the allocator. <code>unsafe</code> in nginr itself appears only around a few system calls: handing listening sockets to a new process during an upgrade, pinning workers to cores and steering connections to them.</li>
-<li><b>TLS.</b> rustls on AWS-LC. TLS 1.2 and 1.3 only. X25519MLKEM768 post-quantum key exchange preferred, then X25519 and P-256. Session tickets with rotating keys.</li>
-<li><b>Files.</b> Request paths are decoded and resolved inside the site root. <code>..</code> and its encoded forms can not leave it. Symbolic links are followed.</li>
-<li><b>Client IPs.</b> Forwarded headers from untrusted clients are replaced, not appended. Behind a proxy listed in <code>trusted_proxies</code>, access rules, rate limits, bans and logs use the client the proxy reports.</li>
-<li><b>Slow clients.</b> Timeouts for reading headers, reading bodies, writing responses and TLS handshakes. A client that stops reading is cut off. <code>max_connections</code> sheds load and <code>max_connections_per_ip</code> caps what one address can hold.</li>
-<li><b>Request smuggling.</b> A request has exactly one length or it is refused. Conflicting <code>Content-Length</code> and <code>Transfer-Encoding</code>, folded headers and bare line feeds never reach an upstream. An HTTP/2 request whose <code>Host</code> disagrees with <code>:authority</code> is reset.</li>
-<li><b>Tested against attacks.</b> Every parser is fuzzed on each CI run. The HTTP/2 engine has no failures in the 146 h2spec cases (145 pass and 1 is skipped) and is hit with hostile frame sequences. The fast engines and the full pipeline are compared response by response.</li>
-<li><b>Admin API.</b> Bound to localhost:2019. Requests with a non loopback Host or a foreign Origin are rejected, which stops DNS rebinding.</li>
-<li><b>Supply chain.</b> Releases are built by GitHub Actions with signed provenance. CI checks the dependencies for known holes on every push.</li>
+<li><b>Memory safe.</b> The server is Rust. Some libraries below it are C, mainly AWS-LC, zstd and the allocator.</li>
+<li><b>Modern TLS.</b> Only TLS 1.2 and 1.3, with post-quantum key exchange preferred.</li>
+<li><b>Files stay in their folder.</b> <code>..</code> and its encoded forms can not leave it. Symbolic links are followed.</li>
+<li><b>Real addresses.</b> Forwarded headers count only from <code>trusted_proxies</code>.</li>
+<li><b>Slow clients are cut off.</b> <code>max_connections</code> and <code>max_connections_per_ip</code> cap what they can hold.</li>
+<li><b>Signed releases.</b> GitHub builds them, and dependencies are checked for known holes on every push.</li>
 </ul>
-<p>Found a vulnerability? Please report it privately. See <a href="https://github.com/svviitzerland/nginr/blob/main/SECURITY.md">SECURITY.md</a>.</p>
-</section><section id="access"><h2>Access control and limits</h2>
-<pre><code>allow 192.168.0.0/16 private_ranges
-deny all
-
-basic_auth /admin/* {
-	alice $2b$12$...        # nginr hash-password
-}
-
-rate_limit 100r/s burst 50
-rate_limit {
-	key {header.X-Api-Key}
-	rate 1000r/m
-}
-
-request_body {
-	max_size 10MB
+<details id="security-in-detail"><summary>In detail</summary>
+<p><code>unsafe</code> in nginr itself appears only around a few system calls: handing listening sockets to a new process during an upgrade, pinning workers to cores and steering connections to them.</p>
+<p>TLS is rustls on AWS-LC, with X25519MLKEM768, then X25519 and P-256. Session tickets have rotating keys.</p>
+<p>A request has exactly one length or it is refused. Conflicting <code>Content-Length</code> and <code>Transfer-Encoding</code>, folded headers and bare line feeds never reach an app. An HTTP/2 request whose <code>Host</code> disagrees with <code>:authority</code> is reset.</p>
+<p>Every parser is fuzzed on each CI run. The HTTP/2 engine has no failures in the 146 h2spec cases (145 pass and 1 is skipped). The fast engines and the full pipeline are compared response by response.</p>
+<p>The admin API listens on localhost only and refuses a foreign Host or Origin, which stops DNS rebinding.</p>
+</details>
+<p>Found a hole? Please <a href="https://github.com/svviitzerland/nginr/blob/main/SECURITY.md">report it privately</a>.</p>
+</section><section id="ai" data-also="llm openai anthropic claude gpt gemini ollama gateway key"><h2>One address for AI <sup class="flag ai">Experimental</sup></h2>
+<p class="lead">Your apps talk to nginr, and nginr talks to Claude, GPT, Gemini or the model on your own machine.</p>
+<pre><code>ai.example.com {
+	ai
 }</code></pre>
-<p>Rate limits answer <code>429</code> with a <code>Retry-After</code> header. Bcrypt checks run off the request threads and successful logins are remembered for five minutes.</p>
-<p><code>allow</code> and <code>deny</code> are read in order and the first match decides, as in nginx. A nested block can add rules but not lift the ones around it. <code>deny file /etc/nginr/blocked.txt</code> reads a list with one address or network per line. <code>deny spamhaus-drop</code> uses a list that a <a href="https://github.com/svviitzerland/nginr/blob/main/docs/plugins.md">plugin</a> keeps up to date.</p>
-<p>Behind a CDN or load balancer, list its addresses in <code>trusted_proxies</code>. For Cloudflare, run <code>nginr add cloudflare-ips</code> and write <code>trusted_proxies cloudflare-ips</code>. Without it every visitor looks like the proxy and shares one limit. <code>max_connections_per_ip</code> always counts the connecting address, so leave it off behind a proxy.</p>
-<h3 id="countries">Countries</h3>
+<p>The rest is a few commands, and each one works at once.</p>
+<pre><code>nginr ai add anthropic      # asks for your key, checks it and keeps it encrypted
+nginr ai add ollama         # the model on your own machine
+nginr ai key web            # generates a key for your app and shows how to use it
+nginr ai list               # what there is and whether it works</code></pre>
+<details id="ai-use-it-in-your-app"><summary>Use it in your app</summary>
+<p>It works with the SDK of OpenAI and with that of Anthropic, and either one can use every model.</p>
+<pre><code>export OPENAI_BASE_URL=https://ai.example.com/v1
+export OPENAI_API_KEY=nginr-...
+
+export ANTHROPIC_BASE_URL=https://ai.example.com
+export ANTHROPIC_API_KEY=nginr-...</code></pre>
+<p>A model is <code>&lt;provider&gt;/&lt;model&gt;</code>, such as <code>anthropic/claude-opus-5-6</code> or <code>ollama/qwen3</code>.</p>
+</details>
+<details id="ai-providers-it-knows"><summary>Providers it knows</summary>
+<p><code>anthropic</code>, <code>openai</code>, <code>openrouter</code>, <code>gemini</code>, <code>groq</code>, <code>mistral</code>, <code>deepseek</code>, <code>xai</code>, <code>together</code> and <code>ollama</code>. Anything else needs its address, as in <code>nginr ai add gpu http://10.0.0.5:8000</code>.</p>
+</details>
+<div class="note"><p>Leave <a href="#waf"><code>waf</code></a> off for this site, because questions about code can look like an attack. The keys protect it.</p></div>
+<p><a href="https://github.com/svviitzerland/nginr/blob/main/docs/ai.md">Full guide</a></p>
+</section><section id="ai-names" data-also="fallback token budget model alias"><h2>Limits and backup models</h2>
+<p class="lead">Give several models one name. If the first does not answer, the next one is asked.</p>
+<pre><code>nginr ai model smart anthropic/claude-opus-5-6 openrouter/openai/gpt-4o ollama/qwen3</code></pre>
+<p>Your app asks for <code>smart</code>. A key can have a limit:</p>
+<pre><code>nginr ai key web --limit 1M/day --models smart</code></pre>
+<p><code>1M/day</code> are tokens, in and out together. <code>60r/m</code> are requests.</p>
+<details id="ai-names-good-to-know"><summary>Good to know</summary>
+<p>The next model is asked when there is no answer, too much traffic, an error at the provider or a refused key. A mistake in the request goes back to the app. An answer that has begun stays where it is.</p>
+<p>A day starts at midnight UTC. Without <code>--models</code> a key can use every model, also the expensive ones. <code>nginr ai key web --remove</code> takes a key away.</p>
+<p>The real keys never reach an app, a log or an error message. What people ask and what they get is not logged.</p>
+</details>
+</section><section id="egress" data-also="egress agent sandbox forward proxy api key allowlist"><h2>The way out <sup class="flag">Experimental</sup></h2>
+<p class="lead">Let an AI agent or a build reach only the names on your list.</p>
+<pre><code>egress/:3128 {
+	allow api.github.com *.npmjs.org
+	header api.openai.com Authorization "Bearer {$OPENAI_API_KEY}"
+}</code></pre>
+<p>Give the program <code>HTTPS_PROXY=http://nginr:3128</code>. nginr adds the API key on the way, so the program never has it.</p>
+<details id="egress-set-it-up-safely"><summary>Set it up safely</summary>
+<p>Block every other way out with your firewall, because a program can ignore the variable.</p>
+<p>For names with a <code>header</code> the program needs the certificate from <code>http://nginr:3128/ca.crt</code>. nginr reads only what goes to those. Everything else passes through as it is.</p>
+<p>Private addresses are refused, also when a public name leads there. <code>private 10.0.0.0/8</code> allows some. Only clients in private networks may use the proxy unless you set <code>clients</code>.</p>
+</details>
+<p><a href="https://github.com/svviitzerland/nginr/blob/main/docs/egress.md">Full guide</a></p>
+</section><section id="zero-downtime" data-also="reload restart upgrade signal stop"><h2>Change and update</h2>
+<p class="lead">Nobody is cut off while you do it.</p>
+<pre><code>nginr validate   # is the config right?
+nginr reload     # use the new config
+nginr upgrade    # use the new version of nginr
+nginr stop       # finish what is running, then exit</code></pre>
+<p>In a container, replace the image instead of using <code>upgrade</code>. While you try things, <code>nginr run --watch</code> reloads on save.</p>
+<details id="zero-downtime-how-long-old-connections-may-stay"><summary>How long old connections may stay</summary>
 <pre><code>{
-	geoip
-}
-
-example.com {
-	deny country RU KP
-	reverse_proxy app:8080
+	grace_period 30s           # after a stop, 10 seconds if you do not say
+	upgrade_grace_period 6h    # after an upgrade, an hour if you do not say
 }</code></pre>
-<p>That is all. nginr downloads the free <a href="https://db-ip.com">DB-IP</a> Lite database, stores it and gets the new one each month. To let in a few countries and nobody else, turn it around.</p>
-<pre><code>allow private_ranges country ID SG
-deny all</code></pre>
-<p>Countries have two letters, like <code>ID</code> or <code>US</code>, and <code>unknown</code> stands for public addresses that the database does not have. The rules work in <code>tcp/</code> servers too. As a matcher, <code>country</code> picks what a visitor gets, and <code>{country}</code> tells your app.</p>
-<pre><code>@away not country ID
-redir @away https://global.example.com{uri}
-
-reverse_proxy app:8080 {
-	header_up X-Country {country}
-}</code></pre>
-<p>If the app answers differently per country and you use <code>cache</code>, add <code>{country}</code> to its <code>key</code>.</p>
-<p>Private addresses are in no country, not even for <code>not country</code>, so such a rule does not lock out your own network. The same holds for everyone until the first download is done, which takes a few seconds on the very first start. <code>allow</code> with <code>deny all</code> stays closed during that time.</p>
-<p>To use another database in the MMDB format, like GeoLite2 from MaxMind, name the file with <code>geoip /srv/GeoLite2-Country.mmdb</code>. nginr reads it again when it changes. An <code>https://</code> address works as well and is fetched once a day.</p>
-<div class="note"><p>A country is a good guess and not proof. A VPN gets around it. DB-IP Lite is licensed under <a href="https://creativecommons.org/licenses/by/4.0/">CC BY 4.0</a>. If your pages show what it says, link to <a href="https://db-ip.com">DB-IP.com</a> on them.</p></div>
-<h3>Login through another service</h3>
-<pre><code>app.example.com {
-	forward_auth authelia:9091 {
-		uri /api/authz/forward-auth
-		copy_headers Remote-User Remote-Groups
-	}
-	reverse_proxy localhost:3000
-}</code></pre>
-<p>The service is asked before every request. If it answers with 2xx the request goes on, with the headers in <code>copy_headers</code> added. Any other answer goes to the browser, usually a redirect to the login page. Headers with those names that a client sends itself are removed. If the service is down nobody gets in.</p>
-<h3 id="login">Login with Google, Keycloak and others</h3>
-<p>Without a service of your own, the plugin <code>oidc</code> does the login. <a href="#plugins">Plugins</a> are experimental.</p>
-<pre><code>sudo nginr add oidc</code></pre>
-<pre><code>app.example.com {
-	plugin oidc https://accounts.google.com {$ID} {$SECRET} {
-		allow *@example.com
-	}
-	reverse_proxy localhost:3000
-}</code></pre>
-<p>Register <code>https://app.example.com/.auth/callback</code> as the redirect address at the provider. The app gets who it is in <code>X-Auth-Email</code>.</p>
-</section><section id="waf"><h2>Firewall and bans</h2>
-<pre><code>example.com {
-	waf
-	ban 10 in 1m for 1h
-	reverse_proxy localhost:3000
-}</code></pre>
-<p><code>waf</code> looks for attacks in the path, query, cookies, headers, form fields, JSON, XML and upload names. It covers SQL and NoSQL injection, XSS, command injection, path traversal, template injection, Log4Shell, XXE, metadata SSRF, probes for secret files and known scanners. Every rule adds to a score and a request that reaches the threshold gets a <code>403</code> with a reference you can find in the log.</p>
-<p>Start with <code>waf detect</code>. It logs and blocks nothing. Look at what it finds for a few days, then remove the word.</p>
-<pre><code>waf {
-	exclude 1002 xss            # rule numbers or whole categories
-	skip_fields password html   # fields that may hold anything
-	threshold 5                 # one clear attack is 5
-	max_body 1MB                # how much of a body is inspected
-	oversize block              # or pass. what to do with bodies above that
-	block_bots ai               # crawlers that say they collect for AI
-}</code></pre>
-<p>Uploaded files are not inspected, only their names. The same goes for bodies sent as images, video or another binary type, so make sure your app checks the <code>Content-Type</code> before it parses one. A long upload is checked part by part while it passes, so only a single form field has to fit in <code>max_body</code>. An attack found that late ends the upload. Bodies that are compressed are unpacked first. A body nginr can not read, like a broken multipart form, counts as an attack because parsers disagree about it.</p>
-<h3>What it can and can not do (yet)</h3>
-<div class="tscroll"><table><tr><th>Test set</th><th>Requests</th><th>Blocked</th></tr>
-<tr><td>open-appsec attacks</td><td>73,924</td><td>95.9%</td></tr>
-<tr><td>GoTestWAF attacks, OWASP set</td><td>234</td><td>94.9%</td></tr>
-<tr><td>OWASP CRS regression tests, level 1</td><td>2,085</td><td>27.6%</td></tr>
-<tr><td>open-appsec normal browsing</td><td>104,113</td><td>0.34%</td></tr>
-</table></div>
-<p>The rules were tuned with the first two sets, so expect less on unseen attacks. The CRS tests include many single words that nginr leaves alone on purpose. The browsing sample was not used for tuning. Most of what it blocked there is analytics scripts sending random looking data.</p>
-<p>This is a second line of defence and not a reason to skip updates. It is not the OWASP Core Rule Set. It can not absorb a flood larger than your network link. A CDN can, and <code>waf</code> works well behind one. For a list of addresses that attacked other sites, add <a href="#waf">CrowdSec</a>.</p>
-<h3>What it costs</h3>
-<div class="tscroll"><table><tr><th>4 vCPU Graviton3, 128 connections</th><th>Without</th><th>With <code>waf</code></th></tr>
-<tr><td>Static file 1 KB</td><td>629k</td><td>590k</td></tr>
-<tr><td>Reverse proxy</td><td>260k</td><td>253k</td></tr>
-<tr><td>Reverse proxy, browser headers, cookies and query</td><td>237k</td><td>210k</td></tr>
-<tr><td>Memory after the test</td><td>28 MB</td><td>39 MB</td></tr>
-</table></div>
-<p>Requests per second, median of five runs. Requests with a body take the full pipeline and cost more. Without <code>waf</code> in the config the rules are never loaded.</p>
-<h3>ban</h3>
-<p><code>ban 10 in 1m for 1h</code> shuts out a client after ten answers of 401, 403 or 429 within a minute. It counts failed logins, <code>waf</code>, <code>rate_limit</code> and your app alike. Choose other codes with <code>status</code>. Bans are shared by all sites that use <code>ban</code> and survive a reload and a restart. IPv6 clients are banned per /64. Addresses in <code>trusted_proxies</code> are never banned.</p>
-<pre><code>curl localhost:2019/bans                          # who is banned
-curl -X DELETE 'localhost:2019/bans?ip=1.2.3.4'   # lift one, or all without ip</code></pre>
-<h3>challenge</h3>
-<pre><code>@pages path / /blog/* /forum/*
-challenge @pages {
-	difficulty 16
-	valid 24h
-	allow 10.0.0.0/8
-}</code></pre>
-<p>A browser solves a small puzzle before it gets the page, which takes about a second and happens once a day. A scraper has to do the same or run a real browser. nginr stores nothing about it. <code>robots.txt</code>, <code>sitemap.xml</code>, <code>favicon.ico</code> and <code>/.well-known/</code> stay open.</p>
-<div class="note"><p>Search engines, link previews, feed readers, API clients and webhooks can not solve it either. Use a matcher so that it covers only the pages that scrapers hit, and leave out what should be found on Google. Visitors need JavaScript and cookies.</p></div>
-<h3>CrowdSec</h3>
-<pre><code>{
-	crowdsec http://localhost:8080 {$CROWDSEC_KEY}
-}</code></pre>
-<p>Clients that your CrowdSec has decided to block are refused on every site and TCP server. Get the key with <code>cscli bouncers add nginr</code>. nginr asks for changes every 10 seconds and keeps the last list while CrowdSec is down. Decisions other than a ban count as one.</p>
-</section><section id="interface"><h2>Web interface <sup class="flag">Experimental</sup></h2>
-<p>Sites, AI, safety and users in your browser. It is a plugin, so without it there is no page and no login on your server.</p>
-<pre><code>sudo nginr add ui</code></pre>
-<pre><code>admin.example.com {
-	ui
-}</code></pre>
-<pre><code>sudo systemctl reload nginr
-nginr ui password                # for the user admin
-nginr ui password bob --look     # bob may look and change nothing
-nginr ui list</code></pre>
-<p>Until a password is set nobody can sign in. It works only with HTTPS or on the machine itself, and after five wrong passwords an address has to wait 15 minutes. It can not read or change the Nginrfile, see files, run commands or add plugins.</p>
-<p>The safest interface is one that nobody else can reach. Put it on <code>http://localhost:8080</code> with <code>bind 127.0.0.1</code> and go there with <code>ssh -L 8080:localhost:8080 you@your-server</code>.</p>
-<div class="note"><p>Whoever may change everything can send any site to any app that this server reaches. There is no second factor (yet).</p></div>
-<div class="next"><a href="../#interface">Try it</a><a href="https://github.com/svviitzerland/nginr/blob/main/docs/ui.md">Full guide</a></div>
-</section><section id="site-command"><h2>Sites by command</h2>
-<p>A site does not need the Nginrfile. This one is live at once and gets its certificate by itself.</p>
-<pre><code>nginr site add app.example.com localhost:3000
-nginr site list
-nginr site remove app.example.com</code></pre>
-<p>Several apps share the work. <code>--waf</code> turns the firewall on, <code>--rate 20r/s</code> sets a limit, <code>--allow 10.0.0.0/8</code> lets only that network in and <code>--redirect</code> sends visitors to a URL. If the Nginrfile has the same address, the Nginrfile counts.</p>
-</section><section id="placeholders"><h2>Placeholders</h2>
-<p>Use request values anywhere a directive takes text.</p>
-<div class="tscroll"><table><tr><th>Placeholder</th><th>Value</th></tr>
-<tr><td><code>{host}</code> <code>{path}</code> <code>{query}</code> <code>{uri}</code></td><td>Parts of the request</td></tr>
-<tr><td><code>{method}</code> <code>{scheme}</code> <code>{remote_host}</code></td><td>Method, http or https, address of the connection</td></tr>
-<tr><td><code>{client_ip}</code></td><td>The client, also behind a trusted proxy</td></tr>
-<tr><td><code>{country}</code></td><td>Where the client is, like <code>ID</code>. Empty if nobody knows. Needs <a href="#countries"><code>geoip</code></a></td></tr>
-<tr><td><code>{header.Name}</code> <code>{query.name}</code> <code>{cookie.name}</code></td><td>One header, query value or cookie</td></tr>
-<tr><td><code>{labels.0}</code> <code>{uri.path.0}</code></td><td>Host label or path segment by index</td></tr>
-<tr><td><code>{request_id}</code> <code>{upstream_hostport}</code></td><td>Unique id, chosen upstream</td></tr>
-</table></div>
-</section><section id="logging"><h2>Logging</h2>
+</details>
+<details id="zero-downtime-signals-and-systemd"><summary>Signals and systemd</summary>
+<p><code>HUP</code> reloads, <code>USR2</code> upgrades, <code>TERM</code> stops. If the new process does not start, <code>nginr upgrade</code> says so and the old one goes on. With a systemd unit of your own, add <code>NotifyAccess=all</code> to its <code>[Service]</code> part.</p>
+</details>
+</section><section id="logging" data-also="access log json rotate tracing opentelemetry otlp"><h2>Logs</h2>
+<p class="lead">Write down who asked for what.</p>
 <pre><code>log {
 	output file /var/log/nginr/access.log
 	format json        # or common, console
 }</code></pre>
-<p>To keep the log from filling the disk, let it roll:</p>
+<p><code>skip_log /health</code> leaves requests out.</p>
+<details id="logging-keep-the-disk-from-filling-up"><summary>Keep the disk from filling up</summary>
 <pre><code>log {
 	output file /var/log/nginr/access.log {
 		roll_size 100MiB
@@ -565,9 +895,12 @@ nginr site remove app.example.com</code></pre>
 		roll_keep_for 30d  # and none older than this
 	}
 }</code></pre>
-<p><code>logrotate</code> works too, without <code>copytruncate</code> and without a signal. nginr sees within a second that the file was moved and starts a new one. With <code>compress</code> add <code>delaycompress</code>, or the lines of that second can be lost.</p>
-<p>Each worker collects its own lines and a background thread writes them every 100 ms, so logging costs a request almost nothing and a slow disk never slows one. Lines from different workers can land slightly out of order. Sort on <code>ts</code> if order matters. Sites with <code>log</code> still run on the fast engines.</p>
-<h3>Tracing</h3>
+<p><code>logrotate</code> works too, without <code>copytruncate</code> and without a signal. With <code>compress</code> add <code>delaycompress</code>.</p>
+</details>
+<details id="logging-order-of-the-lines"><summary>Order of the lines</summary>
+<p>Lines are written every 100 ms in the background, so a slow disk never slows a request. They can land slightly out of order. Sort on <code>ts</code> if that matters.</p>
+</details>
+<details id="logging-tracing"><summary>Tracing</summary>
 <pre><code>{
 	tracing {
 		otlp http://collector:4318   # any OpenTelemetry collector, over HTTP
@@ -575,8 +908,100 @@ nginr site remove app.example.com</code></pre>
 		service shop
 	}
 }</code></pre>
-<p>Each request continues the trace in its <code>traceparent</code> header or starts one, and the app gets the header too. The access log has the <code>trace_id</code>. Without <code>otlp</code> only the header and the log are written. Only <code>trusted_proxies</code> can decide that a request is recorded. Query strings are left out of the spans. Sites do not use the fast engines while tracing is on.</p>
-</section><section id="global-options"><h2>Global options</h2>
+<p>Each request continues the trace in its <code>traceparent</code> header or starts one, and the app gets the header too. The access log has the <code>trace_id</code>. Only <code>trusted_proxies</code> can decide that a request is recorded. Query strings are left out. Sites do not use the fast engines while tracing is on.</p>
+</details>
+</section><section id="admin" data-also="metrics prometheus grafana monitoring admin api"><h2>Numbers and status</h2>
+<p class="lead">nginr answers on <code>localhost:2019</code>, only on the machine itself.</p>
+<div class="tscroll"><table><tr><th>Address</th><th>Shows or does</th></tr>
+<tr><td><code>GET /status</code></td><td>A page with the state of the server</td></tr>
+<tr><td><code>GET /metrics</code></td><td>Numbers for Prometheus, per site and per app</td></tr>
+<tr><td><code>GET /upstreams</code></td><td>Health and load of your apps</td></tr>
+<tr><td><code>GET /certificates</code></td><td>Certificates and when they end</td></tr>
+<tr><td><code>GET /bans</code> <code>DELETE /bans</code></td><td>List or lift bans</td></tr>
+<tr><td><code>DELETE /cache</code></td><td>Empty the cache</td></tr>
+<tr><td><code>POST /load</code></td><td>Use a new config</td></tr>
+</table></div>
+<p>To see them from elsewhere, put <code>metrics</code> or <code>status</code> in a site. Both tell a lot about your setup, so add <code>allow</code> or <code>basic_auth</code>.</p>
+</section><section id="interface" data-also="ui dashboard gui browser panel"><h2>Web interface <sup class="flag">Experimental</sup></h2>
+<p class="lead">Sites, AI, safety and users in your browser.</p>
+<pre><code>sudo nginr add ui</code></pre>
+<pre><code>admin.example.com {
+	ui
+}</code></pre>
+<pre><code>sudo systemctl reload nginr
+nginr ui password                # for the user admin</code></pre>
+<p><a href="../#interface">Try it</a> before you install it. The <a href="https://github.com/svviitzerland/nginr/blob/main/docs/ui.md">full guide</a> has the rest.</p>
+<details id="interface-more-users"><summary>More users</summary>
+<pre><code>nginr ui password bob --look     # bob may look and change nothing
+nginr ui list</code></pre>
+</details>
+<details id="interface-keep-it-safe"><summary>Keep it safe</summary>
+<p>It works only with HTTPS or on the machine itself. After five wrong passwords an address has to wait 15 minutes. It can not read or change the Nginrfile, see files, run commands or add plugins.</p>
+<p>Whoever may change everything can send any site to any app that this server reaches. There is no second factor (yet). So the safest one is one nobody else can reach. Put it on <code>http://localhost:8080</code> with <code>bind 127.0.0.1</code> and go there with <code>ssh -L 8080:localhost:8080 you@your-server</code>.</p>
+</details>
+</section><section id="site-command" data-also="cli add site without config"><h2>Sites by command</h2>
+<p class="lead">Add a site without a file. It is live at once, with a certificate.</p>
+<pre><code>nginr site add app.example.com localhost:3000
+nginr site list
+nginr site remove app.example.com</code></pre>
+<details id="site-command-options"><summary>Options</summary>
+<p>Name several apps and they share the work. <code>--waf</code> turns the firewall on, <code>--rate 20r/s</code> sets a limit, <code>--allow 10.0.0.0/8</code> lets only that network in and <code>--redirect</code> sends visitors to a URL. If the Nginrfile has the same address, the Nginrfile counts.</p>
+</details>
+</section><section id="plugins" data-also="extension wasm webassembly add"><h2>Plugins <sup class="flag">Experimental</sup></h2>
+<p class="lead">What only some people need comes as a plugin.</p>
+<pre><code>nginr plugins               # what there is and what you have
+sudo nginr add oidc         # install or update
+sudo nginr remove oidc</code></pre>
+<p>The <a href="../plugins/">plugin page</a> has all of them, each with its own guide.</p>
+<details id="plugins-is-that-safe"><summary>Is that safe?</summary>
+<p>Each plugin is read by us first, and its fingerprint goes on a list. <code>nginr add</code> installs that exact file or nothing. It never updates on its own. <a href="../plugins/#safety">See how it works</a></p>
+<p>A plugin runs in a sandbox. It can not read your files and only reaches the hosts that <code>nginr add</code> shows you. It does see what you give it, such as an API token, and one that looks at requests sees their headers too.</p>
+</details>
+<details id="plugins-write-one"><summary>Write one</summary>
+<p>The <a href="https://github.com/svviitzerland/nginr/blob/main/docs/plugins.md">full guide</a> and the <a href="https://github.com/svviitzerland/nginr-plugins#write-your-own">examples</a> show how.</p>
+</details>
+<div class="note"><p>Plugins are new. Commands may still change, and a plugin may have to be installed again after an update. <a href="https://github.com/svviitzerland/nginr/issues">Tell us</a> how it works for you.</p></div>
+</section><section id="nginrfile" data-also="config syntax caddyfile snippet import environment variable"><h2>The Nginrfile</h2>
+<p class="lead">A list of sites. Each one starts with its address and holds what it does.</p>
+<pre><code>{
+	email you@example.com      # options for everything, a block with no address
+}
+
+example.com, www.example.com {
+	root * /srv/www
+	file_server
+}</code></pre>
+<div class="tscroll"><table><tr><th>Write</th><th>For</th></tr>
+<tr><td><code># text</code></td><td>A comment</td></tr>
+<tr><td><code>{$PORT}</code>, <code>{$PORT:8080}</code></td><td>A variable of the system, with a default</td></tr>
+<tr><td><code>(name) { ... }</code></td><td>A part to use again, with <code>import name</code></td></tr>
+<tr><td><code>import sites/*.conf</code></td><td>Other files</td></tr>
+</table></div>
+<p><code>nginr validate</code> shows mistakes with the line and a hint. <code>nginr fmt --overwrite</code> tidies up. A <code>Caddyfile</code> works too, nginr looks for <code>Nginrfile</code> first.</p>
+</section><section id="addresses" data-also="address host port wildcard localhost"><h2>Site addresses</h2>
+<p class="lead">What you write before the braces.</p>
+<div class="tscroll"><table><tr><th>Address</th><th>Meaning</th></tr>
+<tr><td><code>example.com</code></td><td>HTTPS with a certificate, and HTTP leads there</td></tr>
+<tr><td><code>*.example.com</code></td><td>Any subdomain</td></tr>
+<tr><td><code>localhost</code>, <code>app.test</code></td><td>HTTPS with a certificate nginr signs itself</td></tr>
+<tr><td><code>http://example.com</code></td><td>Plain HTTP only</td></tr>
+<tr><td><code>:8080</code></td><td>Any host on port 8080, plain HTTP</td></tr>
+<tr><td><code>tcp/:5432</code>, <code>udp/:53</code></td><td><a href="#tcp">TCP and UDP</a></td></tr>
+<tr><td><code>egress/:3128</code></td><td>A proxy for <a href="#egress">the way out</a></td></tr>
+</table></div>
+</section><section id="placeholders" data-also="variable client_ip host uri"><h2>Placeholders</h2>
+<p class="lead">Parts of the request that you can use in any text.</p>
+<div class="tscroll"><table><tr><th>Placeholder</th><th>Value</th></tr>
+<tr><td><code>{host}</code> <code>{path}</code> <code>{query}</code> <code>{uri}</code></td><td>Parts of the address</td></tr>
+<tr><td><code>{method}</code> <code>{scheme}</code> <code>{remote_host}</code></td><td>Method, http or https, address of the connection</td></tr>
+<tr><td><code>{client_ip}</code></td><td>The visitor, also behind a trusted proxy</td></tr>
+<tr><td><code>{country}</code></td><td>Where the visitor is, like <code>ID</code>. Needs <a href="#countries"><code>geoip</code></a></td></tr>
+<tr><td><code>{header.Name}</code> <code>{query.name}</code> <code>{cookie.name}</code></td><td>One header, query value or cookie</td></tr>
+<tr><td><code>{labels.0}</code> <code>{uri.path.0}</code></td><td>Part of the host or the path by its number</td></tr>
+<tr><td><code>{request_id}</code> <code>{upstream_hostport}</code></td><td>Unique id, chosen app</td></tr>
+</table></div>
+</section><section id="global-options" data-also="timeout workers settings max_connections"><h2>Global options</h2>
+<p class="lead">They stand at the top in a block without an address. You need none of them to start.</p>
 <pre><code>{
 	email you@example.com
 	admin localhost:2019     # or off
@@ -600,95 +1025,29 @@ nginr site remove app.example.com</code></pre>
 		}
 	}
 }</code></pre>
-</section><section id="admin"><h2>Admin API and metrics</h2>
-<div class="tscroll"><table><tr><th>Endpoint</th><th>Does</th></tr>
-<tr><td><code>GET /status</code></td><td>HTML status page</td></tr>
-<tr><td><code>GET /metrics</code></td><td>Prometheus metrics, with requests per site and per upstream</td></tr>
-<tr><td><code>GET /upstreams</code></td><td>Live upstream health and load</td></tr>
-<tr><td><code>GET /certificates</code></td><td>Certificates and their expiry</td></tr>
-<tr><td><code>POST /load</code></td><td>Apply a new config</td></tr>
-<tr><td><code>DELETE /cache</code></td><td>Purge the response cache</td></tr>
-<tr><td><code>GET /bans</code> <code>DELETE /bans</code></td><td>List or lift bans</td></tr>
+</section><section id="cli" data-also="cli command line doctor fmt"><h2>Commands</h2>
+<p class="lead">Everything <code>nginr</code> can do in a terminal.</p>
+<div class="tscroll"><table><tr><th>Command</th><th>Does</th></tr>
+<tr><td><code>nginr run</code></td><td>Run in the foreground. <code>--config</code>, <code>--watch</code>, <code>--log-format json</code></td></tr>
+<tr><td><code>nginr validate</code></td><td>Check a config</td></tr>
+<tr><td><code>nginr doctor</code></td><td>Check a config and what it needs on this machine: apps, DNS, certificates and folders</td></tr>
+<tr><td><code>nginr fmt</code></td><td>Tidy up a config</td></tr>
+<tr><td><code>nginr reload</code></td><td>Use the new config</td></tr>
+<tr><td><code>nginr upgrade</code></td><td>Use the new version of nginr, with zero downtime</td></tr>
+<tr><td><code>nginr stop</code></td><td>Finish what is running, then exit</td></tr>
+<tr><td><code>nginr health</code></td><td>Exit with 0 when a server is up. With <code>--ready</code> also that it has read the Kubernetes cluster</td></tr>
+<tr><td><code>nginr file-server</code></td><td>Show a folder with no config</td></tr>
+<tr><td><code>nginr reverse-proxy</code></td><td>Put an app online with no config</td></tr>
+<tr><td><code>nginr adapt</code></td><td>Convert an nginx config</td></tr>
+<tr><td><code>nginr site</code></td><td><code>add</code>, <code>remove</code> and <code>list</code> <a href="#site-command">sites</a> while it runs</td></tr>
+<tr><td><code>nginr ai</code></td><td><code>add</code>, <code>remove</code>, <code>model</code>, <code>key</code> and <code>list</code> for <a href="#ai">AI</a></td></tr>
+<tr><td><code>nginr ui</code></td><td><code>password</code>, <code>list</code> and <code>remove</code> for users of the <a href="#interface">web interface</a></td></tr>
+<tr><td><code>nginr hash-password</code></td><td>Make a hash for <code>basic_auth</code></td></tr>
+<tr><td><code>nginr trust</code></td><td>Trust the certificates that nginr signs itself</td></tr>
+<tr><td><code>nginr version</code></td><td>Print the version</td></tr>
 </table></div>
-<p>Expose metrics on a site instead with the <code>metrics</code> directive, and the status page with <code>status</code>. Both tell a lot about your setup, so put them behind <code>allow</code> or <code>basic_auth</code>.</p>
-</section><section id="zero-downtime"><h2>Zero downtime</h2>
-<pre><code>nginr reload     # new config, open connections keep going
-nginr upgrade    # new binary takes over the sockets
-nginr stop       # finish in flight requests, then exit</code></pre>
-<p>Signals work too: <code>HUP</code> reloads, <code>USR2</code> upgrades, <code>TERM</code> stops. A server that stops or hands over answers the requests that were on their way and tells each client to reconnect before it closes. In a container, replace the image instead of using <code>upgrade</code>. Use <code>nginr run --watch</code> during development to reload on save.</p>
-<p>After a <code>stop</code>, connections have the <code>grace_period</code> to finish, which is 10 seconds. After an <code>upgrade</code> the old process stays for as long as somebody still uses it, such as an open WebSocket or a long download, but no longer than <code>upgrade_grace_period</code>.</p>
-<pre><code>{
-    grace_period 30s
-    upgrade_grace_period 6h    # an hour if you do not say
-}</code></pre>
-<p>If the new process does not start, <code>nginr upgrade</code> says so and the old one goes on. With a systemd unit of your own, add <code>NotifyAccess=all</code> to its <code>[Service]</code> part, or systemd stops the new process together with the old one.</p>
-</section><section id="plugins"><h2>Plugins <sup class="flag">Experimental</sup></h2>
-<p>nginr has most things built in. What only some people need, like a login with Google, comes as a plugin.</p>
-<div class="note"><p>Plugins are new. Commands may still change, and a plugin may have to be installed again after an update. <a href="https://github.com/svviitzerland/nginr/issues">Tell us</a> how it works for you.</p></div>
-<pre><code>sudo nginr add oidc         # install or update
-nginr plugins               # what there is and what you have
-sudo nginr remove oidc</code></pre>
-<p>The <a href="../plugins/">plugin page</a> has all of them, with downloads and who made each one. Every plugin comes with its own setup guide.</p>
-<h3>Where it comes from</h3>
-<p>nginr does not fetch a plugin straight from its author. Each one is read first, and its fingerprint goes on a list. <code>nginr add</code> installs that exact file or nothing, and a plugin never updates on its own. <a href="../plugins/#safety">See how it works</a></p>
-<h3>What a plugin can do</h3>
-<p>It runs in a sandbox. It can not read your files and can only reach the hosts that <code>nginr add</code> shows you. It does see what you give it, such as an API token, and one that looks at requests sees their headers too.</p>
-<div class="next"><a href="../plugins/">All plugins</a><a href="https://github.com/svviitzerland/nginr/blob/main/docs/plugins.md">Full guide</a><a href="https://github.com/svviitzerland/nginr-plugins#write-your-own">Write a plugin</a></div>
-</section><section id="migrate"><h2>Move to nginr</h2>
-<div class="tscroll"><table><tr><th>From</th><th>How</th><th></th></tr>
-<tr><td>nginx</td><td><code>nginr adapt</code> converts the config</td><td><a href="https://github.com/svviitzerland/nginr/blob/main/docs/migrate/nginx.md">Full guide</a></td></tr>
-<tr><td>Caddy</td><td>Your Caddyfile mostly runs as it is</td><td><a href="https://github.com/svviitzerland/nginr/blob/main/docs/migrate/caddy.md">Full guide</a></td></tr>
-<tr><td>Traefik</td><td>Container labels, with fewer of them</td><td><a href="https://github.com/svviitzerland/nginr/blob/main/docs/migrate/traefik.md">Full guide</a></td></tr>
-<tr><td>Nginx Proxy Manager</td><td>Three lines per proxy host</td><td><a href="https://github.com/svviitzerland/nginr/blob/main/docs/migrate/nginx-proxy-manager.md">Full guide</a></td></tr>
-<tr><td>Apache</td><td>One block per virtual host</td><td><a href="https://github.com/svviitzerland/nginr/blob/main/docs/migrate/apache.md">Full guide</a></td></tr>
-<tr><td>HAProxy</td><td>One block per frontend</td><td><a href="https://github.com/svviitzerland/nginr/blob/main/docs/migrate/haproxy.md">Full guide</a></td></tr>
-</table></div>
-<p>The guides show the old and the new way side by side and list what nginr can not do yet. To switch without downtime, <a href="https://github.com/svviitzerland/nginr/blob/main/docs/migrate/README.md">run both next to each other first</a>.</p>
-<h3 id="from-nginx">nginx</h3>
-<pre><code>nginr adapt --nginx /etc/nginx/nginx.conf --out Nginrfile
-nginr validate --config Nginrfile</code></pre>
-<p>Certificates carry over as <code>tls cert key</code> lines. Delete them to let nginr manage HTTPS for you. What has no direct match, like <code>if</code> or <code>map</code>, stays in the output as a <code># TODO nginx:</code> comment.</p>
-<div class="note"><p>In nginx a location with its own <code>allow</code> and <code>deny</code> drops the outer list. nginr applies both, and the converter warns about it.</p></div>
-<h3 id="from-caddy">Caddy</h3>
-<pre><code>nginr validate --config /etc/caddy/Caddyfile</code></pre>
-<p>Directives, matchers, snippets, placeholders and <code>import</code> work the same way. Rate limits, response cache, firewall, TCP proxy, container labels and Cloudflare DNS are built in, so there is no custom build. What nginr does not know it refuses, with file and line.</p>
-<h3 id="from-traefik">Traefik</h3>
-<pre><code># Traefik                                                   # nginr
-traefik.enable=true                                         nginr: app.example.com
-traefik.http.routers.app.rule=Host(`app.example.com`)       nginr.port: 3000
-traefik.http.routers.app.entrypoints=websecure
-traefik.http.routers.app.tls.certresolver=le
-traefik.http.services.app.loadbalancer.server.port=3000</code></pre>
-<p>Middlewares become snippets in the Nginrfile that a container picks with <code>nginr.import: guard, zip</code>.</p>
-<h3 id="from-npm">Nginx Proxy Manager</h3>
-<pre><code>app.example.com {
-	waf                              # Block Common Exploits
-	reverse_proxy 192.168.1.10:3000  # Forward Hostname and Port
-}</code></pre>
-<p>Let's Encrypt, Force SSL, HTTP/2 and WebSocket are on without asking. There is no web interface.</p>
-<h3 id="from-apache">Apache</h3>
-<pre><code>example.com, www.example.com {
-	root * /var/www/html
-	php_fastcgi unix//run/php/php-fpm.sock
-	file_server
-}</code></pre>
-<p>nginr does not read <code>.htaccess</code>. Pretty links work without it.</p>
-<h3 id="from-haproxy">HAProxy</h3>
-<pre><code>example.com {
-	reverse_proxy 10.0.0.1:3000 10.0.0.2:3000 {
-		lb_policy least_conn
-		health_uri /health
-	}
-}
-
-tcp/:5432 {
-	proxy 10.0.0.4:5432 {
-		proxy_protocol v2
-	}
-}</code></pre>
-</section><section id="benchmarks"><h2>Benchmarks</h2>
-<h3>Web server</h3>
-<p>All three servers ran on the same cloud machine with four cores, tuned the way their own guides suggest. A second machine made the load and ran the app behind the proxy. Every number is the median of three runs of 10 seconds, after a warmup. Memory counts pages that nginx workers share only once. Requests a second unless noted. The versions, the machine and how to repeat it are in the <a href="https://github.com/svviitzerland/nginr/blob/main/docs/benchmarks.md">full report</a>.</p>
+</section><section id="benchmarks" data-also="speed fast performance nginx caddy requests per second memory"><h2>Benchmarks</h2>
+<p class="lead">nginr next to nginx and Caddy on the same machine. Requests a second unless noted.</p>
 <div class="tscroll"><table><tr><th>Test</th><th>nginr</th><th>nginx</th><th>Caddy</th></tr>
 <tr><td>Static file 1 KB, 256 connections</td><td><b>714k</b></td><td>398k</td><td>56k</td></tr>
 <tr><td>Static file 1 KB with access log</td><td><b>610k</b></td><td>382k</td><td>41k</td></tr>
@@ -705,7 +1064,10 @@ tcp/:5432 {
 <tr><td>Memory with 10,000 connections</td><td><b>66 MB</b></td><td>120 MB</td><td>507 MB</td></tr>
 <tr><td>Memory under HTTP/3 load</td><td><b>79 MB</b></td><td>190 MB</td><td>142 MB</td></tr>
 </table></div>
-<h3>HTTP/3</h3>
+<details id="benchmarks-how"><summary>How it was measured</summary>
+<p>All three servers ran on the same cloud machine with four cores, tuned the way their own guides suggest. A second machine made the load and ran the app behind the proxy. Every number is the median of three runs of 10 seconds, after a warmup. Memory counts pages that nginx workers share only once. Requests a second unless noted. The versions, the machine and how to repeat it are in the <a href="https://github.com/svviitzerland/nginr/blob/main/docs/benchmarks.md">full report</a>.</p>
+</details>
+<details id="benchmarks-http3"><summary>HTTP/3</summary>
 <p>Same machines, with the network at its usual packet size of 1,500 bytes. nginx ran with <code>quic_gso on</code>.</p>
 <div class="tscroll"><table><tr><th>Test</th><th>nginr</th><th>nginx</th><th>Caddy</th></tr>
 <tr><td>1 KB, 256 connections, 10 streams</td><td><b>741k</b></td><td>430k</td><td>32k</td></tr>
@@ -715,7 +1077,8 @@ tcp/:5432 {
 <tr><td>Reverse proxy, 128 connections, 10 streams</td><td><b>271k</b></td><td>235k</td><td>17k</td></tr>
 </table></div>
 <p>With 100 KB and 1 MB files nginr and nginx both fill the network. The slowest 1% of the answers arrive sooner from nginr: 89 ms against 150 ms, and 181 ms against 288 ms.</p>
-<h3>AI gateway</h3>
+</details>
+<details id="benchmarks-ai"><summary>AI gateway</summary>
 <p>Each gateway ran alone on the same four cores. A second machine sent the requests and played the AI model, which answers at once, so what is left is the work of the gateway. Requests and answers are in the format of Anthropic, with prompts of 1 KB unless noted.</p>
 <div class="tscroll"><table><tr><th>Test</th><th>nginr</th><th>agentgateway</th><th>Bifrost</th><th>LiteLLM</th></tr>
 <tr><td>32 connections</td><td><b>58.0k</b></td><td>19.1k</td><td>5.3k</td><td>1.7k</td></tr>
@@ -727,7 +1090,8 @@ tcp/:5432 {
 <tr><td>Memory with prompts of 400 KB</td><td><b>118 MB</b></td><td>125 MB</td><td>1.1 GB</td><td>4.7 GB</td></tr>
 </table></div>
 <p>LiteLLM is its Rust gateway, with one process for each core as its guide advises. That is most of its memory. A real model needs seconds for an answer, so with little traffic nobody notices the difference. It shows in how much one server can take.</p>
-<h3>Reading the numbers</h3>
+</details>
+<details id="benchmarks-reading"><summary>Reading the numbers</summary>
 <ul>
 <li>The 1 MB test is limited by the network link for all three.</li>
 <li>At 20,000 proxied requests per second nginr and nginx are equally quick. The difference is smaller than between two runs of the same server.</li>
@@ -736,29 +1100,10 @@ tcp/:5432 {
 <li>nginr compresses each file version once and reuses the result. nginx and Caddy compress on every request, which explains the gzip gap. nginx can close it with <code>gzip_static</code> and files you compress ahead of time.</li>
 <li>nginx ran with <code>worker_cpu_affinity auto</code>, <code>reuseport</code>, <code>open_file_cache</code> and upstream keepalive.</li>
 </ul>
-<h3>Why it is fast</h3>
+</details>
+<details id="benchmarks-why"><summary>Why it is fast</summary>
 <p>Simple sites are served by nginr's own HTTP/1.1, HTTP/2 and HTTP/3 engines. That means static files, with or without <code>log</code>, <code>encode</code> and fixed <code>header</code> lines, or a plain <code>reverse_proxy</code>, with or without <code>log</code> and fixed <code>header</code> lines. <code>waf</code> and <code>ban</code> keep that lane for requests that have no body and look clean. They keep ready made response bytes per worker, write each burst of responses with one system call and keep every connection on the CPU core its packets arrive on. Anything unusual falls back to the full pipeline on the same connection. Turn this off with <code>fast_lane off</code>. The <a href="../architecture/">architecture page</a> walks through all of it.</p>
-</section><section id="cli"><h2>CLI reference</h2>
-<div class="tscroll"><table><tr><th>Command</th><th>Does</th></tr>
-<tr><td><code>nginr run</code></td><td>Run in the foreground. <code>--config</code>, <code>--watch</code>, <code>--log-format json</code></td></tr>
-<tr><td><code>nginr validate</code></td><td>Check a config</td></tr>
-<tr><td><code>nginr doctor</code></td><td>Check a config and what it needs on this machine: upstreams, DNS, certificates and directories</td></tr>
-<tr><td><code>nginr fmt</code></td><td>Format a config</td></tr>
-<tr><td><code>nginr reload</code></td><td>Apply the config file to a running server</td></tr>
-<tr><td><code>nginr upgrade</code></td><td>Replace the running binary with zero downtime</td></tr>
-<tr><td><code>nginr stop</code></td><td>Stop gracefully</td></tr>
-<tr><td><code>nginr health</code></td><td>Exit with 0 when a server is up</td></tr>
-<tr><td><code>nginr file-server</code></td><td>Serve a folder with no config</td></tr>
-<tr><td><code>nginr reverse-proxy</code></td><td>Proxy with no config</td></tr>
-<tr><td><code>nginr adapt</code></td><td>Convert an nginx config</td></tr>
-<tr><td><code>nginr site</code></td><td><code>add</code>, <code>remove</code> and <code>list</code> <a href="#site-command">sites</a> while it runs</td></tr>
-<tr><td><code>nginr ai</code></td><td><code>add</code>, <code>remove</code>, <code>model</code>, <code>key</code> and <code>list</code> for <a href="#ai">AI</a></td></tr>
-<tr><td><code>nginr ui</code></td><td><code>password</code>, <code>list</code> and <code>remove</code> for users of the <a href="#interface">web interface</a></td></tr>
-<tr><td><code>nginr hash-password</code></td><td>Make a bcrypt hash</td></tr>
-<tr><td><code>nginr trust</code></td><td>Trust the local CA</td></tr>
-<tr><td><code>nginr version</code></td><td>Print the version</td></tr>
-</table></div>
-<div class="next"><a href="#install">Back to Install</a><a href="https://github.com/svviitzerland/nginr">nginr on GitHub</a></div>
+</details>
 </section></article>
   </div>
 </main>
@@ -777,8 +1122,12 @@ tcp/:5432 {
     </nav>
     <nav aria-label="Learn">
       <h2>Learn</h2>
-      <a href="../architecture/">How it works</a>
-      <a href="../#ai">AI</a>
+      <a href="../architecture/">Architecture</a>
+      <a href="../web-server/">Web server</a>
+      <a href="../reverse-proxy/">Reverse proxy</a>
+      <a href="../load-balancer/">Load balancer</a>
+      <a href="../ai-gateway/">AI gateway</a>
+      <a href="../platforms/">Platforms</a>
       <a href="../#interface">Web interface</a>
       <a href="../docs/">Docs</a>
       <a href="../plugins/">Plugins</a>

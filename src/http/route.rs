@@ -21,6 +21,7 @@ pub struct Entry {
 pub const ORDER: &[&str] = &[
     "root",
     "vars",
+    "skip_log",
     "allow",
     "deny",
     "header",
@@ -34,15 +35,19 @@ pub const ORDER: &[&str] = &[
     "try_files",
     // before basic_auth, so that guessing passwords is limited too
     "rate_limit",
+    "limit_conn",
     "basic_auth",
     "forward_auth",
     "plugin",
     "request_header",
     "encode",
+    "intercept",
     "cache",
+    "mirror",
     "handle",
     "location",
     "route",
+    "split",
     "abort",
     "error",
     "respond",
@@ -400,6 +405,17 @@ impl Handler for Subroute {
             };
             sub.run(req, ctx).await
         })
+    }
+}
+
+impl Subroute {
+    /// Only these, with nothing after them.
+    pub async fn run_all(entries: &[Entry], req: Req, ctx: &mut Ctx) -> HandlerResult {
+        let all = Next {
+            chain: entries,
+            parent: None,
+        };
+        all.run(req, ctx).await
     }
 }
 

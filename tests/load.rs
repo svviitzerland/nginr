@@ -189,8 +189,10 @@ async fn all_day() {
     std::fs::write(www.join("sub/index.html"), text).unwrap();
     let app = app().await;
     let (tls, plain, proxy, ai) = (free_port(), free_port(), free_port(), free_port());
-    // the first site is for the fast lane, in the others there is always something it leaves
-    // to the rest
+    let lanes: [u16; 4] = std::array::from_fn(|_| free_port());
+    let [files, through, files_tls, through_tls] = lanes;
+    // most sites are as short as the first four, and those are for the fast lane. In the
+    // others there is always something it leaves to the rest
     let conf = format!(
         r#"{{
 	admin off
@@ -200,6 +202,23 @@ async fn all_day() {
 	servers {{
 		protocols h1 h2 h3
 	}}
+}}
+http://localhost:{files} {{
+	root * {d}/www
+	file_server
+}}
+http://localhost:{through} {{
+	reverse_proxy 127.0.0.1:{app}
+}}
+https://localhost:{files_tls} {{
+	tls internal
+	root * {d}/www
+	encode zstd br gzip
+	file_server
+}}
+https://localhost:{through_tls} {{
+	tls internal
+	reverse_proxy 127.0.0.1:{app} 127.0.0.1:{app}
 }}
 https://localhost:{tls} {{
 	tls internal
@@ -260,6 +279,14 @@ http://localhost:{ai} {{
 "#,
         free_port()
     );
+    // without it the compiler takes what is used most for something nobody uses
+    let rt = nginr::config::build::load_str(&conf, "test").unwrap();
+    for (a, l) in &rt.listeners {
+        if let nginr::config::build::ListenerKind::Http(r) = &l.kind {
+            assert_eq!(r.fast, lanes.contains(&a.port()), "{a}");
+        }
+    }
+    drop(rt);
     let file = dir.path().join("Nginrfile");
     std::fs::write(&file, &conf).unwrap();
     let mut c = match std::env::var_os("NGINR_LOAD") {
@@ -278,10 +305,31 @@ http://localhost:{ai} {{
     let h1 = client().http1_only().build().unwrap();
     let h2 = client().build().unwrap();
     let get = |c: &reqwest::Client, port: u16, path: &str| {
-        let s = if port == tls { "https" } else { "http" };
+        let safe = [tls, files_tls, through_tls].contains(&port);
+        let s = if safe { "https" } else { "http" };
         let (c, url) = (c.clone(), format!("{s}://localhost:{port}{path}"));
         move || c.get(&url)
     };
+    for (name, port, path, n) in [
+        ("lane file", files, "/small.txt", 200),
+        ("lane page", files, "/page.html", 40),
+        ("lane big", files, "/big.bin", 2),
+        ("lane app", through, "/app/x?a=b", 200),
+        ("lane json", through, "/app/json", 40),
+        ("lane chunks", through, "/app/chunks", 20),
+        ("lane file tls", files_tls, "/small.txt", 100),
+        ("lane page tls", files_tls, "/page.html", 40),
+        ("lane app tls", through_tls, "/app/x", 100),
+        ("lane json tls", through_tls, "/app/json", 40),
+    ] {
+        let r = get(&h1, port, path);
+        many(name, n, move |_| fine(r(), 200)).await;
+    }
+    for (name, port) in [("lane upload", through), ("lane upload tls", through_tls)] {
+        let r = get(&h1, port, "/app/post");
+        let up = move |_| fine(r().body("x".repeat(300)), 200);
+        many(name, 20, up).await;
+    }
     for (name, c) in [("h1", &h1), ("h2", &h2)] {
         let r = get(c, tls, "/small.txt");
         many(&format!("{name} file"), 100, move |_| fine(r(), 200)).await;

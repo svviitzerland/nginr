@@ -58,6 +58,10 @@ pub enum Field {
     Serial,
     Fingerprint,
     Der,
+    /// PEM, with what a header can not carry as `%0A`.
+    Pem,
+    /// `SUCCESS` or `NONE`, as nginx says it.
+    Verify,
 }
 
 impl Field {
@@ -68,6 +72,8 @@ impl Field {
             "serial" => Field::Serial,
             "fingerprint" => Field::Fingerprint,
             "certificate_der_base64" => Field::Der,
+            "certificate_pem_escaped" => Field::Pem,
+            "verify" => Field::Verify,
             _ => return None,
         })
     }
@@ -198,7 +204,10 @@ impl ClientAuth {
 impl Peer {
     pub fn field(&self, f: Field) -> std::borrow::Cow<'_, str> {
         let Some(c) = &self.cert else {
-            return "".into();
+            return match f {
+                Field::Verify => "NONE".into(),
+                _ => "".into(),
+            };
         };
         match f {
             Field::Subject => (&*c.subject).into(),
@@ -209,6 +218,24 @@ impl Peer {
                 use base64::{Engine, engine::general_purpose::STANDARD};
                 STANDARD.encode(&c.der).into()
             }
+            Field::Pem => {
+                use base64::{Engine, engine::general_purpose::STANDARD};
+                use percent_encoding::{NON_ALPHANUMERIC, utf8_percent_encode};
+                let all = STANDARD.encode(&c.der);
+                let lines = all.as_bytes().chunks(64);
+                let lines: Vec<&str> = lines.filter_map(|l| std::str::from_utf8(l).ok()).collect();
+                let pem = format!(
+                    "-----BEGIN CERTIFICATE-----\n{}\n-----END CERTIFICATE-----\n",
+                    lines.join("\n")
+                );
+                const PLAIN: percent_encoding::AsciiSet = NON_ALPHANUMERIC
+                    .remove(b'-')
+                    .remove(b'.')
+                    .remove(b'_')
+                    .remove(b'~');
+                utf8_percent_encode(&pem, &PLAIN).to_string().into()
+            }
+            Field::Verify => "SUCCESS".into(),
         }
     }
 }

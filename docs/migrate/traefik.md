@@ -87,22 +87,24 @@ Whoever can write to the Docker socket controls the machine, and mounting it `:r
 
 ## Labels
 
+Paste your old labels on the [website](https://svviitzerland.github.io/nginr/platforms/#from) and you get the new ones. The same labels work in Docker Swarm, and as tags in Nomad.
+
 | Label | Meaning |
 |---|---|
 | `nginr: a.com, www.a.com` | The host names. A container without this label is ignored |
 | `nginr.port: 3000` | The port inside the container. Not needed if the image exposes only one |
 | `nginr.path: /api` | Only this path and what is below it |
-| `nginr.strip_path: true` | Remove that path before the app sees the request |
+| `nginr.strip-path: true` | Remove that path before the app sees the request |
 | `nginr.import: guard, zip` | Use these snippets of the Nginrfile |
 | `nginr.network: web` | The network to reach the container on, if there are several |
 
+[All others](../platforms.md#options) work as well, so most middlewares are one label now. A second site of the same container has a number, such as `nginr.2` and `nginr.2.port`.
+
 Containers with the same host share the load. With different paths they share the site. A container that has a health check gets requests once it is healthy.
 
-A container that asks for a snippet that does not exist is not served, because the snippet could be the one that keeps people out. The log says so.
+## Middlewares are labels or snippets
 
-If a host is in the Nginrfile as well, the file wins. A label can not hold directives, so a container can pick from what you allow and nothing more.
-
-## Middlewares are snippets
+For one app write a label, such as `nginr.limit-rps: 100`. For many apps write a snippet once.
 
 Traefik:
 
@@ -140,20 +142,21 @@ labels:
 
 | Traefik middleware | nginr |
 |---|---|
-| `BasicAuth` | `basic_auth { alice <hash> }` |
+| `BasicAuth` | `nginr.auth-users: alice:<hash>`, or `basic_auth { alice <hash> }` |
 | `ForwardAuth` | `forward_auth authelia:9091 { uri /api/authz/forward-auth }` |
-| `RateLimit` | `rate_limit 100r/s burst 50` |
-| `IPAllowList` | `allow 10.0.0.0/8` and `deny all` |
-| `Compress` | `encode` |
+| `RateLimit` | `nginr.limit-rps: 100`, or `rate_limit 100r/s burst 50` |
+| `IPAllowList` | `nginr.allowlist-source-range: 10.0.0.0/8`, or `allow 10.0.0.0/8` and `deny all` |
+| `Compress` | `nginr.compress: true`, or `encode` |
 | `Headers` | `header X-Frame-Options DENY` |
-| `StripPrefix` | `nginr.strip_path: true`, or `uri strip_prefix /api` |
+| `StripPrefix` | `nginr.strip-path: true`, or `uri strip_prefix /api` |
 | `RedirectRegex` | `redir` with a `path_regexp` matcher |
 | `RedirectScheme` | nothing, it is the default |
-| `Buffering` | `request_body { max_size 10MB }` |
+| `Buffering` | `nginr.proxy-body-size: 10m`, or `request_body { max_size 10MB }` |
 | `Retry` | `lb_retries 2` in `reverse_proxy` |
-| `InFlightReq` | `max_conns` per upstream |
+| `InFlightReq` | `nginr.limit-connections: 10` |
+| `Mirroring` of a service | `nginr.mirror-target: http://app2:3000` |
 | `Errors` | `handle_errors` |
-| `sticky.cookie` of a service | `lb_policy sticky` in `reverse_proxy` |
+| `sticky.cookie` of a service | `nginr.affinity: cookie`, or `lb_policy sticky` in `reverse_proxy` |
 | `tls.options` with `clientAuth` | `tls { client_auth { trust_pool file ca.pem } }` |
 
 ## Services outside Docker
@@ -178,6 +181,8 @@ nas.example.com {
 | `entryPoints.x.proxyProtocol.trustedIPs` | `proxy_protocol 10.0.0.0/8` |
 | `entryPoints.x.forwardedHeaders.trustedIPs` | `trusted_proxies 10.0.0.0/8` |
 | TCP router with `HostSNI(*)` | `tcp/:5432 { proxy db:5432 }` |
+| TCP router with ``HostSNI(`a.com`)`` and `tls.passthrough` | `tcp/:443 { sni a.com { proxy app:443 } }` |
+| UDP router | `udp/:53 { proxy dns:53 }` |
 | dashboard | `status` on a site of yours, behind `basic_auth` or `allow` |
 | `metrics.prometheus` | `metrics` on a site, or the admin API |
 | CrowdSec plugin | `crowdsec http://crowdsec:8080 {$CROWDSEC_KEY}` |
@@ -186,8 +191,7 @@ Response caching, the firewall and automatic bans are part of nginr as well: `ca
 
 ## What nginr can not do (yet)
 
-* Several ports or paths for one container. Write a site in the Nginrfile for the second one
-* Kubernetes, Swarm services, Nomad, Consul, ECS and key value stores as a source of routes
-* UDP
-* TCP routing by host name (SNI)
-* Circuit breaker, mirroring, plugins
+* IngressRoute and Middleware of [Kubernetes](../platforms.md#kubernetes). Ingress and the Gateway API work
+* Consul, ECS and key value stores as a source of routes. A [name or a list](../platforms.md#a-name-for-all-copies) covers most of them
+* Several nginr that share certificates outside of Kubernetes
+* Circuit breaker

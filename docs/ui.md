@@ -64,8 +64,8 @@ admin.example.com {
 
 | Page | |
 |---|---|
-| Overview | Traffic, apps that do not answer, requests and errors by site |
-| Sites | Add, change, turn off and remove sites, with a login, a firewall, a limit and allowed networks |
+| Overview | Traffic, how each copy of your apps is doing, requests and errors by site |
+| Sites | Add, change, turn off and remove sites, with a login, a firewall, a limit and allowed networks. With several apps you choose how they share the requests |
 | AI | [Providers, names for models, and keys](ai.md) with their limits |
 | Safety | What was kept out, bans, certificates and plugins |
 | Users | Who may come in, what they may do, and your password |

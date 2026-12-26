@@ -84,11 +84,17 @@ fn names(c: &crate::config::build::CertPlan) -> impl Iterator<Item = &String> {
     manual.chain(&c.acme).chain(&c.internal)
 }
 
+/// Whether the certificates that are files can be used.
+pub fn check(rt: &Runtime) -> Result<(), String> {
+    let mut files = rt.certs.manual.iter();
+    files.try_for_each(|(_, cert, key)| load_manual(cert, key).map(drop))
+}
+
 /// Load the certificates `rt` needs. `old` is the config in use so far.
 pub fn prepare(rt: &Runtime, old: Option<&Runtime>) -> Result<Prepared, String> {
     let certs = &rt.certs;
     let needs_internal = !certs.internal.is_empty() || !certs.acme.is_empty();
-    if needs_internal || rt.listeners.values().any(|l| l.tls) {
+    if needs_internal || rt.listeners.values().any(|l| l.tls || l.signs()) {
         internal::init(&rt.global.storage)?;
     }
     let mut ready = Vec::new();
@@ -234,6 +240,21 @@ pub fn server_config(h2: bool) -> Arc<rustls::ServerConfig> {
     if h2 { TLS_H2.clone() } else { TLS_H1.clone() }
 }
 
+/// TLS for what is not HTTP: with this certificate, or with the one that the name has.
+pub fn plain_config(cert: Option<Arc<CertifiedKey>>) -> Arc<rustls::ServerConfig> {
+    let mut c = rustls::ServerConfig::clone(&TLS_H1);
+    c.alpn_protocols = Vec::new();
+    if let Some(ck) = cert {
+        c.cert_resolver = Arc::new(rustls::sign::SingleCertAndKey::from(ck));
+        // a session of another site must not be taken up here
+        c.session_storage = rustls::server::ServerSessionMemoryCache::new(1024);
+        if let Ok(t) = rustls::crypto::aws_lc_rs::Ticketer::new() {
+            c.ticketer = t;
+        }
+    }
+    Arc::new(c)
+}
+
 /// TLS for QUIC: TLS 1.3 only, and without early data, which could be replayed.
 pub fn quic_config() -> Arc<rustls::ServerConfig> {
     static QUIC: LazyLock<Arc<rustls::ServerConfig>> = LazyLock::new(|| {
@@ -322,6 +343,17 @@ pub fn load_manual(cert: &Path, key: &Path) -> Result<Arc<CertifiedKey>, String>
     let k = std::fs::read(key).map_err(|e| format!("reading {}: {e}", key.display()))?;
     certified_key_from_pem(&c, &k)
         .map_err(|e| format!("{} with {}: {e}", cert.display(), key.display()))
+}
+
+/// The names a certificate is for.
+pub fn names_in(cert: &rustls::pki_types::CertificateDer) -> Option<Vec<String>> {
+    let (_, c) = x509_parser::parse_x509_certificate(cert.as_ref()).ok()?;
+    let all = c.subject_alternative_name().ok()??;
+    let all = all.value.general_names.iter().filter_map(|n| match n {
+        x509_parser::extensions::GeneralName::DNSName(d) => Some(d.to_ascii_lowercase()),
+        _ => None,
+    });
+    Some(all.collect())
 }
 
 /// Seconds until the leaf certificate in `pem` expires (negative if expired).

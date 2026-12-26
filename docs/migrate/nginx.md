@@ -7,6 +7,8 @@ nginr validate --config Nginrfile
 
 The converter follows `include`, prints a warning for everything that needs a look and keeps what it can not convert as a `# TODO nginx:` comment. Nothing disappears without a trace.
 
+`proxy_cache`, `internal`, `set_real_ip_from` and a `set` with one fixed value are converted, and `$request_uri` becomes `{orig_uri}`. The configs that Nextcloud, GitLab, Mastodon, Chatwoot, Overleaf, Sentry and wallabag ship leave no `# TODO`. Read the warnings even so, since a `map` is left out. Nextcloud in a subfolder leaves one `rewrite` to you.
+
 ## Before and after
 
 nginx:
@@ -58,13 +60,18 @@ The redirect, the certificate and its renewal, HTTP/2, the forwarded headers and
 | `location /api/ { proxy_pass http://app; }` | `reverse_proxy /api/* app:80` |
 | `location /api/ { proxy_pass http://app/; }` | `handle_path /api/* { reverse_proxy app:80 }` |
 | `upstream app { least_conn; server a; server b; }` | `reverse_proxy a:80 b:80 { lb_policy least_conn }` |
-| `return 301 https://new.com$request_uri;` | `redir https://new.com{uri} permanent` |
+| `return 301 https://new.com$request_uri;` | `redir https://new.com{orig_uri} permanent` |
 | `rewrite ^/old/(.*)$ /new/$1;` | `@old path_regexp r ^/old/(.*)$` and `rewrite @old /new/{re.r.1}` |
 | `add_header X-Frame-Options DENY;` | `header X-Frame-Options DENY` |
 | `client_max_body_size 10m;` | `request_body { max_size 10MB }` |
 | `limit_req_zone` and `limit_req` | `rate_limit 10r/s burst 20` |
-| `limit_conn` | `max_connections_per_ip 50` in the global options |
-| `auth_basic` | `basic_auth { alice <hash> }`, hash from `nginr hash-password` |
+| `limit_conn` | `limit_conn 50` |
+| `split_clients` | `split { 9 { … } 1 { … } }` |
+| `mirror` | `mirror app-new:8080` |
+| `proxy_intercept_errors` with `error_page` | `intercept 5xx { reverse_proxy error-pages:80 }` |
+| `proxy_next_upstream http_503` | `lb_retry_on 503` in `reverse_proxy` |
+| `access_log off` in a location | `skip_log /health` |
+| `auth_basic` | `basic_auth { alice <hash> }`, with the hash from your password file |
 | `auth_request /auth;` | `forward_auth auth:4180 { uri /auth }` |
 | `allow 10.0.0.0/8; deny all;` | `allow 10.0.0.0/8` and `deny all` |
 | `geoip2` module and a `map` over countries | `geoip` in the global options and `deny country RU` |
@@ -74,7 +81,10 @@ The redirect, the certificate and its renewal, HTTP/2, the forwarded headers and
 | `listen 443 quic;` and the `Alt-Svc` header | `servers { protocols h1 h2 h3 }` in the global options |
 | `listen 443 proxy_protocol;` | `proxy_protocol 10.0.0.0/8` in the global options |
 | `stream { server { listen 5432; proxy_pass db:5432; } }` | `tcp/:5432 { proxy db:5432 }` |
+| `listen 53 udp` in a `stream` server | `udp/:53 { proxy dns:53 }` |
+| `ssl_preread on` with a `map` of names | `sni a.com { proxy app:443 }` in a `tcp/` site |
 | `ssl_client_certificate ca.pem; ssl_verify_client on;` | `tls { client_auth { trust_pool file ca.pem } }` |
+| `least_time header;` | [`lb_policy smart`](../load-balancing.md) |
 | `sticky cookie srv;` | `lb_policy sticky srv` |
 | `stub_status;` | `metrics` or `status` |
 | certbot and its timer | nothing, it is built in |
@@ -121,8 +131,12 @@ This covers WordPress, Laravel and most others. A `.php` file runs only if it ex
 
 ## What nginr can not do (yet)
 
-* `if`, `map`, `set` and the other parts of the rewrite module, except what matchers cover
+* `if`, `map` and a `set` that changes, except what matchers cover
+* `proxy_pass` to a variable that comes from a `map`
+* X-Accel-Redirect. A location with `internal` answers 404 to everybody, and the converter does not warn about files that an app sends this way
 * Lua, njs, Perl and dynamic modules
 * `sub_filter`, server side includes, image filter, secure links, WebDAV
-* Mail proxy, UDP proxy
+* Mail proxy
 * uWSGI and SCGI. Run the app with an HTTP port instead
+
+These work in nginr, but the converter leaves them to you (yet): `auth_request`, `error_page` with a named location or inside a location, `limit_conn`, `mirror`, `split_clients`, `geoip2`, `sticky`, `proxy_next_upstream`, `proxy_intercept_errors`, `stub_status` and `grpc_pass`. A location with `auth_request` is closed with `deny all` until you have written the login.

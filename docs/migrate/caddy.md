@@ -25,7 +25,7 @@ In a folder without a `Nginrfile`, `nginr run` picks up the `Caddyfile`.
 | plugin `caddy-ratelimit` | `rate_limit 100r/s`, built in |
 | plugin `cache-handler` | `cache`, built in |
 | plugin `coraza-caddy` | `waf`, built in, with its own rules and not the OWASP Core Rule Set |
-| plugin `caddy-l4` | `tcp/:5432 { proxy db:5432 }`, built in, TCP only |
+| plugin `caddy-l4` | `tcp/:5432 { proxy db:5432 }` and `udp/:53 { proxy dns:53 }`, built in. `sni a.com { proxy app:443 }` chooses by TLS name |
 | plugin `caddy-docker-proxy` | `docker` in the global options, see [Traefik](traefik.md) |
 | plugin `caddy-dns/cloudflare` | `tls { dns cloudflare {$CF_TOKEN} }`, built in |
 | plugins `caddy-dns/route53`, `hetzner`, `netcup`, `duckdns` | `sudo nginr add route53`, then `tls { dns route53 {$AWS_ID} {$AWS_SECRET} }` |

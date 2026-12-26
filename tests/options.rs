@@ -54,7 +54,8 @@ struct App {
 
 impl App {
     async fn new(name: &str) -> Arc<App> {
-        App::on(name, 0).await
+        // one that no other test had, since nginr remembers how an address did
+        App::on(name, free_port()).await
     }
 
     async fn on(name: &str, port: u16) -> Arc<App> {
@@ -351,6 +352,7 @@ async fn weights() {
             "weighted_round_robin",
             "least_conn",
             "random",
+            "smart",
         ] {
             let (a, b) = (App::new("a").await, App::new("b").await);
             let port = free_port();
@@ -371,6 +373,8 @@ async fn weights() {
                 "round_robin" | "weighted_round_robin" => {
                     assert!((55..=65).contains(&a), "{a} {b}")
                 }
+                // it also goes by the time, and that varies here
+                "smart" => assert!(a > b && b > 0, "{a} {b}"),
                 _ => assert!(a > b && b > 5, "{policy}: {a} {b}"),
             }
         }
@@ -380,7 +384,7 @@ async fn weights() {
 /// One that has a lot to do gets nothing more.
 #[tokio::test(flavor = "multi_thread")]
 async fn the_less_busy_of_two() {
-    for policy in ["p2c", "random_choose 2", "least_conn"] {
+    for policy in ["p2c", "random_choose 2", "least_conn", "smart"] {
         let (a, b) = (App::new("a").await, App::new("b").await);
         a.say("/slow", 0, "", "");
         b.say("/slow", 0, "", "");
@@ -1105,9 +1109,9 @@ async fn log_files_roll() {
     )
     .await;
     for _ in 0..60 {
-        for n in 0..3 {
+        for port in ports {
             let r = raw(
-                ports[n],
+                port,
                 "GET /some/page HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n",
             );
             assert_eq!(status(&r.await), 200);
@@ -1177,6 +1181,51 @@ async fn automatic_https() {
         assert_eq!(r == 308, redirects, "{option}: {r}");
         assert_eq!(r == 200, !secure, "{option}: {r}");
         drop(s);
+    }
+}
+
+/// Paths as Kubernetes means them, and names of any depth.
+#[tokio::test(flavor = "multi_thread")]
+async fn large_and_small_letters() {
+    for lane in LANES {
+        let port = free_port();
+        let _s = start(
+            "\tauto_https off",
+            &format!(
+                "http://**.b.localhost:{port} {{\n\trespond deep\n}}\nhttp://*.c.b.localhost:{port} {{\n\trespond one\n}}\nhttp://localhost:{port} {{\n{lane}\t@a path_case /App /Low/*\n\theader X-To {{orig_uri_escaped}}\n\trespond @a yes\n\trespond no\n}}\n"
+            ),
+        )
+        .await;
+        let c = client();
+        let ask = async |host: &str, path: &str| {
+            let r = c.get(format!("http://{host}:{port}{path}")).send().await;
+            let r = r.unwrap();
+            let to = r
+                .headers()
+                .get("x-to")
+                .map(|v| v.to_str().unwrap().to_string());
+            (r.text().await.unwrap(), to)
+        };
+        for (path, want) in [
+            ("/App", "yes"),
+            ("/%41pp", "yes"),
+            ("/app", "no"),
+            ("/App/x", "no"),
+            ("/Low/x", "yes"),
+            ("/low/x", "no"),
+        ] {
+            assert_eq!(ask("localhost", path).await.0, want, "{path}");
+        }
+        let to = ask("localhost", "/App?a=1&b=2").await.1;
+        assert_eq!(to.unwrap(), "%2FApp%3Fa%3D1%26b%3D2");
+        for (host, want) in [
+            ("x.b.localhost", "deep"),
+            ("x.y.b.localhost", "deep"),
+            ("x.c.b.localhost", "one"),
+            ("x.y.c.b.localhost", "deep"),
+        ] {
+            assert_eq!(ask(host, "/").await.0, want, "{host}");
+        }
     }
 }
 
@@ -1385,7 +1434,9 @@ fn every_option_is_tried_somewhere() {
     for file in [
         "src/config/build.rs",
         "src/crowdsec.rs",
-        "src/docker.rs",
+        "src/apps/docker.rs",
+        "src/apps/list.rs",
+        "src/apps/nomad.rs",
         "src/geoip.rs",
         "src/http/handlers/ban.rs",
         "src/http/handlers/cache.rs",
@@ -1394,6 +1445,8 @@ fn every_option_is_tried_somewhere() {
         "src/http/handlers/file_server.rs",
         "src/http/handlers/forward_auth.rs",
         "src/http/handlers/limits.rs",
+        "src/http/handlers/mirror.rs",
+        "src/proxy/transport.rs",
         "src/http/handlers/mod.rs",
         "src/http/handlers/waf.rs",
         "src/http/matcher.rs",
@@ -1416,6 +1469,7 @@ fn every_option_is_tried_somewhere() {
             seen += 1;
             if !tried.contains(&*o)
                 && !(o.contains('.') && tests.contains(&*o))
+                && !tried.contains(&*format!("tls_client_{o}"))
                 && !inside.contains(&&*o)
             {
                 missing.push(format!("{o} ({file})"));

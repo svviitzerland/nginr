@@ -1,0 +1,30 @@
+/* on top of platforms.css: what the pictures of the use cases have more */
+.use .dock .lede { min-height: 5em; }
+.use h2 .flag { margin: 0 0 0 8px; padding: 4px 9px; font-size: 11.5px; }
+.use #start, .use #agent { text-align: left; }
+.use .paper .file pre { min-height: 0; }
+@media (min-width: 561px) { .use .two .paper .file pre { font-size: 15.5px; } }
+.use .two { gap: 36px 24px; }
+.use .scene .wait { opacity: 0; transition: opacity 0.2s; }
+.use .scene .wait.on { opacity: 1; }
+.use .scene .slow > .b .t { fill: #5b4a40; } .use .scene .slow > .b .l { fill: #43362f; } .use .scene .slow > .b .r { fill: #352a24; }
+.use .scene .wire.live { stroke: var(--rust); }
+.use .scene .dot.evil .halo { fill: #ff5a5a; } .use .scene .dot.evil .tail { stroke: #ff5a5a; }
+
+/* who is who: orange, cream and gold */
+.use .scene .c1 > .b.warm .t { fill: #fff3ea; } .use .scene .c1 > .b.warm .l { fill: #e6cdbb; } .use .scene .c1 > .b.warm .r { fill: #bfa18c; }
+.use .scene .c2 > .b.warm .t { fill: #f0bd55; } .use .scene .c2 > .b.warm .l { fill: #b88428; } .use .scene .c2 > .b.warm .r { fill: #855d18; }
+.use .scene .c0 > .b.warm .t { fill: #ff8a50; } .use .scene .c0 > .b.warm .l { fill: #cf5522; } .use .scene .c0 > .b.warm .r { fill: #963b15; }
+.use .scene .c0 .screen { fill: #ff8a50; } .use .scene .c1 .screen { fill: #fff3ea; } .use .scene .c2 .screen { fill: #f0bd55; }
+.use .scene .dot.c1 .halo { fill: #fff3ea; } .use .scene .dot.c1 .tail { stroke: #fff3ea; }
+.use .scene .dot.c2 .halo { fill: #f0bd55; } .use .scene .dot.c2 .tail { stroke: #f0bd55; }
+
+/* pale blue is AI and nothing else */
+.use .scene .dot.ice circle { fill: #f2fbff; } .use .scene .dot.ice .halo { fill: var(--ice); } .use .scene .dot.ice .tail { stroke: var(--ice); }
+.use.ice .scene .paint text { fill: #fff3ea; }
+.use.ice .scene .open .paint text, .use.ice .scene g:not(.server) > .paint text { fill: #2a1c13; }
+@media (max-width: 900px) { .use .dock .lede { min-height: 0; } }
+
+/* files and who asks for them */
+.use .scene .laptop + .paint text { fill: #2a1c13; }
+.use .scene .parcel .halo { fill: none; }
