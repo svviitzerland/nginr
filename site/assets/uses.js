@@ -24,13 +24,6 @@
     Command: [START, dns(...names), add(title, command)],
     Nginrfile: [INSTALL, dns(...names), site(file, hot), RUN],
   });
-  const HOWS = {
-    Command: 'M5 7l5 5-5 5M13 17h6',
-    Nginrfile: 'M7 3h7l4 4v14H7zM10 11h5M10 15h5',
-    Compose: 'M4 13h16l-2 6H6zM7 13V9h4v4M11 13V9h4v4M11 9V5h4v4',
-    Kubernetes: 'M12 3l8 4.500v9L12 21l-8-4.500v-9zM12 8v8M8.500 10l7 4M15.500 10l-7 4',
-  };
-
   // the same choice in the places it can be written
   const share = (way, line, label, value, hot) => ({
     ...either(['app.example.com'], 'Add your copies', `nginr site add app.example.com \\\n  app1:3000 app2:3000 app3:3000 \\\n  --balance ${way} --health /health`,
@@ -187,6 +180,11 @@
   const FOLDER = [
     ['Go to a folder and show it', [['Terminal', 'nginr file-server --root . --browse']]],
     ['Open it', [['Browser', 'http://localhost:8080']]],
+  ];
+  const MOMENT = [
+    ['Put it in front of your app', [['Terminal', 'nginr reverse-proxy --to localhost:3000']]],
+    ['Open it', [['Browser', 'http://localhost:8080']]],
+    ['Or with a name and HTTPS', [['Terminal', 'nginr reverse-proxy \\\n  --from app.example.com \\\n  --to localhost:3000']]],
   ];
   const AGENT = [
     ['Make a key', [['Terminal', 'openssl rand -hex 32']], null, FRONT],
@@ -589,46 +587,20 @@
 
   // How to set it up. The choice stays when another tab is opened.
   const steps = $('[data-steps]');
-  const how = make('div', 'how');
-  const thumb = make('i');
-  how.setAttribute('role', 'group');
-  how.setAttribute('aria-label', 'How to set it up');
   const title = $('#start h2');
   const row = make('div', 'ask');
   title.before(row);
-  row.append(title, how);
-  let chosen = 'Command';
-  const slide = () => {
-    const b = $('[aria-pressed="true"]', how);
-    if (b) Object.assign(thumb.style, { width: `${b.offsetWidth}px`, height: `${b.offsetHeight}px`, transform: `translate(${b.offsetLeft}px, ${b.offsetTop}px)` });
-  };
-  new ResizeObserver(slide).observe(how);
+  row.append(title);
   const choose = use => {
     const names = Object.keys(use.how);
-    const now = () => (names.includes(chosen) ? chosen : names[0]);
-    const all = names.map(n => {
-      const b = make('button');
-      b.type = 'button';
-      const svg = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
-      const path = document.createElementNS('http://www.w3.org/2000/svg', 'path');
-      svg.setAttribute('viewBox', '0 0 24 24');
-      svg.setAttribute('aria-hidden', 'true');
-      path.setAttribute('d', HOWS[n]);
-      svg.append(path);
-      b.append(svg, n);
-      b.addEventListener('click', () => {
-        if (now() === n) return;
-        chosen = n;
-        press(all, b);
-        slide();
-        cards(steps, use.how[n], true);
-      });
-      return b;
+    const pill = window.choice(names, 'How to set it up', n => {
+      try { localStorage.setItem('nginr how', n); } catch { /* storage is off */ }
+      cards(steps, use.how[n], true);
     });
-    how.replaceChildren(thumb, ...all);
-    press(all, all[names.indexOf(now())]);
-    slide();
-    cards(steps, use.how[now()]);
+    row.replaceChildren(title, pill);
+    const now = window.chosen(names);
+    pill.set(now);
+    cards(steps, use.how[now]);
   };
 
   const ways = [...document.querySelectorAll('[data-way]')];
@@ -647,6 +619,7 @@
     if (keep) history.replaceState(null, '', `?with=${name}${location.hash}`);
   };
   if ($('[data-agent]')) cards($('[data-agent]'), AGENT);
+  if ($('[data-moment]')) cards($('[data-moment]'), MOMENT);
   if ($('[data-folder]')) cards($('[data-folder]'), FOLDER);
   ways.forEach(b => b.addEventListener('click', () => move(b.dataset.way, true)));
   const asked = new URLSearchParams(location.search).get('with');

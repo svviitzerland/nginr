@@ -120,7 +120,7 @@ Then you set up Certbot, and hope the renewal still works in three months.
 
 </details>
 
-No file at all works too.
+Just for a moment it works without a file and without anything running.
 
 ```sh
 nginr reverse-proxy --from example.com --to localhost:3000

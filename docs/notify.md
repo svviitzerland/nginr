@@ -2,6 +2,20 @@
 
 nginr can write to you when an app is down, a certificate runs out or a [tunnel](tunnel.md) is lost. This is experimental, so how it is set up may still change.
 
+```sh
+nginr notify add telegram
+```
+
+It asks for the token of the bot and the chat, sends you a first message and keeps both encrypted. It works at once, with no reload. If the message does not arrive, nothing is saved.
+
+```sh
+nginr notify list
+nginr notify test
+nginr notify remove telegram
+```
+
+Or write it into the Nginrfile:
+
 ```nginr
 {
 	notify webhook https://example.com/hook
@@ -12,19 +26,15 @@ app.example.com {
 }
 ```
 
-| Where to | How |
-|---|---|
-| Telegram | `notify telegram <token of the bot> <chat>` |
-| Discord | `notify discord <address of the webhook>` |
-| Slack | `notify slack <address of the webhook>` |
-| ntfy | `notify ntfy https://ntfy.sh/<topic>`, with a token after it if you need one |
-| Anything else | `notify webhook <address>`, with a token after it if you need one |
+| Where to | By command | In the Nginrfile |
+|---|---|---|
+| Telegram | `nginr notify add telegram` | `notify telegram <token of the bot> <chat>` |
+| Discord | `nginr notify add discord` | `notify discord <address of the webhook>` |
+| Slack | `nginr notify add slack` | `notify slack <address of the webhook>` |
+| ntfy | `nginr notify add ntfy` | `notify ntfy https://ntfy.sh/<topic>`, with a token after it if you need one |
+| Anything else | `nginr notify add webhook` | `notify webhook <address>`, with a token after it if you need one |
 
-You can write several. Tokens and addresses are secrets, so better write `{$BOT_TOKEN}` and set it in the environment of nginr. Then try it:
-
-```sh
-nginr notify
-```
+You can have several, and `--name` is for a second one of the same kind. Tokens and addresses are secrets. The command asks for them, so they do not stay in the history of your shell. In the Nginrfile better write `{$BOT_TOKEN}` and set it in the environment of nginr. `nginr notify test` writes to all of them, also to those in the Nginrfile.
 
 ## What you hear about
 
@@ -37,6 +47,13 @@ Without more words you hear about these three, once when it starts and once when
 | `tunnel` | It is not connected for a minute |
 
 With `on` you choose, and then only what you write counts:
+
+```sh
+nginr notify add telegram \
+  --on app --on certificate \
+  --on "errors 20 in 5m" \
+  --after 3m
+```
 
 ```
 notify telegram {$BOT_TOKEN} {$CHAT_ID} {

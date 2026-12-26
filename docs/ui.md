@@ -4,7 +4,11 @@ Sites, AI providers, keys and bans in your browser, with a light and a dark look
 
 ```sh
 sudo nginr add ui
+nginr ui open admin.example.com
+nginr ui password
 ```
+
+Or write the address into the Nginrfile:
 
 ```
 admin.example.com {
@@ -12,10 +16,7 @@ admin.example.com {
 }
 ```
 
-```sh
-sudo systemctl reload nginr
-nginr ui password
-```
+After that run `nginr reload` and set the password in the same way.
 
 `nginr ui password` sets the password of the user `admin`, or makes one if you leave it empty. Until then nobody can sign in. If you forget it, set a new one the same way.
 
