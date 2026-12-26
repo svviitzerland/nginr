@@ -13,6 +13,12 @@
   const HOST = 'app.example.com';
   const RAW = 'https://raw.githubusercontent.com/svviitzerland/nginr/main/docker/';
 
+  all('[data-logo]').forEach(l => {
+    const d = document.createElementNS('http://www.w3.org/2000/svg', 'path');
+    d.setAttribute('d', window.LOGOS[l.dataset.logo]);
+    l.append(d);
+  });
+
   // quiet comments and loud lines that matter
   const paint = (code, text, hot = []) => {
     code.textContent = '';
@@ -148,7 +154,7 @@ spec:
     - backendRefs: [{ name: my-app, port: 80 }]`, hot: ['svviitzerland'], why: 'For teams that share a cluster. With this option every host name of a route gets its own certificate. The options of nginr work on a route too.' };
 
   // everything below follows the place that is chosen
-  const view = { place: 'compose', want: null, way: 'service' };
+  const view = { place: 'kubernetes', want: null, way: 'service' };
   const follow = [];
   const kube = () => view.place === 'kubernetes';
 
@@ -200,42 +206,14 @@ ${r.ports.map(([n, p, u]) => `    - { name: ${n}, port: ${p}${u ? `, protocol: $
   view.want = window.RECIPES['Who gets in'][0];
   press(chips, chips.find(c => c.textContent === view.want.name));
 
-  // the list of all
-  const list = $('[data-list]');
-  const search = $('[data-search]');
-  const tabs = all('[data-show]');
-  const WORD = { works: 'Works', skip: 'Not needed', stop: '503', not: 'Not yet' };
-  let which = 'options';
-  follow.push(() => {
-    $('.tools .tabs').hidden = !kube();
-    if (!kube() && which === 'gateway') { which = 'options'; press(tabs, tabs[0]); }
-    const t = search.value.trim().toLowerCase();
-    const only = kube() ? window.BOX_ONLY : window.KUBE_ONLY.concat('ignore');
-    const own = window.OPTIONS.filter(([k, s]) => (kube() || s === 'works') && !only.includes(k.replace('nginr/', '')));
-    const rows = (which === 'gateway' ? window.GATEWAY : own).filter(r => r.join(' ').toLowerCase().includes(t));
-    $('[data-form]').textContent = { compose: 'nginr.waf: "on"', swarm: 'nginr.waf: "on"', nomad: 'nginr.waf=on', kubernetes: 'nginr/waf: "on"' }[view.place];
-    list.textContent = '';
-    list.scrollTop = 0;
-    new Set(rows.map(r => r[2])).forEach(group => {
-      list.append(make('h3', '', group));
-      rows.filter(r => r[2] === group).forEach(([k, s, , about]) => {
-        const row = make('div', `row${s === 'works' ? '' : ' odd'}`);
-        row.append(make('code', '', k.replace(/^nginr\/(?=\w)/, '')), make('span', '', about));
-        if (s !== 'works') row.append(make('b', `state ${s}`, WORD[s]));
-        list.append(row);
-      });
-    });
-    if (!rows.length) list.append(make('p', 'none', 'Nothing found with that name.'));
-  });
-  tabs.forEach(b => b.addEventListener('click', () => { which = b.dataset.show; press(tabs, b); tell(); }));
-  search.addEventListener('input', () => tell());
-
   // what becomes of what somebody has now
   const NGINX = 'nginx.ingress.kubernetes.io/';
+  const WORD = { works: 'Works', skip: 'Not needed', stop: 'By hand', not: 'Unknown' };
   const known = new Map(window.OPTIONS.map(([k, state, , about]) => [k.replace('nginr/', ''), [state, about]]));
   window.NOT_NEEDED.forEach(([, why, names]) => names.forEach(k => known.set(k, ['skip', why])));
   const nginx = text => {
     const out = new Map();
+    const values = new Map();
     text.split('\n').forEach(l => {
       const m = /^\s*(?:- )?["']?(nginx\.ingress\.kubernetes\.io|nginr)\/([\w-]+)["']?\s*[:=]\s*(.*)$/.exec(l);
       if (!m) return;
@@ -246,8 +224,19 @@ ${r.ports.map(([n, p, u]) => `    - { name: ${n}, port: ${p}${u ? `, protocol: $
       if (m[2] === 'backend-protocol' && !/^(|http|auto_http|h2c|grpc|https|grpcs)$/i.test(v)) [state, about] = ['stop', `nginr can not do ${v}`];
       const had = out.get(m[2]);
       if (!had || state === 'stop') out.set(m[2], [state, about]);
+      if (v && !/^[|>]/.test(v)) values.set(m[2], v);
     });
-    return { rows: [...out] };
+    // one app behind one host fits on its Service, anything else stays an Ingress
+    const all = re => [...new Set([...text.matchAll(re)].map(m => m[1]))];
+    const hosts = all(/^\s*-\s*host:\s*["']?([^"'\s]+)/gm);
+    const apps = all(/^\s*service:\s*\n\s*name:\s*["']?([^"'\s]+)/gm);
+    const paths = all(/^\s*(?:-\s*)?path:\s*["']?([^"'\s]+)/gm);
+    const plain = hosts.length && apps.length === 1 && paths.length < 2 && !/[*$()\\]/.test(paths[0] || '') && !out.has('rewrite-target') && !out.has('use-regex');
+    if (!plain) return { rows: [...out] };
+    const lines = [`nginr/host: ${hosts.join(', ')}`];
+    if (paths[0] && paths[0] !== '/') lines.push(`nginr/path: ${paths[0]}`);
+    out.forEach(([state], k) => { if (state === 'works' && values.has(k) && !(/ssl-redirect$/.test(k) && values.get(k) === 'true')) lines.push(`nginr/${k}: ${quote(values.get(k))}`); });
+    return { rows: [...out], made: `# on the Service ${apps[0]}\nannotations:\n${lines.map(l => `  ${l}`).join('\n')}` };
   };
 
   // Traefik names its parts, and a router says which middlewares it uses
@@ -320,96 +309,223 @@ ${r.ports.map(([n, p, u]) => `    - { name: ${n}, port: ${p}${u ? `, protocol: $
   const froms = all('[data-from]');
   const FROM = {
     nginx: {
-      say: 'ingress-nginx is retired, and nginr reads its annotations. Your Ingresses can stay as they are.',
-      read: nginx, ask: 'Paste your Ingress', hint: 'kubectl get ingress -A -o yaml', none: 'There is no annotation of ingress-nginx in it. It works with nginr as it is.',
+      read: nginx, hint: 'Paste an Ingress', none: 'There is no annotation of ingress-nginx in it, so it works with nginr as it is.',
+      keep: 'You can also keep your Ingress. nginr reads it as it is.',
       sample: `apiVersion: networking.k8s.io/v1
 kind: Ingress
 metadata:
   name: shop
   annotations:
+    cert-manager.io/cluster-issuer: letsencrypt
+    ${NGINX}ssl-redirect: "true"
     ${NGINX}proxy-body-size: 50m
-    ${NGINX}limit-rps: "20"
-    ${NGINX}affinity: cookie
     ${NGINX}proxy-buffer-size: 16k
-    ${NGINX}server-snippet: |
-      location /old { return 410; }
+    ${NGINX}limit-rps: "20"
 spec:
-  ingressClassName: nginx`,
-      steps: [
-        ['Install nginr beside it', ' with ', '--set "ingressClass.names={nginr,nginx}"', '. Both serve the same Ingresses now.'],
-        ['Try your sites', ' with ', 'curl --resolve', ' and the address of nginr.'],
-        ['Read the log', ' of nginr. Lines with ', 'kubernetes:', ' name what it can not do.'],
-        ['Point your DNS', ' at nginr, wait, and remove ingress-nginx.'],
-      ],
+  ingressClassName: nginx
+  tls:
+    - hosts: [shop.example.com]
+      secretName: shop-tls
+  rules:
+    - host: shop.example.com
+      http:
+        paths:
+          - path: /
+            pathType: Prefix
+            backend:
+              service:
+                name: shop
+                port:
+                  number: 80`,
+      steps: ['Install nginr beside it', 'Try your sites', 'Read the log', 'Point your DNS at nginr'],
+      guide: 'platforms.md#coming-from-ingress-nginx',
     },
     traefik: {
-      say: 'Paste the labels or tags of an app, and you get those for nginr. It is the same for Compose, Swarm and Nomad.',
-      read: traefik, ask: 'Paste your labels', hint: 'labels:\n  - traefik.http.routers.shop.rule=Host(`shop.example.com`)', none: 'There is no label of Traefik in it.',
-      sample: 'labels:\n  - traefik.enable=true\n  - traefik.http.routers.shop.rule=Host(`shop.example.com`)\n  - traefik.http.routers.shop.tls.certresolver=le\n  - traefik.http.routers.shop.middlewares=slow,office\n  - traefik.http.middlewares.slow.ratelimit.average=20\n  - traefik.http.middlewares.office.ipallowlist.sourcerange=203.0.113.0/24\n  - traefik.http.services.shop.loadbalancer.server.port=3000',
-      steps: [
-        ['Set up nginr', ' on other ports, such as 8080 and 8443, beside Traefik.'],
-        ['Add the new labels', ' to your apps. Traefik does not mind them.'],
-        ['Try your sites', ' with ', 'curl --resolve', ' and those ports.'],
-        ['Stop Traefik', ', give nginr the ports 80 and 443, and remove the old labels.'],
-      ],
+      read: traefik, hint: 'Paste the labels of an app', none: 'There is no label of Traefik in it.',
+      sample: 'labels:\n  - traefik.enable=true\n  - traefik.http.routers.shop.rule=Host(`shop.example.com`)\n  - traefik.http.routers.shop.entrypoints=websecure\n  - traefik.http.routers.shop.tls.certresolver=le\n  - traefik.http.routers.shop.middlewares=slow,office\n  - traefik.http.middlewares.slow.ratelimit.average=20\n  - traefik.http.middlewares.office.ipallowlist.sourcerange=203.0.113.0/24\n  - traefik.http.services.shop.loadbalancer.server.port=3000',
+      steps: ['Start nginr on other ports', 'Add the new labels', 'Try your sites', 'Swap the ports'],
+      guide: 'migrate/traefik.md',
     },
   };
-  let from = 'nginx';
+  const count = text => text.split('\n').filter(l => l.trim() && !l.trim().startsWith('#')).length;
+  let from = '';
   const judge = () => {
     const f = FROM[from];
-    const { rows, made } = f.read(paste.value);
-    found.textContent = '';
-    if (!rows.length) {
-      const some = paste.value.trim();
-      found.append(make('h3', '', some ? 'Nothing special in here' : f.ask));
-      found.append(make('p', '', some ? f.none : 'You see what works and what needs your attention. It stays in your browser.'));
-      if (!some) {
-        const b = make('button', 'btn plain', 'Show me one');
-        b.type = 'button';
-        b.addEventListener('click', () => { paste.value = f.sample; judge(); });
-        found.append(b);
-      }
+    const text = paste.value.trim();
+    const { rows, made } = f.read(text);
+    found.replaceChildren();
+    if (!text) {
+      found.append(make('h3', '', 'Paste yours on the left'), make('p', '', 'It stays in your browser.'));
       return;
     }
-    const order = ['stop', 'not', 'works', 'skip'];
-    const sorted = rows.sort((a, b) => order.indexOf(a[1][0]) - order.indexOf(b[1][0]));
-    const bad = sorted.filter(([, [s]]) => s === 'stop').length;
-    found.append(make('h3', '', bad ? `${bad} of ${sorted.length} ${bad === 1 ? 'needs' : 'need'} your attention` : made ? 'Here are your new ones' : 'This works as it is'));
+    if (!rows.length && !made) {
+      found.append(make('h3', '', 'Nothing to change'), make('p', '', f.none));
+      return;
+    }
+    const byHand = rows.filter(([, [s]]) => s === 'stop');
+    const [a, b] = [count(text), made ? count(made) : 0];
+    found.append(make('h3', '', made && b < a ? `${a} lines become ${b}` : byHand.length ? 'Almost there' : 'This works as it is'));
     if (made) {
-      const pre = make('pre', 'made');
+      const file = make('div', 'made');
+      const copy = make('button', 'copy', 'Copy');
+      copy.type = 'button';
+      const pre = make('pre');
       pre.append(make('code', '', made));
-      found.append(pre);
-    } else found.append(make('p', '', bad ? 'A site with one of these answers 503 until you change it, so that nothing is open by accident.' : 'You can point your DNS at nginr after a test.'));
-    const ul = make('ul');
-    sorted.forEach(([k, [s, about]]) => {
-      const li = make('li', s === 'stop' ? 'bad' : '');
-      li.append(make('code', '', k), make('span', `state ${s}`, s === 'stop' && made !== undefined ? 'By hand' : WORD[s]), make('span', 'about', about));
-      ul.append(li);
-    });
-    found.append(ul);
+      file.append(copy, pre);
+      found.append(file);
+      if (f.keep && !byHand.length) found.append(make('p', '', f.keep));
+    } else if (!byHand.length) found.append(make('p', '', 'Point your DNS at nginr and you are done.'));
+    const list = (all, to) => {
+      const ul = make('ul');
+      all.forEach(([k, [s, about]]) => {
+        const li = make('li', s === 'stop' ? 'bad' : '');
+        li.append(make('code', '', k), make('span', `state ${s}`, WORD[s]), make('span', 'about', about));
+        ul.append(li);
+      });
+      to.append(ul);
+    };
+    if (byHand.length) {
+      found.append(make('h4', '', `${byHand.length} to do by hand`));
+      if (from === 'nginx') found.append(make('p', '', 'Its site answers 503 until then, so nothing is open by accident.'));
+      list(byHand, found);
+    }
+    const rest = rows.filter(r => !byHand.includes(r));
+    if (rest.length) {
+      const more = make('details');
+      more.append(make('summary', '', 'What happened to each line'));
+      list(rest, more);
+      found.append(more);
+    }
   };
   const choose = name => {
-    if (from !== name) paste.value = '';
+    if (from !== name) paste.value = FROM[name].sample;
     from = name;
     press(froms, froms.find(b => b.dataset.from === name));
-    $('[data-from-say]').textContent = FROM[name].say;
     paste.placeholder = FROM[name].hint;
-    $('.steps4').replaceChildren(...FROM[name].steps.map(([b, a, code, end]) => {
-      const li = make('li');
-      li.append(make('b', '', b), a);
-      if (code) li.append(make('code', '', code), end);
-      return li;
-    }));
-    $('[data-unneeded]').hidden = name !== 'nginx';
+    $('.steps4').replaceChildren(...FROM[name].steps.map(t => make('li', '', t)));
+    $('[data-guide]').href = `https://github.com/svviitzerland/nginr/blob/main/docs/${FROM[name].guide}`;
     judge();
   };
+  $('[data-clear]').addEventListener('click', () => { paste.value = ''; judge(); paste.focus(); });
   froms.forEach(b => b.addEventListener('click', () => choose(b.dataset.from)));
   paste.addEventListener('input', judge);
-  window.NOT_NEEDED.forEach(([group, why, names]) => {
-    const d = make('div');
-    d.append(make('h3', '', group), make('p', '', why), make('p', 'names', names.join(', ')));
-    $('[data-unneeded] > div').append(d);
-  });
+
+  // The same apps, drawn where they run: machines on one floor, nginr on the middle one, which
+  // needs no name. The shop is there from the start, the blog comes with a click.
+  const ENV = {
+    kubernetes: { names: ['node 1', '', 'node 3'], says: 'nginr shares the visitors between your pods.', copy: 'pod', back: 'Kubernetes starts a new one' },
+    compose: { names: ['your server'], box: true, says: 'nginr shares the visitors between your containers.', copy: 'container', back: 'Docker starts it again' },
+    swarm: { names: ['worker 1', '', 'worker 2'], box: true, says: 'nginr runs on a manager and finds your containers on every server.', copy: 'container', back: 'Swarm starts a new one' },
+    nomad: { names: ['client 1', '', 'client 3'], says: 'nginr finds your jobs on every server.', copy: 'instance', back: 'Nomad starts a new one' },
+  };
+  const svg = $('[data-scene]');
+  const says = $('[data-says]');
+  const buttons = all('[data-do]');
+  let now = null;
+  const stage = name => {
+    const env = ENV[name];
+    const s = window.Iso(svg, 19);
+    const me = { env, s, turn: 0, apps: [] };
+    const rows = [0, 1, 2];
+    const one = env.names.length === 1;
+    const Y = i => 1.35 + i * 3;
+    const top = 0.8;
+    const lane = 2.9;
+    s.block(-5.6, -0.7, -0.35, 13.3, 10.1, 0.35, 'ground');
+    env.names.forEach((words, i) => {
+      const g = s.group('server');
+      s.block(0, i * 3, 0, 7, one ? 8.7 : 2.7, top, '', g);
+      if (words) s.paint(g, 0, i * 3 + 0.22, 0.26, 0.5, words);
+    });
+    const wire = pts => s.path(pts, 'wire');
+    // from the visitor to the front of the machine and up to nginr
+    const come = [[-3.4, Y(1), 0], [0, Y(1), 0], [0, Y(1), top], [0.5, Y(1), top]];
+    wire(come);
+    wire([[2.2, Y(1), top], [lane, Y(1), top]]);
+    wire([[lane, Y(0), top], [lane, Y(2), top]]);
+    rows.forEach(i => wire([[lane, Y(i), top], [3.5, Y(i), top]]));
+    const place = (kind, i, x, y, w, d, h) => {
+      const g = s.group('pod');
+      s.block(x, y - d / 2, top, w, d, h, kind === 's' ? 'warm' : 'open', g);
+      if (env.box) for (let k = 0.24; k < w - 0.2; k += 0.36) s.face(g, 'rib', [[x + k, y + d / 2, top + h - 0.14], [x + k + 0.14, y + d / 2, top + h - 0.14], [x + k + 0.14, y + d / 2, top + 0.14], [x + k, y + d / 2, top + 0.14]]);
+      const q = { kind, g, up: kind === 's', to: [[lane, Y(i), top], [x, Y(i), top]] };
+      g.classList.toggle('gone', !q.up);
+      me.apps.push(q);
+    };
+    rows.forEach(i => {
+      const size = env.box ? [1.75, 1.2, 1.2] : [1.5, 1.5, 1.4];
+      place('b', i, 3.5 + size[0] + 0.08, Y(i), ...size);
+      place('s', i, 3.5, Y(i), ...size);
+    });
+    me.mid = s.group();
+    const g = s.group('desk');
+    s.block(0.5, Y(1) - 0.85, top, 1.7, 1.7, 1.75, 'lit', g);
+    s.sign(g, 0.48, Y(1) - 0.63, top + 0.25, 1.25, '../assets/logo-dark.svg');
+    s.laptop(-5, Y(1) - 1.3);
+    // the sign of the place
+    const post = s.group('post');
+    s.block(-5.3, 8.5, 0, 2.4, 0.25, 2.4, '', post);
+    s.flat(post, -5, 8.77, 0.3, 1.8, window.LOGOS[name]);
+    s.fit(6);
+    svg.getAnimations().forEach(a => a.cancel());
+    if (!calm && now) svg.animate([{ opacity: 0, transform: 'translateY(14px)' }, { opacity: 1, transform: 'none' }], { duration: 420, easing: 'cubic-bezier(0.16, 1, 0.3, 1)' });
+    now = me;
+    says.textContent = env.says;
+    buttons.forEach(b => { b.disabled = false; });
+    $('[data-do="add"]').textContent = 'Add an app';
+    $('[data-do="roll"]').hidden = name === 'compose';
+    me.visit = async () => {
+      const up = me.apps.filter(q => q.up);
+      me.turn += 1;
+      const q = up[me.turn % up.length];
+      await s.run(come, { v: 9 });
+      if (now !== me) return;
+      await s.run([[1.4, Y(1), top], [lane, Y(1), top], ...q.to], { v: 9, under: me.mid });
+    };
+  };
+  let seen = false;
+  new IntersectionObserver(e => { seen = e[0].isIntersecting; }).observe(svg);
+  if (!calm) setInterval(() => { if (seen && !document.hidden) now.visit(); }, 1000);
+  const put = (q, up) => { q.up = up; q.g.classList.toggle('gone', !up); };
+  // each step ends early if somebody has moved on to another place
+  const deeds = {
+    add: async (me, say) => {
+      const blog = me.apps.filter(q => q.kind === 'b');
+      const on = !blog[0].up;
+      if (on) {
+        say('You put one line on your blog. nginr gets a certificate for it.');
+        await wait(1400);
+      }
+      blog.forEach(q => put(q, on));
+      say(on ? 'Visitors reach the blog. Nothing was restarted.' : 'You took the line off, and the blog is not public anymore.');
+      if (now === me) $('[data-do="add"]').textContent = on ? 'Take it off' : 'Add an app';
+    },
+    lose: async (me, say) => {
+      const q = me.apps.filter(a => a.kind === 's')[1];
+      put(q, false);
+      say(`A ${me.env.copy} is gone. nginr hears of it, and visitors go to the others.`);
+      await wait(2800);
+      put(q, true);
+      say(`${me.env.back}, and it gets visitors as soon as it is ready.`);
+    },
+    roll: async (me, say) => {
+      say(`One ${me.env.copy} after the other is replaced. The others have all visitors meanwhile.`);
+      for (const q of me.apps.filter(a => a.kind === 's')) {
+        put(q, false);
+        await wait(900);
+        q.g.classList.add('fresh');
+        put(q, true);
+        await wait(500);
+      }
+      say('The new version is online, and nobody had to wait.');
+    },
+  };
+  buttons.forEach(b => b.addEventListener('click', async () => {
+    const me = now;
+    buttons.forEach(x => { x.disabled = true; });
+    await deeds[b.dataset.do](me, words => { if (now === me) says.textContent = words; });
+    if (now === me) { buttons.forEach(x => { x.disabled = false; }); b.focus({ preventScroll: true }); }
+  }));
 
   // the switch itself
   const switches = all('[data-place]');
@@ -418,6 +534,7 @@ spec:
     view.place = name;
     switches.forEach(b => b.setAttribute('aria-pressed', String(b.dataset.place === name)));
     all('[data-only]').forEach(e => { e.hidden = (e.dataset.only === 'kubernetes') !== kube(); });
+    stage(name);
     all('[data-name]').forEach(e => { e.textContent = PLACES[name].name; });
     $('[data-new]').hidden = name === 'compose';
     choose(kube() ? 'nginx' : 'traefik');
@@ -426,94 +543,6 @@ spec:
   };
   switches.forEach(b => b.addEventListener('click', () => move(b.dataset.place, true)));
   const asked = new URLSearchParams(location.search).get('on');
-  move(PLACES[asked] ? asked : 'compose');
-
-  // apps come and go
-  const svg = $('[data-scene]');
-  const says = $('[data-says]');
-  const s = window.Iso(svg, 19);
-  s.block(-1.4, -2.6, -0.5, 13.2, 14.2, 0.5, 'ground');
-  const D = [0.2, 3.8, 7.4];
-  const P = [[8.2, -1.6, 0], [8.2, 1.2, 0], [8.2, 5.2, 1], [8.2, 8, 1]];
-  D.forEach(y => s.path([[1.8, y + 1, 0], [5.6, y + 1, 0]], 'wire'));
-  s.path([[5.6, D[0] - 0.8, 0], [5.6, 9, 0]], 'wire');
-  P.forEach(([x, y]) => s.path([[5.6, y + 1, 0], [x, y + 1, 0]], 'wire'));
-  s.path([[-6, 4.8, 0], [-2.6, 4.8, 0]], 'wire');
-  s.path([[-2.6, D[0] + 1, 0], [-2.6, D[2] + 1, 0]], 'wire');
-  D.forEach(y => s.path([[-2.6, y + 1, 0], [0, y + 1, 0]], 'wire'));
-  const pods = P.map(([x, y, app]) => {
-    const g = s.group('pod');
-    s.block(x, y, 0, 2, 2, 1.6, app ? 'open' : 'warm', g);
-    return { g, y, app, up: !app };
-  });
-  pods.forEach(p => p.g.classList.toggle('gone', !p.up));
-  s.tag([10.4, -1.9, 1.4], 'shop', 'middle', -12);
-  const blog = s.tag([9.2, 11, 0], 'blog', 'middle', 4);
-  blog.style.opacity = 0;
-  blog.style.transition = 'opacity 0.4s';
-  const mid = s.group();
-  const desks = D.map(y => {
-    const g = s.group('desk');
-    s.block(0, y, 0, 2, 2, 2.2, 'lit', g);
-    s.sign(g, -0.02, y + 0.25, 0.3, 1.5, '../../assets/logo-dark.svg');
-    return { g, y, up: true };
-  });
-  s.laptop(-7.6, 3.5);
-  s.fit(10);
-  let seen = false;
-  new IntersectionObserver(e => { seen = e[0].isIntersecting; }).observe(svg);
-  let turn = 0;
-  const visit = async () => {
-    const d = desks.filter(q => q.up);
-    const on = pods.filter(q => q.up);
-    turn += 1;
-    const [a, b] = [d[turn % d.length], on[(turn * 7 + (turn >> 2)) % on.length]];
-    await s.run([[-6, 4.8, 0], [-2.6, 4.8, 0], [-2.6, a.y + 1, 0], [0, a.y + 1, 0]], { v: 10 });
-    await s.run([[2, a.y + 1, 0], [5.6, a.y + 1, 0], [5.6, b.y + 1, 0], [8.2, b.y + 1, 0]], { v: 10, under: mid });
-  };
-  if (!calm) setInterval(() => { if (seen && !document.hidden) visit(); }, 420);
-  const deeds = {
-    add: async () => {
-      const on = !pods[2].up;
-      if (on) {
-        says.textContent = 'You put a host name on your blog. nginr orders a certificate for it.';
-        await wait(1500);
-      }
-      pods.slice(2).forEach(p => { p.up = on; p.g.classList.toggle('gone', !on); });
-      blog.style.opacity = on ? 1 : 0;
-      says.textContent = on ? 'Visitors reach the blog. Nothing was restarted.' : 'You took the host name off, and the blog is not public anymore.';
-      $('[data-do="add"]').textContent = on ? 'Take it off' : 'Add an app';
-    },
-    lose: async () => {
-      const p = pods[1];
-      p.up = false;
-      p.g.classList.add('gone');
-      says.textContent = 'One copy is gone. nginr hears of it, and visitors go to the other one.';
-      await wait(3200);
-      p.g.classList.remove('gone');
-      await wait(500);
-      p.up = true;
-      says.textContent = 'There is a new one, and it gets visitors as soon as it is ready.';
-    },
-    roll: async () => {
-      for (const [i, d] of desks.entries()) {
-        d.up = false;
-        says.textContent = `nginr ${i + 1} of 3 finishes what it has begun and gets no new visitors.`;
-        await wait(700);
-        d.g.classList.add('rest');
-        await wait(1100);
-        d.g.classList.remove('rest');
-        d.up = true;
-        await wait(300);
-      }
-      says.textContent = 'nginr is new, and nobody saw an error. In our test in Kubernetes 70,837 of 70,837 requests were answered during two updates.';
-    },
-  };
-  const buttons = all('[data-do]');
-  buttons.forEach(b => b.addEventListener('click', async () => {
-    buttons.forEach(x => { x.disabled = true; });
-    try { await deeds[b.dataset.do](); } finally { buttons.forEach(x => { x.disabled = false; }); }
-    b.focus({ preventScroll: true });
-  }));
-  if (calm) visit();
+  move(PLACES[asked] ? asked : 'kubernetes');
+  if (calm) now.visit();
 })();

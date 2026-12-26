@@ -87,7 +87,7 @@ Whoever can write to the Docker socket controls the machine, and mounting it `:r
 
 ## Labels
 
-Paste your old labels on the [website](https://svviitzerland.github.io/nginr/docs/platforms/#from) and you get the new ones. The same labels work in Docker Swarm, and as tags in Nomad.
+Paste your old labels on the [website](https://svviitzerland.github.io/nginr/platforms/#from) and you get the new ones. The same labels work in Docker Swarm, and as tags in Nomad.
 
 | Label | Meaning |
 |---|---|

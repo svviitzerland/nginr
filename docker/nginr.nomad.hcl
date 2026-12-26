@@ -4,7 +4,7 @@
 #
 # With ACLs it needs to read services and allocations:
 #
-#   echo 'namespace "*" { policy = "read" }' | nomad acl policy apply -job nginr nginr -
+#   echo 'namespace "*" { policy = "read" }' | nomad acl policy apply -namespace default -job nginr nginr -
 #
 # A job of yours says in the tags of its service what it wants:
 #

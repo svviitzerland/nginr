@@ -10,7 +10,7 @@ You put one line on your app. nginr finds it, gets the certificate, and removes 
 | Kubernetes (experimental) | `nginr/host: app.example.com` as an annotation | [Helm chart](#kubernetes) |
 | Anything else (experimental) | A [list](#a-list-of-apps) or a [name](#a-name-for-all-copies) | `apps`, or `resolve` |
 
-The [page on the website](https://svviitzerland.github.io/nginr/docs/platforms/) has recipes to copy, every option, and turns labels of Traefik into those of nginr.
+The [page on the website](https://svviitzerland.github.io/nginr/platforms/) has recipes to copy, every option, and turns labels of Traefik into those of nginr.
 
 ## Options
 
@@ -189,7 +189,7 @@ A change of the file counts within a second or so. With an address such as `apps
 
 ## Coming from Traefik
 
-Paste your labels on the [website](https://svviitzerland.github.io/nginr/docs/platforms/#from) and you get those for nginr. The [guide](migrate/traefik.md) has the rest.
+Paste your labels on the [website](https://svviitzerland.github.io/nginr/platforms/#from) and you get those for nginr. The [guide](migrate/traefik.md) has the rest.
 
 ## Coming from ingress-nginx
 

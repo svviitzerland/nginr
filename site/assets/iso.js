@@ -63,16 +63,23 @@ window.Iso = (svg, u = 20) => {
     const tail = el('polyline', { class: 'tail' }, g);
     const core = el('circle', { r: u * 0.19 }, g);
     let t0 = 0;
-    const step = t => {
-      t0 = t0 || t;
-      const d = calm ? len : (t - t0) / 1000 * v * u;
+    const put = d => {
       const [x, y] = where(d);
       [halo, core].forEach(c => { c.setAttribute('cx', x); c.setAttribute('cy', y); });
       tail.setAttribute('points', [0, 0.4, 0.8, 1.2].map(b => where(Math.max(0, d - b * u)).join()).join(' '));
+      // it goes in instead of stopping in front
+      if (!calm) g.style.opacity = Math.max(0, Math.min(1, (len - d) / (u * 0.7)));
+    };
+    const step = t => {
+      t0 = t0 || t;
+      const d = calm ? len : (t - t0) / 1000 * v * u;
+      put(d);
       if (d < len && svg.isConnected && g.isConnected) { requestAnimationFrame(step); return; }
       setTimeout(() => g.remove(), calm ? 500 : 0);
       done();
     };
+    // before the first frame, or it shows up in the corner
+    put(0);
     requestAnimationFrame(step);
   });
   s.face = (to, cls, pts) => face(to || svg, cls, pts);
@@ -83,6 +90,21 @@ window.Iso = (svg, u = 20) => {
     const g = el('g', { transform: `matrix(${0.866 * f} ${0.5 * f} 0 ${f} ${ox} ${oy})`, class: 'sign' }, to || svg);
     if (make.endsWith('.svg')) el('image', { href: make, width: 24, height: 24 }, g);
     else el('path', { d: make }, g);
+    return g;
+  };
+  // words painted on that side, `k` units high
+  s.paint = (to, x, y, z, k, str) => {
+    const [ox, oy] = p(x, y, z);
+    const g = el('g', { transform: `matrix(0.866 0.5 0 1 ${ox} ${oy})`, class: 'paint' }, to || svg);
+    el('text', { style: `font-size:${k * u}px` }, g).textContent = str;
+    return g;
+  };
+  // the same on the side that looks down to the left
+  s.flat = (to, x, y, z, k, d) => {
+    const [ox, oy] = p(x, y, z + k);
+    const f = k * u / 24;
+    const g = el('g', { transform: `matrix(${0.866 * f} ${-0.5 * f} 0 ${f} ${ox} ${oy})`, class: 'sign' }, to || svg);
+    el('path', { d }, g);
     return g;
   };
   // a name on a small plate

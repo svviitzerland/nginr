@@ -20,7 +20,7 @@ GUIDES = ["platforms", "ai", "ui", "plugins", "security", "commands", "migrate/n
 class Markdown(HTMLParser):
     """The article of the docs. A tag it does not know is an error and not a gap."""
 
-    PLAIN = {"section", "div", "span", "table", "ul"}
+    PLAIN = {"section", "div", "span", "table", "ul", "details"}
 
     def __init__(self):
         super().__init__()
@@ -37,6 +37,8 @@ class Markdown(HTMLParser):
             pass
         elif re.fullmatch("h[1-4]", tag):
             self.put("\n\n" + "#" * int(tag[1]) + " ")
+        elif tag == "summary":
+            self.put("\n\n### ")
         elif tag == "p":
             self.put("\n\n")
         elif tag == "li":

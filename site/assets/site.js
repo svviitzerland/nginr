@@ -31,18 +31,95 @@
     });
   }
 
-  // docs: mark the section being read
-  const sections = [...document.querySelectorAll('.prose section[id]')];
-  if (sections.length && side) {
-    const links = [...side.querySelectorAll('a')];
-    const spy = new IntersectionObserver(entries => {
-      entries.forEach(en => {
-        if (!en.isIntersecting) return;
-        links.forEach(a => a.classList.toggle('on', a.getAttribute('href') === '#' + en.target.id));
-      });
-    }, { rootMargin: '-15% 0px -75% 0px' });
-    sections.forEach(s => spy.observe(s));
-  }
+  // docs: one topic at a time. Without this script all of them are on the page.
+  const topics = [...document.querySelectorAll('.prose section[id]')];
+  if (!side || !topics.length) return;
+  const links = [...side.querySelectorAll('a')];
+  const name = t => t.querySelector('h1, h2').firstChild.textContent.trim();
+  const node = (tag, cls, text = '') => {
+    const e = document.createElement(tag);
+    if (cls) e.className = cls;
+    e.textContent = text;
+    return e;
+  };
+  document.documentElement.classList.add('one');
+  const next = node('nav', 'onto');
+  next.setAttribute('aria-label', 'More topics');
+  document.querySelector('.prose').append(next);
+  const order = links.map(a => topics.find(t => `#${t.id}` === a.hash)).filter(Boolean);
+  const show = first => {
+    let at = null;
+    try { at = document.getElementById(decodeURIComponent(location.hash.slice(1))); } catch { /* not one of ours */ }
+    const topic = at?.closest('.prose section') || topics[0];
+    topics.forEach(t => t.classList.toggle('here', t === topic));
+    links.forEach(a => (a.hash === `#${topic.id}` ? a.setAttribute('aria-current', 'page') : a.removeAttribute('aria-current')));
+    if (menu) menu.textContent = topic === topics[0] ? 'All topics' : name(topic);
+    document.title = topic === topics[0] ? 'Docs | nginr' : `${name(topic)} | nginr`;
+    const i = order.indexOf(topic);
+    next.replaceChildren(...(i > 0 ? [[order[i - 1], 'Before'], [order[i + 1], 'Next']] : []).filter(([t]) => t && t !== topics[0]).map(([t, word]) => {
+      const a = node('a', word.toLowerCase());
+      a.href = `#${t.id}`;
+      a.append(node('span', '', word), node('b', '', name(t)));
+      return a;
+    }));
+    const part = at?.closest('details');
+    if (part) part.open = true;
+    if (part) part.scrollIntoView({ behavior: 'instant' });
+    else if (!first || location.hash) scrollTo({ top: 0, behavior: 'instant' });
+    links.find(a => a.hasAttribute('aria-current'))?.scrollIntoView({ block: 'nearest' });
+  };
+  addEventListener('hashchange', () => show());
+
+  // docs: search in all topics and their folded parts
+  const entries = topics.slice(1).flatMap(t => [
+    { id: t.id, title: name(t), of: '', words: `${t.dataset.also || ''} ${t.textContent}`.toLowerCase(), also: (t.dataset.also || '').split(' ') },
+    ...[...t.querySelectorAll('details')].map(d => ({ id: d.id, title: d.firstElementChild.textContent, of: name(t), words: d.textContent.toLowerCase(), also: [] })),
+  ]);
+  const search = text => {
+    const want = text.toLowerCase().split(/\s+/).filter(Boolean);
+    return entries.map(e => {
+      const title = e.title.toLowerCase();
+      const all = `${title} ${e.of.toLowerCase()} ${e.words}`;
+      if (!want.every(w => all.includes(w))) return [0, e];
+      return [want.reduce((n, w) => n + (title.startsWith(w) ? 9 : title.includes(w) ? 6 : e.also.some(a => a.startsWith(w)) ? 7 : 1), e.of ? 0 : 0.5), e];
+    }).filter(([n]) => n).sort((a, b) => b[0] - a[0]).slice(0, 8).map(([, e]) => e);
+  };
+  const box = (place, hides) => {
+    const input = node('input', 'search');
+    Object.assign(input, { type: 'search', placeholder: 'Search the docs', autocomplete: 'off', spellcheck: false });
+    input.setAttribute('aria-label', 'Search the docs');
+    const out = node('div', 'results');
+    out.setAttribute('aria-live', 'polite');
+    place.after(input, out);
+    const list = () => {
+      const q = input.value.trim();
+      const found = q ? search(q) : [];
+      hides().forEach(e => e.classList.toggle('away', Boolean(q)));
+      out.replaceChildren(...found.map(e => {
+        const a = node('a');
+        a.href = `#${e.id}`;
+        a.append(node('b', '', e.title), node('span', '', e.of));
+        return a;
+      }));
+      if (q && !found.length) out.append(node('p', '', 'Nothing found. Try one word.'));
+    };
+    input.addEventListener('input', list);
+    input.addEventListener('keydown', e => {
+      if (e.key === 'Enter') out.querySelector('a')?.click();
+      if (e.key === 'Escape') { input.value = ''; list(); }
+    });
+    out.addEventListener('click', e => { if (e.target.closest('a')) { input.value = ''; list(); show(); } });
+    return input;
+  };
+  const top = topics[0];
+  const main = box(top.querySelector('.lead'), () => [top.querySelector('.tasks')]);
+  const small = box(links[0], () => [...side.querySelectorAll('h2, a:not(.first, .results a)')]);
+  document.addEventListener('keydown', e => {
+    if (e.key !== '/' || e.ctrlKey || e.metaKey || e.target.closest('input, textarea')) return;
+    e.preventDefault();
+    (top.classList.contains('here') ? main : small).focus();
+  });
+  show(true);
 })();
 
 // JSON from GitHub, kept for an hour because it answers only so often
