@@ -316,8 +316,8 @@ respond /health "ok" 200</code></pre>
 <details id="load-balancing-who-gets-the-next-visitor"><summary>Who gets the next visitor</summary>
 <div class="tscroll"><table><tr><th><code>lb_policy</code></th><th>Picks</th></tr>
 <tr><td><code>smart</code></td><td>The one that will answer soonest</td></tr>
-<tr><td><code>random</code></td><td>A random healthy one, the default</td></tr>
-<tr><td><code>round_robin</code></td><td>Each in turn, with <code>weight=N</code> if you want</td></tr>
+<tr><td><code>random</code></td><td>A random healthy one</td></tr>
+<tr><td><code>round_robin</code></td><td>Each in turn, the default. With <code>weight=N</code> if you want</td></tr>
 <tr><td><code>least_conn</code></td><td>The one with the fewest requests</td></tr>
 <tr><td><code>p2c</code></td><td>The less busy of two random ones</td></tr>
 <tr><td><code>first</code></td><td>The first healthy one, for failover</td></tr>

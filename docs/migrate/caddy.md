@@ -46,6 +46,7 @@ There is no `xcaddy`. The parts above are in the binary, or an experimental [plu
 | `php_fastcgi` with `split`, `try_files` or `capture_stderr` | drop them, the rest works |
 | `reverse_proxy … { transport fastcgi }` | `php_fastcgi` |
 | `lb_policy cookie <name>` sets a cookie | `lb_policy sticky <name>`. With `cookie <name>` nginr follows a cookie of your app |
+| several apps without `lb_policy` are picked at random | they take turns. `lb_policy random` does it as before |
 | `client_auth` with `mode request` or `require` | only `require_and_verify` and `verify_if_given`, the others let any certificate in |
 | `@m expression …` | the matching named matchers: `path`, `method`, `header`, `query`, `not` |
 | `servers { client_ip_headers … }` | `X-Forwarded-For` is always the one that is read |

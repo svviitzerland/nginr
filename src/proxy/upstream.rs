@@ -493,48 +493,41 @@ impl Policy {
                     .collect::<Vec<_>>(),
             )
         };
-        Ok(match args.first().map(String::as_str) {
-            None | Some("random") => Policy::Random,
-            Some("round_robin") | Some("weighted_round_robin") => Policy::RoundRobin(
-                (0..RR_SHARDS)
-                    .map(|shard| {
-                        // each starts at another turn, or a few requests spread over many
-                        // workers would all go to the first upstream
-                        let mut cw = vec![0; ups.len()];
-                        let round: usize = ups.iter().map(|u| u.weight as usize).sum();
-                        for _ in 0..shard % round.max(1) {
-                            turn(&mut cw, ups, |_| true);
-                        }
-                        RrState(Mutex::new(cw))
-                    })
-                    .collect(),
-            ),
-            Some("least_conn") => Policy::LeastConn,
-            Some("random_choose") | Some("p2c") => Policy::PowerOfTwo,
-            Some("first") => Policy::First,
-            Some("smart") => Policy::Smart(None),
-            Some("ip_hash") | Some("client_ip_hash") => {
-                Policy::Hash(Template::parse("{client_ip}"), ring())
+        // without a word each has its turn, and with one there is nothing to choose
+        let unsaid = if ups.len() > 1 {
+            "round_robin"
+        } else {
+            "random"
+        };
+        Ok(match args.first().map_or(unsaid, String::as_str) {
+            "random" => Policy::Random,
+            "round_robin" | "weighted_round_robin" => {
+                Policy::RoundRobin((0..RR_SHARDS).map(|_| RrState(Mutex::default())).collect())
             }
-            Some("sticky") => Policy::Sticky(Sticky::new(&args[1..], ups)?),
+            "least_conn" => Policy::LeastConn,
+            "random_choose" | "p2c" => Policy::PowerOfTwo,
+            "first" => Policy::First,
+            "smart" => Policy::Smart(None),
+            "ip_hash" | "client_ip_hash" => Policy::Hash(Template::parse("{client_ip}"), ring()),
+            "sticky" => Policy::Sticky(Sticky::new(&args[1..], ups)?),
             // as Caddy does it: without a name the cookie is ours
-            Some("cookie") if args.len() == 1 => Policy::Sticky(Sticky::new(&[], ups)?),
-            Some("uri_hash") => Policy::Hash(Template::parse("{uri}"), ring()),
-            Some("header") => {
+            "cookie" if args.len() == 1 => Policy::Sticky(Sticky::new(&[], ups)?),
+            "uri_hash" => Policy::Hash(Template::parse("{uri}"), ring()),
+            "header" => {
                 let h = args.get(1).ok_or("lb_policy header needs a header name")?;
                 Policy::Hash(Template::parse(&format!("{{header.{h}}}")), ring())
             }
-            Some("cookie") => {
+            "cookie" => {
                 let c = args.get(1).ok_or("lb_policy cookie needs a cookie name")?;
                 Policy::Hash(Template::parse(&format!("{{cookie.{c}}}")), ring())
             }
-            Some("ketama") | Some("hash") => {
+            "ketama" | "hash" => {
                 let k = args
                     .get(1)
                     .ok_or("lb_policy ketama needs a key, e.g. {uri}")?;
                 Policy::Hash(Template::parse(k), ring())
             }
-            Some(o) => return Err(format!("unknown lb_policy '{o}'")),
+            o => return Err(format!("unknown lb_policy '{o}'")),
         })
     }
 
@@ -663,9 +656,18 @@ impl Policy {
                 super::smart::pick(c, ups)
             }
             Policy::RoundRobin(cw) => {
-                let mut cw = cw[crate::metrics::shard() % RR_SHARDS].0.lock();
+                let shard = crate::metrics::shard() % RR_SHARDS;
+                let mut cw = cw[shard].0.lock();
                 if cw.len() != ups.len() {
                     *cw = vec![0; ups.len()];
+                    // each worker starts at another turn, or a few requests spread over many
+                    // of them would all go to the first upstream. Only those that can be
+                    // picked count, a place that is empty has no turn
+                    let all = (0..ups.len()).filter(|&i| cand(i));
+                    let round: usize = all.map(|i| ups[i].weight as usize).sum();
+                    for _ in 0..shard % round.max(1) {
+                        turn(&mut cw, ups, cand);
+                    }
                 }
                 turn(&mut cw, ups, cand)
             }
@@ -743,6 +745,39 @@ mod tests {
                 u
             })
             .collect()
+    }
+
+    #[test]
+    fn turns_are_the_default() {
+        let one = |u: &[Upstream]| Policy::parse(&[], u).unwrap();
+        assert!(matches!(one(&ups(&[1])), Policy::Random));
+        let u = ups(&[1, 1, 1]);
+        let p = one(&u);
+        assert!(matches!(p, Policy::RoundRobin(_)));
+        let got: Vec<_> = (0..9).map(|_| p.pick(&u, &[], |_| String::new())).collect();
+        for three in got.windows(3) {
+            let mut three = three.to_vec();
+            three.sort();
+            assert_eq!(three, [Some(0), Some(1), Some(2)], "{got:?}");
+        }
+    }
+
+    /// Whatever turn a worker starts at, places that are empty change nothing.
+    #[test]
+    fn turns_with_empty_places() {
+        for _ in 0..40 {
+            std::thread::spawn(|| {
+                let u = ups(&[1; 64]);
+                for u in &u[2..] {
+                    u.state.healthy.store(false, Ordering::Relaxed);
+                }
+                let p = Policy::parse(&[], &u).unwrap();
+                let got: Vec<_> = (0..6).map(|_| p.pick(&u, &[], |_| String::new())).collect();
+                assert!(got.windows(2).all(|w| w[0] != w[1]), "{got:?}");
+            })
+            .join()
+            .unwrap();
+        }
     }
 
     #[test]

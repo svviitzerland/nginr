@@ -2097,11 +2097,9 @@ fn emit_proxy(
     let mut sub: Vec<String> = Vec::new();
     let (ups, mf, ft) = match ctx.http_ups.get(host).cloned() {
         Some(u) => {
-            match &u.policy {
-                Some(p) => sub.push(format!("lb_policy {p}")),
-                // nginx takes turns unless told otherwise, nginr picks at random
-                None if u.servers.len() > 1 => sub.push("lb_policy round_robin".into()),
-                None => {}
+            // both take turns unless told otherwise
+            if let Some(p) = &u.policy {
+                sub.push(format!("lb_policy {p}"));
             }
             expand(ctx, host, &u, scheme)
         }

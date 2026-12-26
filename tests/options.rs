@@ -1490,3 +1490,37 @@ fn every_option_is_tried_somewhere() {
     );
     assert!(missing.is_empty(), "no test tries {missing:#?}");
 }
+
+/// Without `lb_policy` each copy has its turn, the same as with `round_robin`.
+#[tokio::test(flavor = "multi_thread")]
+async fn turns_without_a_word() {
+    for lane in LANES {
+        for policy in ["", "\t\tlb_policy round_robin\n"] {
+            let apps = [
+                App::new("a").await,
+                App::new("b").await,
+                App::new("c").await,
+            ];
+            let port = free_port();
+            let to = apps.each_ref().map(|a| format!("127.0.0.1:{}", a.port));
+            let _s = start(
+                "",
+                &format!(
+                    ":{port} {{\n{lane}\treverse_proxy {} {{\n{policy}\t\thealth_uri /health\n\t}}\n}}\n",
+                    to.join(" ")
+                ),
+            )
+            .await;
+            for _ in 0..90 {
+                ask(port, "/", "").await;
+            }
+            let got = apps.each_ref().map(|a| a.asked("/"));
+            assert_eq!(got.iter().sum::<usize>(), 90);
+            // each worker takes its own turns, so it is not 30 to the last one
+            assert!(
+                got.iter().all(|n| (24..=36).contains(n)),
+                "{policy:?} {got:?}"
+            );
+        }
+    }
+}

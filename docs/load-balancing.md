@@ -16,12 +16,12 @@ example.com {
 | `lb_policy` | Who gets the next request |
 |---|---|
 | `smart` (experimental) | The copy that will answer soonest |
-| `round_robin` | Each in turn. `10.0.0.5:3000 weight=3` gets three times as much |
+| `round_robin` | Each in turn, the default. `10.0.0.5:3000 weight=3` gets three times as much |
 | `least_conn` | The one with the fewest open requests |
 | `sticky` | The same copy as before, by a cookie |
 | `ip_hash` | The same copy for the same address |
 
-Take `smart` if you do not know. Take `sticky` if your app keeps logins or files in its own memory. Without `lb_policy` the copy is picked at random. `tcp/` and `udp/` sites have the same ones, except `sticky`.
+Take `smart` if you do not know. Take `sticky` if your app keeps logins or files in its own memory. Without `lb_policy` you get `round_robin`. `tcp/` and `udp/` sites have the same ones, except `sticky`.
 
 ## What smart looks at
 
