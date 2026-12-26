@@ -2,11 +2,15 @@
 
 nginr can write to you when an app is down, a certificate runs out or a [tunnel](tunnel.md) is lost. This is experimental, so how it is set up may still change.
 
-```sh
-nginr notify add telegram
+```
+$ nginr notify add telegram
+Token of the bot, from @BotFather (stays hidden): <your bot token>
+Number of the chat (stays hidden): <your chat number>
 ```
 
-It asks for the token of the bot and the chat, sends you a first message and keeps both encrypted. It works at once, with no reload. If the message does not arrive, nothing is saved.
+It asks for both one after the other, sends you a first message and keeps them encrypted. It works at once, with no reload. If the message does not arrive, nothing is saved.
+
+For the number of the chat, write to your bot once and open `https://api.telegram.org/bot<your bot token>/getUpdates`. It is the `id` under `chat`.
 
 ```sh
 nginr notify list

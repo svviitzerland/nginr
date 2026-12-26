@@ -1104,8 +1104,10 @@ nginr stop       # finish what is running, then exit</code></pre>
 </section><section id="notify" data-also="notify alert notification telegram discord slack ntfy webhook down expire"><h2>Notifications <sup class="flag">Experimental</sup></h2>
 <p class="lead">nginr writes to you when an app is down, a certificate runs out or a <a href="#tunnel">tunnel</a> is lost.</p>
 <div class="either"><div data-how="Command"><p class="by"><b>By command</b></p>
-<pre><code>nginr notify add telegram</code></pre>
-<p>It asks for the token and the chat, sends you a first message and keeps both encrypted. It also takes <code>discord</code>, <code>slack</code>, <code>ntfy</code> and <code>webhook</code>.</p>
+<pre><code>nginr notify add telegram
+<span class="out">Token of the bot, from @BotFather (stays hidden): &lt;your bot token&gt;
+Number of the chat (stays hidden): &lt;your chat number&gt;</span></code></pre>
+<p>It asks for both one after the other, sends you a first message and keeps them encrypted. It also takes <code>discord</code>, <code>slack</code>, <code>ntfy</code> and <code>webhook</code>.</p>
 <pre><code>nginr notify list
 nginr notify test
 nginr notify remove telegram</code></pre>
@@ -1115,6 +1117,7 @@ nginr notify remove telegram</code></pre>
 }</code></pre>
 <p>It also takes <code>discord</code>, <code>slack</code>, <code>ntfy</code> and <code>webhook</code>, each with an address. After <code>nginr reload</code> send a test with <code>nginr notify test</code>.</p>
 </div></div>
+<p>For the number of the chat, write to your bot once and open <code>https://api.telegram.org/bot&lt;your bot token&gt;/getUpdates</code>. It is the <code>id</code> under <code>chat</code>.</p>
 <details id="notify-choose-what-you-hear"><summary>Choose what you hear</summary>
 <div class="either"><div data-how="Command"><p class="by"><b>By command</b></p>
 <pre><code>nginr notify add discord \

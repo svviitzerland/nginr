@@ -60,6 +60,8 @@ window.nginrAt = document.currentScript.src;
     'your tunnel key': how => (how === 'Nginrfile' ? MADE : 'from `nginr tunnel add`'),
     'your agent key': () => MADE,
     'your AI key': () => 'from `nginr ai key web`',
+    'your bot token': () => 'from @BotFather',
+    'your chat number': () => 'from `getUpdates`, see below',
     'your password hash': () => 'from `nginr hash-password`',
   };
   const VARIABLES = {
@@ -67,7 +69,7 @@ window.nginrAt = document.currentScript.src;
     HETZNER_TOKEN: 'from your Hetzner account',
     OPENAI_API_KEY: 'from OpenAI',
     BOT_TOKEN: 'from @BotFather',
-    CHAT_ID: 'of your chat',
+    CHAT_ID: 'from `getUpdates`, see below',
     DISCORD_WEBHOOK: 'from the settings of your channel',
     CROWDSEC_KEY: 'from `cscli bouncers add nginr`',
     TUNNEL_KEY: 'from `openssl rand -hex 32`',
@@ -114,7 +116,7 @@ window.nginrAt = document.currentScript.src;
     return from;
   };
   window.copied = (b, code) => {
-    const open = [...code.querySelectorAll('.fill')];
+    const open = [...code.querySelectorAll('.fill')].filter(f => !f.closest('.out'));
     const mine = open.find(f => f.textContent.startsWith('<'));
     b.textContent = mine ? `Copied, now put in ${mine.textContent.slice(1, -1)}` : 'Copied';
     b.classList.add('done');
@@ -146,7 +148,10 @@ window.nginrAt = document.currentScript.src;
     if (!b) return;
     const code = b.parentElement.querySelector('code');
     if (!code || !navigator.clipboard) return;
-    navigator.clipboard.writeText(code.innerText.trim()).then(() => window.copied(b, code));
+    // what the terminal asks is not part of the command
+    const c = code.cloneNode(true);
+    c.querySelectorAll('.out').forEach(o => o.remove());
+    navigator.clipboard.writeText(c.textContent.trim()).then(() => window.copied(b, code));
   });
 
   // docs: section menu on small screens

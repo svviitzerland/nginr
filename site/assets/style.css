@@ -302,6 +302,8 @@ footer { position: relative; padding: 40px 0 0; overflow: hidden; }
 .prose a { color: var(--rust); }
 .prose :not(pre) > code { background: var(--raise); border-radius: 6px; padding: 2px 6px; font-size: 0.84em; white-space: nowrap; }
 .prose pre { position: relative; margin-top: 16px; padding: 18px 22px; background: var(--panel); border-radius: 16px; font-size: 13.5px; line-height: 1.7; tab-size: 4; }
+/* what the terminal says */
+.out { color: var(--muted); }
 /* what is about AI is blue */
 .prose .of-ai, .use.ice { --rust: var(--ice); --rust-deep: #c6e7f4; --rust-wash: #2b4552; --from: #1b2e37; }
 .prose .of-ai .flag { color: var(--on-ice); }
