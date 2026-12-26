@@ -194,7 +194,9 @@ where
     if let Some((s, cfg, method, proto)) = &span {
         crate::otlp::end(s, cfg, method, &host, proto, &resp, &ctx);
     }
-    if let (Some(log), Some(s)) = (&site.log, &snapshot) {
+    if let (Some(log), Some(s)) = (&site.log, &snapshot)
+        && !ctx.quiet
+    {
         let hdr = |h: header::HeaderName| {
             s.headers()
                 .get(h)

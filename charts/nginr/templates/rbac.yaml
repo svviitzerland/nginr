@@ -12,7 +12,7 @@ metadata:
 {{- end }}
 {{- define "nginr.rules" }}
   - apiGroups: [""]
-    resources: [services, secrets]
+    resources: [services, secrets, configmaps]
     verbs: [get, list, watch]
   - apiGroups: [discovery.k8s.io]
     resources: [endpointslices]
@@ -24,10 +24,10 @@ metadata:
     resources: [ingresses/status]
     verbs: [patch]
   - apiGroups: [gateway.networking.k8s.io]
-    resources: [gateways, httproutes, grpcroutes, tlsroutes, tcproutes, udproutes, referencegrants]
+    resources: [gateways, httproutes, grpcroutes, tlsroutes, tcproutes, udproutes, referencegrants, backendtlspolicies, listenersets]
     verbs: [get, list, watch]
   - apiGroups: [gateway.networking.k8s.io]
-    resources: [gateways/status, httproutes/status, grpcroutes/status, tlsroutes/status, tcproutes/status, udproutes/status]
+    resources: [gateways/status, httproutes/status, grpcroutes/status, tlsroutes/status, tcproutes/status, udproutes/status, backendtlspolicies/status, listenersets/status]
     verbs: [patch]
 {{- end }}
 apiVersion: rbac.authorization.k8s.io/v1

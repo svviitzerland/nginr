@@ -145,6 +145,8 @@ enum Kind {
     Service,
     Slice,
     Secret,
+    /// For headers, and authorities of apps.
+    Config,
     // of the Gateway API, which not every cluster has
     Namespace,
     Class,
@@ -155,14 +157,17 @@ enum Kind {
     Tcp,
     Udp,
     Grant,
+    Trust,
+    Set,
 }
 
 impl Kind {
-    const ALL: [Kind; 13] = [
+    const ALL: [Kind; 16] = [
         Kind::Ingress,
         Kind::Service,
         Kind::Slice,
         Kind::Secret,
+        Kind::Config,
         Kind::Namespace,
         Kind::Class,
         Kind::Gateway,
@@ -172,6 +177,8 @@ impl Kind {
         Kind::Tcp,
         Kind::Udp,
         Kind::Grant,
+        Kind::Trust,
+        Kind::Set,
     ];
 
     fn name(self) -> &'static str {
@@ -180,6 +187,7 @@ impl Kind {
             Kind::Service => "Service",
             Kind::Slice => "EndpointSlice",
             Kind::Secret => "Secret",
+            Kind::Config => "ConfigMap",
             Kind::Namespace => "Namespace",
             Kind::Class => "GatewayClass",
             Kind::Gateway => "Gateway",
@@ -189,6 +197,8 @@ impl Kind {
             Kind::Tcp => "TCPRoute",
             Kind::Udp => "UDPRoute",
             Kind::Grant => "ReferenceGrant",
+            Kind::Trust => "BackendTLSPolicy",
+            Kind::Set => "ListenerSet",
         }
     }
 
@@ -196,6 +206,7 @@ impl Kind {
         match self {
             Kind::Ingress => "ingresses".into(),
             Kind::Class => "gatewayclasses".into(),
+            Kind::Trust => "backendtlspolicies".into(),
             k => format!("{}s", k.name().to_ascii_lowercase()),
         }
     }
@@ -219,7 +230,7 @@ impl Kind {
         let api = match self {
             Kind::Ingress => "/apis/networking.k8s.io/v1".to_string(),
             Kind::Slice => "/apis/discovery.k8s.io/v1".into(),
-            Kind::Service | Kind::Secret | Kind::Namespace => "/api/v1".into(),
+            Kind::Service | Kind::Secret | Kind::Config | Kind::Namespace => "/api/v1".into(),
             k => format!("{}/{version}", k.group().unwrap_or("")),
         };
         let ns = ns.map(|n| format!("/namespaces/{n}")).unwrap_or_default();
@@ -233,6 +244,8 @@ impl Kind {
             Kind::Secret => {
                 "&fieldSelector=type%21%3Dhelm.sh%2Frelease.v1%2Ctype%21%3Dkubernetes.io%2Fservice-account-token"
             }
+            // the same one in every namespace
+            Kind::Config => "&fieldSelector=metadata.name%21%3Dkube-root-ca.crt",
             _ => "",
         }
     }
@@ -406,7 +419,8 @@ struct Stream {
     name: String,
     address: String,
     sni: Option<String>,
-    proxy: Node,
+    /// `proxy` or `close`, and `tls` if that ends here.
+    nodes: Vec<Node>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -613,7 +627,10 @@ fn compile(all: &Found, snippets: &Snippets, ports: (u16, u16)) -> Vec<SiteBlock
             }
         }
         let tls = rules.iter().map(|r| &r.tls).find(|t| **t != Tls::None);
-        let ca = rules.iter().find_map(|r| r.client_ca.as_ref());
+        // if one path needs a certificate, the handshake does
+        let mut ca = rules.iter().filter_map(|r| r.client_ca.as_ref());
+        let first = ca.clone().next();
+        let ca = ca.find(|(_, m)| *m == "require_and_verify").or(first);
         if !site.iter().any(|n| n.name == "tls") {
             let ask = ca.map(|(p, mode)| {
                 let p = p.to_string_lossy();
@@ -646,16 +663,16 @@ fn compile(all: &Found, snippets: &Snippets, ports: (u16, u16)) -> Vec<SiteBlock
     }
 
     let mut layer4: BTreeMap<&str, Vec<Node>> = BTreeMap::new();
+    let mut had = std::collections::HashSet::new();
     for s in &all.streams {
-        let of = layer4.entry(&s.address).or_default();
-        let n = match &s.sni {
-            Some(h) => block("sni", &[h], vec![s.proxy.clone()]),
-            None => s.proxy.clone(),
-        };
         // the older one has it
-        let same = |o: &Node| o.name == n.name && (n.name == "proxy" || o.args == n.args);
-        if !of.iter().any(same) {
-            of.push(n);
+        if !had.insert((&s.address, &s.sni)) {
+            continue;
+        }
+        let of = layer4.entry(&s.address).or_default();
+        match &s.sni {
+            Some(h) => of.push(block("sni", &[h], s.nodes.clone())),
+            None => of.extend(s.nodes.iter().cloned()),
         }
     }
     for (at, nodes) in layer4 {
@@ -925,7 +942,7 @@ async fn mirror_once(
         .await?;
         let l = whole(l).await?;
         for v in l["items"].as_array().into_iter().flatten() {
-            all.insert(key(v), slim(v.clone()));
+            all.insert(key(v), slim(kind, v.clone()));
         }
         match l["metadata"]["continue"].as_str() {
             Some(c) if !c.is_empty() => {
@@ -988,7 +1005,7 @@ async fn mirror_once(
                 let of = now.all.entry(kind).or_default();
                 match ev["type"].as_str() {
                     Some("ADDED" | "MODIFIED") => {
-                        let new = slim(v.clone());
+                        let new = slim(kind, v.clone());
                         // much of what changes is not about us
                         changed |= of.get(&key(v)) != Some(&new);
                         of.insert(key(v), new);
@@ -1031,7 +1048,16 @@ async fn version_of(sh: &Shared, kind: Kind, group: &str) -> Result<String, Stri
 
 /// Without what changes all the time and is never looked at. Of a Secret only what nginr
 /// can use stays in memory.
-fn slim(mut v: Value) -> Value {
+fn slim(kind: Kind, mut v: Value) -> Value {
+    if kind == Kind::Config {
+        // dashboards and scripts, which are large and nothing for a header
+        if let Some(d) = v["data"].as_object_mut() {
+            d.retain(|k, v| k == "ca.crt" || v.as_str().is_some_and(|v| v.len() < 8192));
+        }
+        if let Some(o) = v.as_object_mut() {
+            o.remove("binaryData");
+        }
+    }
     if let Some(m) = v["metadata"].as_object_mut() {
         m.remove("managedFields");
         m.remove("resourceVersion");
@@ -1052,16 +1078,23 @@ async fn apply(
     let now = server.current.load_full();
     let dir = now.global.storage.join("kubernetes");
     let port = (now.global.http_port, now.global.https_port);
-    let (mut found, mut errors, status) = {
+    let (mut found, mut errors, notes, status) = {
         let c = sh.now.lock();
         let shared = share::take(&c, &now.global.storage);
-        let (rules, mut errors) = ingress::rules(&c, &sh.cfg, &dir);
+        let ingress::Found {
+            rules,
+            mut streams,
+            mut errors,
+            mut notes,
+        } = ingress::found(&c, &sh.cfg, &dir, port.1);
         let g = gateway::found(&c, &sh.cfg, &dir);
         errors.extend(g.errors);
+        notes.extend(g.notes);
+        streams.extend(g.streams);
         *sh.ports.lock() = g.ports;
         let mut found = Found {
             rules,
-            streams: g.streams,
+            streams,
             shared,
         };
         found.rules.extend(g.rules);
@@ -1073,7 +1106,7 @@ async fn apply(
             let ours = ingress::ours(&c, &sh.cfg).into_iter();
             status.extend(ours.map(|(k, _)| (Kind::Ingress, k.clone(), at.clone())));
         }
-        (found, errors, status)
+        (found, errors, notes, status)
     };
     let current = |new: &Found| {
         FOUND.lock().same(new) && now.containers == crate::docker::version() + version()
@@ -1093,6 +1126,10 @@ async fn apply(
     for e in errors.iter().filter(|e| !told.contains(e)) {
         tracing::error!("kubernetes: {e}");
     }
+    for n in notes.iter().filter(|n| !told.contains(n)) {
+        tracing::info!("kubernetes: {n}");
+    }
+    errors.extend(notes);
     *told = errors;
     if current(&found) {
         SERVED.store(true, Ordering::Release);

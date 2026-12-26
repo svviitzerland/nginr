@@ -1,11 +1,12 @@
-//! The Gateway API: GatewayClass, Gateway, HTTPRoute, GRPCRoute, TLSRoute, TCPRoute and
-//! UDPRoute, with ReferenceGrants. nginr serves all Gateways of its classes itself, it does
+//! The Gateway API: GatewayClass, Gateway, ListenerSet, HTTPRoute, GRPCRoute, TLSRoute, TCPRoute
+//! and UDPRoute, with BackendTLSPolicies and ReferenceGrants. nginr serves all Gateways of its classes itself, it does
 //! not start servers for them. What became of each object is written into its status.
 
-use super::ingress::{Cors, Share, weigh};
-use super::{Cfg, Cluster, Key, Kind, Rule, Stream, Tls, block, born, files, nobody, node, set};
+use super::ingress::{Common, Cors, Share, weigh};
+use super::{Cfg, Cluster, Key, Kind, Rule, Stream, Tls, block, born, files, nobody, set};
 use crate::config::parser::Node;
 use serde_json::{Value, json};
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
 const GROUP: &str = "gateway.networking.k8s.io";
@@ -25,21 +26,39 @@ pub(super) struct Found {
     pub streams: Vec<Stream>,
     pub status: Vec<Status>,
     /// What listeners want to be reached at.
-    pub ports: std::collections::BTreeSet<(u16, &'static str)>,
+    pub ports: BTreeSet<(u16, &'static str)>,
     pub errors: Vec<String>,
+    pub notes: Vec<String>,
+    /// Services that routes lead to, and the Gateway of each.
+    used: BTreeSet<(Key, Key)>,
+}
+
+/// What the parts of this file look things up in.
+struct Env<'a> {
+    c: &'a Cluster,
+    cfg: &'a Cfg,
+    dir: &'a Path,
+    trust: Trust,
 }
 
 struct Listener<'a> {
     gateway: &'a Key,
+    /// Of the Gateway.
     born: &'a str,
+    /// The Gateway or a ListenerSet.
+    owner: (Kind, &'a Key),
     name: &'a str,
     port: u16,
     protocol: &'a str,
     host: Option<String>,
     from: &'a Value,
     kinds: Vec<Kind>,
-    /// None if it can not be used.
-    tls: Option<Tls>,
+    /// None if it can not be used. With several certificates each name has the one for it.
+    tls: Option<Vec<Tls>>,
+    /// Who may connect at all.
+    client_ca: Option<(std::path::PathBuf, &'static str)>,
+    /// What nginr shows to apps that want a certificate.
+    client: Option<Tls>,
     attached: usize,
     conditions: Vec<Value>,
 }
@@ -96,20 +115,199 @@ fn granted(c: &Cluster, from: (Kind, &str), to: (&str, &str, &str)) -> bool {
         })
 }
 
+/// The certificate of a listener, or why there is none, in the words of the Gateway API and
+/// in ours.
+fn certificate(e: &Env, from: (Kind, &str), r: &Value) -> Result<Tls, (&'static str, String)> {
+    const BAD: &str = "InvalidCertificateRef";
+    let ns = r["namespace"].as_str().unwrap_or(from.1);
+    let name = text(r, "name");
+    let kind = r["kind"].as_str().unwrap_or("Secret");
+    if kind != "Secret" || !text(r, "group").is_empty() {
+        return Err((BAD, format!("{kind} is no Secret")));
+    }
+    if !granted(e.c, from, ("Secret", ns, name)) {
+        let e = format!("{ns} has no ReferenceGrant for the secret {name}");
+        return Err(("RefNotPermitted", e));
+    }
+    let s = e.c.get(Kind::Secret, ns, name);
+    let s = s.ok_or_else(|| (BAD, format!("no secret {ns}/{name}")))?;
+    files(e.dir, s)
+        .and_then(|t| super::usable_files(&t).map(|()| t))
+        .map_err(|e| (BAD, format!("the secret {name} {e}")))
+}
+
+/// Authorities in one file, from the `ca.crt` of ConfigMaps and Secrets. What is wrong comes
+/// beside those that are good.
+type Authorities = (Vec<String>, Option<(&'static str, String)>);
+
+fn authorities(e: &Env, from: (Kind, &str), all: &Value) -> Authorities {
+    let (mut good, mut wrong) = (Vec::new(), None);
+    for r in list(all) {
+        let ns = r["namespace"].as_str().unwrap_or(from.1);
+        let (kind, name) = (text(r, "kind"), text(r, "name"));
+        let of = match kind {
+            "ConfigMap" if text(r, "group").is_empty() => Kind::Config,
+            "Secret" if text(r, "group").is_empty() => Kind::Secret,
+            _ => {
+                wrong = Some(("InvalidKind", format!("{kind} holds no authority")));
+                continue;
+            }
+        };
+        if !granted(e.c, from, (kind, ns, name)) {
+            let e = format!("{ns} has no ReferenceGrant for {name}");
+            wrong = Some(("RefNotPermitted", e));
+            continue;
+        }
+        let v = e.c.get(of, ns, name);
+        let pem = v.and_then(|v| match of {
+            Kind::Config => v["data"]["ca.crt"].as_str().map(str::to_string),
+            _ => super::text(v, "ca.crt"),
+        });
+        let made = pem.ok_or(format!("{kind} {ns}/{name} has no ca.crt"));
+        let made = made.and_then(|pem| {
+            let f = super::file(e.dir, &pem, "ca")?;
+            let certs = crate::tls::client_auth::read_certs(&f.to_string_lossy())?;
+            crate::tls::client_auth::roots(&certs).map(|_| pem)
+        });
+        match made {
+            Ok(pem) => good.push(pem),
+            Err(e) => wrong = Some(("InvalidCACertificateRef", e)),
+        }
+    }
+    (good, wrong)
+}
+
+/// How pods are asked over TLS, by the BackendTLSPolicies.
+#[derive(Default)]
+struct Trust {
+    /// By service and the name of its port, or any port. None if the policy can not be used,
+    /// and then nothing is sent there.
+    of: BTreeMap<(Key, Option<String>), Option<Vec<Node>>>,
+    all: Vec<(Key, Vec<Key>, Vec<Value>)>,
+}
+
+impl Trust {
+    fn read(e: &Env, errors: &mut Vec<String>) -> Trust {
+        let mut t = Trust::default();
+        let mut all: Vec<_> = e.c.of(Kind::Trust).collect();
+        all.sort_by_key(|(k, v)| (born(v), *k));
+        for (k, v) in all {
+            let made = Trust::one(e, k, v);
+            let (nodes, refs) = (made.0, made.1);
+            let mut accepted = match &nodes {
+                Ok(_) => Ok(()),
+                Err(e) => Err(e.clone()),
+            };
+            let mut services = Vec::new();
+            for r in list(&v["spec"]["targetRefs"]) {
+                if text(r, "kind") != "Service" || !text(r, "group").is_empty() {
+                    continue;
+                }
+                let service = (k.0.clone(), text(r, "name").to_string());
+                services.push(service.clone());
+                let at = (service, r["sectionName"].as_str().map(str::to_string));
+                match t.of.entry(at) {
+                    std::collections::btree_map::Entry::Vacant(at) => {
+                        at.insert(nodes.as_ref().ok().cloned());
+                    }
+                    _ => accepted = Err(("Conflicted", "an older policy is for the same".into())),
+                }
+            }
+            if let Err((_, e)) = &accepted {
+                errors.push(format!("{}/{}: {e}", k.0, k.1));
+            } else if let Some((_, e)) = &refs {
+                errors.push(format!("{}/{}: {e}", k.0, k.1));
+            }
+            let accepted = match accepted {
+                Ok(()) => condition("Accepted", true, "Accepted", "", v),
+                Err((why, e)) => condition("Accepted", false, why, &e, v),
+            };
+            let refs = match refs {
+                None => condition("ResolvedRefs", true, "ResolvedRefs", "", v),
+                Some((why, e)) => condition("ResolvedRefs", false, why, &e, v),
+            };
+            t.all.push((k.clone(), services, vec![accepted, refs]));
+        }
+        t
+    }
+
+    #[allow(clippy::type_complexity)]
+    fn one(
+        e: &Env,
+        k: &Key,
+        v: &Value,
+    ) -> (
+        Result<Vec<Node>, (&'static str, String)>,
+        Option<(&'static str, String)>,
+    ) {
+        let how = &v["spec"]["validation"];
+        let mut out = vec![set("tls_server_name", &[text(how, "hostname")])];
+        let names = list(&how["subjectAltNames"]).map(|n| match text(n, "type") {
+            "URI" => text(n, "uri"),
+            _ => text(n, "hostname"),
+        });
+        let names: Vec<&str> = names.filter(|n| !n.is_empty()).collect();
+        if !names.is_empty() {
+            out.push(set("tls_verify_names", &names));
+        }
+        if let Some(known) = how["wellKnownCACertificates"]
+            .as_str()
+            .filter(|k| !k.is_empty())
+        {
+            return match known {
+                "System" => (Ok(out), None),
+                o => (
+                    Err(("Invalid", format!("there are no authorities {o}"))),
+                    None,
+                ),
+            };
+        }
+        let (good, mut wrong) = authorities(e, (Kind::Trust, &k.0), &how["caCertificateRefs"]);
+        if let Some(w) = wrong.as_mut().filter(|w| w.0 == "RefNotPermitted") {
+            w.0 = "InvalidCACertificateRef";
+        }
+        if good.is_empty() {
+            let e = "it has no authority that can be used".to_string();
+            return (Err(("NoValidCACertificate", e)), wrong);
+        }
+        match super::file(e.dir, &good.join("\n"), "ca") {
+            Ok(f) => {
+                out.push(set("tls_trust_pool", &["file", &f.to_string_lossy()]));
+                (Ok(out), wrong)
+            }
+            Err(e) => (Err(("Invalid", e)), wrong),
+        }
+    }
+
+    /// For a port of a service. The outer None if no policy is about it.
+    fn get(&self, ns: &str, name: &str, port: &str) -> Option<&Option<Vec<Node>>> {
+        let at = |p: Option<&str>| {
+            let k = ((ns.to_string(), name.to_string()), p.map(str::to_string));
+            self.of.get(&k)
+        };
+        at(Some(port)).or_else(|| at(None))
+    }
+}
+
+/// The listeners of a Gateway, or of a ListenerSet `k` that belongs to one.
 fn listeners<'a>(
-    c: &Cluster,
-    k: &'a Key,
-    g: &'a Value,
-    dir: &Path,
+    e: &Env,
+    (gateway, g): (&'a Key, &'a Value),
+    owner: (Kind, &'a Key),
+    v: &'a Value,
+    out: &mut Vec<Listener<'a>>,
     errors: &mut Vec<String>,
-) -> Vec<Listener<'a>> {
-    let mut out: Vec<Listener> = Vec::new();
-    for l in list(&g["spec"]["listeners"]) {
+) {
+    let k = owner.1;
+    let show = &g["spec"]["tls"]["backend"]["clientCertificateRef"];
+    let show = (!show.is_null()).then(|| certificate(e, (Kind::Gateway, &gateway.0), show));
+    let show = show.and_then(Result::ok);
+    for l in list(&v["spec"]["listeners"]) {
         let protocol = l["protocol"].as_str().unwrap_or("");
         let mode = l["tls"]["mode"].as_str().unwrap_or("Terminate");
         let can = match (protocol, mode) {
             ("HTTP", _) | ("HTTPS", "Terminate") => vec![Kind::Http, Kind::Grpc],
-            ("TLS", "Passthrough") => vec![Kind::Tls],
+            ("TLS", "Passthrough" | "Terminate") => vec![Kind::Tls],
             ("TCP", _) => vec![Kind::Tcp],
             ("UDP", _) => vec![Kind::Udp],
             _ => vec![],
@@ -132,36 +330,57 @@ fn listeners<'a>(
 
         // its certificate
         let mut refs = (true, "ResolvedRefs", String::new());
-        let mut tls = Some(Tls::None);
+        let mut tls = Some(vec![Tls::None]);
+        let ends = protocol == "HTTPS" || protocol == "TLS" && mode == "Terminate";
+        if ends {
+            let all = l["tls"]["certificateRefs"].as_array();
+            let mut good = Vec::new();
+            for r in all.into_iter().flatten() {
+                match certificate(e, (owner.0, &k.0), r) {
+                    Ok(t) => good.push(t),
+                    Err((why, e)) => refs = (false, why, e),
+                }
+            }
+            if all.is_none_or(Vec::is_empty) {
+                match l["tls"]["options"][CERTIFICATE] == "auto" {
+                    true => good.push(Tls::Auto),
+                    false => {
+                        let e = "it names no certificate".to_string();
+                        refs = (false, "InvalidCertificateRef", e);
+                    }
+                }
+            }
+            tls = Some(good).filter(|g| !g.is_empty());
+        }
+        let mut client_ca = None;
         if protocol == "HTTPS" {
-            let r = &l["tls"]["certificateRefs"][0];
-            let ns = r["namespace"].as_str().unwrap_or(&k.0);
-            let name = r["name"].as_str().unwrap_or("");
-            let kind = r["kind"].as_str().unwrap_or("Secret");
-            let made = if r.is_null() && l["tls"]["options"][CERTIFICATE] == "auto" {
-                Ok(Tls::Auto)
-            } else if r.is_null() {
-                Err(("InvalidCertificateRef", "it names no certificate".into()))
-            } else if kind != "Secret" || !r["group"].as_str().unwrap_or("").is_empty() {
-                Err(("InvalidCertificateRef", format!("{kind} is no Secret")))
-            } else if !granted(c, (Kind::Gateway, &k.0), ("Secret", ns, name)) {
-                let e = format!("{ns} has no ReferenceGrant for the secret {name}");
-                Err(("RefNotPermitted", e))
-            } else {
-                match c.get(Kind::Secret, ns, name) {
-                    None => Err(("InvalidCertificateRef", format!("no secret {ns}/{name}"))),
-                    Some(s) => files(dir, s)
-                        .and_then(|t| super::usable_files(&t).map(|()| t))
-                        .map_err(|e| ("InvalidCertificateRef", format!("the secret {name} {e}"))),
-                }
-            };
-            tls = match made {
-                Ok(t) => Some(t),
-                Err((why, e)) => {
+            let front = &g["spec"]["tls"]["frontend"];
+            let one = list(&front["perPort"]).find(|p| p["port"] == l["port"]);
+            let one = one.map_or(&front["default"], |p| &p["tls"]);
+            let how = &one["validation"];
+            if how.is_object() {
+                let from = (Kind::Gateway, &*gateway.0);
+                let (good, wrong) = authorities(e, from, &how["caCertificateRefs"]);
+                if let Some((why, e)) = wrong {
+                    let why = match why {
+                        "InvalidKind" => "InvalidCACertificateKind",
+                        o => o,
+                    };
                     refs = (false, why, e);
-                    None
                 }
-            };
+                let f = super::file(e.dir, &good.join("\n"), "ca");
+                match f {
+                    // that lets everybody in, also with a certificate made for somebody else
+                    _ if how["mode"] == "AllowInsecureFallback" => {
+                        let e = "nginr can not do the mode AllowInsecureFallback".to_string();
+                        refs = (false, "InvalidCACertificateRef", e);
+                        tls = None;
+                    }
+                    Ok(f) if !good.is_empty() => client_ca = Some((f, "require_and_verify")),
+                    // nobody gets in rather than everybody
+                    _ => tls = None,
+                }
+            }
         }
         if let Some(a) = asked
             && a.len() > kinds.len()
@@ -175,7 +394,11 @@ fn listeners<'a>(
         }
         let clash = out
             .iter()
-            .find(|o| o.port == port && (o.protocol == "UDP") == (protocol == "UDP"))
+            .find(|o| {
+                o.gateway == gateway
+                    && o.port == port
+                    && (o.protocol == "UDP") == (protocol == "UDP")
+            })
             .filter(|o| {
                 // both say in the TLS hello which one is meant
                 let named = |p: &str| matches!(p, "HTTPS" | "TLS");
@@ -183,11 +406,8 @@ fn listeners<'a>(
                 !same || o.host == host
             });
         let accepted = if can.is_empty() {
-            let why = match protocol {
-                "TLS" => "UnsupportedValue",
-                _ => "UnsupportedProtocol",
-            };
-            Some((why, format!("nginr can not do {protocol} with {mode}")))
+            let e = format!("nginr can not do {protocol} with {mode}");
+            Some(("UnsupportedProtocol", e))
         } else if let Some(o) = clash {
             let why = match o.protocol == protocol {
                 true => "HostnameConflict",
@@ -215,21 +435,22 @@ fn listeners<'a>(
         }
         let (why, text) = accepted.clone().unwrap_or(("Accepted", String::new()));
         let mut conditions = vec![
-            condition("Accepted", accepted.is_none(), why, &text, g),
+            condition("Accepted", accepted.is_none(), why, &text, v),
             condition(
                 "Programmed",
                 good,
                 if good { "Programmed" } else { "Invalid" },
                 "",
-                g,
+                v,
             ),
-            condition("ResolvedRefs", refs.0, refs.1, &refs.2, g),
+            condition("ResolvedRefs", refs.0, refs.1, &refs.2, v),
         ];
         if why.ends_with("Conflict") {
-            conditions.push(condition("Conflicted", true, why, &text, g));
+            conditions.push(condition("Conflicted", true, why, &text, v));
         }
         out.push(Listener {
-            gateway: k,
+            gateway,
+            owner,
             born: born(g),
             name,
             port,
@@ -238,20 +459,27 @@ fn listeners<'a>(
             from: &l["allowedRoutes"]["namespaces"],
             kinds: if accepted.is_none() { kinds } else { vec![] },
             tls,
+            client_ca,
+            client: show.clone(),
             attached: 0,
             conditions,
         });
     }
-    out
 }
 
 fn allowed(c: &Cluster, l: &Listener, ns: &str) -> bool {
-    match l.from["from"].as_str().unwrap_or("Same") {
+    selects(c, l.from, "Same", &l.owner.1.0, ns)
+}
+
+/// Whether `from`, which belongs to something in `home`, takes objects of `ns`.
+fn selects(c: &Cluster, from: &Value, or: &str, home: &str, ns: &str) -> bool {
+    match from["from"].as_str().unwrap_or(or) {
         "All" => true,
+        "None" => false,
         "Selector" => {
             let of = c.get(Kind::Namespace, "", ns);
             let label = |k: &str| of.and_then(|n| n["metadata"]["labels"][k].as_str());
-            let s = &l.from["selector"];
+            let s = &from["selector"];
             let all = s["matchLabels"].as_object().into_iter().flatten();
             of.is_some()
                 && all.into_iter().all(|(k, v)| label(k) == v.as_str())
@@ -267,67 +495,94 @@ fn allowed(c: &Cluster, l: &Listener, ns: &str) -> bool {
                     }
                 })
         }
-        _ => ns == l.gateway.0,
+        _ => ns == home,
     }
 }
 
-/// The pods a rule sends to, with what is wrong. A backend that can not be used gets its
-/// share of the requests all the same if there are others, and they take it.
-struct Backends {
-    shares: Vec<Share>,
+/// A service as a route names it.
+struct Backend {
+    ups: Vec<String>,
     scheme: &'static str,
-    /// The reason in the words of the Gateway API, and in ours.
-    wrong: Option<(&'static str, String)>,
-    any: bool,
+    /// Options for TLS to it.
+    tls: Vec<Node>,
+    /// Its policy can not be used, so nothing is sent there.
+    shut: bool,
 }
 
-fn backends(c: &Cluster, cfg: &Cfg, kind: Kind, ns: &str, rule: &Value) -> Backends {
-    let mut b = Backends {
-        shares: Vec::new(),
-        scheme: if kind == Kind::Grpc { "h2c://" } else { "" },
-        wrong: None,
-        any: false,
+/// The reason in the words of the Gateway API, and in ours.
+type Wrong = (&'static str, String);
+
+fn backend(e: &Env, kind: Kind, ns: &str, r: &Value) -> Result<Backend, Wrong> {
+    let at = r["namespace"].as_str().unwrap_or(ns);
+    let name = text(r, "name");
+    let what = r["kind"].as_str().unwrap_or("Service");
+    if what != "Service" || !text(r, "group").is_empty() {
+        return Err(("InvalidKind", format!("{what} is no Service")));
+    }
+    if !granted(e.c, (kind, ns), ("Service", at, name)) {
+        let e = format!("{at} has no ReferenceGrant for the service {name}");
+        return Err(("RefNotPermitted", e));
+    }
+    let service = json!({"service": {"name": name, "port": {"number": r["port"]}}});
+    let ups = e.c.upstreams(at, &service, e.cfg.external);
+    let ups = ups.map_err(|e| ("BackendNotFound", e))?;
+    let s = e.c.get(Kind::Service, at, name);
+    let port = s.and_then(|s| list(&s["spec"]["ports"]).find(|p| p["port"] == r["port"]));
+    let port = port.unwrap_or(&Value::Null);
+    let h2 = kind == Kind::Grpc || port["appProtocol"] == "kubernetes.io/h2c";
+    let mut b = Backend {
+        ups,
+        scheme: if h2 { "h2c://" } else { "" },
+        tls: Vec::new(),
+        shut: false,
     };
-    for r in list(&rule["backendRefs"]) {
-        let at = r["namespace"].as_str().unwrap_or(ns);
-        let name = r["name"].as_str().unwrap_or("");
-        let what = r["kind"].as_str().unwrap_or("Service");
-        let made = if what != "Service" || !r["group"].as_str().unwrap_or("").is_empty() {
-            Err(("InvalidKind", format!("{what} is no Service")))
-        } else if !granted(c, (kind, ns), ("Service", at, name)) {
-            let e = format!("{at} has no ReferenceGrant for the service {name}");
-            Err(("RefNotPermitted", e))
-        } else {
-            let service = json!({"service": {"name": name, "port": {"number": r["port"]}}});
-            let ups = c.upstreams(at, &service, cfg.external);
-            ups.map_err(|e| ("BackendNotFound", e))
-        };
-        match made {
-            Ok(ups) => {
-                b.any = true;
-                b.shares
-                    .push((r["weight"].as_u64().unwrap_or(1) as u32, ups));
-                let s = c.get(Kind::Service, at, name);
-                let port =
-                    s.and_then(|s| list(&s["spec"]["ports"]).find(|p| p["port"] == r["port"]));
-                if port.is_some_and(|p| p["appProtocol"] == "kubernetes.io/h2c") {
-                    b.scheme = "h2c://";
-                }
-            }
-            Err(e) => b.wrong = b.wrong.or(Some(e)),
+    if let Some(p) = e.trust.get(at, name, text(port, "name")) {
+        b.scheme = "https://";
+        b.shut = p.is_none();
+        b.tls = p.clone().unwrap_or_default();
+        if h2 {
+            b.tls.push(set("versions", &["2"]));
         }
     }
-    b
+    Ok(b)
+}
+
+/// Everything a rule sends to, with its share and its own filters.
+fn backends<'a>(
+    e: &Env,
+    kind: Kind,
+    ns: &str,
+    rule: &'a Value,
+) -> Vec<(u32, &'a Value, Result<Backend, Wrong>)> {
+    let all = list(&rule["backendRefs"]).map(|r| {
+        let weight = r["weight"].as_u64().unwrap_or(1) as u32;
+        (weight, &r["filters"], backend(e, kind, ns, r))
+    });
+    all.collect()
+}
+
+/// What is wrong with the services a rule names, also in its filters.
+fn wrong(e: &Env, kind: Kind, ns: &str, rule: &Value) -> Option<Wrong> {
+    let of = |all: &Value| {
+        list(all).find_map(|f| {
+            let r = [&f["requestMirror"], &f["externalAuth"]];
+            let r = r.into_iter().find(|f| f.is_object())?;
+            backend(e, kind, ns, &r["backendRef"]).err()
+        })
+    };
+    let own = list(&rule["backendRefs"])
+        .find_map(|r| backend(e, kind, ns, r).err().or_else(|| of(&r["filters"])));
+    own.or_else(|| of(&rule["filters"]))
 }
 
 /// The pods as arguments of a proxy, and its options.
-fn pods(b: &Backends, scheme: &str, mut opts: Vec<Node>, name: &str) -> Option<Node> {
-    let (ups, weighted) = weigh(&b.shares);
+fn pods(shares: &[Share], scheme: &str, mut opts: Vec<Node>, name: &str) -> Option<Node> {
+    let (ups, weighted) = weigh(shares);
     if ups.is_empty() {
         return None;
     }
     opts.push(super::steady());
-    if weighted {
+    if weighted && !opts.iter().any(|o| o.name == "lb_policy") {
         opts.push(set("lb_policy", &["round_robin"]));
     }
     let to: Vec<String> = ups
@@ -338,11 +593,30 @@ fn pods(b: &Backends, scheme: &str, mut opts: Vec<Node>, name: &str) -> Option<N
         })
         .collect();
     let to: Vec<&str> = to.iter().map(String::as_str).collect();
-    let mut n = node(name, &to, None);
-    if !opts.is_empty() {
-        n.block = Some(opts);
+    Some(block(name, &to, opts))
+}
+
+/// Options for one app, with those for its connection in one block.
+fn options(b: &Backend, l: &Listener, mut opts: Vec<Node>, transport: &[Node]) -> Vec<Node> {
+    let mut all = transport.to_vec();
+    if b.scheme == "https://" {
+        all.extend(b.tls.iter().cloned());
+        if let Some(Tls::Files(c, k)) = &l.client {
+            let (c, k) = (c.to_string_lossy(), k.to_string_lossy());
+            all.push(set("tls_client_auth", &[&c, &k]));
+        }
     }
-    Some(n)
+    if !all.is_empty() {
+        opts.push(block("transport", &["http"], all));
+    }
+    opts
+}
+
+fn broken() -> Node {
+    set(
+        "respond",
+        &["*", "the backend of this route can not be used", "500"],
+    )
 }
 
 /// What has to be true of a request, and how much that says.
@@ -376,10 +650,20 @@ fn matches(kind: Kind, m: &Value) -> Result<Match, String> {
         rank: 0,
     };
     if kind == Kind::Grpc {
+        let all = m;
         let m = &m["method"];
         let (service, method) = (text(m, "service"), text(m, "method"));
         if m["type"] == "RegularExpression" {
-            return Err("nginr can not do a pattern for a method of gRPC".into());
+            let any = |s: &'_ str| if s.is_empty() { "[^/]+" } else { s }.to_string();
+            let whole = format!("^/(?:{})/(?:{})$", any(service), any(method));
+            regex::Regex::new(&whole).map_err(|e| format!("'{service}/{method}': {e}"))?;
+            out.conds.push(set("path_regexp", &[&whole]));
+            out.len = 1 + service.len() * 100 + method.len();
+            for h in list(&all["headers"]) {
+                out.conds.push(header(h)?);
+                out.rank += 1000;
+            }
+            return Ok(out);
         }
         let fine = |s: &str| {
             s.bytes()
@@ -435,15 +719,22 @@ fn matches(kind: Kind, m: &Value) -> Result<Match, String> {
     }
     for q in list(&m["queryParams"]) {
         let (name, value) = (text(q, "name"), text(q, "value"));
-        if q["type"] == "RegularExpression" || value.contains('*') || name.contains('=') {
-            return Err("nginr can not do a pattern for the query".into());
-        }
-        let one = format!("{name}={value}");
-        // of two `query` one is enough, here both have to be there
+        let one = match q["type"] == "RegularExpression" {
+            true => format!("^(?:{value})$"),
+            false => format!("^{}$", regex::escape(value)),
+        };
+        regex::Regex::new(&one).map_err(|e| format!("'{value}': {e}"))?;
+        let plain = q["type"] != "RegularExpression" && !value.contains('*') && !name.contains('=');
+        let args = match plain {
+            true => vec!["query".to_string(), format!("{name}={value}")],
+            false => vec!["query_regexp".to_string(), name.to_string(), one],
+        };
+        let args: Vec<&str> = args.iter().map(String::as_str).collect();
+        // of two with one name one is enough, here both have to be there
         out.conds
-            .push(match out.conds.iter().any(|c| c.name == "query") {
-                false => set("query", &[&one]),
-                true => block("not", &[], vec![set("not", &["query", &one])]),
+            .push(match out.conds.iter().any(|c| c.name == args[0]) {
+                false => set(args[0], &args[1..]),
+                true => block("not", &[], vec![set("not", &args)]),
             });
         out.rank += 1;
     }
@@ -469,7 +760,13 @@ fn new_prefix(prefix: &str, to: &str) -> Node {
     set("uri", &["path_regexp", &from, &format!("{to}${{rest}}")])
 }
 
-fn filters(all: &Value, prefix: &str, l: &Listener) -> Result<Filters, String> {
+fn filters(
+    e: &Env,
+    of: (Kind, &str),
+    all: &Value,
+    prefix: &str,
+    l: &Listener,
+) -> Result<Filters, String> {
     let mut f = Filters::default();
     let path = |p: &Value, nodes: &mut Vec<Node>| -> Result<(), String> {
         let to = match p["type"].as_str() {
@@ -560,10 +857,71 @@ fn filters(all: &Value, prefix: &str, l: &Listener) -> Result<Filters, String> {
                 };
                 f.nodes.extend(cors.nodes());
             }
+            "RequestMirror" => {
+                let r = &x["requestMirror"];
+                // what is wrong with it stands in the status, and the rest goes on
+                let Ok(b) = backend(e, of.0, of.1, &r["backendRef"]) else {
+                    continue;
+                };
+                let share = match (r["percent"].as_f64(), &r["fraction"]) {
+                    (Some(p), _) => p,
+                    (_, f) if f.is_object() => {
+                        let of = f["denominator"].as_f64().unwrap_or(100.0).max(1.0);
+                        f["numerator"].as_f64().unwrap_or(0.0) * 100.0 / of
+                    }
+                    _ => 100.0,
+                };
+                let share = format!("{:.4}", share.clamp(0.0, 100.0));
+                let opts = options(&b, l, vec![set("percent", &[&share])], &[]);
+                let to = pods(&[(1, b.ups.clone())], b.scheme, opts, "mirror");
+                f.nodes.extend(to.filter(|_| !b.shut));
+            }
+            "ExternalAuth" => f.nodes.push(ask(e, of, &x["externalAuth"], l)?),
             o => return Err(format!("nginr can not do the filter {o}")),
         }
     }
     Ok(f)
+}
+
+/// Another service says who gets in. If it can not be asked, nobody does.
+fn ask(e: &Env, of: (Kind, &str), r: &Value, l: &Listener) -> Result<Node, String> {
+    if r["protocol"] != "HTTP" {
+        return Err("ExternalAuth works with the protocol HTTP, not with GRPC".into());
+    }
+    if r["forwardBody"]["maxSize"].as_u64().unwrap_or(0) > 0 {
+        return Err("ExternalAuth can not send the body of a request".into());
+    }
+    let how = &r["http"];
+    let names = |k: &str| -> Vec<&str> { list(&how[k]).filter_map(Value::as_str).collect() };
+    let path = match text(how, "path") {
+        "" => "/",
+        p => p,
+    };
+    super::check_path(path, false)?;
+    let Ok(b) = backend(e, of.0, of.1, &r["backendRef"]) else {
+        return Ok(broken());
+    };
+    let mut opts = vec![
+        set("uri", &[path]),
+        set("add_path", &[]),
+        set("only_200", &[]),
+        set("method", &["{method}"]),
+        set("send_headers", &names("allowedHeaders")),
+    ];
+    let copy = names("allowedResponseHeaders");
+    if !copy.is_empty() {
+        opts.push(set("copy_headers", &copy));
+    }
+    let to = pods(
+        &[(1, b.ups.clone())],
+        b.scheme,
+        options(&b, l, opts, &[]),
+        "forward_auth",
+    );
+    Ok(match to {
+        Some(to) if !b.shut => to,
+        _ => broken(),
+    })
 }
 
 /// A time as the Gateway API writes it, `1h30m`, `10s` or `500ms`.
@@ -577,46 +935,51 @@ struct Route<'a> {
     v: &'a Value,
 }
 
-/// The rules of a route at a listener.
+/// The rules of a route at a listener. `own` is what its annotations ask for.
 fn http(
-    c: &Cluster,
-    cfg: &Cfg,
+    e: &Env,
     r: &Route,
     l: &Listener,
     host: Option<&str>,
+    own: &Common,
 ) -> Result<Vec<Rule>, String> {
     let mut out = Vec::new();
     let all = json!([{}]);
+    let of = (r.kind, &*r.key.0);
     for rule in list(&r.v["spec"]["rules"]) {
-        let b = backends(c, cfg, r.kind, &r.key.0, rule);
         let ms = rule["matches"].as_array().filter(|m| !m.is_empty());
-        if list(&rule["backendRefs"]).any(|b| list(&b["filters"]).next().is_some()) {
-            return Err("nginr can not do filters of a backend".into());
-        }
         for m in ms.unwrap_or(all.as_array().expect("written above")) {
             let m1 = matches(r.kind, m)?;
             let prefix = m["path"]["value"].as_str().unwrap_or("/");
-            let f = filters(&rule["filters"], prefix, l)?;
-            let mut nodes = f.nodes;
-            let mut opts = f.proxy;
+            let f = filters(e, of, &rule["filters"], prefix, l)?;
+            let mut nodes = [own.before.clone(), f.nodes].concat();
+            let mut opts = [own.proxy.clone(), f.proxy].concat();
+            let mut transport = own.transport.clone();
             let t = &rule["timeouts"];
-            if let Some(t) = time(&t["backendRequest"]).or(time(&t["request"])) {
-                let t = vec![set("response_header_timeout", &[t])];
-                opts.push(block("transport", &["http"], t));
+            if let Some(t) = time(&t["request"]) {
+                opts.push(set("request_timeout", &[t]));
             }
-            if let Some(n) = rule["retry"]["attempts"].as_u64() {
+            if let Some(t) = time(&t["backendRequest"]) {
+                transport.push(set("response_header_timeout", &[t]));
+            }
+            let again = &rule["retry"];
+            if again.is_object() {
+                let n = again["attempts"].as_u64().unwrap_or(1);
                 opts.push(set("lb_retries", &[&n.to_string()]));
+                let codes: Vec<String> = list(&again["codes"]).map(Value::to_string).collect();
+                if !codes.is_empty() {
+                    let codes: Vec<&str> = codes.iter().map(String::as_str).collect();
+                    opts.push(set("lb_retry_on", &codes));
+                }
+                if let Some(t) = time(&again["backoff"]) {
+                    opts.push(set("lb_backoff", &[t]));
+                }
             }
             if !f.redirect {
-                nodes.push(match pods(&b, b.scheme, opts, "reverse_proxy") {
-                    Some(p) => p,
-                    None if b.any => nobody(),
-                    None => set(
-                        "respond",
-                        &["*", "the backend of this route can not be used", "500"],
-                    ),
-                });
+                nodes.push(send(e, of, l, rule, prefix, opts, &transport)?);
             }
+            // one that fits the name, or the first
+            let certs = l.tls.as_deref().unwrap_or_default();
             out.push(Rule {
                 name: format!("{}/{}", r.key.0, r.key.1),
                 host: host.map(|h| match h.starts_with("*.") {
@@ -631,14 +994,83 @@ fn http(
                 owner: Some((l.born.to_string(), l.gateway.clone())),
                 conds: m1.conds,
                 nodes,
-                imports: Vec::new(),
-                tls: l.tls.clone().unwrap_or(Tls::None),
+                imports: own.imports.clone(),
+                tls: fitting(certs, host).cloned().unwrap_or(Tls::None),
                 http_too: false,
-                client_ca: None,
+                client_ca: l.client_ca.clone(),
             });
         }
     }
     Ok(out)
+}
+
+/// The certificate for a name, among those of a listener.
+fn fitting<'a>(all: &'a [Tls], host: Option<&str>) -> Option<&'a Tls> {
+    let (Some(host), [_, _, ..]) = (host, all) else {
+        return all.first();
+    };
+    let has = |t: &&Tls| {
+        let Tls::Files(c, _) = t else { return false };
+        let certs = crate::tls::client_auth::read_certs(&c.to_string_lossy());
+        let names = certs.ok().and_then(|c| crate::tls::names_in(&c[0]));
+        let names = names.unwrap_or_default();
+        let same = |n: &String| n == host || !host.starts_with('*') && super::wildcard(n, host);
+        names.iter().any(same)
+    };
+    all.iter().find(has).or(all.first())
+}
+
+/// The end of a rule: the apps it goes to. If they differ in more than their share, each has
+/// a way of its own.
+fn send(
+    e: &Env,
+    of: (Kind, &str),
+    l: &Listener,
+    rule: &Value,
+    prefix: &str,
+    opts: Vec<Node>,
+    transport: &[Node],
+) -> Result<Node, String> {
+    let all = backends(e, of.0, of.1, rule);
+    let some = |v: &Value| list(v).next().is_some();
+    // one that can not be used has its share taken by the others
+    let good: Vec<_> = all
+        .iter()
+        .filter_map(|(w, f, b)| Some((*w, *f, b.as_ref().ok()?)))
+        .collect();
+    let one = |shares: &[Share], b: &Backend, opts: Vec<Node>| {
+        if b.shut {
+            return broken();
+        }
+        let opts = options(b, l, opts, transport);
+        pods(shares, b.scheme, opts, "reverse_proxy").unwrap_or_else(nobody)
+    };
+    let Some((_, _, first)) = good.first() else {
+        return Ok(broken());
+    };
+    let key = |b: &Backend| (b.scheme, b.shut, format!("{:?}", b.tls));
+    let alike = good
+        .iter()
+        .all(|(_, f, b)| !some(f) && key(b) == key(first));
+    if alike {
+        let shares: Vec<Share> = good.iter().map(|(w, _, b)| (*w, b.ups.clone())).collect();
+        return Ok(one(&shares, first, opts));
+    }
+    let mut ways = Vec::new();
+    for (w, f, b) in good.iter().filter(|g| g.0 > 0) {
+        let f = filters(e, of, f, prefix, l)?;
+        let mut nodes = f.nodes;
+        if !f.redirect {
+            let opts = [opts.clone(), f.proxy].concat();
+            nodes.push(one(&[(1, b.ups.clone())], b, opts));
+        }
+        // in this order
+        ways.push(block(&w.to_string(), &[], vec![block("route", &[], nodes)]));
+    }
+    Ok(match ways.is_empty() {
+        true => nobody(),
+        false => block("split", &[], ways),
+    })
 }
 
 /// Everything the Gateway API asks for.
@@ -660,10 +1092,42 @@ pub(super) fn found(c: &Cluster, cfg: &Cfg, dir: &Path) -> Found {
     };
     let mut gateways: Vec<_> = c.of(Kind::Gateway).filter(|(_, g)| mine(g)).collect();
     gateways.sort_by_key(|(k, v)| (born(v), *k));
+    let mut e = Env {
+        c,
+        cfg,
+        dir,
+        trust: Trust::default(),
+    };
+    e.trust = Trust::read(&e, &mut f.errors);
+    let mut sets: Vec<_> = c.of(Kind::Set).collect();
+    sets.sort_by_key(|(k, v)| (born(v), *k));
     let mut ls: Vec<Listener> = Vec::new();
-    for (k, g) in &gateways {
-        ls.extend(listeners(c, k, g, dir, &mut f.errors));
+    // the Gateway, the set and whether that may add to it
+    let mut added = Vec::new();
+    for &(k, g) in &gateways {
+        listeners(&e, (k, g), (Kind::Gateway, k), g, &mut ls, &mut f.errors);
+        for &(sk, s) in &sets {
+            let p = &s["spec"]["parentRef"];
+            let is = p["name"] == *k.1
+                && p["namespace"].as_str().unwrap_or(&sk.0) == k.0
+                && p["kind"].as_str().unwrap_or("Gateway") == "Gateway"
+                && p["group"].as_str().unwrap_or(GROUP) == GROUP;
+            if !is {
+                continue;
+            }
+            let from = &g["spec"]["allowedListeners"]["namespaces"];
+            let may = selects(c, from, "None", &k.0, &sk.0);
+            if may {
+                listeners(&e, (k, g), (Kind::Set, sk), s, &mut ls, &mut f.errors);
+            }
+            added.push((k, sk, s, may));
+        }
     }
+    let owners: Vec<(Kind, &Key)> = gateways
+        .iter()
+        .map(|(k, _)| (Kind::Gateway, *k))
+        .chain(added.iter().map(|a| (Kind::Set, a.1)))
+        .collect();
 
     f.ports = ls
         .iter()
@@ -677,14 +1141,89 @@ pub(super) fn found(c: &Cluster, cfg: &Cfg, dir: &Path) -> Found {
     }
     routes.sort_by_key(|r| (born(r.v), r.key));
     for r in &routes {
-        route(c, cfg, r, &gateways, &mut ls, &mut f);
+        route(&e, r, &owners, &mut ls, &mut f);
+    }
+
+    // a policy tells about itself for each Gateway whose routes lead to its service
+    for (k, services, conditions) in &e.trust.all {
+        let Some(v) = c.get(Kind::Trust, &k.0, &k.1) else {
+            continue;
+        };
+        let theirs = |a: &&Value| a["controllerName"] != CONTROLLER;
+        let old = || list(&v["status"]["ancestors"]);
+        let mut all: Vec<Value> = old().filter(theirs).cloned().collect();
+        let mut at: Vec<&Key> = Vec::new();
+        for (s, g) in &f.used {
+            if services.contains(s) && !at.contains(&g) {
+                at.push(g);
+            }
+        }
+        // no more than fit
+        for g in at.into_iter().take(16usize.saturating_sub(all.len())) {
+            all.push(json!({
+                "ancestorRef": {"group": GROUP, "kind": "Gateway", "namespace": g.0, "name": g.1},
+                "controllerName": CONTROLLER,
+                "conditions": conditions,
+            }));
+        }
+        if !all.is_empty() || old().next().is_some() {
+            f.status
+                .push((Kind::Trust, k.clone(), json!({"ancestors": all})));
+        }
+    }
+    let told = |l: &Listener| {
+        let kinds: Vec<Value> = l
+            .kinds
+            .iter()
+            .map(|k| json!({"group": GROUP, "kind": k.name()}))
+            .collect();
+        json!({"name": l.name, "attachedRoutes": l.attached, "supportedKinds": kinds, "conditions": l.conditions})
+    };
+    let is = |l: &Listener, i: usize| l.conditions[i]["status"] == "True";
+    for (_, sk, s, may) in &added {
+        let own: Vec<&Listener> = ls.iter().filter(|l| l.owner == (Kind::Set, *sk)).collect();
+        let good = own.iter().any(|l| is(l, 1));
+        let (yes, why, text) = match (*may, own.iter().any(|l| is(l, 0))) {
+            (false, _) => (
+                false,
+                "NotAllowed",
+                "allowedListeners of the Gateway does not take it",
+            ),
+            (_, false) => (false, "ListenersNotValid", ""),
+            _ => (true, "Accepted", ""),
+        };
+        let programmed = match (good, may) {
+            (true, _) => "Programmed",
+            (_, true) => "ListenersNotValid",
+            _ => "Invalid",
+        };
+        let all: Vec<Value> = own.iter().map(|l| told(l)).collect();
+        f.status.push((
+            Kind::Set,
+            (*sk).clone(),
+            json!({
+                "conditions": [
+                    condition("Accepted", yes, why, text, s),
+                    condition("Programmed", good, programmed, "", s),
+                ],
+                "listeners": all,
+            }),
+        ));
     }
 
     for (k, g) in gateways {
-        let own: Vec<&Listener> = ls.iter().filter(|l| l.gateway == k).collect();
-        let good = own.iter().any(|l| l.conditions[1]["status"] == "True");
-        let all = own.iter().all(|l| l.conditions[0]["status"] == "True");
+        let own: Vec<&Listener> = ls
+            .iter()
+            .filter(|l| l.owner == (Kind::Gateway, k))
+            .collect();
+        let good = own.iter().any(|l| is(l, 1));
+        let all = own.iter().all(|l| is(l, 0));
         let why = if all { "Accepted" } else { "ListenersNotValid" };
+        let sets = added.iter().filter(|(g, sk, _, may)| {
+            let mut of = ls.iter().filter(|l| l.owner == (Kind::Set, *sk));
+            *g == k && *may && of.any(|l| is(l, 0))
+        });
+        let sets = sets.count();
         let at = super::reach(c, cfg);
         let at: Vec<Value> = at
             .iter()
@@ -693,73 +1232,74 @@ pub(super) fn found(c: &Cluster, cfg: &Cfg, dir: &Path) -> Found {
                 None => json!({"type": "Hostname", "value": v["hostname"]}),
             })
             .collect();
-        let of = own.iter().map(|l| {
-            let kinds: Vec<Value> = l
-                .kinds
-                .iter()
-                .map(|k| json!({"group": GROUP, "kind": k.name()}))
-                .collect();
-            json!({"name": l.name, "attachedRoutes": l.attached, "supportedKinds": kinds, "conditions": l.conditions})
-        });
+        let mut conditions = vec![
+            condition("Accepted", good || all, why, "", g),
+            condition(
+                "Programmed",
+                good,
+                if good { "Programmed" } else { "Invalid" },
+                "",
+                g,
+            ),
+        ];
+        let show = &g["spec"]["tls"]["backend"]["clientCertificateRef"];
+        if !show.is_null() {
+            conditions.push(match certificate(&e, (Kind::Gateway, &k.0), show) {
+                Ok(_) => condition("ResolvedRefs", true, "ResolvedRefs", "", g),
+                Err((why, text)) => {
+                    let why = match why {
+                        "InvalidCertificateRef" => "InvalidClientCertificateRef",
+                        o => o,
+                    };
+                    condition("ResolvedRefs", false, why, &text, g)
+                }
+            });
+        }
         f.status.push((
             Kind::Gateway,
             k.clone(),
             json!({
                 "addresses": at,
-                "conditions": [
-                    condition("Accepted", good || all, why, "", g),
-                    condition("Programmed", good, if good { "Programmed" } else { "Invalid" }, "", g),
-                ],
-                "listeners": of.collect::<Vec<_>>(),
+                "attachedListenerSets": sets,
+                "conditions": conditions,
+                "listeners": own.iter().map(|l| told(l)).collect::<Vec<_>>(),
             }),
         ));
     }
     f
 }
 
-fn route(
-    c: &Cluster,
-    cfg: &Cfg,
-    r: &Route,
-    gateways: &[(&Key, &Value)],
-    ls: &mut [Listener],
-    f: &mut Found,
-) {
+fn route(e: &Env, r: &Route, owners: &[(Kind, &Key)], ls: &mut [Listener], f: &mut Found) {
     let (ns, name) = r.key;
     let full = format!("{ns}/{name}");
     // what other controllers have written stays
     let others = list(&r.v["status"]["parents"]).filter(|p| p["controllerName"] != CONTROLLER);
     let mut parents: Vec<Value> = others.cloned().collect();
     let before = parents.len();
-    let wrong = list(&r.v["spec"]["rules"])
-        .filter_map(|x| backends(c, cfg, r.kind, ns, x).wrong)
-        .next();
+    let wrong = list(&r.v["spec"]["rules"]).find_map(|x| wrong(e, r.kind, ns, x));
     let names: Vec<String> = list(&r.v["spec"]["hostnames"])
         .filter_map(|h| Some(h.as_str()?.to_ascii_lowercase()))
         .collect();
     let mut told = None;
     for p in list(&r.v["spec"]["parentRefs"]) {
         let at = p["namespace"].as_str().unwrap_or(ns);
-        let is = p["kind"].as_str().unwrap_or("Gateway") == "Gateway"
-            && p["group"].as_str().unwrap_or(GROUP) == GROUP;
-        let Some((k, _)) = gateways
+        let kind = p["kind"].as_str().unwrap_or("Gateway");
+        let is = p["group"].as_str().unwrap_or(GROUP) == GROUP;
+        let Some(owner) = owners
             .iter()
-            .find(|(k, _)| is && k.0 == at && p["name"] == *k.1)
+            .find(|(what, k)| is && what.name() == kind && k.0 == at && p["name"] == *k.1)
         else {
             continue;
         };
-        let mut why = (
-            "NoMatchingParent",
-            "the Gateway has no such listener".to_string(),
-        );
+        let mut why = ("NoMatchingParent", "it has no such listener".to_string());
         let mut good = false;
-        for l in ls.iter_mut().filter(|l| l.gateway == *k) {
+        for l in ls.iter_mut().filter(|l| l.owner == *owner) {
             if p["sectionName"].as_str().is_some_and(|s| s != l.name)
                 || p["port"].as_u64().is_some_and(|x| x != l.port as u64)
             {
                 continue;
             }
-            if !l.kinds.contains(&r.kind) || !allowed(c, l, ns) {
+            if !l.kinds.contains(&r.kind) || !allowed(e.c, l, ns) {
                 if !good {
                     why = (
                         "NotAllowedByListeners",
@@ -783,10 +1323,16 @@ fn route(
                 }
                 continue;
             }
-            match serve(c, cfg, r, l, &hosts, f) {
+            match serve(e, r, l, &hosts, f) {
                 Ok(()) => {
                     good = true;
                     l.attached += 1;
+                    let rules = list(&r.v["spec"]["rules"]);
+                    for b in rules.flat_map(|x| list(&x["backendRefs"])) {
+                        let at = b["namespace"].as_str().unwrap_or(ns);
+                        let service = (at.to_string(), text(b, "name").to_string());
+                        f.used.insert((service, l.gateway.clone()));
+                    }
                 }
                 Err(e) => {
                     told = Some(e.clone());
@@ -822,8 +1368,7 @@ fn route(
 }
 
 fn serve(
-    c: &Cluster,
-    cfg: &Cfg,
+    e: &Env,
     r: &Route,
     l: &Listener,
     hosts: &[Option<String>],
@@ -835,8 +1380,14 @@ fn serve(
     if matches!(r.kind, Kind::Http | Kind::Grpc) {
         // all or nothing: half a route is a surprise
         let mut new = Vec::new();
+        let name = format!("{}/{}", r.key.0, r.key.1);
+        let mut warn = |w: String| f.errors.push(format!("{name}: {w}"));
+        let own = super::ingress::of_route(e.c, &r.key.0, r.v, e.dir, &mut warn)?;
+        if !own.idle.is_empty() {
+            f.notes.push(super::ingress::told(&name, &own.idle));
+        }
         for h in hosts {
-            new.extend(http(c, cfg, r, l, h.as_deref())?);
+            new.extend(http(e, r, l, h.as_deref(), &own)?);
         }
         if l.tls.is_some() {
             f.rules.extend(new);
@@ -844,19 +1395,18 @@ fn serve(
         return Ok(());
     }
     let mut rules = list(&r.v["spec"]["rules"]);
-    let b = backends(
-        c,
-        cfg,
-        r.kind,
-        &r.key.0,
-        rules.next().unwrap_or(&Value::Null),
-    );
+    let all = backends(e, r.kind, &r.key.0, rules.next().unwrap_or(&Value::Null));
+    let shares: Vec<Share> = all
+        .into_iter()
+        .filter_map(|(w, _, b)| Some((w, b.ok()?.ups)))
+        .collect();
     if rules.next().is_some() {
         return Err("only one rule can be meant here".into());
     }
     // a name without pods is not a name for somebody else
     let none = || (r.kind == Kind::Tls).then(|| set("close", &[]));
-    if let Some(proxy) = pods(&b, "", vec![], "proxy").or_else(none) {
+    if let Some(proxy) = pods(&shares, "", vec![], "proxy").or_else(none) {
+        let Some(certs) = &l.tls else { return Ok(()) };
         let udp = r.kind == Kind::Udp;
         for h in hosts {
             let address = format!("{}/:{}", if udp { "udp" } else { "tcp" }, l.port);
@@ -876,11 +1426,22 @@ fn serve(
                 ));
                 continue;
             }
+            let mut nodes = vec![proxy.clone()];
+            // TLS ends here, and the app sees what was in it
+            let ends = proxy.name == "proxy";
+            match fitting(certs, h.as_deref()).filter(|_| ends) {
+                Some(Tls::Files(c, k)) => {
+                    let (c, k) = (c.to_string_lossy(), k.to_string_lossy());
+                    nodes.push(set("tls", &[&c, &k]));
+                }
+                Some(Tls::Auto) => nodes.push(set("tls", &[])),
+                _ => {}
+            }
             f.streams.push(Stream {
                 name: format!("{}/{}", r.key.0, r.key.1),
                 address,
                 sni,
-                proxy: proxy.clone(),
+                nodes,
             });
         }
     }

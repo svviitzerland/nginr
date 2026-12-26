@@ -9,6 +9,7 @@ pub mod file_server;
 pub mod forward_auth;
 pub mod headers;
 pub mod htpasswd;
+pub mod intercept;
 pub mod limits;
 pub mod mirror;
 pub mod plugin;
@@ -45,6 +46,8 @@ const KNOWN: &[&str] = &[
     "limit_conn",
     "mirror",
     "split",
+    "intercept",
+    "skip_log",
     "encode",
     "cache",
     "handle",
@@ -81,7 +84,7 @@ pub fn unknown(n: &Node) -> String {
 
 pub fn build(n: &Node, b: &mut BuildCtx) -> Result<SharedHandler, String> {
     match n.name.as_str() {
-        "abort" | "status" | "metrics" => n.at_most(0)?,
+        "abort" | "status" | "metrics" | "skip_log" => n.at_most(0)?,
         "root" | "rewrite" => n.at_most(1)?,
         "redir" | "error" => n.at_most(2)?,
         "try_files" | "uri" => n.no_block()?,
@@ -114,6 +117,8 @@ pub fn build(n: &Node, b: &mut BuildCtx) -> Result<SharedHandler, String> {
         "rate_limit" => Arc::new(limits::RateLimit::build(n, b)?),
         "limit_conn" => Arc::new(limits::LimitConn::build(n)?),
         "mirror" => Arc::new(mirror::Mirror::build(n, b)?),
+        "intercept" => Arc::new(intercept::Intercept::build(n, b)?),
+        "skip_log" => Arc::new(SkipLog),
         "split" => Arc::new(split::Split::build(n, b)?),
         "basic_auth" | "basicauth" => Arc::new(auth::BasicAuth::build(n)?),
         "encode" => Arc::new(encode::Encode::build(n)?),
@@ -312,6 +317,20 @@ impl Handler for Redir {
     }
     fn is_terminal(&self) -> bool {
         true
+    }
+}
+
+/// `skip_log`: nothing about the request goes into the access log.
+struct SkipLog;
+impl Handler for SkipLog {
+    fn handle<'a>(
+        &'a self,
+        req: Req,
+        ctx: &'a mut Ctx,
+        next: Next<'a>,
+    ) -> BoxFut<'a, HandlerResult> {
+        ctx.quiet = true;
+        next.run(req, ctx)
     }
 }
 

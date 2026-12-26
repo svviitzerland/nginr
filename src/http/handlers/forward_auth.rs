@@ -35,6 +35,10 @@ pub struct ForwardAuth {
     cookies: bool,
     /// The path of the request is added to `uri`.
     add_path: bool,
+    /// Only a 200 lets a request through, and no other 2xx.
+    only_200: bool,
+    /// It is asked with the method of the request, and not with GET.
+    same_method: bool,
 }
 
 /// Fields that say where a message ends or belong to one connection. Copied into another
@@ -65,6 +69,7 @@ impl ForwardAuth {
         let mut copy = Vec::new();
         let mut rest = Vec::new();
         let (mut method, mut send, mut cookies, mut add_path) = (None, None, false, false);
+        let (mut only_200, mut same_method) = (false, false);
         let field = |s: &str, at: &Node| {
             HeaderName::from_bytes(s.as_bytes())
                 .map_err(|_| format!("{}: invalid header name '{s}'", at.loc()))
@@ -76,6 +81,7 @@ impl ForwardAuth {
                     _ => return Err(format!("{}: uri needs a path", c.loc())),
                 },
                 "method" => match c.args.as_slice() {
+                    [m] if m == "{method}" => same_method = true,
                     [m] => {
                         let m = Method::from_bytes(m.to_ascii_uppercase().as_bytes());
                         method = Some(m.map_err(|_| format!("{}: bad method", c.loc()))?);
@@ -89,6 +95,10 @@ impl ForwardAuth {
                 "copy_cookies" => {
                     c.at_most(0)?;
                     cookies = true;
+                }
+                "only_200" => {
+                    c.at_most(0)?;
+                    only_200 = true;
                 }
                 "add_path" => {
                     c.at_most(0)?;
@@ -123,6 +133,8 @@ impl ForwardAuth {
             send,
             cookies,
             add_path,
+            only_200,
+            same_method,
         })
     }
 
@@ -175,7 +187,11 @@ impl ForwardAuth {
             uri.push_str(asked);
         }
         *q.uri_mut() = uri.parse().ok()?;
-        *q.method_mut() = self.method.clone().unwrap_or(Method::GET);
+        *q.method_mut() = match (&self.method, self.same_method) {
+            (Some(m), _) => m.clone(),
+            (_, true) => req.method().clone(),
+            _ => Method::GET,
+        };
         *q.version_mut() = http::Version::HTTP_11;
         Some(q)
     }
@@ -228,6 +244,9 @@ impl Handler for ForwardAuth {
             }
             if !answer.status().is_success() {
                 return Ok(answer);
+            }
+            if self.only_200 && answer.status() != http::StatusCode::OK {
+                return Ok(crate::http::error_response(http::StatusCode::FORBIDDEN));
             }
             ctx.upstream = upstream;
             let (head, body) = answer.into_parts();

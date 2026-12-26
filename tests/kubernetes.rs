@@ -33,6 +33,7 @@ const INGRESS: &str = "/apis/networking.k8s.io/v1/ingresses";
 const SERVICE: &str = "/api/v1/services";
 const SLICE: &str = "/apis/discovery.k8s.io/v1/endpointslices";
 const SECRET: &str = "/api/v1/secrets";
+const CONFIG: &str = "/api/v1/configmaps";
 
 impl Api {
     async fn start(gateway: bool) -> Arc<Api> {
@@ -96,6 +97,8 @@ impl Api {
                         "tlsroutes",
                         "tcproutes",
                         "udproutes",
+                        "backendtlspolicies",
+                        "listenersets",
                     ];
                     let names = if at.ends_with("/v1") {
                         &v1[..]
@@ -736,7 +739,7 @@ async fn annotations_of_ingress_nginx() {
     );
     put(
         "snippet",
-        &[("configuration-snippet", "deny all;")],
+        &[("configuration-snippet", "add_header a b; deny all;")],
         "/",
         "one",
     );
@@ -857,6 +860,241 @@ async fn annotations_of_ingress_nginx() {
     assert!((22..=38).contains(&new) && never == 0, "{new} {never}");
 }
 
+/// Says all it was asked, and with which status if the path is `/status/<n>`.
+async fn echo() -> u16 {
+    let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = l.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        while let Ok((mut s, _)) = l.accept().await {
+            tokio::spawn(async move {
+                let mut b = [0; 8192];
+                while let Ok(n @ 1..) = s.read(&mut b).await {
+                    let t = String::from_utf8_lossy(&b[..n]).to_lowercase();
+                    let status = t.split("/status/").nth(1).map_or("200", |t| &t[..3]);
+                    let r = format!(
+                        "HTTP/1.1 {status} X\r\ncontent-length: {}\r\nx-in: side\r\nlocation: http://in.side/a\r\nset-cookie: a=1; Path=/in/x; Domain=in.side\r\n\r\n{t}",
+                        t.len()
+                    );
+                    if s.write_all(r.as_bytes()).await.is_err() {
+                        return;
+                    }
+                }
+            });
+        }
+    });
+    port
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn more_annotations_of_ingress_nginx() {
+    let _one = ONE.lock().await;
+    let (e, a, copies) = (echo().await, app("a").await, echo().await);
+    let api = Api::start(false).await;
+    api.service("echo", &[e]);
+    api.service("spare", &[a]);
+    api.service("copy", &[copies]);
+    api.service("gone", &[]);
+    api.put(CONFIG, json!({"metadata": {"namespace": "d", "name": "fields"}, "data": {"X-All": "yes", "X-Host": "$host"}}));
+    api.put(
+        CONFIG,
+        json!({"metadata": {"namespace": "d", "name": "reads"}, "data": {"X-All": "{env.HOME}"}}),
+    );
+    let hash = "$apr1$x$UKuMBND8xlxT5G/AErCfs.";
+    use base64::Engine;
+    let b64 = |s: &str| base64::engine::general_purpose::STANDARD.encode(s);
+    api.put(SECRET, json!({"metadata": {"namespace": "d", "name": "users"}, "data": {"auth": b64(&format!("bob:{hash}"))}}));
+    let put = |name: &str, notes: &[(&str, &str)], service: &str| {
+        let all = notes
+            .iter()
+            .map(|(k, v)| (format!("nginx.ingress.kubernetes.io/{k}"), json!(v)));
+        let spec = json!({"rules": [rule(&format!("{name}.test"), "/", "Prefix", service)]});
+        api.ingress(name, Value::Object(all.collect()), spec);
+    };
+    put(
+        "snippet",
+        &[(
+            "configuration-snippet",
+            "# a note; with { it\nadd_header X-A \"b c\" always;\nmore_set_headers 'X-B: d' \"X-C: $host\";\nmore_clear_headers Set-Cookie;\nproxy_hide_header X-In;\nproxy_set_header X-D $request_method;\nproxy_set_header Upgrade $http_upgrade;",
+        )],
+        "echo",
+    );
+    for (name, text) in [
+        ("bad1", "if ($a) { return 403; }"),
+        ("bad2", "add_header X-A \"{env.HOME}\";"),
+        ("bad3", "proxy_set_header Transfer-Encoding chunked;"),
+        ("bad4", "add_header a b"),
+    ] {
+        put(name, &[("configuration-snippet", text)], "echo");
+    }
+    let login = [
+        ("auth-type", "basic"),
+        ("auth-secret", "users"),
+        ("satisfy", "any"),
+    ];
+    put(
+        "either",
+        &[&login[..], &[("whitelist-source-range", "127.0.0.0/8")]].concat(),
+        "echo",
+    );
+    put(
+        "login",
+        &[&login[..], &[("whitelist-source-range", "10.0.0.0/8")]].concat(),
+        "echo",
+    );
+    put(
+        "never",
+        &[
+            &login[..],
+            &[
+                ("whitelist-source-range", "127.0.0.0/8"),
+                ("denylist-source-range", "127.0.0.1/32"),
+            ],
+        ]
+        .concat(),
+        "echo",
+    );
+    put(
+        "names",
+        &[
+            ("proxy-cookie-path", "/in /out"),
+            ("proxy-cookie-domain", "in.side out.side"),
+            ("proxy-redirect-from", "http://in.side/"),
+            ("proxy-redirect-to", "https://names.test/x/"),
+            ("custom-headers", "fields"),
+            (
+                "mirror-target",
+                "http://copy.d.svc.cluster.local$request_uri",
+            ),
+            ("proxy-send-timeout", "5"),
+            ("proxy-request-buffering", "on"),
+            ("limit-connections", "50"),
+            ("proxy-buffer-size", "8k"),
+        ],
+        "echo",
+    );
+    put("reads", &[("custom-headers", "reads")], "echo");
+    put("other", &[("custom-headers", "x/fields")], "echo");
+    put(
+        "page",
+        &[
+            ("default-backend", "spare"),
+            ("custom-http-errors", "404,503"),
+        ],
+        "echo",
+    );
+    put("empty", &[("default-backend", "spare")], "gone");
+    put("none", &[], "gone");
+    put(
+        "ask",
+        &[
+            ("auth-url", "http://echo.d.svc.cluster.local/ask"),
+            ("auth-method", "HEAD"),
+            ("auth-proxy-set-headers", "fields"),
+            ("auth-response-headers", "X-In"),
+        ],
+        "echo",
+    );
+    put(
+        "cookie",
+        &[
+            ("affinity", "cookie"),
+            ("session-cookie-path", "/app"),
+            ("session-cookie-expires", "60"),
+            ("session-cookie-max-age", "90"),
+            ("session-cookie-samesite", "Strict"),
+            ("session-cookie-domain", "cookie.test"),
+        ],
+        "echo",
+    );
+    put("through", &[("ssl-passthrough", "true")], "echo");
+    put(
+        "both",
+        &[
+            ("ssl-passthrough", "true"),
+            ("whitelist-source-range", "10.0.0.0/8"),
+        ],
+        "echo",
+    );
+
+    let up = start(&api).await;
+    up.gives("snippet.test", "/", 200, "x-d: get").await;
+    let r = up.send("snippet.test", "/", "GET", &[]).await.unwrap();
+    let h = |k: &str| r.headers().get(k).map(|v| v.to_str().unwrap());
+    assert_eq!((h("x-a"), h("x-b")), (Some("b c"), Some("d")));
+    assert!(h("x-c").unwrap().starts_with("snippet.test"));
+    assert_eq!((h("set-cookie"), h("x-in")), (None, None));
+    for host in [
+        "bad1", "bad2", "bad3", "bad4", "reads", "other", "both", "none",
+    ] {
+        assert_eq!(up.ask(&format!("{host}.test"), "/").await.0, 503, "{host}");
+    }
+    assert_eq!(up.ask("either.test", "/").await.0, 200);
+    assert_eq!(up.ask("login.test", "/").await.0, 401);
+    assert_eq!(up.ask("never.test", "/").await.0, 403);
+    let user = format!("Basic {}", b64("bob:hunter2"));
+    let user = [("authorization", &*user)];
+    assert_eq!(up.get("login.test", "/", &user, "x").await.0, 200);
+
+    let r = up.send("names.test", "/n?x=1", "GET", &[]).await.unwrap();
+    let h = |k: &str| r.headers()[k].to_str().unwrap();
+    assert_eq!(h("location"), "https://names.test/x/a");
+    assert_eq!(h("set-cookie"), "a=1; Path=/out/x; Domain=out.side");
+    assert_eq!(h("x-all"), "yes");
+
+    let (s, _, t) = up.get("page.test", "/status/404", &[], "x").await;
+    assert!(s == 404 && t.starts_with("a /status/404 "), "{s} {t}");
+    assert_eq!(up.get("page.test", "/status/500", &[], "x").await.0, 500);
+    up.gives("empty.test", "/x", 200, "a /x ").await;
+
+    let (s, _, t) = up.get("ask.test", "/z?q=1", &[("x-in", "me")], "x").await;
+    assert!(
+        s == 200 && t.contains("x-in: side") && !t.contains("x-in: me"),
+        "{t}"
+    );
+    let (_, c, _) = up.get("cookie.test", "/", &[], "set-cookie").await;
+    let all = up.send("cookie.test", "/", "GET", &[]).await.unwrap();
+    let all = all.headers().get_all("set-cookie").iter();
+    let all: Vec<_> = all.map(|v| v.to_str().unwrap().to_string()).collect();
+    let ours = all
+        .iter()
+        .find(|c| c.starts_with("INGRESSCOOKIE="))
+        .unwrap_or(&c);
+    for want in [
+        "Path=/app",
+        "Max-Age=90",
+        "SameSite=Strict",
+        "Domain=cookie.test",
+    ] {
+        assert!(ours.contains(want), "{ours}");
+    }
+    let (s, to, _) = up.get("through.test", "/a", &[], "location").await;
+    assert_eq!((s, &*to), (308, "https://through.test/a"));
+    // nginr does not speak TLS there, so what the client sends arrives as it is
+    let mut s = TcpStream::connect(("127.0.0.1", up.tls)).await.unwrap();
+    s.write_all(&hello("through.test")).await.unwrap();
+    let mut b = vec![0; 8192];
+    let n = tokio::time::timeout(Duration::from_secs(5), s.read(&mut b)).await;
+    let n = n.unwrap().unwrap();
+    assert!(
+        b[..n].starts_with(b"HTTP/1.1 200 X"),
+        "{:?}",
+        String::from_utf8_lossy(&b[..n])
+    );
+}
+
+/// The first message of TLS, with a name.
+fn hello(name: &str) -> Vec<u8> {
+    let roots = rustls::RootCertStore::empty();
+    let cfg = rustls::ClientConfig::builder()
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+    let name = rustls::pki_types::ServerName::try_from(name.to_string()).unwrap();
+    let mut c = rustls::ClientConnection::new(Arc::new(cfg), name).unwrap();
+    let mut out = Vec::new();
+    c.write_tls(&mut out).unwrap();
+    out
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn gateway_api() {
     let _one = ONE.lock().await;
@@ -899,7 +1137,7 @@ async fn gateway_api() {
         "d",
         "cannot",
         json!(["c.test"]),
-        json!([{"filters": [{"type": "RequestMirror"}], "backendRefs": [to("one", 1)]}]),
+        json!([{"filters": [{"type": "ExtensionRef"}], "backendRefs": [to("one", 1)]}]),
     );
     route(
         "e",
@@ -1061,4 +1299,274 @@ async fn gateway_api() {
     api.put("/apis/gateway.networking.k8s.io/v1beta1/referencegrants", json!({"metadata": meta("d", "let"), "spec": {
         "from": [{"group": "gateway.networking.k8s.io", "kind": "HTTPRoute", "namespace": "e"}], "to": [{"group": "", "kind": "Service"}]}}));
     up.gives(&f, "/", 200, "a / ").await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn more_of_the_gateway_api() {
+    let _one = ONE.lock().await;
+    const G: &str = "/apis/gateway.networking.k8s.io/v1";
+    let list = |k: &str| -> &'static str { format!("{G}/{k}").leak() };
+    let (e, a, b) = (echo().await, app("a").await, app("b").await);
+    let api = Api::start(true).await;
+    let (web, safe, ends) = (free_port(), free_port(), free_port());
+    api.service("echo", &[e]);
+    api.service("one", &[a]);
+    api.service("two", &[b]);
+    // nginr itself is the app that speaks TLS
+    api.service("secure", &[safe]);
+    api.service("shut", &[safe]);
+    let meta = |name: &str| json!({"namespace": "d", "name": name, "generation": 1, "creationTimestamp": "2026-01-01T00:00:00Z"});
+    use base64::Engine;
+    let b64 = |s: String| base64::engine::general_purpose::STANDARD.encode(s);
+    let mut pem = Vec::new();
+    for name in ["s1", "s2"] {
+        let c = rcgen::generate_simple_self_signed(vec![format!("{name}.test")]).unwrap();
+        pem.push(c.cert.pem());
+        api.put(SECRET, json!({"metadata": meta(name), "data": {"tls.crt": b64(c.cert.pem()), "tls.key": b64(c.signing_key.serialize_pem())}}));
+        api.put(
+            CONFIG,
+            json!({"metadata": meta(name), "data": {"ca.crt": c.cert.pem()}}),
+        );
+    }
+    api.put(list("gatewayclasses"), json!({"metadata": {"name": "nginr"}, "spec": {"controllerName": "svviitzerland.github.io/nginr"}}));
+    api.put(
+        list("gateways"),
+        json!({"metadata": meta("gw"), "spec": {"gatewayClassName": "nginr",
+        "allowedListeners": {"namespaces": {"from": "Same"}},
+        "listeners": [{"name": "web", "port": web, "protocol": "HTTP"}]}}),
+    );
+    let certs = json!({"certificateRefs": [{"name": "s1"}, {"name": "s2"}]});
+    let mut ends_here = certs.clone();
+    ends_here["mode"] = "Terminate".into();
+    api.put(
+        list("listenersets"),
+        json!({"metadata": meta("more"), "spec": {"parentRef": {"name": "gw"}, "listeners": [
+        {"name": "safe", "port": safe, "protocol": "HTTPS", "tls": certs},
+        {"name": "ends", "port": ends, "protocol": "TLS", "tls": ends_here},
+        {"name": "again", "port": web, "protocol": "HTTP"}]}}),
+    );
+    let mut far = meta("far");
+    far["namespace"] = "e".into();
+    api.put(list("listenersets"), json!({"metadata": far, "spec": {"parentRef": {"name": "gw", "namespace": "d"}, "listeners": [
+        {"name": "far", "port": free_port(), "protocol": "HTTP"}]}}));
+    let set = json!([{"name": "more", "kind": "ListenerSet", "sectionName": "safe"}]);
+    let to = |name: &str| json!({"name": name, "port": 80});
+    api.put(list("httproutes"), json!({"metadata": meta("inner"), "spec": {"parentRefs": set, "hostnames": ["s1.test", "s2.test"], "rules": [{"backendRefs": [to("one")]}]}}));
+    api.put(list("tlsroutes"), json!({"metadata": meta("ends"), "spec": {"parentRefs": [{"name": "more", "kind": "ListenerSet", "sectionName": "ends"}],
+        "hostnames": ["s1.test", "s2.test"], "rules": [{"backendRefs": [to("two")]}]}}));
+    let how = |ca: &str, names: Value| json!({"hostname": "s1.test", "caCertificateRefs": [{"group": "", "kind": "ConfigMap", "name": ca}], "subjectAltNames": names});
+    let about = |s: &str| json!([{"group": "", "kind": "Service", "name": s}]);
+    api.put(list("backendtlspolicies"), json!({"metadata": meta("trust"), "spec": {"targetRefs": about("secure"), "validation": how("s1", json!([]))}}));
+    api.put(list("backendtlspolicies"), json!({"metadata": meta("untrust"), "spec": {"targetRefs": about("shut"), "validation": how("nope", json!([]))}}));
+    let mut late = meta("late");
+    late["creationTimestamp"] = "2026-02-01T00:00:00Z".into();
+    api.put(list("backendtlspolicies"), json!({"metadata": late, "spec": {"targetRefs": about("secure"), "validation": how("s2", json!([]))}}));
+
+    let route = |name: &str, notes: Value, rules: Value| {
+        let mut m = meta(name);
+        m["annotations"] = notes;
+        api.put(list("httproutes"), json!({"metadata": m, "spec": {"parentRefs": [{"name": "gw"}], "hostnames": [format!("{name}.test")], "rules": rules}}));
+    };
+    let as_s1 = json!({"type": "URLRewrite", "urlRewrite": {"hostname": "s1.test"}});
+    route(
+        "tls",
+        json!({}),
+        json!([{"filters": [as_s1], "backendRefs": [to("secure")]}]),
+    );
+    route(
+        "shut",
+        json!({}),
+        json!([{"filters": [as_s1], "backendRefs": [to("shut")]}]),
+    );
+    let ask = |path: &str, more: Value| {
+        let mut v = json!({"protocol": "HTTP", "backendRef": to("one"), "http": {"path": path, "allowedResponseHeaders": ["x-who"]}});
+        v.as_object_mut()
+            .unwrap()
+            .extend(more.as_object().unwrap().clone());
+        json!([{"type": "ExternalAuth", "externalAuth": v}])
+    };
+    route(
+        "ask",
+        json!({}),
+        json!([
+        {"filters": ask("/verify", json!({"http": {"path": "/verify", "allowedHeaders": ["cookie"], "allowedResponseHeaders": ["x-who"]}})), "backendRefs": [to("echo")]},
+        {"matches": [{"path": {"value": "/hidden"}}], "filters": ask("/verify", json!({})), "backendRefs": [to("echo")]},
+        {"matches": [{"path": {"value": "/lost"}}], "filters": ask("/", json!({"backendRef": to("nobody")})), "backendRefs": [to("echo")]}]),
+    );
+    route(
+        "grpc",
+        json!({}),
+        json!([{"filters": ask("/", json!({"protocol": "GRPC"})), "backendRefs": [to("echo")]}]),
+    );
+    let field = |v: &str| json!([{"type": "RequestHeaderModifier", "requestHeaderModifier": {"set": [{"name": "x-test", "value": v}]}}]);
+    let own = |name: &str, v: &str| json!({"name": name, "port": 80, "filters": field(v)});
+    route(
+        "each",
+        json!({}),
+        json!([{"backendRefs": [own("one", "first"), own("two", "second")]}]),
+    );
+    route(
+        "query",
+        json!({}),
+        json!([
+        {"matches": [{"queryParams": [{"name": "v", "value": "[0-9]+", "type": "RegularExpression"}, {"name": "w", "value": "x|y", "type": "RegularExpression"}]}], "backendRefs": [to("two")]},
+        {"backendRefs": [to("one")]}]),
+    );
+    route(
+        "copy",
+        json!({}),
+        json!([{"filters": [{"type": "RequestMirror", "requestMirror": {"backendRef": to("echo"), "fraction": {"numerator": 1, "denominator": 2}}}], "backendRefs": [to("one")]}]),
+    );
+    route(
+        "nocopy",
+        json!({}),
+        json!([{"filters": [{"type": "RequestMirror", "requestMirror": {"backendRef": to("nobody")}}], "backendRefs": [to("one")]}]),
+    );
+    route(
+        "notes",
+        json!({"nginr/whitelist-source-range": "10.0.0.0/8", "nginr/proxy-buffering": "on"}),
+        json!([{"backendRefs": [to("one")]}]),
+    );
+    route(
+        "snip",
+        json!({"nginr/import": "inside"}),
+        json!([{"backendRefs": [to("one")]}]),
+    );
+    route(
+        "wrong",
+        json!({"nginr/rewrite-target": "/"}),
+        json!([{"backendRefs": [to("one")]}]),
+    );
+    route(
+        "again",
+        json!({}),
+        json!([{"retry": {"codes": [503], "attempts": 2, "backoff": "10ms"}, "timeouts": {"request": "5s", "backendRequest": "2s"}, "backendRefs": [to("echo")]}]),
+    );
+
+    let up = start(&api).await;
+    let h = |name: &str| -> &'static str { format!("{name}.test:{web}").leak() };
+    up.gives(h("query"), "/", 200, "a / ").await;
+    let b_has = async |path: &str| up.ask(h("query"), path).await.1.starts_with('b');
+    assert!(b_has("/?v=12&w=x").await && !b_has("/?v=12").await && !b_has("/?v=a&w=y").await);
+    // over TLS with the authority of the policy, and the older one counts
+    up.gives(h("tls"), "/x", 200, "a /x host=s1.test").await;
+    assert!(up.ask(h("shut"), "/").await.0 >= 500);
+    let (s, _, _) = up.get(h("ask"), "/z", &[], "x").await;
+    assert_eq!(s, 401);
+    let (s, _, t) = up
+        .get(h("ask"), "/z", &[("cookie", "in=1"), ("x-who", "me")], "x")
+        .await;
+    assert!(
+        s == 200 && t.contains("x-who: alice") && !t.contains("x-who: me"),
+        "{t}"
+    );
+    // the cookie is not one of the fields that are sent
+    assert_eq!(
+        up.get(h("ask"), "/hidden", &[("cookie", "in=1")], "x")
+            .await
+            .0,
+        401
+    );
+    assert_eq!(up.ask(h("ask"), "/lost").await.0, 500);
+    assert_eq!(up.ask(h("grpc"), "/").await.0, 404);
+    let mut seen = std::collections::BTreeSet::new();
+    for _ in 0..60 {
+        let t = up.ask(h("each"), "/").await.1;
+        seen.insert(format!("{} {}", &t[..1], t.split("x=").nth(1).unwrap()));
+    }
+    let seen: Vec<_> = seen.iter().map(String::as_str).collect();
+    assert_eq!(seen, ["a first who=-", "b second who=-"]);
+    for r in ["copy", "nocopy"] {
+        assert!(up.ask(h(r), "/").await.1.starts_with("a "));
+    }
+    assert_eq!(up.ask(h("notes"), "/").await.0, 403);
+    assert_eq!(up.ask(h("snip"), "/").await.0, 403);
+    assert_eq!(up.ask(h("wrong"), "/").await.0, 404);
+    assert_eq!(up.ask(h("again"), "/status/503").await.0, 503);
+
+    // each name has its certificate, also where only TLS ends here
+    for (port, app) in [(safe, "a"), (ends, "b")] {
+        for (i, name) in ["s1.test", "s2.test"].into_iter().enumerate() {
+            let ca = reqwest::Certificate::from_pem(pem[i].as_bytes()).unwrap();
+            let c = reqwest::Client::builder()
+                .no_proxy()
+                .add_root_certificate(ca)
+                .resolve(name, std::net::SocketAddr::from(([127, 0, 0, 1], port)))
+                .build()
+                .unwrap();
+            let r = c
+                .get(format!("https://{name}:{port}/q"))
+                .send()
+                .await
+                .unwrap();
+            let t = r.text().await.unwrap();
+            assert!(t.starts_with(&format!("{app} /q ")), "{name} {port}: {t}");
+        }
+    }
+
+    let said = async |kind: &str, ns: &str, name: &str| -> Value {
+        let at = format!("{G}/namespaces/{ns}/{kind}/{name}/status");
+        for _ in 0..50 {
+            if let Some((_, v)) = api.patched.lock().iter().rev().find(|(p, _)| *p == at) {
+                return v["status"].clone();
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        panic!("nothing about {at}");
+    };
+    let cond = |v: &Value, k: &str| {
+        let all = v["conditions"].as_array().unwrap();
+        let c = all.iter().find(|c| c["type"] == k).unwrap();
+        format!(
+            "{} {}",
+            c["status"].as_str().unwrap(),
+            c["reason"].as_str().unwrap()
+        )
+    };
+    let gw = said("gateways", "d", "gw").await;
+    assert_eq!(gw["attachedListenerSets"], 1);
+    assert_eq!(gw["listeners"].as_array().unwrap().len(), 1);
+    let more = said("listenersets", "d", "more").await;
+    assert_eq!(cond(&more, "Accepted"), "True Accepted");
+    assert_eq!(more["listeners"][0]["attachedRoutes"], 1);
+    assert_eq!(more["listeners"][1]["attachedRoutes"], 1);
+    assert_eq!(
+        cond(&more["listeners"][2], "Conflicted"),
+        "True HostnameConflict"
+    );
+    assert_eq!(
+        cond(&said("listenersets", "e", "far").await, "Accepted"),
+        "False NotAllowed"
+    );
+    for (name, accepted, refs) in [
+        ("trust", "True Accepted", "True ResolvedRefs"),
+        (
+            "untrust",
+            "False NoValidCACertificate",
+            "False InvalidCACertificateRef",
+        ),
+        ("late", "False Conflicted", "True ResolvedRefs"),
+    ] {
+        let v = said("backendtlspolicies", "d", name).await;
+        let v = &v["ancestors"][0];
+        assert_eq!(v["ancestorRef"]["name"], "gw");
+        assert_eq!(
+            (&*cond(v, "Accepted"), &*cond(v, "ResolvedRefs")),
+            (accepted, refs),
+            "{name}"
+        );
+    }
+    for (name, accepted, refs) in [
+        ("nocopy", "True Accepted", "False BackendNotFound"),
+        ("grpc", "False UnsupportedValue", "True ResolvedRefs"),
+        ("wrong", "False UnsupportedValue", "True ResolvedRefs"),
+    ] {
+        let v = said("httproutes", "d", name).await;
+        let v = &v["parents"][0];
+        assert_eq!(
+            (&*cond(v, "Accepted"), &*cond(v, "ResolvedRefs")),
+            (accepted, refs),
+            "{name}"
+        );
+    }
 }

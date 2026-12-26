@@ -21,6 +21,7 @@ pub struct Entry {
 pub const ORDER: &[&str] = &[
     "root",
     "vars",
+    "skip_log",
     "allow",
     "deny",
     "header",
@@ -40,6 +41,7 @@ pub const ORDER: &[&str] = &[
     "plugin",
     "request_header",
     "encode",
+    "intercept",
     "cache",
     "mirror",
     "handle",
@@ -403,6 +405,17 @@ impl Handler for Subroute {
             };
             sub.run(req, ctx).await
         })
+    }
+}
+
+impl Subroute {
+    /// Only these, with nothing after them.
+    pub async fn run_all(entries: &[Entry], req: Req, ctx: &mut Ctx) -> HandlerResult {
+        let all = Next {
+            chain: entries,
+            parent: None,
+        };
+        all.run(req, ctx).await
     }
 }
 

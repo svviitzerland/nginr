@@ -345,6 +345,17 @@ pub fn load_manual(cert: &Path, key: &Path) -> Result<Arc<CertifiedKey>, String>
         .map_err(|e| format!("{} with {}: {e}", cert.display(), key.display()))
 }
 
+/// The names a certificate is for.
+pub fn names_in(cert: &rustls::pki_types::CertificateDer) -> Option<Vec<String>> {
+    let (_, c) = x509_parser::parse_x509_certificate(cert.as_ref()).ok()?;
+    let all = c.subject_alternative_name().ok()??;
+    let all = all.value.general_names.iter().filter_map(|n| match n {
+        x509_parser::extensions::GeneralName::DNSName(d) => Some(d.to_ascii_lowercase()),
+        _ => None,
+    });
+    Some(all.collect())
+}
+
 /// Seconds until the leaf certificate in `pem` expires (negative if expired).
 pub fn seconds_until_expiry(pem: &[u8]) -> Option<i64> {
     use rustls::pki_types::pem::PemObject;

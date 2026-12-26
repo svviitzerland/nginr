@@ -448,7 +448,7 @@ pub struct ErrorRoute {
 }
 
 impl ErrorRoute {
-    fn build(d: &Node, b: &mut BuildCtx) -> Result<ErrorRoute, String> {
+    pub(crate) fn build(d: &Node, b: &mut BuildCtx) -> Result<ErrorRoute, String> {
         let codes = d
             .args
             .iter()
@@ -462,8 +462,9 @@ impl ErrorRoute {
                     .map(|c| (c, c))
                     .ok_or_else(|| {
                         format!(
-                            "{}: handle_errors takes codes such as 404, 4xx or 5xx, not '{a}'",
-                            d.loc()
+                            "{}: {} takes codes such as 404, 4xx or 5xx, not '{a}'",
+                            d.loc(),
+                            d.name
                         )
                     }),
             })

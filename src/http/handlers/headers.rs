@@ -92,7 +92,17 @@ pub fn apply(ops: &[Op], h: &mut HeaderMap, req: &Req, ctx: &Ctx) {
                     .get_all(k)
                     .iter()
                     .filter_map(|v| v.to_str().ok())
-                    .filter_map(|v| HeaderValue::from_str(&v.replace(find.as_str(), repl)).ok())
+                    .filter_map(|v| {
+                        // `^http://a` only where a value starts with it
+                        let new = match find.strip_prefix('^') {
+                            Some(f) => match v.strip_prefix(f) {
+                                Some(rest) => format!("{repl}{rest}"),
+                                None => v.to_string(),
+                            },
+                            None => v.replace(find.as_str(), repl),
+                        };
+                        HeaderValue::from_str(&new).ok()
+                    })
                     .collect();
                 h.remove(k);
                 for v in new {

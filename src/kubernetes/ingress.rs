@@ -6,7 +6,7 @@
 //! that protects something and can not be done keeps its paths from being served: that is
 //! noticed, a missing login is not.
 
-use super::{Cfg, Cluster, Key, Kind, Rule, Tls, block, files, node, set, wildcard};
+use super::{Cfg, Cluster, Key, Kind, Rule, Stream, Tls, block, files, node, set, wildcard};
 use crate::config::parser::Node;
 use serde_json::{Value, json};
 use std::path::Path;
@@ -14,29 +14,25 @@ use std::path::Path;
 const NGINX: &str = "nginx.ingress.kubernetes.io/";
 const OURS: &str = "nginr/";
 
-/// They tune what nginr does by itself, or say what it does anyway.
-const NO_MATTER: &[&str] = &[
-    "affinity-mode",
+/// They tune how nginx works inside, and nginr has nothing to tune there. One line in the log
+/// says so.
+const NOT_NEEDED: &[&str] = &[
     "affinity-canary-behavior",
+    "affinity-mode",
     "auth-cache-duration",
     "auth-cache-key",
     "auth-keepalive",
     "auth-keepalive-requests",
     "auth-keepalive-share-vars",
     "auth-keepalive-timeout",
-    "auth-method",
-    "auth-proxy-set-headers",
+    "auth-tls-verify-depth",
     "client-body-buffer-size",
     "connection-proxy-header",
-    "enable-access-log",
     "enable-global-auth",
     "enable-opentelemetry",
     "enable-opentracing",
     "enable-rewrite-log",
-    "host",
     "http2-push-preload",
-    "path",
-    "port",
     "opentelemetry-trust-incoming-span",
     "preserve-trailing-slash",
     "proxy-buffer-size",
@@ -45,30 +41,31 @@ const NO_MATTER: &[&str] = &[
     "proxy-busy-buffers-size",
     "proxy-http-version",
     "proxy-max-temp-file-size",
-    "proxy-request-buffering",
-    "proxy-send-timeout",
+    "proxy-next-upstream-timeout",
     "proxy-ssl-ciphers",
-    "proxy-ssl-protocols",
     "proxy-ssl-server-name",
     "proxy-ssl-verify-depth",
     "session-cookie-change-on-failure",
     "session-cookie-conditional-samesite-none",
-    "session-cookie-expires",
-    "session-cookie-max-age",
-    "session-cookie-path",
-    "session-cookie-samesite",
-    "session-cookie-secure",
     "ssl-ciphers",
     "ssl-prefer-server-ciphers",
-    "tls",
-    "tls-secret",
     "upstream-hash-by-subset",
     "upstream-hash-by-subset-size",
 ];
 
-/// Parts of something that is not turned on, or that changes little.
+/// Without them somebody gets in who should not, or gets something else than meant.
+const NEEDED: &[&str] = &[
+    "auth-snippet",
+    "modsecurity-snippet",
+    "server-snippet",
+    "stream-snippet",
+];
+
+/// Parts of something else, which say nothing without it.
 const PARTS: &[&str] = &[
     "auth-always-set-cookie",
+    "auth-method",
+    "auth-proxy-set-headers",
     "auth-realm",
     "auth-request-redirect",
     "auth-response-headers",
@@ -77,39 +74,39 @@ const PARTS: &[&str] = &[
     "auth-signin",
     "auth-signin-redirect-param",
     "auth-tls-error-page",
+    "auth-tls-match-cn",
     "auth-tls-pass-certificate-to-upstream",
-    "auth-tls-secret",
     "auth-tls-verify-client",
-    "auth-tls-verify-depth",
     "cors-allow-credentials",
     "cors-allow-headers",
     "cors-allow-methods",
     "cors-allow-origin",
     "cors-expose-headers",
     "cors-max-age",
+    "host",
     "limit-burst-multiplier",
     "limit-whitelist",
+    "mirror-host",
+    "mirror-request-body",
+    "path",
     "permanent-redirect-code",
-    "proxy-next-upstream-timeout",
+    "port",
     "proxy-next-upstream-tries",
+    "proxy-redirect-to",
     "proxy-ssl-name",
+    "proxy-ssl-protocols",
     "proxy-ssl-secret",
     "proxy-ssl-verify",
     "session-cookie-domain",
+    "session-cookie-expires",
+    "session-cookie-max-age",
     "session-cookie-name",
+    "session-cookie-path",
+    "session-cookie-samesite",
+    "session-cookie-secure",
     "temporal-redirect-code",
-];
-
-/// Without them somebody gets in who should not, or gets something else than meant.
-const NEEDED: &[&str] = &[
-    "auth-snippet",
-    "auth-tls-match-cn",
-    "configuration-snippet",
-    "limit-connections",
-    "modsecurity-snippet",
-    "server-snippet",
-    "ssl-passthrough",
-    "stream-snippet",
+    "tls",
+    "tls-secret",
 ];
 
 struct Notes<'a> {
@@ -193,6 +190,117 @@ fn vars(s: &str) -> Option<String> {
     Some(out)
 }
 
+/// The entries of a ConfigMap as fields of a message. `$host` and others work in them.
+fn fields(c: &Cluster, ns: &str, k: &str, v: &str) -> Result<Vec<(String, String)>, String> {
+    let (at, name) = v.split_once('/').unwrap_or((ns, v));
+    if at != ns {
+        return Err(format!("{k} names a ConfigMap of another namespace"));
+    }
+    let m = c.get(Kind::Config, ns, name);
+    let m = m.ok_or_else(|| format!("{k}: there is no ConfigMap {name}"))?;
+    let all = m["data"].as_object().into_iter().flatten();
+    all.map(|(f, v)| field(f, v.as_str().unwrap_or("").trim()))
+        .collect()
+}
+
+/// A field and its value, neither of which can do more than that.
+fn field(name: &str, v: &str) -> Result<(String, String), String> {
+    let n = http::HeaderName::from_bytes(name.as_bytes());
+    let n = n.map_err(|_| format!("'{name}' is no name of a header"))?;
+    if crate::http::handlers::forward_auth::never_copied(&n) && n != http::header::HOST {
+        return Err(format!("the header {name} can not be set"));
+    }
+    let v = vars(v).filter(|v| !v.chars().any(char::is_control));
+    let v = v.ok_or_else(|| format!("the value of the header {name} can not be used"))?;
+    Ok((name.to_string(), v))
+}
+
+/// The words of each directive in a snippet for nginx. None if it has blocks or ends early.
+fn words(s: &str) -> Option<Vec<Vec<String>>> {
+    let (mut all, mut line, mut word) = (Vec::new(), Vec::new(), None::<String>);
+    let mut cs = s.chars();
+    while let Some(ch) = cs.next() {
+        match ch {
+            '#' if word.is_none() => {
+                cs.by_ref().find(|c| *c == '\n');
+            }
+            '"' | '\'' if word.is_none() => {
+                let w = word.insert(String::new());
+                loop {
+                    match cs.next()? {
+                        '\\' => w.push(cs.next()?),
+                        c if c == ch => break,
+                        c => w.push(c),
+                    }
+                }
+            }
+            ';' => {
+                line.extend(word.take());
+                all.push(std::mem::take(&mut line));
+            }
+            '{' | '}' => return None,
+            c if c.is_whitespace() => line.extend(word.take()),
+            c => word.get_or_insert_default().push(c),
+        }
+    }
+    (line.is_empty() && word.is_none()).then_some(all)
+}
+
+/// The part of `configuration-snippet` that most of them consist of: fields of requests and
+/// answers. What comes before the app is asked, and options of the proxy.
+fn snippet(s: &str) -> Result<(Vec<Node>, Vec<Node>), String> {
+    let (mut before, mut proxy) = (Vec::new(), Vec::new());
+    let all = words(s).ok_or("nginr can not read the configuration-snippet")?;
+    for w in all.iter().filter(|w| !w.is_empty()) {
+        let bad = || {
+            format!(
+                "nginr can not do '{}' of a configuration-snippet. Put what it is for into config.sites and use nginr/import, or, if it works without, set nginr/ignore: \"configuration-snippet\"",
+                w.join(" ")
+            )
+        };
+        let of: Vec<&str> = w.iter().map(String::as_str).collect();
+        match of.as_slice() {
+            ["add_header", k, v] | ["add_header", k, v, "always"] => {
+                let (k, v) = field(k, v)?;
+                before.push(set("header", &[&format!("+{k}"), &v]));
+            }
+            ["more_set_headers", all @ ..] if !all.is_empty() => {
+                for f in all {
+                    let (k, v) = f.split_once(':').ok_or_else(bad)?;
+                    let (k, v) = field(k.trim(), v.trim())?;
+                    before.push(match v.is_empty() {
+                        true => set("header", &[&format!("-{k}")]),
+                        false => set("header", &[&k, &v]),
+                    });
+                }
+            }
+            ["more_clear_headers", all @ ..] if !all.is_empty() => {
+                for k in all {
+                    let (k, _) = field(k, "").map_err(|_| bad())?;
+                    before.push(set("header", &[&format!("-{k}")]));
+                }
+            }
+            ["proxy_hide_header", k] => {
+                let (k, _) = field(k, "")?;
+                proxy.push(set("header_down", &[&format!("-{k}")]));
+            }
+            // nginr does this by itself
+            ["proxy_set_header", k, _]
+                if k.eq_ignore_ascii_case("connection") || k.eq_ignore_ascii_case("upgrade") => {}
+            ["proxy_http_version", _] => {}
+            ["proxy_set_header", k, v] => {
+                let (k, v) = field(k, v)?;
+                proxy.push(match v.is_empty() {
+                    true => set("header_up", &[&format!("-{k}")]),
+                    false => set("header_up", &[&k, &v]),
+                });
+            }
+            _ => return Err(bad()),
+        }
+    }
+    Ok((before, proxy))
+}
+
 /// What the rules of the browser about other sites need. Also for a route of the Gateway API.
 pub(super) struct Cors {
     pub origins: Vec<String>,
@@ -258,15 +366,16 @@ impl Cors {
 }
 
 /// Everything about an Ingress that is the same for all of its paths.
-struct Common {
+#[derive(Default)]
+pub(super) struct Common {
     /// What comes before the app is asked, in this order.
-    before: Vec<Node>,
+    pub before: Vec<Node>,
     /// Options of the proxy.
-    proxy: Vec<Node>,
-    transport: Vec<Node>,
+    pub proxy: Vec<Node>,
+    pub transport: Vec<Node>,
     scheme: &'static str,
     /// The end: nothing is asked.
-    instead: Option<Node>,
+    pub instead: Option<Node>,
     rewrite: Option<String>,
     regex: bool,
     strip: bool,
@@ -276,7 +385,13 @@ struct Common {
     http_too: bool,
     www: bool,
     client_ca: Option<(std::path::PathBuf, &'static str)>,
-    imports: Vec<String>,
+    pub imports: Vec<String>,
+    /// Other pods, for when the service has none.
+    spare: Vec<String>,
+    /// TLS goes on to the pods as it comes.
+    through: bool,
+    /// What was read and left out.
+    pub idle: Vec<String>,
 }
 
 fn sizes(v: &str) -> bool {
@@ -310,8 +425,22 @@ fn common(
             .ok_or_else(|| format!("{k}: there is no secret {name}"))
     };
     let mut before = Vec::new();
+    if n.get("enable-access-log") == Some("false") {
+        before.push(set("skip_log", &[]));
+    }
 
     // who gets in
+    let any = match n.get("satisfy") {
+        None | Some("all") => false,
+        Some("any") => true,
+        Some(o) => return Err(format!("satisfy is all or any, not {o}")),
+    };
+    let login = n
+        .all
+        .iter()
+        .any(|(k, _)| *k == "auth-type" || *k == "auth-url");
+    // who has to log in
+    let mut who = "*";
     for (k, what) in [
         ("denylist-source-range", "deny"),
         ("whitelist-source-range", "allow"),
@@ -322,14 +451,20 @@ fn common(
             if let Some(bad) = nets.iter().find(|n| crate::util::Cidr::parse(n).is_none()) {
                 return Err(format!("{k}: '{bad}' is no network"));
             }
+            if any && login && what == "allow" {
+                // the others can still log in
+                let mut args = vec!["client_ip"];
+                args.extend(refs(&nets));
+                before.retain(|n: &Node| n.name != "@outside");
+                before.push(block("@outside", &[], vec![set("not", &args)]));
+                who = "@outside";
+                continue;
+            }
             before.push(set(what, &refs(&nets)));
             if what == "allow" {
                 before.push(set("deny", &["all"]));
             }
         }
-    }
-    if n.get("satisfy") == Some("any") && !ignored("satisfy") {
-        return Err("nginr can not do satisfy: any".into());
     }
     if n.on("enable-cors") {
         let text = |k: &str, or: &str| n.plain(k).map(|v| v.unwrap_or(or).to_string());
@@ -407,6 +542,20 @@ fn common(
         }
     }
 
+    if let Some(v) = n.number("limit-connections")?.filter(|v| *v > 0) {
+        let v = v.to_string();
+        match n.plain("limit-whitelist")? {
+            Some(w) => {
+                let nets = crate::docker::list(w);
+                let mut args = vec!["client_ip"];
+                args.extend(refs(&nets));
+                before.push(block("@limit-conn", &[], vec![set("not", &args)]));
+                before.push(set("limit_conn", &["@limit-conn", &v]));
+            }
+            None => before.push(set("limit_conn", &[&v])),
+        }
+    }
+
     // logins
     match n.get("auth-type") {
         None => {}
@@ -437,12 +586,12 @@ fn common(
             let realm = n.plain("auth-realm")?.unwrap_or("Authentication Required");
             // a path would be taken for a matcher
             let realm = realm.trim_start_matches(['/', '@', '*']);
-            before.push(block("basic_auth", &["*", realm], users));
+            before.push(block("basic_auth", &[who, realm], users));
         }
         Some(other) => return Err(format!("nginr can not do auth-type {other}")),
     }
     if let Some(url) = n.get("auth-url") {
-        before.push(ask(n, c, ns, url)?);
+        before.push(ask(n, c, ns, url, who)?);
     }
 
     match n.get("waf") {
@@ -475,9 +624,23 @@ fn common(
         if let Some(name) = name {
             transport.push(set("tls_server_name", &[name]));
         }
+        let s = secret("proxy-ssl-secret")?;
+        if let Some(Tls::Files(crt, key)) = s.and_then(|s| files(dir, s).ok()) {
+            let (crt, key) = (crt.to_string_lossy(), key.to_string_lossy());
+            transport.push(set("tls_client_auth", &[&crt, &key]));
+        }
+        if let Some(v) = n.get("proxy-ssl-protocols") {
+            let known = [("TLSv1.2", "tls1.2"), ("TLSv1.3", "tls1.3")];
+            let on = known.iter().filter(|(k, _)| v.split(' ').any(|v| v == *k));
+            let on: Vec<&str> = on.map(|(_, v)| *v).collect();
+            if on.is_empty() {
+                return Err(format!("nginr can not do proxy-ssl-protocols {v}"));
+            }
+            transport.push(set("tls_protocols", &on));
+        }
         match n.get("proxy-ssl-verify") {
             Some("on") => {
-                let s = secret("proxy-ssl-secret")?.ok_or("proxy-ssl-verify needs a secret")?;
+                let s = s.ok_or("proxy-ssl-verify needs a secret")?;
                 let ca = super::text(s, "ca.crt").ok_or("the secret has no ca.crt")?;
                 let f = super::file(dir, &ca, "ca")?;
                 transport.push(set("tls_trust_pool", &["file", &f.to_string_lossy()]));
@@ -494,12 +657,48 @@ fn common(
         transport.push(set("response_header_timeout", &[&s]));
         transport.push(set("read_idle_timeout", &[&s]));
     }
+    if let Some(s) = n.number("proxy-send-timeout")?.filter(|s| *s > 0) {
+        transport.push(set("write_timeout", &[&format!("{s}s")]));
+    }
+    if n.get("proxy-request-buffering") == Some("on") {
+        proxy.push(set("buffer_requests", &[]));
+    }
     match n.get("proxy-next-upstream") {
         Some("off") => proxy.push(set("lb_retries", &["0"])),
-        _ => {
+        on => {
+            // no answer at all always leads to the next pod
+            let codes = on.into_iter().flat_map(str::split_whitespace);
+            let codes = codes.filter_map(|c| c.strip_prefix("http_"));
+            let codes: Vec<&str> = codes
+                .filter(|c| ["500", "502", "503", "504", "403", "404", "429"].contains(c))
+                .collect();
+            if !codes.is_empty() {
+                proxy.push(set("lb_retry_on", &codes));
+            }
             if let Some(t) = n.number("proxy-next-upstream-tries")?.filter(|t| *t > 0) {
                 proxy.push(set("lb_retries", &[&(t - 1).to_string()]));
             }
+        }
+    }
+    let mut cookie = Vec::new();
+    if n.get("affinity") == Some("cookie") {
+        if let Some(p) = n.plain("session-cookie-path")? {
+            cookie.push(set("path", &[p]));
+        }
+        if let Some(d) = n.plain("session-cookie-domain")? {
+            cookie.push(set("domain", &[d]));
+        }
+        let age = n.number("session-cookie-max-age")?;
+        if let Some(s) = age.or(n.number("session-cookie-expires")?) {
+            cookie.push(set("max_age", &[&format!("{s}s")]));
+        }
+        let same = n.plain("session-cookie-samesite")?;
+        if let Some(s) = same {
+            cookie.push(set("same_site", &[s]));
+        }
+        let secure = n.get("session-cookie-secure");
+        if secure == Some("true") || same.is_some_and(|s| s.eq_ignore_ascii_case("none")) {
+            cookie.push(set("secure", &[]));
         }
     }
     let policy: Option<Vec<String>> = if n.get("affinity") == Some("cookie") {
@@ -523,7 +722,10 @@ fn common(
         }
     };
     if let Some(p) = policy {
-        proxy.push(set("lb_policy", &refs(&p)));
+        proxy.push(match cookie.is_empty() {
+            true => set("lb_policy", &refs(&p)),
+            false => block("lb_policy", &refs(&p), cookie),
+        });
     }
     if let Some(h) = n.get("upstream-vhost") {
         let h = vars(h).ok_or_else(|| format!("upstream-vhost can not be '{h}'"))?;
@@ -532,6 +734,87 @@ fn common(
     if let Some(p) = n.plain("x-forwarded-prefix")? {
         proxy.push(set("header_up", &["X-Forwarded-Prefix", p]));
     }
+    // answers that name the app by another address
+    for (k, field, starts) in [
+        ("proxy-cookie-path", "Set-Cookie", ["Path=", "path="]),
+        ("proxy-cookie-domain", "Set-Cookie", ["Domain=", "domain="]),
+    ] {
+        let Some(v) = n.plain(k)?.filter(|v| *v != "off") else {
+            continue;
+        };
+        match v.split_whitespace().collect::<Vec<_>>().as_slice() {
+            [from, to] if !from.starts_with('~') => {
+                for s in starts {
+                    let (from, to) = (format!("{s}{from}"), format!("{s}{to}"));
+                    proxy.push(set("header_down", &[field, &from, &to]));
+                }
+            }
+            _ => warn(format!("{k} takes two plain values, not '{v}'")),
+        }
+    }
+    if let Some(from) = n.plain("proxy-redirect-from")? {
+        match (from, n.plain("proxy-redirect-to")?) {
+            ("off" | "default", _) => {}
+            (f, Some(to)) if !f.starts_with('~') && !to.contains('$') => {
+                proxy.push(set("header_down", &["Location", &format!("^{f}"), to]));
+            }
+            _ => warn("proxy-redirect-from and -to take a plain address each".into()),
+        }
+    }
+    if let Some(v) = n.get("custom-headers") {
+        for (k, v) in fields(c, ns, "custom-headers", v)? {
+            before.push(set("header", &[&k, &v]));
+        }
+    }
+    if let Some(s) = n
+        .get("configuration-snippet")
+        .filter(|_| !ignored("configuration-snippet"))
+    {
+        let (b, p) = snippet(s)?;
+        before.extend(b);
+        proxy.extend(p);
+    }
+    if let Some(to) = n.get("mirror-target") {
+        match mirror(n, c, ns, to) {
+            Ok(m) => before.push(m),
+            Err(e) => warn(e),
+        }
+    }
+
+    // pages for errors, and for when there is no pod
+    let mut spare = Vec::new();
+    let port = |name: &str| {
+        let s = c.get(Kind::Service, ns, name);
+        s.map(|s| s["spec"]["ports"][0]["port"].clone())
+    };
+    if let Some(name) = n.get("default-backend") {
+        let port = port(name).ok_or_else(|| format!("there is no service {name}"))?;
+        let b = json!({"service": {"name": name, "port": {"number": port}}});
+        spare = c.upstreams(ns, &b, false)?;
+    }
+    if let Some(v) = n.get("custom-http-errors") {
+        let codes = crate::docker::list(v);
+        if codes.iter().any(|c| c.parse().is_ok_and(|c: u16| c < 400)) {
+            warn("custom-http-errors takes 400 and more, the others stay as they are".into());
+        }
+        let codes: Vec<&str> = refs(&codes)
+            .into_iter()
+            .filter(|c| c.parse().is_ok_and(|c: u16| (400..600).contains(&c)))
+            .collect();
+        if spare.is_empty() {
+            warn("custom-http-errors needs a default-backend with a pod that is ready".into());
+        } else if !codes.is_empty() {
+            let mut p = node("reverse_proxy", &refs(&spare), None);
+            p.block = Some(vec![
+                super::steady(),
+                set("header_up", &["X-Code", "{err.status_code}"]),
+                set("header_up", &["X-Original-URI", "{orig_uri}"]),
+                set("header_up", &["X-Format", "{header.accept}"]),
+                set("header_up", &["X-Namespace", ns]),
+            ]);
+            before.push(block("intercept", &codes, vec![p]));
+        }
+    }
 
     // the client shows a certificate
     let mut client_ca = None;
@@ -539,15 +822,63 @@ fn common(
     if n.all.iter().any(|(k, _)| *k == "auth-tls-secret") && verify != "off" {
         let s = secret("auth-tls-secret")?.ok_or("auth-tls-secret is empty")?;
         let ca = super::text(s, "ca.crt").ok_or("the secret of auth-tls-secret has no ca.crt")?;
+        let page = n.get("auth-tls-error-page");
         let mode = match verify {
+            // a handshake that fails can not lead to a page
+            "on" if page.is_some() => "verify_if_given",
             "on" => "require_and_verify",
             "optional" => "verify_if_given",
             o => return Err(format!("nginr can not do auth-tls-verify-client {o}")),
         };
         client_ca = Some((super::file(dir, &ca, "ca")?, mode));
+        let mut first = Vec::new();
+        if let Some(to) = page.filter(|_| verify == "on") {
+            let to = vars(to).ok_or("auth-tls-error-page can not be used")?;
+            first.push(block(
+                "@no-cert",
+                &[],
+                vec![set("not", &["tls_client_subject", "^"])],
+            ));
+            first.push(set("redir", &["@no-cert", &to, "302"]));
+        }
+        if let Some(cn) = n.get("auth-tls-match-cn") {
+            regex::Regex::new(cn).map_err(|e| format!("auth-tls-match-cn: {e}"))?;
+            first.push(block(
+                "@other-cert",
+                &[],
+                vec![set("not", &["tls_client_subject", cn])],
+            ));
+            first.push(set("respond", &["@other-cert", "403"]));
+        }
+        before.splice(0..0, first);
+        for (k, v) in [
+            ("ssl-client-verify", "{tls_client_verify}"),
+            ("ssl-client-subject-dn", "{tls_client_subject}"),
+            ("ssl-client-issuer-dn", "{tls_client_issuer}"),
+        ] {
+            proxy.push(set("header_up", &[k, v]));
+        }
+        proxy.push(match n.on("auth-tls-pass-certificate-to-upstream") {
+            true => set(
+                "header_up",
+                &["ssl-client-cert", "{tls_client_certificate_pem_escaped}"],
+            ),
+            false => set("header_up", &["-ssl-client-cert"]),
+        });
     }
 
-    let done = Common {
+    let through = n.on("ssl-passthrough");
+    let guarded = before.iter().any(|b| {
+        let guards = ["allow", "deny", "basic_auth", "forward_auth"];
+        guards.contains(&b.name.as_str())
+    });
+    if through && (guarded || client_ca.is_some()) {
+        return Err(
+            "with ssl-passthrough nginr sees no requests, so it can not keep anybody out".into(),
+        );
+    }
+
+    let mut done = Common {
         before,
         proxy,
         transport,
@@ -562,12 +893,16 @@ fn common(
         www: n.on("from-to-www-redirect"),
         client_ca,
         imports: crate::docker::list(n.get("import").unwrap_or("")),
+        spare,
+        through,
+        idle: Vec::new(),
     };
     let used = n.used.borrow();
     let known = |k: &&str| {
         used.contains(k)
             || PARTS.contains(k)
-            || NO_MATTER.contains(k)
+            || NOT_NEEDED.contains(k)
+            || NEEDED.contains(k)
             || ignored(k)
             || k.starts_with("canary")
     };
@@ -580,25 +915,76 @@ fn common(
     if !rest.is_empty() {
         warn(format!("nginr does nothing with {}", rest.join(", ")));
     }
+    let idle = n.all.iter().map(|(k, _)| *k);
+    let idle = idle.filter(|k| NOT_NEEDED.contains(k) && !ignored(k));
+    done.idle = idle.map(str::to_string).collect();
     Ok(done)
+}
+
+/// What annotations with the prefix `nginr/` ask for, for a route of the Gateway API.
+pub(super) fn of_route(
+    c: &Cluster,
+    ns: &str,
+    v: &Value,
+    dir: &Path,
+    warn: &mut dyn FnMut(String),
+) -> Result<Common, String> {
+    let mut n = Notes::of(v);
+    let ours = v["metadata"]["annotations"].as_object();
+    n.all
+        .retain(|(k, _)| ours.is_some_and(|a| a.contains_key(&format!("{OURS}{k}"))));
+    // the route says these itself
+    const ROUTE: &[&str] = &[
+        "app-root",
+        "backend-protocol",
+        "canary",
+        "force-ssl-redirect",
+        "from-to-www-redirect",
+        "permanent-redirect",
+        "temporal-redirect",
+        "rewrite-target",
+        "server-alias",
+        "service-upstream",
+        "ssl-passthrough",
+        "ssl-redirect",
+        "strip-path",
+        "use-regex",
+        "default-backend",
+        "auth-tls-secret",
+    ];
+    if let Some((k, _)) = n.all.iter().find(|(k, _)| ROUTE.contains(k)) {
+        return Err(format!("{OURS}{k} is only for an Ingress"));
+    }
+    common(&n, c, ns, dir, warn)
 }
 
 fn refs(v: &[String]) -> Vec<&str> {
     v.iter().map(String::as_str).collect()
 }
 
-/// `auth-url`: another service says who gets in.
-fn ask(n: &Notes, c: &Cluster, ns: &str, url: &str) -> Result<Node, String> {
-    let bad = || format!("auth-url can not be '{url}'");
+/// Another service, by its address.
+struct Other {
+    https: bool,
+    /// As it stands in the address, with the port if there is one.
+    at: String,
+    host: String,
+    path: String,
+    /// In this cluster.
+    inside: bool,
+    to: Vec<String>,
+}
+
+fn other(c: &Cluster, ns: &str, k: &str, url: &str) -> Result<Other, String> {
+    let bad = || format!("{k} can not be '{url}'");
     let (https, rest) = match (url.strip_prefix("https://"), url.strip_prefix("http://")) {
         (Some(r), _) => (true, r),
         (_, Some(r)) => (false, r),
         _ => return Err(bad()),
     };
-    let i = rest.find('/').unwrap_or(rest.len());
+    let i = rest.find(['/', '$']).unwrap_or(rest.len());
     let (at, path) = rest.split_at(i);
     let path = vars(if path.is_empty() { "/" } else { path }).ok_or_else(bad)?;
-    if at.is_empty() || at.contains(['$', '{', '@', ' ', '?']) {
+    if at.is_empty() || at.contains(['$', '{', '@', ' ', '?']) || path.contains(char::is_control) {
         return Err(bad());
     }
     let (host, port) = match at.rsplit_once(':') {
@@ -621,23 +1007,80 @@ fn ask(n: &Notes, c: &Cluster, ns: &str, url: &str) -> Result<Node, String> {
             let b = json!({"service": {"name": name, "port": {"number": port}}});
             let ups = c.upstreams(at, &b, false)?;
             if ups.is_empty() {
-                return Err(format!(
-                    "no pod of {host} is ready, and nobody gets in without"
-                ));
+                return Err(format!("{k}: no pod of {host} is ready"));
             }
             let scheme = if https { "https://" } else { "" };
             ups.iter().map(|u| format!("{scheme}{u}")).collect()
         }
         None if https => vec![format!("https://{host}:{port}")],
-        None => return Err(format!("auth-url: there is no service {host}")),
+        None => return Err(format!("{k}: there is no service {host}")),
     };
-    let mut opts = vec![set("uri", &[&path]), set("header_up", &["Host", at])];
-    if https && inside.is_some() {
-        opts.push(block(
-            "transport",
-            &["http"],
-            vec![set("tls_server_name", &[host])],
-        ));
+    Ok(Other {
+        https,
+        at: at.to_string(),
+        host: host.to_string(),
+        path,
+        inside: inside.is_some(),
+        to,
+    })
+}
+
+impl Other {
+    /// A pod is asked by its address, and has a certificate for the name.
+    fn named(&self, opts: &mut Vec<Node>) {
+        if self.https && self.inside {
+            let name = vec![set("tls_server_name", &[&self.host])];
+            opts.push(block("transport", &["http"], name));
+        }
+    }
+}
+
+/// `mirror-target`: a copy of each request.
+fn mirror(n: &Notes, c: &Cluster, ns: &str, url: &str) -> Result<Node, String> {
+    let o = other(c, ns, "mirror-target", url)?;
+    if !["/", "{orig_uri}", "/{orig_uri}"].contains(&&*o.path) {
+        return Err("mirror-target: a copy keeps its path, so it ends with $request_uri".into());
+    }
+    if n.get("mirror-request-body") == Some("off") {
+        return Err("mirror-request-body: off can not be done, so there are no copies".into());
+    }
+    let host = match n.get("mirror-host") {
+        Some(h) => vars(h).ok_or("mirror-host can not be used")?,
+        None => o.at.clone(),
+    };
+    let mut opts = vec![set("header_up", &["Host", &host])];
+    o.named(&mut opts);
+    Ok(block("mirror", &refs(&o.to), opts))
+}
+
+/// `auth-url`: another service says who gets in. `who` has to ask.
+fn ask(n: &Notes, c: &Cluster, ns: &str, url: &str, who: &str) -> Result<Node, String> {
+    let o = other(c, ns, "auth-url", url)?;
+    let back = match n.get("auth-request-redirect") {
+        Some(v) => vars(v).ok_or("auth-request-redirect can not be used")?,
+        None => "{orig_uri}".to_string(),
+    };
+    let mut opts = vec![
+        set("uri", &[&o.path]),
+        set("header_up", &["Host", &o.at]),
+        // what those written for nginx look at
+        set(
+            "header_up",
+            &["X-Original-URL", "{scheme}://{hostport}{orig_uri}"],
+        ),
+        set("header_up", &["X-Original-Method", "{method}"]),
+        set("header_up", &["X-Auth-Request-Redirect", &back]),
+        // a session that goes on, with "auth-always-set-cookie" or without
+        set("copy_cookies", &[]),
+    ];
+    o.named(&mut opts);
+    if let Some(m) = n.plain("auth-method")? {
+        opts.push(set("method", &[m]));
+    }
+    if let Some(v) = n.get("auth-proxy-set-headers") {
+        for (k, v) in fields(c, ns, "auth-proxy-set-headers", v)? {
+            opts.push(set("header_up", &[&k, &v]));
+        }
     }
     if let Some(h) = n.plain("auth-response-headers")? {
         let names = crate::docker::list(h);
@@ -659,6 +1102,7 @@ fn ask(n: &Notes, c: &Cluster, ns: &str, url: &str) -> Result<Node, String> {
         }
         opts.push(set("login", &[&to]));
     }
+    let to = [vec![who.to_string()], o.to].concat();
     Ok(block("forward_auth", &refs(&to), opts))
 }
 
@@ -736,7 +1180,10 @@ pub(super) fn weigh(shares: &[Share]) -> (Vec<String>, bool) {
 
 /// The proxy for these pods, or what is said when there are none.
 fn proxy(c: &Common, shares: &[Share]) -> Node {
-    let (ups, weighted) = weigh(shares);
+    let (mut ups, weighted) = weigh(shares);
+    if ups.is_empty() {
+        ups = c.spare.clone();
+    }
     if ups.is_empty() {
         return super::nobody();
     }
@@ -804,9 +1251,24 @@ fn services(c: &Cluster, cfg: &Cfg) -> Vec<(Key, Value)> {
     out
 }
 
-/// Everything the Ingresses of our classes ask for, and what is wrong with them.
-pub(super) fn rules(c: &Cluster, cfg: &Cfg, dir: &Path) -> (Vec<Rule>, Vec<String>) {
-    let (mut out, mut errors) = (Vec::new(), Vec::new());
+#[derive(Default)]
+pub(super) struct Found {
+    pub rules: Vec<Rule>,
+    pub streams: Vec<Stream>,
+    pub errors: Vec<String>,
+    /// What is good to know, and not wrong.
+    pub notes: Vec<String>,
+}
+
+/// Everything the Ingresses of our classes ask for, and what is wrong with them. `https` is
+/// the port for that.
+pub(super) fn found(c: &Cluster, cfg: &Cfg, dir: &Path, https: u16) -> Found {
+    let Found {
+        rules: mut out,
+        mut streams,
+        mut errors,
+        mut notes,
+    } = Found::default();
     let alone = services(c, cfg);
     let mut ours = ours(c, cfg);
     // an Ingress says more, so it counts more
@@ -835,6 +1297,9 @@ pub(super) fn rules(c: &Cluster, cfg: &Cfg, dir: &Path) -> (Vec<Rule>, Vec<Strin
                 (Common::broken(), true)
             }
         };
+        if !cm.idle.is_empty() {
+            notes.push(told(&full, &cm.idle));
+        }
         let mut one = One {
             c,
             cfg,
@@ -846,6 +1311,8 @@ pub(super) fn rules(c: &Cluster, cfg: &Cfg, dir: &Path) -> (Vec<Rule>, Vec<Strin
             second: &second,
             dir,
             out: &mut out,
+            streams: &mut streams,
+            https,
         };
         for r in v["spec"]["rules"].as_array().into_iter().flatten() {
             let host = r["host"].as_str().filter(|h| !h.is_empty());
@@ -867,17 +1334,25 @@ pub(super) fn rules(c: &Cluster, cfg: &Cfg, dir: &Path) -> (Vec<Rule>, Vec<Strin
             wrong(e);
         }
     }
-    (out, errors)
+    Found {
+        rules: out,
+        streams,
+        errors,
+        notes,
+    }
+}
+
+pub(super) fn told(name: &str, idle: &[String]) -> String {
+    format!(
+        "{name}: not needed in nginr and left out: {}",
+        idle.join(", ")
+    )
 }
 
 impl Common {
     /// For paths that can not be served as they are meant to be.
     fn broken() -> Common {
         Common {
-            before: Vec::new(),
-            proxy: Vec::new(),
-            transport: Vec::new(),
-            scheme: "",
             instead: Some(set(
                 "respond",
                 &[
@@ -885,15 +1360,7 @@ impl Common {
                     "503",
                 ],
             )),
-            rewrite: None,
-            regex: false,
-            strip: false,
-            aliases: Vec::new(),
-            cluster_ip: false,
-            http_too: false,
-            www: false,
-            client_ca: None,
-            imports: Vec::new(),
+            ..Common::default()
         }
     }
 }
@@ -909,6 +1376,8 @@ struct One<'a> {
     second: &'a [(&'a String, Canary)],
     dir: &'a Path,
     out: &'a mut Vec<Rule>,
+    streams: &'a mut Vec<Stream>,
+    https: u16,
 }
 
 impl One<'_> {
@@ -938,6 +1407,46 @@ impl One<'_> {
         Tls::None
     }
 
+    /// TLS for this name goes to the pods unread. Plain HTTP is sent to it.
+    fn through(&mut self, host: String, backend: &Value) -> Result<(), String> {
+        let address = format!("tcp/:{}", self.https);
+        let same = |s: &&Stream| s.address == address && s.sni.as_ref() == Some(&host);
+        if let Some(s) = self.streams.iter().find(same) {
+            // more paths of one Ingress change nothing, since nobody sees them
+            return match s.name == self.full {
+                true => Ok(()),
+                false => Err(format!("{} has {host} already", s.name)),
+            };
+        }
+        let ups = self.c.upstreams(self.ns, backend, self.cfg.external)?;
+        self.streams.push(Stream {
+            name: self.full.to_string(),
+            address,
+            sni: Some(host.clone()),
+            nodes: vec![match ups.is_empty() {
+                true => set("close", &[]),
+                false => node("proxy", &refs(&ups), Some(vec![super::steady()])),
+            }],
+        });
+        self.out.push(Rule {
+            name: self.full.to_string(),
+            host: Some(host),
+            port: None,
+            len: 1,
+            exact: false,
+            rank: 0,
+            born: String::new(),
+            owner: None,
+            conds: vec![],
+            nodes: vec![set("redir", &["https://{host}{uri}", "308"])],
+            imports: vec![],
+            tls: Tls::None,
+            http_too: false,
+            client_ca: None,
+        });
+        Ok(())
+    }
+
     fn path(
         &mut self,
         host: Option<&str>,
@@ -953,6 +1462,12 @@ impl One<'_> {
         let regex = cm.regex || cm.rewrite.as_ref().is_some_and(|r| r.contains('$'));
         super::check_path(p, regex)?;
         let exact = path["pathType"] == "Exact" && !regex;
+        if cm.through && !self.broken {
+            let Some(h) = host else {
+                return Err("ssl-passthrough needs a host".into());
+            };
+            return self.through(h, &path["backend"]);
+        }
 
         let base = match exact || regex {
             true => p,
@@ -1120,13 +1635,12 @@ mod tests {
         }
         for k in &skip {
             assert!(!used(k), "{k} is done");
-            let known = NO_MATTER.contains(&&**k) || PARTS.contains(&&**k);
-            assert!(known, "{k} is unknown");
+            assert!(NOT_NEEDED.contains(&&**k), "{k} is unknown");
         }
         let stop = of("stop");
         assert!(NEEDED.iter().all(|k| stop.contains(k)));
-        assert_eq!(stop.len(), NEEDED.len() + 1, "and satisfy");
-        for k in NO_MATTER.iter().chain(PARTS) {
+        assert_eq!(stop.len(), NEEDED.len());
+        for k in NOT_NEEDED.iter().chain(PARTS) {
             let told = skip.iter().any(|s| s == k) || notes.iter().any(|n| n[0].ends_with(k));
             assert!(told, "the website does not know {k}");
         }

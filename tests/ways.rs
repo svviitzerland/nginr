@@ -337,6 +337,60 @@ async fn uploads_that_stand_still() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn other_pages_for_errors() {
+    let port = free_port();
+    let (a, _) = app(|h, _| match h.contains("/bad") {
+        true => answer(503, "", "a"),
+        false => answer(200, "", "a"),
+    })
+    .await;
+    let (b, seen) = app(|_, _| answer(200, "x-page: b\r\n", "page")).await;
+    let log = tempfile::tempdir().unwrap().keep().join("log");
+    let _s = start(&format!(
+        ":{port} {{\n\tlog {{\n\t\toutput file {}\n\t}}\n\tskip_log /quiet\n\tintercept 404 5xx {{\n\t\treverse_proxy 127.0.0.1:{b} {{\n\t\t\theader_up X-Code {{err.status_code}}\n\t\t}}\n\t}}\n\treverse_proxy 127.0.0.1:{a}\n}}\n",
+        log.display()
+    ))
+    .await;
+    assert!(get(port, "/good").await.ends_with("\r\na"));
+    let r = ask(port, "POST", "/bad", "", "hello").await;
+    assert!(r.starts_with("HTTP/1.1 503") && r.ends_with("page"), "{r}");
+    let (head, body) = seen.lock()[0].clone();
+    assert!(
+        head.starts_with("get /bad ") && head.contains("x-code: 503"),
+        "{head}"
+    );
+    assert!(
+        body.is_empty() && !head.contains("content-length: 5"),
+        "{head}"
+    );
+    get(port, "/quiet").await;
+    get(port, "/last").await;
+    until("the log", || {
+        std::fs::read_to_string(&log).is_ok_and(|l| l.contains("/last"))
+    })
+    .await;
+    let l = std::fs::read_to_string(&log).unwrap();
+    assert!(l.contains("/bad") && !l.contains("/quiet"), "{l}");
+    for bad in ["intercept 404", "intercept 200 {\nabort\n}"] {
+        assert!(load(&format!("http://a.test {{\n{bad}\n}}\n")).is_err());
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_limit_for_all_tries() {
+    let port = free_port();
+    let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let at = l.local_addr().unwrap().port();
+    let _s = start(&format!(
+        ":{port} {{\n\treverse_proxy 127.0.0.1:{at} {{\n\t\trequest_timeout 300ms\n\t\ttransport http {{\n\t\t\tresponse_header_timeout 200ms\n\t\t}}\n\t\tlb_retries 20\n\t}}\n}}\n"
+    ))
+    .await;
+    let t = Instant::now();
+    assert!(get(port, "/").await.starts_with("HTTP/1.1 504"));
+    assert!(t.elapsed() < Duration::from_secs(2), "{:?}", t.elapsed());
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn requests_at_once() {
     let port = free_port();
     let (a, _) = app(|_, _| answer(200, "", "a")).await;

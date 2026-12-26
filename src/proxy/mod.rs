@@ -60,6 +60,8 @@ pub struct ReverseProxy {
     retry_on: Vec<String>,
     /// The wait before the second try. It doubles with each one after it.
     backoff: Duration,
+    /// How long all tries together may take until there is an answer.
+    total: Option<Duration>,
     /// How much of a request body is read before an upstream is asked.
     hold: usize,
     /// How long nothing of a request body may move.
@@ -216,6 +218,7 @@ impl ReverseProxy {
         let mut policy: Option<&Node> = None;
         let mut retry_on = vec![];
         let mut backoff = Duration::ZERO;
+        let mut total = None;
         let mut hold = 0;
         let mut write_idle = None;
         let mut retries: Option<usize> = None;
@@ -245,6 +248,7 @@ impl ReverseProxy {
                 "to" => specs.extend(c.args.iter().cloned()),
                 "lb_policy" => policy = Some(c),
                 "lb_retry_on" => retry_on = status_pattern(c)?,
+                "request_timeout" => total = Some(c.duration()?).filter(|d| !d.is_zero()),
                 "lb_backoff" => backoff = c.duration()?,
                 "lb_retries" => retries = Some(c.number()?),
                 "lb_try_duration" => try_duration = c.duration()?,
@@ -441,6 +445,7 @@ impl ReverseProxy {
             unhealthy_status,
             retry_on,
             backoff,
+            total,
             hold,
             write_idle,
             header_up,
@@ -615,10 +620,31 @@ fn body_is_empty(req: &Req) -> bool {
 impl Handler for ReverseProxy {
     fn handle<'a>(
         &'a self,
-        mut req: Req,
+        req: Req,
         ctx: &'a mut Ctx,
         _next: Next<'a>,
     ) -> BoxFut<'a, HandlerResult> {
+        let Some(most) = self.total else {
+            return self.answer(req, ctx);
+        };
+        Box::pin(async move {
+            if let Ok(r) = tokio::time::timeout(most, self.answer(req, ctx)).await {
+                return r;
+            }
+            ctx.error_status = Some(StatusCode::GATEWAY_TIMEOUT);
+            Ok(error_response(StatusCode::GATEWAY_TIMEOUT))
+        })
+    }
+    fn is_terminal(&self) -> bool {
+        true
+    }
+    fn fast(&self) -> Option<crate::http::FastKind<'_>> {
+        Some(crate::http::FastKind::Proxy(self))
+    }
+}
+
+impl ReverseProxy {
+    fn answer<'a>(&'a self, mut req: Req, ctx: &'a mut Ctx) -> BoxFut<'a, HandlerResult> {
         Box::pin(async move {
             let upgrade = is_upgrade(&req);
             // the connection's place in the limits, held for as long as a tunnel is open
@@ -1031,12 +1057,6 @@ impl Handler for ReverseProxy {
                 }
             }
         })
-    }
-    fn is_terminal(&self) -> bool {
-        true
-    }
-    fn fast(&self) -> Option<crate::http::FastKind<'_>> {
-        Some(crate::http::FastKind::Proxy(self))
     }
 }
 

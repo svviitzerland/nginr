@@ -209,7 +209,7 @@ impl UpstreamTls {
             ("tls_server_name", _) => return Err(at("usage: tls_server_name <name>".into())),
             ("tls_verify_names", all) if !all.is_empty() => {
                 for s in all {
-                    self.sans.push(match s.contains("://") {
+                    self.sans.push(match s.contains(':') {
                         true => San::Uri(s.clone()),
                         false => {
                             let name = ServerName::try_from(s.clone());
