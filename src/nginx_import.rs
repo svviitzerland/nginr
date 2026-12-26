@@ -13,6 +13,10 @@ pub struct Converted {
     pub warnings: Vec<String>,
 }
 
+/// A directive that nginx does not have: a pattern for scripts, one for those that may run, and
+/// where the others go.
+const SCRIPTS: &str = " scripts";
+
 const HEADER: &str = "# Converted from nginx.conf by nginr adapt — review warnings below";
 
 /// http-level directives copied into every server that does not set them itself.
@@ -128,6 +132,50 @@ const IGNORED: &[&str] = &[
     "ssl_preread",
     "multi_accept",
     "use",
+    // answers are compressed as they go out, and kept as they are on disk
+    "brotli",
+    "brotli_comp_level",
+    "brotli_min_length",
+    "brotli_static",
+    "brotli_types",
+    "gzip_static",
+    "zstd",
+    "zstd_comp_level",
+    "zstd_min_length",
+    "zstd_static",
+    "zstd_types",
+    // `cache` does these by itself, or has no need for them
+    "proxy_cache_background_update",
+    "proxy_cache_lock",
+    "proxy_cache_lock_timeout",
+    "proxy_cache_methods",
+    "proxy_cache_min_uses",
+    "proxy_cache_path",
+    "proxy_cache_revalidate",
+    "proxy_no_cache",
+    "etag",
+    "fastcgi_busy_buffers_size",
+    "fastcgi_connect_timeout",
+    "fastcgi_max_temp_file_size",
+    "fastcgi_request_buffering",
+    "fastcgi_send_timeout",
+    "fastcgi_temp_file_write_size",
+    "map_hash_bucket_size",
+    "map_hash_max_size",
+    "proxy_headers_hash_bucket_size",
+    "proxy_headers_hash_max_size",
+    "proxy_ignore_client_abort",
+    "proxy_max_temp_file_size",
+    "proxy_pass_header",
+    "proxy_temp_file_write_size",
+    "real_ip_header",
+    "real_ip_recursive",
+    "recursive_error_pages",
+    "sendfile_max_chunk",
+    "ssl_early_data",
+    "underscores_in_headers",
+    "variables_hash_bucket_size",
+    "variables_hash_max_size",
 ];
 
 // ───────────────────────────── tokenizer ─────────────────────────────
@@ -311,6 +359,8 @@ struct Ctx {
     h2c: bool,
     /// Names that a server with TLS has.
     tls_names: BTreeSet<String>,
+    /// Proxies whose word about the client counts.
+    trusted: Vec<String>,
 }
 
 /// Who answers on a port when no name fits. Servers go by their number.
@@ -347,6 +397,12 @@ fn collect_ports(ports: &mut HashMap<String, Port>, n: usize, own: &[Dir]) {
 }
 
 impl Ctx {
+    fn trust(&mut self, a: &str) {
+        match crate::util::Cidr::parse(a).is_some() {
+            true => push_unique(&mut self.trusted, a.to_string()),
+            false => self.warn(format!("set_real_ip_from {a} is no address, left out")),
+        }
+    }
     fn warn(&mut self, s: impl Into<String>) {
         let s = s.into();
         if !self.warnings.contains(&s) {
@@ -457,6 +513,8 @@ fn render(d: &Dir) -> String {
         .collect::<Vec<_>>()
         .join(" ");
     match &d.block {
+        // a mark of ours, see `php_site`
+        Some(b) if b.is_empty() && d.name == "fastcgi_pass" => format!("{head};"),
         Some(b) => format!(
             "{head} {{{} }}",
             b.iter()
@@ -471,8 +529,36 @@ fn todo(d: &Dir) -> String {
     format!("# TODO nginx: {}", render(d).replace('\n', "\\n"))
 }
 
+/// A value for visitors without the variables that nobody knows here, whose names would be
+/// sent as they are.
+fn known(ctx: &mut Ctx, v: &str) -> String {
+    static VAR: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(r"\$\{([a-z_][A-Za-z0-9_]*)\}|\$([a-z_][A-Za-z0-9_]*)").expect("tested")
+    });
+    let all = VAR.replace_all(v, |c: &regex::Captures| {
+        let name = c.get(1).or(c.get(2)).map_or("", |m| m.as_str());
+        if placeholder(name).is_some() {
+            return c[0].to_string();
+        }
+        ctx.warn(format!(
+            "nothing is known of ${name} here, so it is left out of the value {v:?}"
+        ));
+        String::new()
+    });
+    all.into_owned()
+}
+
 fn var(ctx: &mut Ctx, name: &str) -> String {
-    match name {
+    placeholder(name).unwrap_or_else(|| {
+        ctx.warn(format!(
+            "nginx variable ${name} has no nginr placeholder; left as-is"
+        ));
+        format!("${name}")
+    })
+}
+
+fn placeholder(name: &str) -> Option<String> {
+    Some(match name {
         "host" | "http_host" | "server_name" => "{host}".into(),
         "request_uri" => "{orig_uri}".into(),
         "uri" | "document_uri" => "{path}".into(),
@@ -486,11 +572,52 @@ fn var(ctx: &mut Ctx, name: &str) -> String {
         n if n.starts_with("http_") => format!("{{header.{}}}", title(&n[5..])),
         n if n.starts_with("arg_") => format!("{{query.{}}}", &n[4..]),
         n if n.starts_with("cookie_") => format!("{{cookie.{}}}", &n[7..]),
-        n => {
-            ctx.warn(format!(
-                "nginx variable ${n} has no nginr placeholder; left as-is"
-            ));
-            format!("${n}")
+        _ => return None,
+    })
+}
+
+/// Put the value of `set $name value` where the name is used, if it is set once and always. That
+/// is how people write an upstream that is looked up again, and paths.
+fn fill(dirs: &mut Vec<Dir>) {
+    fn count(dirs: &[Dir], name: &str) -> usize {
+        let is = |d: &Dir| d.name == "set" && d.args.first().is_some_and(|a| a == name);
+        let inner = |d: &Dir| count(d.block.as_deref().unwrap_or(&[]), name);
+        dirs.iter().map(|d| is(d) as usize + inner(d)).sum()
+    }
+    fn put(dirs: &mut [Dir], re: &regex::Regex, v: &str) {
+        for d in dirs {
+            for a in &mut d.args {
+                if a.contains('$') {
+                    *a = re.replace_all(a, regex::NoExpand(v)).into_owned();
+                }
+            }
+            put(d.block.as_deref_mut().unwrap_or(&mut []), re, v);
+        }
+    }
+    let sets = dirs.iter().filter(|d| d.name == "set" && d.args.len() == 2);
+    let sets: Vec<(String, String)> = sets
+        .map(|d| (d.args[0].clone(), d.args[1].clone()))
+        .collect();
+    for (name, v) in sets {
+        let bare = name.trim_start_matches('$');
+        // `$1` is what the pattern before it has found, and that is another one elsewhere
+        let digits = v.split('$').skip(1);
+        let digits = digits.filter(|r| r.starts_with(|c: char| c.is_ascii_digit()));
+        if count(dirs, &name) != 1 || v.contains(&name) || digits.count() > 0 {
+            continue;
+        }
+        let Ok(re) = regex::Regex::new(&format!(r"\$(?:\{{{0}\}}|{0}\b)", regex::escape(bare)))
+        else {
+            continue;
+        };
+        dirs.retain(|d| !(d.name == "set" && d.args.first() == Some(&name)));
+        // `set $b $a` may come before the end of the list
+        let v = v.clone();
+        put(dirs, &re, &v);
+    }
+    for d in dirs.iter_mut().filter(|d| d.name == "location") {
+        if let Some(b) = &mut d.block {
+            fill(b);
         }
     }
 }
@@ -1012,6 +1139,7 @@ fn http_server(ctx: &mut Ctx, own: &[Dir], inherited: &[Dir]) -> Option<String> 
             ));
         }
     }
+    fill(&mut dirs);
     let ssl_on = dirs
         .iter()
         .any(|d| d.name == "ssl" && d.args.first().is_some_and(|a| a == "on"));
@@ -1166,7 +1294,9 @@ fn php_site(dirs: &[Dir]) -> Option<Vec<Dir>> {
     let front =
         |d: &Dir| d.name == "try_files" && d.args.last().is_some_and(|a| a.contains("/index.php"));
     let php = dirs.iter().position(|d| {
-        d.name == "location" && d.args.last().is_some_and(|a| all_scripts(a)) && plain(d, &[])
+        d.name == "location"
+            && d.args.last().is_some_and(|a| all_scripts(a))
+            && plain(d, &["rewrite"])
     })?;
     let pass = dirs[php]
         .block
@@ -1177,6 +1307,18 @@ fn php_site(dirs: &[Dir]) -> Option<Vec<Dir>> {
     for (i, d) in dirs.iter().enumerate() {
         let b = d.block.as_deref().unwrap_or(&[]);
         if i == php {
+            // which scripts may run at all, said in the way Nextcloud does
+            for r in b.iter().filter(|c| c.name == "rewrite") {
+                let re = r.args.first()?.strip_prefix("^/(?!")?.strip_suffix(')')?;
+                let to = r.args.get(1).filter(|t| t.starts_with("/index.php"))?;
+                regex::Regex::new(re).ok()?;
+                let only = d.args.last()?.clone();
+                out.push(Dir {
+                    name: SCRIPTS.into(),
+                    args: vec![only, format!("^/(?:{re})"), to.clone()],
+                    ..r.clone()
+                });
+            }
             let mut pass = pass.clone();
             // `\.php$` takes no `/a.php/more`
             if d.args
@@ -1188,7 +1330,8 @@ fn php_site(dirs: &[Dir]) -> Option<Vec<Dir>> {
             out.push(pass);
         } else if d.name == "index" {
             let mut d = d.clone();
-            d.args.retain(|a| !a.ends_with(".php"));
+            d.args
+                .retain(|a| !a.ends_with(".php") && !a.starts_with('/'));
             out.extend((!d.args.is_empty()).then_some(d));
         } else if !(front(d)
             || d.name == "location" && d.args == ["/"] && b.iter().any(front) && plain(d, &[]))
@@ -1265,13 +1408,23 @@ fn emit_block(
     out: &mut Vec<String>,
 ) {
     let first = out.len();
+    // the pages of `error_page`, which nobody can ask for. Those have their files already
+    if dirs.iter().any(|d| d.name == "internal") && !dirs.iter().any(|d| d.name == "fastcgi_pass") {
+        ctx.ignored.insert("internal".into());
+        out.push(ind(n, "respond \"not found\" 404"));
+        return;
+    }
     let mut inh = parent.clone();
     let (mut hdrs, mut hide) = (None::<Vec<(String, String)>>, Vec::new());
     for d in dirs {
         let a0 = d.args.first().cloned().unwrap_or_default();
         match d.name.as_str() {
             "root" | "alias" => inh.root = Some(a0),
-            "index" => inh.index = Some(d.args.clone()),
+            // a path is where nginx looks again, which `try_files` and `php_fastcgi` do here
+            "index" => {
+                let all = d.args.iter().filter(|a| !a.starts_with('/')).cloned();
+                inh.index = Some(all.collect::<Vec<_>>()).filter(|a| !a.is_empty());
+            }
             "autoindex" => inh.autoindex = a0 == "on",
             "proxy_set_header" if d.args.len() >= 2 => hdrs
                 .get_or_insert_with(Vec::new)
@@ -1392,8 +1545,9 @@ fn emit_block(
             "try_files"
                 if file_or_app(d)
                     && ctx.named.contains_key(&a[a.len() - 1])
-                    && inh.root.is_some() =>
+                    && (inh.root.is_some() || !a.iter().any(|f| f.starts_with("$uri"))) =>
             {
+                let files = a.iter().any(|f| f.starts_with("$uri"));
                 let to = ctx.named.get(&a[a.len() - 1]).cloned().unwrap_or_default();
                 out.push(ind(n, "route {"));
                 let mut fs = file_server_lines(&inh, n + 1);
@@ -1408,7 +1562,9 @@ fn emit_block(
                     "pass_thru dirs"
                 };
                 fs.insert(1, ind(n + 2, dirs));
-                out.extend(fs);
+                if files {
+                    out.extend(fs);
+                }
                 // a block of its own puts `deny` before `reverse_proxy` again
                 out.push(ind(n + 1, "handle {"));
                 // a named location cannot name another one, so this ends here
@@ -1426,6 +1582,45 @@ fn emit_block(
                 out.push(ind(n, "}"));
                 strong = true;
             }
+            SCRIPTS => {
+                ctx.matchers += 1;
+                let name = format!("@rewrite{}", ctx.matchers);
+                out.push(ind(n, &format!("{name} {{")));
+                out.push(ind(n + 1, &format!("path_regexp {}", q(a0))));
+                out.push(ind(n + 1, &format!("not path_regexp {}", q(&a[1]))));
+                out.push(ind(n, "}"));
+                let to = map_vars(ctx, &a[2], &Caps::Vars);
+                out.push(ind(n, &format!("rewrite {name} {}", q(&to))));
+            }
+            "fastcgi_hide_header" => out.push(ind(n, &format!("header {}", q(&format!("-{a0}"))))),
+            "proxy_cache" if a0 == "off" => {}
+            "proxy_cache" => {
+                let of = |name: &'static str| dirs.iter().filter(move |x| x.name == name);
+                // the time for a good answer. One that says it itself is asked first
+                let ttl = of("proxy_cache_valid").find_map(|v| {
+                    let (time, codes) = v.args.split_last()?;
+                    let good = codes.is_empty() || codes.iter().any(|c| c == "200" || c == "any");
+                    good.then(|| dur(time))
+                });
+                let mut sub: Vec<String> = ttl.map(|t| format!("ttl {t}")).into_iter().collect();
+                if of("proxy_cache_use_stale").any(|x| x.args.iter().any(|a| a != "off")) {
+                    sub.push("stale 1h".into());
+                }
+                if sub.is_empty() {
+                    out.push(ind(n, "cache"));
+                    continue;
+                }
+                out.push(ind(n, "cache {"));
+                out.extend(sub.iter().map(|x| ind(n + 1, x)));
+                out.push(ind(n, "}"));
+            }
+            "proxy_cache_valid" | "proxy_cache_use_stale"
+                if dirs.iter().any(|x| x.name == "proxy_cache") => {}
+            // that is the key here too
+            "proxy_cache_key"
+                if a0.ends_with("$request_uri") || a0.ends_with("$uri$is_args$args") => {}
+            // see the global options
+            "set_real_ip_from" => ctx.trust(a0),
             // php_fastcgi only runs files that exist
             "try_files"
                 if dirs.iter().any(|x| x.name == "fastcgi_pass")
@@ -1454,8 +1649,15 @@ fn emit_block(
                 tried = true;
             }
             "rewrite" => emit_rewrite(ctx, d, loc.is_some() || chain, n, out),
+            // `cache` says so itself, in X-Cache
+            "add_header" if a.get(1).is_some_and(|v| v == "$upstream_cache_status") => {}
             "add_header" if a.len() >= 2 => {
-                let v = map_vars(ctx, &a[1], &Caps::Vars);
+                let v = known(ctx, &a[1]);
+                let v = map_vars(ctx, &v, &Caps::Vars);
+                if v.is_empty() && !a[1].is_empty() {
+                    out.push(ind(n, &todo(d)));
+                    continue;
+                }
                 // the same field again is one more, as for `Link`
                 let same = |x: &&Dir| {
                     x.name == d.name && x.args.first().is_some_and(|b| b.eq_ignore_ascii_case(a0))
@@ -1658,7 +1860,6 @@ fn emit_block(
             }
             // the way to a script is `try_files`, from another location
             "internal" if dirs.iter().any(|x| x.name == "fastcgi_pass") => {}
-            "internal" => close = true,
             "limit_except" => {
                 let all = d.block.as_deref().unwrap_or(&[]);
                 if all.iter().all(|x| x.name == "deny" && x.args == ["all"]) && !all.is_empty() {
@@ -1722,7 +1923,7 @@ fn emit_block(
 fn keeps_out(d: &Dir) -> bool {
     let a = d.args.first().map_or("", String::as_str);
     match d.name.as_str() {
-        "deny" | "internal" | "auth_basic_user_file" | "auth_jwt" | "secure_link" => true,
+        "deny" | "auth_basic_user_file" | "auth_jwt" | "secure_link" => true,
         "auth_basic" | "auth_request" => a != "off",
         "return" => a.starts_with('4'),
         _ => d.block.iter().flatten().any(keeps_out),
@@ -1742,12 +1943,15 @@ fn body_sizes(dirs: &[Dir]) -> Vec<String> {
 }
 
 /// `try_files $uri $uri/ @app`
+/// `/dev/null` is written for "never a file".
 fn file_or_app(d: &Dir) -> bool {
     d.name == "try_files"
         && d.args.split_last().is_some_and(|(to, files)| {
             to.starts_with('@')
                 && !files.is_empty()
-                && files.iter().all(|f| f == "$uri" || f == "$uri/")
+                && files
+                    .iter()
+                    .all(|f| f == "$uri" || f == "$uri/" || f == "/dev/null")
         })
 }
 
@@ -1771,7 +1975,12 @@ fn emit_location(
         // written where try_files names it
         let names = |t: &Dir| file_or_app(t) && t.args.last().is_some_and(|a| a == path);
         let used = |x: &Dir| names(x) || x.block.iter().flatten().any(names);
-        if siblings.iter().any(used) && inh.root.is_some() {
+        let files = |t: &Dir| t.args.iter().any(|f| f.starts_with("$uri"));
+        let null = |x: &Dir| {
+            let all = std::iter::once(x).chain(x.block.iter().flatten());
+            all.filter(|t| names(t)).any(|t| !files(t))
+        };
+        if siblings.iter().any(used) && (inh.root.is_some() || siblings.iter().any(null)) {
             return;
         }
         ctx.warn(format!(
@@ -1839,6 +2048,12 @@ fn emit_proxy(
     out: &mut Vec<String>,
 ) {
     let target = d.args.first().map(String::as_str).unwrap_or("");
+    // the same as without a path
+    let same = ["$request_uri", "$uri$is_args$args", "$uri"];
+    let target = same.iter().find_map(|s| target.strip_suffix(s));
+    let target = target
+        .filter(|t| !t.ends_with('/'))
+        .unwrap_or(d.args.first().map_or("", String::as_str));
     let (scheme, rest) = match (
         target.strip_prefix("http://"),
         target.strip_prefix("https://"),
@@ -2069,19 +2284,37 @@ fn emit_error_page(
     }
     out.push(ind(n, &format!("handle_errors {} {{", codes.join(" "))));
     if target.starts_with('/') {
-        // Use the root of a matching `location = /50x.html { root ...; }` if present.
-        let root = dirs
-            .iter()
-            .filter(|x| x.name == "location" && x.args.last().is_some_and(|p| p == target))
-            .find_map(|x| {
-                x.block
-                    .as_ref()?
-                    .iter()
-                    .find(|y| y.name == "root")?
-                    .args
-                    .first()
-                    .cloned()
-            });
+        // the location that nginx would send it from
+        let fits = |x: &Dir| {
+            let path = x.args.last()?;
+            let how = x.args.first().filter(|_| x.args.len() > 1);
+            match how.map_or("", String::as_str) {
+                "=" => (path == target).then_some(usize::MAX),
+                "~" | "~*" => {
+                    let fits = regex::Regex::new(path).is_ok_and(|r| r.is_match(target));
+                    fits.then_some(usize::MAX - 1)
+                }
+                _ if path == target => Some(usize::MAX),
+                _ => target.starts_with(path.as_str()).then_some(path.len()),
+            }
+        };
+        let all = dirs.iter().filter(|x| x.name == "location");
+        let at = all.filter_map(|x| Some((fits(x)?, x))).max_by_key(|x| x.0);
+        let of = |name: &str| {
+            let d = at?.1.block.iter().flatten().find(|y| y.name == name)?;
+            d.args.first().cloned()
+        };
+        let mut target = target.to_string();
+        let root = match (of("root"), of("alias")) {
+            (None, Some(a)) => {
+                let before = at.map_or("", |x| x.1.args.last().map_or("", String::as_str));
+                let rest = target.strip_prefix(before).unwrap_or(&target);
+                target = format!("/{}", rest.trim_start_matches('/'));
+                Some(a)
+            }
+            (r, _) => r,
+        };
+        let target = &target;
         if let Some(r) = &root {
             out.push(ind(n + 1, &format!("root * {}", q(r))));
         }
@@ -2288,6 +2521,8 @@ fn other_directive(ctx: &mut Ctx, d: &Dir, scope: &str) {
         n if IGNORED.contains(&n) => {
             ctx.ignored.insert(n.to_string());
         }
+        // for WebSocket, which needs nothing here
+        "map" if d.args.first().is_some_and(|a| a == "$http_upgrade") => {}
         _ => ctx.warn(format!(
             "line {}: {scope}-level directive `{}` not converted",
             d.line, d.name
@@ -2418,6 +2653,7 @@ pub fn convert_in(src: &str, base: Option<&Path>) -> Result<Converted, String> {
                             &inherited,
                         )),
                         "upstream" | "limit_req_zone" => {}
+                        "set_real_ip_from" => ctx.trust(x.args.first().map_or("", String::as_str)),
                         n if INHERITED.contains(&n) => {}
                         _ => other_directive(&mut ctx, x, "http"),
                     }
@@ -2435,6 +2671,7 @@ pub fn convert_in(src: &str, base: Option<&Path>) -> Result<Converted, String> {
                 }
             }
             "upstream" | "limit_req_zone" => {}
+            "set_real_ip_from" => ctx.trust(d.args.first().map_or("", String::as_str)),
             _ => other_directive(&mut ctx, d, "main"),
         }
     }
@@ -2445,11 +2682,15 @@ pub fn convert_in(src: &str, base: Option<&Path>) -> Result<Converted, String> {
         let list = ctx.ignored.iter().cloned().collect::<Vec<_>>().join(", ");
         ctx.warn(format!("ignored directives with no Nginrfile equivalent (handled automatically or not applicable): {list}"));
     }
+    let mut global = Vec::new();
+    if !ctx.trusted.is_empty() {
+        global.push(format!("\ttrusted_proxies {}", ctx.trusted.join(" ")));
+    }
     if ctx.h2c {
-        sites.insert(
-            0,
-            "{\n\tservers {\n\t\tprotocols h1 h2 h2c\n\t}\n}".to_string(),
-        );
+        global.push("\tservers {\n\t\tprotocols h1 h2 h2c\n\t}".to_string());
+    }
+    if !global.is_empty() {
+        sites.insert(0, format!("{{\n{}\n}}", global.join("\n")));
     }
     let mut s = String::from(HEADER);
     s.push('\n');
@@ -2891,7 +3132,11 @@ mod tests {
                location /up { client_max_body_size 50m; } }",
         );
         let o = &c.nginrfile;
-        assert_eq!(o.matches("\t\tdeny all\n").count(), 3, "{o}");
+        assert_eq!(o.matches("\t\tdeny all\n").count(), 2, "{o}");
+        assert!(
+            o.contains("location /a {\n\t\trespond \"not found\" 404\n\t}"),
+            "{o}"
+        );
         assert!(o.contains("# TODO nginx: location ~"), "{o}");
         assert!(!o.contains("\n\trequest_body 1MB"), "{o}");
         crate::config::build::load_str(o, "t").unwrap();
@@ -3002,6 +3247,80 @@ mod tests {
         );
     }
 
+    /// Out of the configs that Nextcloud, GitLab, PeerTube, Mastodon and others ship.
+    #[test]
+    fn what_real_configs_need() {
+        let has = |src: &str, want: &[&str], not: &[&str]| {
+            let c = conv(src);
+            let o = &c.nginrfile;
+            let r = crate::config::build::load_str(o, "t");
+            assert!(r.is_ok(), "{:?}\n{o}", r.err());
+            for w in want {
+                assert!(o.contains(w), "no {w:?} in\n{o}");
+            }
+            for w in not {
+                assert!(!o.contains(w), "{w:?} is in\n{o}");
+            }
+        };
+        // an upstream in a variable, as people do it for containers
+        has(
+            "server { listen 81; set $up http://app:3000; set $no $1; location / { resolver 127.0.0.11; proxy_pass $up$request_uri; }
+             location /b { set $port 81; proxy_pass http://b:${port}; } }",
+            &["reverse_proxy app:3000", "reverse_proxy b:81"],
+            &["$up", "$port"],
+        );
+        // one that changes stays as it is
+        has(
+            "server { listen 81; set $a 1; if ($http_x) { set $a 2; } location / { return 200 $a; } }",
+            &["# TODO nginx: set $a 1;"],
+            &[],
+        );
+        // pages for errors from a place that is for nobody else
+        has(
+            r"server { listen 81; error_page 404 /404.html; error_page 502 /e/502.html; location / { proxy_pass http://a; }
+             location ~ ^/(404|500)\.html$ { root /pages; internal; } location ^~ /e/ { alias /errors/; internal; } }",
+            &[
+                "root * /pages\n\t\trewrite /404.html\n\t\tfile_server",
+                "root * /errors/\n\t\trewrite /502.html\n\t\tfile_server",
+                "location ^~ /e/ {\n\t\trespond \"not found\" 404\n\t}",
+            ],
+            &["deny all"],
+        );
+        // never a file, always the app
+        has(
+            "server { listen 81; location / { client_max_body_size 5m; try_files /dev/null @api; } location @api { proxy_pass http://a; } }",
+            &["request_body 5MB", "reverse_proxy a"],
+            &["@api", "/dev/null", "file_server"],
+        );
+        // answers that are kept
+        has(
+            "http { proxy_cache_path /c keys_zone=C:1m; server { listen 81; location / { proxy_pass http://a; proxy_cache C; proxy_cache_valid 200 302 7d;
+             proxy_cache_valid 404 1m; proxy_cache_use_stale error; add_header X-Cached $upstream_cache_status; add_header Cache-Control \"max-age=5$more\"; } } }",
+            &["cache {\n\t\t\tttl 7d\n\t\t\tstale 1h\n\t\t}", "Cache-Control max-age=5\n"],
+            &["X-Cached", "TODO"],
+        );
+        // who may say who the client is
+        has(
+            "http { set_real_ip_from 10.0.0.0/8; real_ip_header X-Forwarded-For; server { listen 81; location / { proxy_pass http://a; } } }",
+            &["{\n\ttrusted_proxies 10.0.0.0/8\n}"],
+            &["TODO"],
+        );
+        // Nextcloud: some scripts only, and the rest is for the front controller
+        has(
+            r"server { listen 81; root /n; index index.php index.html /index.php$request_uri; fastcgi_hide_header X-Powered-By;
+             location ~ \.php(?:$|/) { rewrite ^/(?!index|remote|core\/ajax) /index.php$request_uri; set $path_info $fastcgi_path_info;
+             try_files $fastcgi_script_name =404; fastcgi_pass p:9000; } location / { try_files $uri $uri/ /index.php$request_uri; } }",
+            &[
+                "\tphp_fastcgi p:9000\n",
+                "not path_regexp ^/(?:index|remote|core\\/ajax)",
+                "rewrite @rewrite1 /index.php{orig_uri}",
+                "header -X-Powered-By",
+                "\n\tfile_server",
+            ],
+            &["TODO", "index index", "$request_uri"],
+        );
+    }
+
     #[test]
     fn an_open_place_in_a_closed_site() {
         crate::init_crypto();
@@ -3045,7 +3364,8 @@ mod tests {
             o.contains("\t# TODO nginx: proxy_cache_valid 200 1h;"),
             "{o}"
         );
-        assert!(o.contains("\t# TODO nginx: set $foo \"bar baz\";"), "{o}");
+        // nobody asks for it
+        assert!(!o.contains("$foo"), "{o}");
         assert!(o.contains("\tphp_fastcgi unix:/run/php.sock"), "{o}");
         assert!(
             o.contains("# TODO nginx: location @fallback { proxy_pass http://x; }"),
