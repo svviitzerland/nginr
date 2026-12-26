@@ -157,23 +157,23 @@ window.remember = async (url, pick = x => x) => {
 (() => {
   const nav = document.querySelector('.nav nav');
   if (!nav) return;
-  const links = [...nav.querySelectorAll('a')];
+  const links = [...nav.querySelectorAll(':scope > a, .usedrop > button')];
   const i = document.createElement('i');
   nav.prepend(i);
   const put = a => {
     nav.style.setProperty('--o', a ? 1 : 0);
     if (!a) return;
-    nav.style.setProperty('--x', `${a.offsetLeft}px`);
+    nav.style.setProperty('--x', `${a.offsetLeft + (a.parentElement === nav ? 0 : a.parentElement.offsetLeft)}px`);
     nav.style.setProperty('--w', `${a.offsetWidth}px`);
   };
-  const here = () => links.find(a => a.hasAttribute('aria-current'));
+  const here = () => links.find(a => a.hasAttribute('aria-current') || a.hasAttribute('data-here'));
   links.forEach(a => ['pointerenter', 'focus'].forEach(e => a.addEventListener(e, () => put(a))));
   nav.addEventListener('pointerleave', () => put(here()));
   nav.addEventListener('focusout', () => put(here()));
   addEventListener('resize', () => put(here()));
   document.fonts?.ready.then(() => put(here()));
   put(here());
-  const parts = links.filter(a => a.getAttribute('href').startsWith('#')).map(a => [a, document.querySelector(a.hash)]);
+  const parts = links.filter(a => a.getAttribute('href')?.startsWith('#')).map(a => [a, document.querySelector(a.hash)]);
   if (!parts.length) return;
   const spy = new IntersectionObserver(es => es.forEach(e => {
     const a = parts.find(p => p[1] === e.target)[0];
@@ -181,6 +181,45 @@ window.remember = async (url, pick = x => x) => {
     put(here());
   }), { rootMargin: '-45% 0px -54% 0px' });
   parts.forEach(p => spy.observe(p[1]));
+})();
+
+// the menu in the bar: a mouse opens it by being there, the rest with a click
+(() => {
+  const drop = document.querySelector('.usedrop');
+  if (!drop) return;
+  const button = drop.querySelector('button');
+  let mouse = false;
+  let away = 0;
+  const set = on => {
+    clearTimeout(away);
+    drop.classList.toggle('open', on);
+    button.setAttribute('aria-expanded', String(on));
+  };
+  const open = () => drop.classList.contains('open');
+  drop.addEventListener('pointerenter', e => { if (e.pointerType === 'mouse') set(true); });
+  drop.addEventListener('pointerleave', e => { if (e.pointerType === 'mouse') away = setTimeout(set, 160, false); });
+  button.addEventListener('pointerdown', e => { mouse = e.pointerType === 'mouse'; });
+  button.addEventListener('click', e => {
+    // it is open already because the mouse is there. A key press has no `detail`
+    set(mouse && e.detail ? true : !open());
+  });
+  drop.addEventListener('keydown', e => {
+    const all = [button, ...drop.querySelectorAll('.usemenu a')].filter(a => a.offsetParent);
+    const at = all.indexOf(document.activeElement);
+    if (e.key === 'ArrowDown' || (e.key === 'ArrowUp' && at > 0)) {
+      e.preventDefault();
+      set(true);
+      const to = all[Math.min(all.length - 1, at + (e.key === 'ArrowDown' ? 1 : -1))];
+      requestAnimationFrame(() => to.focus());
+    }
+  });
+  drop.addEventListener('focusout', e => { if (e.relatedTarget && !drop.contains(e.relatedTarget)) set(false); });
+  document.addEventListener('keydown', e => {
+    if (e.key !== 'Escape' || !open()) return;
+    if (drop.contains(document.activeElement)) button.focus();
+    set(false);
+  });
+  document.addEventListener('pointerdown', e => { if (!drop.contains(e.target)) set(false); });
 })();
 
 // the name in the footer, a field of blocks that rise under the pointer

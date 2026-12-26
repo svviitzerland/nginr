@@ -38,6 +38,18 @@
     <a class="brand" href="./" aria-label="nginr, home"><img src="./assets/logo.svg" alt="" width="22" height="24">nginr</a>
     <nav aria-label="Main">
       <a href="./architecture/">Architecture</a>
+      <div class="usedrop"><button type="button" aria-expanded="false" aria-controls="uses"><span>Use cases</span><span>Menu</span><svg viewBox="0 0 12 12" width="11" height="11" aria-hidden="true"><path d="M2.500 4.500 6 8l3.500-3.500" fill="none" stroke="currentColor" stroke-width="1.800" stroke-linecap="round" stroke-linejoin="round"/></svg></button>
+        <div class="usemenu" id="uses">
+          <a href="./web-server/"><b>Web server</b><span>Show files, an app or PHP</span></a>
+          <a href="./reverse-proxy/"><b>Reverse proxy</b><span>Put an app online</span></a>
+          <a href="./load-balancer/"><b>Load balancer</b><span>Share the visitors</span></a>
+          <a href="./ai-gateway/"><b>AI gateway</b><span>One address for all models</span></a>
+          <a class="small" href="./architecture/"><b>Architecture</b></a>
+          <a class="small" href="./platforms/"><b>Platforms</b></a>
+          <a class="small" href="./plugins/"><b>Plugins</b></a>
+          <a class="small" href="./docs/"><b>Docs</b></a>
+        </div>
+      </div>
       <a href="./platforms/">Platforms</a>
       <a href="./plugins/">Plugins</a>
       <a href="./docs/">Docs</a>
@@ -336,8 +348,11 @@
     <nav aria-label="Learn">
       <h2>Learn</h2>
       <a href="./architecture/">Architecture</a>
+      <a href="./web-server/">Web server</a>
+      <a href="./reverse-proxy/">Reverse proxy</a>
+      <a href="./load-balancer/">Load balancer</a>
+      <a href="./ai-gateway/">AI gateway</a>
       <a href="./platforms/">Platforms</a>
-      <a href="#ai">AI</a>
       <a href="#interface">Web interface</a>
       <a href="./docs/">Docs</a>
       <a href="./plugins/">Plugins</a>

@@ -1,0 +1,138 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Load balancer | nginr</title>
+<meta name="description" content="Several copies of your app, one address. Take turns, or let nginr find the copy that answers soonest.">
+<meta name="theme-color" content="#14110f">
+<meta property="og:title" content="Load balancer | nginr">
+<meta property="og:description" content="Several copies of your app, one address. Take turns, or let nginr find the copy that answers soonest.">
+<meta property="og:type" content="website">
+<meta property="og:url" content="https://svviitzerland.github.io/nginr/load-balancer/">
+<meta property="og:image" content="https://svviitzerland.github.io/nginr/assets/og.png">
+<meta property="og:image:width" content="1200">
+<meta property="og:image:height" content="630">
+<meta property="og:image:alt" content="A castle with the nginr sign over its gate guards a small town. Fast as nginx. Easy as Caddy. Secure for web and AI.">
+<meta name="twitter:card" content="summary_large_image">
+<link rel="icon" href="../favicon.svg" type="image/svg+xml">
+<link rel="alternate" type="text/plain" href="../llms.txt" title="For AI">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Onest:wght@400..800&amp;display=swap">
+<link rel="stylesheet" href="../assets/style.css">
+<link rel="stylesheet" href="../assets/platforms.css">
+<link rel="stylesheet" href="../assets/uses.css">
+<script src="../assets/site.js" defer></script>
+<script src="../assets/iso.js" defer></script>
+<script src="../assets/uses.js" defer></script>
+</head>
+<body>
+<a class="skip" href="#main">Skip to content</a>
+<header class="nav">
+  <div class="bar">
+    <a class="brand" href="../" aria-label="nginr, home"><img src="../assets/logo.svg" alt="" width="22" height="24">nginr</a>
+    <nav aria-label="Main">
+      <a href="../architecture/">Architecture</a>
+      <div class="usedrop"><button type="button" aria-expanded="false" aria-controls="uses" data-here><span>Use cases</span><span>Menu</span><svg viewBox="0 0 12 12" width="11" height="11" aria-hidden="true"><path d="M2.500 4.500 6 8l3.500-3.500" fill="none" stroke="currentColor" stroke-width="1.800" stroke-linecap="round" stroke-linejoin="round"/></svg></button>
+        <div class="usemenu" id="uses">
+          <a href="../web-server/"><b>Web server</b><span>Show files, an app or PHP</span></a>
+          <a href="../reverse-proxy/"><b>Reverse proxy</b><span>Put an app online</span></a>
+          <a href="../load-balancer/" aria-current="page"><b>Load balancer</b><span>Share the visitors</span></a>
+          <a href="../ai-gateway/"><b>AI gateway</b><span>One address for all models</span></a>
+          <a class="small" href="../architecture/"><b>Architecture</b></a>
+          <a class="small" href="../platforms/"><b>Platforms</b></a>
+          <a class="small" href="../plugins/"><b>Plugins</b></a>
+          <a class="small" href="../docs/"><b>Docs</b></a>
+        </div>
+      </div>
+      <a href="../platforms/">Platforms</a>
+      <a href="../plugins/">Plugins</a>
+      <a href="../docs/">Docs</a>
+    </nav>
+    <div class="right">
+      <a class="gh" href="https://github.com/svviitzerland/nginr" aria-label="nginr on GitHub"><svg viewBox="0 0 24 24" width="20" height="20" aria-hidden="true"><path fill="currentColor" d="M12 .7a11.500 11.500 0 0 0-3.640 22.410c.580.100.790-.250.790-.550v-2.150c-3.200.700-3.880-1.360-3.880-1.360-.530-1.330-1.280-1.690-1.280-1.690-1.050-.710.080-.700.080-.700 1.160.080 1.770 1.190 1.770 1.190 1.030 1.760 2.700 1.250 3.360.960.100-.750.400-1.250.730-1.540-2.550-.290-5.240-1.280-5.240-5.690 0-1.260.450-2.290 1.190-3.090-.120-.290-.520-1.460.110-3.050 0 0 .970-.310 3.160 1.180a11 11 0 0 1 5.760 0c2.190-1.490 3.150-1.180 3.150-1.180.630 1.590.230 2.760.120 3.050.740.800 1.180 1.830 1.180 3.090 0 4.420-2.690 5.390-5.260 5.680.410.360.780 1.060.780 2.140v3.170c0 .310.210.670.800.550A11.500 11.500 0 0 0 12 .7z"/></svg><span data-stars hidden><svg viewBox="0 0 24 24" width="15" height="15" aria-hidden="true"><path fill="currentColor" d="M12 2l3.100 6.500 7.100.900-5.200 4.900 1.300 7L12 17.900 5.700 21.300l1.300-7L1.800 9.400l7.100-.900z"/></svg><b></b></span></a>
+    </div>
+  </div>
+</header>
+
+<main id="main" class="kube use" data-use="load-balancer">
+<div class="wrap where">
+  <div class="tabs" role="group" aria-label="How">
+    <button type="button" data-way="smart" aria-pressed="false">Smart</button>
+    <button type="button" data-way="turns" aria-pressed="false">Round robin</button>
+    <button type="button" data-way="stay" aria-pressed="false">Same visitor</button>
+  </div>
+</div>
+
+<section class="wrap dock">
+  <div>
+    <h1>Load balancer</h1>
+    <p class="lede" data-lede>Several copies of your app, one address. Take turns, or let nginr find the copy that answers soonest.</p>
+    <div class="keys"><a class="btn" href="#start">Set it up</a><a class="btn plain" href="../docs/#load-balancing">Read the docs</a></div>
+  </div>
+  <div class="scene">
+    <svg data-scene aria-hidden="true"></svg>
+    <div class="tabs" role="group" aria-label="Try it" data-deeds></div>
+    <p data-says aria-live="polite"></p>
+  </div>
+</section>
+
+<section class="wrap band" id="start">
+  <h2>Set it up</h2>
+  <div class="two" data-steps></div>
+</section>
+
+<section class="wrap band" id="agent" data-only="smart">
+  <h2>Count CPU and memory too <sup class="flag">Experimental</sup></h2>
+  <div class="two" data-agent></div>
+</section>
+
+<section class="wrap band" id="more">
+  <h2>Read on</h2>
+  <div class="onward">
+    <a href="../docs/#load-balancing"><b>Load balancing in detail</b><span>Weights, retries and new versions</span></a>
+    <a href="../docs/#health-checks"><b>Health checks</b><span>Find out when a copy is down</span></a>
+    <a href="../platforms/"><b>Platforms</b><span>Copies found in Docker and Kubernetes</span></a>
+  </div>
+</section>
+</main>
+
+<footer>
+  <div class="wrap foot">
+    <div>
+      <a class="brand" href="../"><img src="../assets/logo.svg" alt="" width="28" height="30">nginr</a>
+      <p>For your web and your AI. Free, open source and written in Rust, with thanks to nginx, Caddy and Pingora for the ideas.</p>
+    </div>
+    <nav aria-label="Start">
+      <h2>Start</h2>
+      <a href="../docs/#install">Install</a>
+      <a href="../docs/#quick-start">Quick start</a>
+      <a href="../docs/#migrate">Move to nginr</a>
+    </nav>
+    <nav aria-label="Learn">
+      <h2>Learn</h2>
+      <a href="../architecture/">Architecture</a>
+      <a href="../web-server/">Web server</a>
+      <a href="../reverse-proxy/">Reverse proxy</a>
+      <a href="../load-balancer/">Load balancer</a>
+      <a href="../ai-gateway/">AI gateway</a>
+      <a href="../platforms/">Platforms</a>
+      <a href="../#interface">Web interface</a>
+      <a href="../docs/">Docs</a>
+      <a href="../plugins/">Plugins</a>
+      <a href="../docs/#benchmarks">Benchmarks</a>
+      <a href="../llms.txt">For AI assistants</a>
+    </nav>
+    <nav aria-label="Project">
+      <h2>Project</h2>
+      <a href="https://github.com/svviitzerland/nginr">GitHub</a>
+      <a href="https://github.com/svviitzerland/nginr/releases">Releases</a>
+      <a href="https://github.com/svviitzerland/nginr/blob/main/SECURITY.md">Report a problem</a>
+      <a href="https://github.com/svviitzerland/nginr/blob/main/LICENSE">License, Apache 2.0</a>
+    </nav>
+  </div>
+  <canvas class="field-3d" data-field aria-hidden="true"></canvas>
+</footer>
+</body>
+</html>

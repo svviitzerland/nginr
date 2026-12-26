@@ -146,12 +146,12 @@ window.Iso = (svg, u = 20) => {
   };
   // a parcel that slides along. `layer(x)` says between which things it is drawn,
   // `at` lists places where something happens to it.
-  s.parcel = (pts, { v = 7, tone = 'lit', size = 1, layer, at = [] } = {}) => new Promise(done => {
+  s.parcel = (pts, { v = 7, tone = 'lit', size = 1, shape: [w, d, h] = [0.76, 0.76, 0.76], layer, at = [] } = {}) => new Promise(done => {
     const g = el('g', { class: 'parcel' });
     el('ellipse', { rx: u * 0.95, ry: u * 0.55, class: 'halo' }, g);
     const box1 = el('g', {}, g);
     const keep = box.slice();
-    const cube = s.block(-0.38, -0.38, 0, 0.76, 0.76, 0.76, tone, box1);
+    const cube = s.block(-w / 2, -d / 2, 0, w, d, h, tone, box1);
     keep.forEach((b, i) => { box[i] = b; });
     g.size = size;
     g.tone = t => cube.setAttribute('class', `b ${t}`);

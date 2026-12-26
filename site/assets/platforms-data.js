@@ -66,7 +66,7 @@ window.OPTIONS = [
   ["affinity", "works", "Balancing", "cookie keeps a visitor at one copy"],
   ["session-cookie-name", "works", "Balancing", "The name of that cookie"],
   ["upstream-hash-by", "works", "Balancing", "The same value goes to the same copy"],
-  ["load-balance", "works", "Balancing", "round_robin, ewma, least_conn or ip_hash"],
+  ["load-balance", "works", "Balancing", "smart, round_robin, least_conn or ip_hash"],
   ["canary", "works", "Releases", "This one is the new version"],
   ["canary-weight", "works", "Releases", "The share of requests it gets"],
   ["canary-weight-total", "works", "Releases", "What that share is out of"],

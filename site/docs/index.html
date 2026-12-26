@@ -30,6 +30,18 @@
     <a class="brand" href="../" aria-label="nginr, home"><img src="../assets/logo.svg" alt="" width="22" height="24">nginr</a>
     <nav aria-label="Main">
       <a href="../architecture/">Architecture</a>
+      <div class="usedrop"><button type="button" aria-expanded="false" aria-controls="uses"><span>Use cases</span><span>Menu</span><svg viewBox="0 0 12 12" width="11" height="11" aria-hidden="true"><path d="M2.500 4.500 6 8l3.500-3.500" fill="none" stroke="currentColor" stroke-width="1.800" stroke-linecap="round" stroke-linejoin="round"/></svg></button>
+        <div class="usemenu" id="uses">
+          <a href="../web-server/"><b>Web server</b><span>Show files, an app or PHP</span></a>
+          <a href="../reverse-proxy/"><b>Reverse proxy</b><span>Put an app online</span></a>
+          <a href="../load-balancer/"><b>Load balancer</b><span>Share the visitors</span></a>
+          <a href="../ai-gateway/"><b>AI gateway</b><span>One address for all models</span></a>
+          <a class="small" href="../architecture/"><b>Architecture</b></a>
+          <a class="small" href="../platforms/"><b>Platforms</b></a>
+          <a class="small" href="../plugins/"><b>Plugins</b></a>
+          <a class="small" href="../docs/" aria-current="page"><b>Docs</b></a>
+        </div>
+      </div>
       <a href="../platforms/">Platforms</a>
       <a href="../plugins/">Plugins</a>
       <a href="../docs/" aria-current="page">Docs</a>
@@ -298,11 +310,12 @@ respond /health "ok" 200</code></pre>
 </section><section id="load-balancing" data-also="balance upstream sticky session retry canary split mirror"><h2>Several copies of an app</h2>
 <p class="lead">List them and nginr shares the visitors between them.</p>
 <pre><code>reverse_proxy app1:8080 app2:8080 app3:8080 {
-	lb_policy least_conn
+	lb_policy smart
 	lb_retries 2
 }</code></pre>
 <details id="load-balancing-who-gets-the-next-visitor"><summary>Who gets the next visitor</summary>
 <div class="tscroll"><table><tr><th><code>lb_policy</code></th><th>Picks</th></tr>
+<tr><td><code>smart</code></td><td>The one that will answer soonest</td></tr>
 <tr><td><code>random</code></td><td>A random healthy one, the default</td></tr>
 <tr><td><code>round_robin</code></td><td>Each in turn, with <code>weight=N</code> if you want</td></tr>
 <tr><td><code>least_conn</code></td><td>The one with the fewest requests</td></tr>
@@ -314,6 +327,22 @@ respond /health "ok" 200</code></pre>
 <tr><td><code>ketama {key}</code></td><td>Always the same for any <a href="#placeholders">placeholder</a></td></tr>
 </table></div>
 <p>The cookie of <code>sticky</code> is called <code>lb</code>, change that with <code>sticky my_cookie</code>. A block after it takes <code>path</code>, <code>domain</code>, <code>max_age</code>, <code>same_site</code> and <code>secure</code>.</p>
+</details>
+<details id="load-balancing-what-smart-looks-at"><summary>What smart looks at</summary>
+<div class="tscroll"><table><tr><th>It knows</th><th>So</th></tr>
+<tr><td>How long a copy takes, and what is open there</td><td>A slow one gets less</td></tr>
+<tr><td>Failures</td><td>One that fails at once gets nearly nothing</td></tr>
+<tr><td>Whether it is new or was down</td><td>It starts slowly for 30 seconds</td></tr>
+<tr><td>CPU and memory, with <code>nginr agent</code></td><td>A machine that is full gets less</td></tr>
+</table></div>
+<p>What it knows gets old in seconds. A copy that is well again gets its part back.</p>
+</details>
+<details id="load-balancing-cpu-and-memory-of-the-machines"><summary>CPU and memory of the machines</summary>
+<pre><code>NGINR_AGENT_KEY=&lt;key&gt; nginr agent</code></pre>
+<pre><code>lb_policy smart {
+	agent {env.NGINR_AGENT_KEY}
+}</code></pre>
+<p>The first line runs on each machine of the app, with the key that nginr has too, such as from <code>openssl rand -hex 32</code>. It answers on UDP port 7401 and only to who has the key. Without an answer <code>smart</code> goes on without it.</p>
 </details>
 <details id="load-balancing-when-one-does-not-answer"><summary>When one does not answer</summary>
 <div class="tscroll"><table><tr><th>Option</th><th>Effect</th></tr>
@@ -1094,8 +1123,11 @@ example.com, www.example.com {
     <nav aria-label="Learn">
       <h2>Learn</h2>
       <a href="../architecture/">Architecture</a>
+      <a href="../web-server/">Web server</a>
+      <a href="../reverse-proxy/">Reverse proxy</a>
+      <a href="../load-balancer/">Load balancer</a>
+      <a href="../ai-gateway/">AI gateway</a>
       <a href="../platforms/">Platforms</a>
-      <a href="../#ai">AI</a>
       <a href="../#interface">Web interface</a>
       <a href="../docs/">Docs</a>
       <a href="../plugins/">Plugins</a>
