@@ -827,6 +827,8 @@ async fn follow(server: Arc<Server>, cfg: Cfg) {
         };
         tokio::select! {
             _ = sh.news.notified() => {}
+            // what the others do not have yet can be given to them now
+            _ = share::TURN.notified() => {}
             _ = late => {}
         }
         // a rollout changes much within a moment

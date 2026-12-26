@@ -941,7 +941,7 @@ impl Server {
         self.generation.lock().cancel();
         crate::admin::stop();
         self.conns.close();
-        tokio::spawn(crate::kubernetes::share::leave());
+        let left = tokio::spawn(crate::kubernetes::share::leave());
         let grace = self.grace();
         let n = self.active.load(Ordering::Relaxed);
         if n > 0 {
@@ -960,6 +960,8 @@ impl Server {
         if late {
             tracing::warn!("grace period elapsed; closing remaining connections");
         }
+        // without connections there was no time for it yet
+        let _ = tokio::time::timeout(Duration::from_secs(2), left).await;
         crate::http::handlers::ban::save();
         crate::ai::keys::save();
         if let Some(c) = &self.current.load_full().global.tracing {

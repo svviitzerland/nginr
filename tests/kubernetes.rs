@@ -424,7 +424,9 @@ async fn follows_a_cluster() {
     }
     // where they can be reached is told to all of ours, and to no others
     let want = json!({"status": {"loadBalancer": {"ingress": [{"ip": "192.0.2.7"}, {"hostname": "lb.example.com"}]}}});
-    let patched = api.patched.lock().clone();
+    let mut patched = api.patched.lock().clone();
+    // what replicas share is told there too
+    patched.retain(|(p, _)| p.ends_with("/status"));
     assert!(patched.iter().all(|(_, v)| *v == want), "{patched:?}");
     let of = |n: &str| format!("/apis/networking.k8s.io/v1/namespaces/d/ingresses/{n}/status");
     assert!(patched.iter().any(|(p, _)| *p == of("main")));
@@ -585,6 +587,21 @@ async fn certificates_of_other_replicas() {
     shared("c", "challenge", "", data);
     let path = "/.well-known/acme-challenge/tok";
     up.gives("auto.example.com", path, 200, "tok.key").await;
+
+    // what signs the certificates of nginr itself is the same for all
+    let mut ca = rcgen::CertificateParams::new(vec![]).unwrap();
+    ca.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
+    let key = rcgen::KeyPair::generate().unwrap();
+    let ca = ca.self_signed(&key).unwrap().pem();
+    let data = json!({"tls.crt": b(ca.clone()), "tls.key": b(key.serialize_pem())});
+    shared("a", "authority", "pki/authorities/local/root.crt", data);
+    for _ in 0..100 {
+        if nginr::tls::internal::root().as_ref() == Some(&ca) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(nginr::tls::internal::root() == Some(ca));
 
     // and its certificate is used at once
     let c = rcgen::generate_simple_self_signed(vec!["auto.example.com".to_string()]).unwrap();

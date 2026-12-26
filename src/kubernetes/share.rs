@@ -4,7 +4,10 @@
 //! any of them.
 
 use super::{ACCOUNT, Cfg, Cluster, Kind, SERVED, call, text, whole};
-use crate::tls::acme::{self, AcmeCfg};
+use crate::tls::{
+    acme::{self, AcmeCfg},
+    internal,
+};
 use http::Method;
 use parking_lot::Mutex;
 use serde_json::{Value, json};
@@ -44,6 +47,8 @@ struct Share {
 /// Set once nginr is about to stop.
 static LEFT: AtomicBool = AtomicBool::new(false);
 
+/// It has become ours to order certificates.
+pub(super) static TURN: tokio::sync::Notify = tokio::sync::Notify::const_new();
 static SHARE: LazyLock<Mutex<Option<Arc<Share>>>> = LazyLock::new(Default::default);
 
 fn now() -> Option<Arc<Share>> {
@@ -94,7 +99,7 @@ impl Share {
 
     async fn put(&self, kind: &str, name: &str, file: &str, data: Value) -> Result<(), String> {
         let is = match kind {
-            "certificate" => "kubernetes.io/tls",
+            "certificate" | "authority" => "kubernetes.io/tls",
             _ => "Opaque",
         };
         let v = json!({
@@ -153,6 +158,9 @@ pub async fn keep(cfg: &AcmeCfg, files: &[&Path]) {
         .filter_map(|f| std::fs::read_to_string(f).ok())
         .collect();
     let (kind, data) = match read.as_slice() {
+        [cert, key] if file == internal::ROOT => {
+            ("authority", json!({"tls.crt": cert, "tls.key": key}))
+        }
         [cert, key] => ("certificate", json!({"tls.crt": cert, "tls.key": key})),
         [one] => ("account", json!({"account": one})),
         _ => return,
@@ -183,13 +191,22 @@ pub(super) fn take(c: &Cluster, storage: &Path) -> Vec<String> {
     let mut out = Vec::new();
     let Some(s) = now() else { return out };
     let accounts = shared(c, &s, "account").map(|v| (v, [("account", "json"); 2]));
-    let certs = shared(c, &s, "certificate").map(|v| (v, [("tls.key", "key"), ("tls.crt", "crt")]));
+    let certs = shared(c, &s, "certificate").chain(shared(c, &s, "authority"));
+    let certs = certs.map(|v| (v, [("tls.key", "key"), ("tls.crt", "crt")]));
     for (v, parts) in accounts.chain(certs) {
         let file = v["metadata"]["annotations"][FILE].as_str().unwrap_or("");
         let p = Path::new(file);
         // it stays below our own folder
         let inside = |c: Component| matches!(c, Component::Normal(_));
-        if !p.starts_with(acme::FOLDER) || !p.components().all(inside) {
+        let place = match v["metadata"]["labels"][LABEL] == "authority" {
+            // an old one would be replaced here at once, by each for itself
+            true => {
+                file == internal::ROOT
+                    && text(v, "tls.crt").is_some_and(|t| !internal::expired(t.as_bytes()))
+            }
+            false => p.starts_with(acme::FOLDER) && p.components().all(inside),
+        };
+        if !place {
             continue;
         }
         for (k, end) in parts {
@@ -205,7 +222,7 @@ pub(super) fn take(c: &Cluster, storage: &Path) -> Vec<String> {
             }
             let done = to.parent().map_or(Ok(()), std::fs::create_dir_all);
             let done = done.map_err(|e| e.to_string());
-            if let Err(e) = done.and_then(|()| crate::tls::internal::write_private(&to, &t)) {
+            if let Err(e) = done.and_then(|()| internal::write_private(&to, &t)) {
                 tracing::error!("kubernetes: {}: {e}", to.display());
             }
         }
@@ -226,7 +243,14 @@ pub(super) fn left(c: &Cluster, cfg: &AcmeCfg, names: &[String]) -> Vec<[std::pa
         let file = crt.strip_prefix(&cfg.storage).ok()?.to_str()?;
         (!have.contains(&file) && crt.exists() && key.exists()).then_some([crt, key])
     });
-    all.collect()
+    // and what signs the certificates that nginr makes itself, for `tls internal` and egress
+    let mut all: Vec<_> = all.collect();
+    let good = |v: &Value| text(v, "tls.crt").is_some_and(|t| !internal::expired(t.as_bytes()));
+    let root = internal::root_path(&cfg.storage);
+    if root.exists() && !shared(c, &s, "authority").any(good) {
+        all.push([root.clone(), root.with_extension("key")]);
+    }
+    all
 }
 
 /// We stop, so another one can order at once and does not wait until we are missed.
@@ -293,6 +317,7 @@ pub(super) async fn run(cfg: Cfg) {
         let old = std::mem::replace(&mut *s.turn.lock(), next);
         if matches!(next, Turn::Ours(_)) && !matches!(old, Turn::Ours(_)) {
             tracing::info!("kubernetes: this one orders the certificates");
+            TURN.notify_one();
         }
         let wait = if next == Turn::Alone { 600 } else { 8 };
         tokio::time::sleep(

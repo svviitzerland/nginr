@@ -34,7 +34,7 @@ fn existing(file: &Path) -> Result<Option<Vec<u8>>, String> {
     }
 }
 
-fn expired(pem: &[u8]) -> bool {
+pub(crate) fn expired(pem: &[u8]) -> bool {
     use rustls::pki_types::{CertificateDer, pem::PemObject};
     let Ok(der) = CertificateDer::from_pem_slice(pem) else {
         return false;
@@ -48,8 +48,11 @@ fn expired(pem: &[u8]) -> bool {
 static CA: LazyLock<Mutex<Option<Ca>>> = LazyLock::new(|| Mutex::new(None));
 static ON_DEMAND: LazyLock<Mutex<Vec<String>>> = LazyLock::new(|| Mutex::new(Vec::new()));
 
+/// Below the storage, with the key as `root.key` beside it.
+pub const ROOT: &str = "pki/authorities/local/root.crt";
+
 pub fn root_path(storage: &Path) -> PathBuf {
-    storage.join("pki/authorities/local/root.crt")
+    storage.join(ROOT)
 }
 
 /// Load or create the root CA in `storage`.
@@ -68,6 +71,12 @@ pub fn init(storage: &Path) -> Result<PathBuf, String> {
             false => Ok(()),
         });
         let Err(e) = usable else {
+            if ca.as_ref().is_some_and(|ca| ca.cert_pem != old.cert_pem) {
+                // what the one before has signed is not trusted any more
+                ON_THE_FLY.lock().clear();
+                let mut c = CONFIGURED.lock();
+                c.values_mut().for_each(|at| *at = SystemTime::UNIX_EPOCH);
+            }
             *ca = Some(old);
             return Ok(crt);
         };
