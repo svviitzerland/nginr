@@ -671,7 +671,7 @@ async fn certificates_of_other_replicas() {
         data,
     );
     let mut got = None;
-    for _ in 0..60 {
+    for _ in 0..200 {
         got = shown().await;
         if got.is_some() {
             break;

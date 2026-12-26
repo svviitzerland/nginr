@@ -550,7 +550,7 @@ fn no(status: StatusCode, why: &str) -> Resp {
     text_response(status, format!("nginr: {why}\n"))
 }
 
-fn trust(ca: Option<&std::path::Path>) -> Result<rustls::ClientConfig, String> {
+pub(super) fn trust(ca: Option<&std::path::Path>) -> Result<rustls::ClientConfig, String> {
     let mut roots = rustls::RootCertStore::empty();
     roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
     if let Some(p) = ca {

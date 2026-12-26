@@ -7,7 +7,7 @@
       "content": "Copy config examples from docs/, docker/ and site/docs/index.html as they are. Do not write new ones and do not shorten them. A directive exists only if the code reads it."
     },
     {
-      "content": "Say that these are experimental, on every page that describes them: Kubernetes, Docker Swarm, Nomad, the `apps` list and `resolve`, `lb_policy smart` and `nginr agent`, the egress proxy, and plugins. The AI gateway, the web interface and Docker labels are not experimental."
+      "content": "Say that these are experimental, on every page that describes them: Kubernetes, Docker Swarm, Nomad, the `apps` list and `resolve`, `lb_policy smart` and `nginr agent`, the egress proxy, `nginr tunnel`, `notify`, and plugins. The AI gateway, the web interface and Docker labels are not experimental."
     },
     {
       "content": "Do not say that something is certified, compliant, guaranteed or fully compatible. Take numbers about speed and memory only from docs/benchmarks.md and say where they come from."

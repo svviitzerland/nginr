@@ -360,3 +360,149 @@ fn a_config_says_what_is_odd() {
     std::io::BufRead::read_line(&mut std::io::BufReader::new(err), &mut said).unwrap();
     assert!(said.contains("another site has"), "{said}");
 }
+
+/// Every kind of site by command, from a start without any file.
+#[test]
+fn sites_from_an_empty_start() {
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path();
+    let www = d.join("www");
+    std::fs::create_dir(&www).unwrap();
+    std::fs::write(www.join("index.html"), "the page").unwrap();
+    std::fs::write(www.join("a.txt"), "a file").unwrap();
+    let app = |name: &'static str| {
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let to = l.local_addr().unwrap().to_string();
+        std::thread::spawn(move || {
+            for mut s in l.incoming().flatten() {
+                let mut b = [0; 4096];
+                let n = s.read(&mut b).unwrap_or(0);
+                let head = String::from_utf8_lossy(&b[..n]).into_owned();
+                let path = head.split(' ').nth(1).unwrap_or("").to_string();
+                let text = format!("{name} {path}");
+                let _ = write!(
+                    s,
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{text}",
+                    text.len()
+                );
+            }
+        });
+        to
+    };
+    let (one, two, admin) = (app("one"), app("two"), free_port());
+    // a file is there because the usual admin port may be taken here, and it has no site
+    let file = d.join("Nginrfile");
+    std::fs::write(&file, format!("{{\n\tadmin localhost:{admin}\n}}\n")).unwrap();
+    let _n = start(&["run", "--config", file.to_str().unwrap()], d);
+    let end = Instant::now() + Duration::from_secs(20);
+    while ask(admin, "GET", "/health", "", "").is_none() {
+        assert!(Instant::now() < end);
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let at = format!("localhost:{admin}");
+    let cmd = |args: &[&str]| run(&[args, &["--address", &at]].concat(), "", d);
+    let get = |port: u16, path: &str| {
+        let (status, all) = get(port, path);
+        let body = all.split_once("\r\n\r\n").map_or("", |(_, b)| b);
+        (status, body.to_string())
+    };
+    let ok = |args: &[&str]| {
+        let port = free_port();
+        let site = format!("http://localhost:{port}");
+        let all: Vec<&str> = args
+            .iter()
+            .map(|a| if *a == "SITE" { &*site } else { a })
+            .collect();
+        let r = cmd(&all);
+        assert_eq!(r.0, 0, "{args:?} {r:?}");
+        (port, site)
+    };
+    let www = www.to_str().unwrap();
+
+    let (p, folder) = ok(&["site", "add", "SITE", www]);
+    assert_eq!(get(p, "/a.txt"), (200, "a file".into()));
+    assert_eq!(get(p, "/about").0, 404);
+    let (p, _) = ok(&["site", "add", "SITE", www, "--spa", "--path", "/api", &one]);
+    assert_eq!(get(p, "/about"), (200, "the page".into()));
+    assert_eq!(get(p, "/api/users"), (200, "one /users".into()));
+    let (p, _) = ok(&[
+        "site", "add", "SITE", &one, "--path", "/x", &one, "--path", "/x/y", &two,
+    ]);
+    assert_eq!(get(p, "/z").1, "one /z");
+    assert_eq!(get(p, "/x/z").1, "one /z");
+    assert_eq!(get(p, "/x/y/z").1, "two /z");
+    let (p, _) = ok(&[
+        "site",
+        "add",
+        "SITE",
+        &one,
+        &two,
+        "--balance",
+        "round_robin",
+        "--health",
+        "/health",
+    ]);
+    // each worker thread has turns of its own, so two requests alone say nothing
+    let both: std::collections::BTreeSet<_> = (0..40).map(|_| get(p, "/").1).collect();
+    assert_eq!(both.iter().collect::<Vec<_>>(), ["one /", "two /"]);
+    ok(&["site", "add", "SITE", www, "--php=127.0.0.1:9000"]);
+    let (p, ai) = ok(&["ai", "open", "SITE"]);
+    assert_eq!(get(p, "/v1/models").0, 401);
+    assert_eq!(cmd(&["ai", "open", &ai, "--remove"]).0, 0);
+
+    for bad in [
+        &["site", "add", "http://b.localhost", "/no/such/folder"][..],
+        &["site", "add", "http://b.localhost", &one, "--spa"],
+        &[
+            "site",
+            "add",
+            "http://b.localhost",
+            www,
+            "--spa",
+            "--php=a:1",
+        ],
+        &[
+            "site",
+            "add",
+            "http://b.localhost",
+            &one,
+            "--path",
+            "api",
+            &two,
+        ],
+        &[
+            "site",
+            "add",
+            "http://b.localhost",
+            &one,
+            "--path",
+            "/api",
+            "/etc",
+        ],
+        &["site", "add", "http://b.localhost", &one, "--path", "/api"],
+        &["site", "add", "http://b.localhost", &one, "--health", "x y"],
+        &[
+            "site",
+            "add",
+            "http://b.localhost",
+            &one,
+            &two,
+            "--balance",
+            "best",
+        ],
+        &[
+            "site",
+            "add",
+            "http://b.localhost",
+            "https://a.test",
+            "--redirect",
+            "--path",
+            "/a",
+            &one,
+        ],
+    ] {
+        assert_ne!(cmd(bad).0, 0, "{bad:?}");
+    }
+    let (_, out, _) = cmd(&["site", "list"]);
+    assert!(out.contains(&folder) && out.contains(www), "{out}");
+}

@@ -29,7 +29,7 @@ pub fn all(ups: Vec<Upstream>, every: Duration, names: &mut Names) -> Vec<Upstre
     let known = KNOWN.lock();
     let mut out: Vec<Upstream> = Vec::new();
     for u in ups {
-        if u.is_unix() || u.hostport.parse::<SocketAddr>().is_ok() {
+        if u.is_path() || u.hostport.parse::<SocketAddr>().is_ok() {
             out.push(u);
             continue;
         }

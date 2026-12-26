@@ -4,6 +4,7 @@
 use clap::Subcommand;
 use serde_json::{Value, json};
 use std::io::{IsTerminal, Read, Write};
+use std::path::Path;
 use std::time::Duration;
 
 const ADDRESS: &str = "localhost:2019";
@@ -53,6 +54,15 @@ pub enum Ai {
         #[arg(long, default_value = ADDRESS)]
         address: String,
     },
+    /// Open an address for your apps: `nginr ai open ai.example.com`
+    Open {
+        site: String,
+        /// Close it again
+        #[arg(long)]
+        remove: bool,
+        #[arg(long, default_value = ADDRESS)]
+        address: String,
+    },
     /// Name a model, with others that take over: `nginr ai model smart anthropic/… openai/…`
     Model {
         name: String,
@@ -73,17 +83,36 @@ pub enum Ai {
 
 #[derive(Subcommand)]
 pub enum Site {
-    /// Put an app on the internet: `nginr site add app.example.com localhost:3000`
+    /// Put an app or a folder on the internet: `nginr site add app.example.com localhost:3000`
     ///
     /// The certificate comes by itself. Several apps share the work.
+    /// For an app behind a router there is `nginr tunnel add`.
     Add {
         site: String,
-        /// Where the app is
+        /// Where the app is, or a folder such as /srv/www
         #[arg(required = true)]
         to: Vec<String>,
         /// Send visitors to a URL instead: `nginr site add old.com https://new.com --redirect`
         #[arg(long)]
         redirect: bool,
+        /// The folder is an app with one page, such as React or Vue
+        #[arg(long)]
+        spa: bool,
+        /// The folder has PHP in it. Say --php=127.0.0.1:9000 if nginr does not find it
+        #[arg(long, num_args = 0..=1, require_equals = true, value_name = "WHERE")]
+        php: Option<Option<String>>,
+        /// A path that leads to another app, which sees what comes after it
+        #[arg(long, num_args = 2, value_names = ["PATH", "APP"], action = clap::ArgAction::Append)]
+        path: Vec<String>,
+        /// How several apps share the visitors: round_robin, smart or sticky
+        #[arg(long)]
+        balance: Option<String>,
+        /// Ask every app here whether it is well, such as /health
+        #[arg(long)]
+        health: Option<String>,
+        /// Only let in who knows the password of this user, which is asked for
+        #[arg(long, value_name = "USER")]
+        login: Option<String>,
         /// Look for attacks in requests
         #[arg(long)]
         waf: bool,
@@ -110,7 +139,84 @@ pub enum Site {
 }
 
 #[derive(Subcommand)]
+pub enum Tunnel {
+    /// On the server: add a tunnel, `nginr tunnel add app.example.com`
+    ///
+    /// It makes a key and says what to run on the machine with the app. Add ports for what is
+    /// not a website: `nginr tunnel add app.example.com tcp/:2222 udp/:51820`
+    Add {
+        #[arg(required = true, value_name = "ADDRESS")]
+        site: Vec<String>,
+        /// The name of the tunnel. Without it the first part of the address. With one that is
+        /// there already, this is one more app in it
+        #[arg(long)]
+        name: Option<String>,
+        #[arg(long, default_value = ADDRESS)]
+        address: String,
+    },
+    /// On the server: take addresses away, and the key with the last one
+    Remove {
+        #[arg(required = true, value_name = "ADDRESS")]
+        site: Vec<String>,
+        #[arg(long, default_value = ADDRESS)]
+        address: String,
+    },
+}
+
+#[derive(Subcommand)]
+pub enum Notify {
+    /// Add somebody who hears when an app is down: `nginr notify add telegram`
+    ///
+    /// It asks for what is missing, sends a first message and keeps the rest encrypted.
+    Add {
+        /// telegram, discord, slack, ntfy or webhook
+        kind: String,
+        /// The address, or the token and the chat for Telegram. Better leave them out and be
+        /// asked, or they stay in the history of your shell
+        to: Vec<String>,
+        /// Call it something else, for a second one of the same kind
+        #[arg(long)]
+        name: Option<String>,
+        /// What to hear of: app, certificate, tunnel, or "errors 20 in 5m". Also bans and waf
+        #[arg(long)]
+        on: Vec<String>,
+        /// How long something has to be down first, such as 3m
+        #[arg(long)]
+        after: Option<String>,
+        #[arg(long, default_value = ADDRESS)]
+        address: String,
+    },
+    /// Take one out
+    Remove {
+        name: String,
+        #[arg(long, default_value = ADDRESS)]
+        address: String,
+    },
+    /// Show who hears of what
+    List {
+        #[arg(long, default_value = ADDRESS)]
+        address: String,
+    },
+    /// Send a test message to all of them, also to those in the Nginrfile
+    Test {
+        #[arg(default_value = "This is a test. Messages from nginr arrive here.")]
+        text: String,
+        #[arg(long, default_value = ADDRESS)]
+        address: String,
+    },
+}
+
+#[derive(Subcommand)]
 pub enum Ui {
+    /// Open the web interface at an address: `nginr ui open admin.example.com`
+    Open {
+        site: String,
+        /// Close it again
+        #[arg(long)]
+        remove: bool,
+        #[arg(long, default_value = ADDRESS)]
+        address: String,
+    },
     /// Set the password of somebody, who is added if not there yet
     Password {
         /// Their name
@@ -300,6 +406,16 @@ pub fn ai(c: Ai) -> i32 {
             ask(&address, "POST", "/ai/models", body)
                 .map(|_| println!("✓ {name} is {}", targets.join(", then ")))
         }
+        Ai::Open {
+            site,
+            remove: true,
+            address,
+        } => gone(&address, &site),
+        Ai::Open { site, address, .. } => {
+            let body = json!({"address": site, "kind": "ai"});
+            ask(&address, "POST", "/sites", body)
+                .map(|v| println!("✓ {}", v["url"].as_str().unwrap_or("")))
+        }
         Ai::List { address } => show(&address),
     };
     match r {
@@ -352,8 +468,7 @@ fn add(
         println!("  Use them as {name}/<model>, such as {name}/{m}");
     }
     if list(&r["sites"]).is_empty() {
-        println!("! No site has `ai` yet. Write it into one in the Nginrfile and reload:");
-        println!("\n    ai.example.com {{\n    \tai\n    }}");
+        println!("! No site has `ai` yet. Open one with `nginr ai open ai.example.com`");
     } else if have["keys"].as_array().is_none_or(Vec::is_empty) && have["public"] != true {
         println!("\nNow generate a key for your app with `nginr ai key web`");
     }
@@ -375,7 +490,7 @@ fn key(address: &str, name: String, models: Vec<String>, limit: Vec<String>) -> 
     println!("An app that uses Anthropic, such as Claude Code:\n");
     println!("    ANTHROPIC_BASE_URL={site}\n    ANTHROPIC_API_KEY={key}");
     if sites.is_empty() {
-        println!("\n! No site has `ai` yet, write it into one in the Nginrfile and reload");
+        println!("\n! No site has `ai` yet. Open one with `nginr ai open ai.example.com`");
     }
     Ok(())
 }
@@ -396,7 +511,7 @@ fn show(address: &str) -> Result<(), String> {
         false => "",
     };
     match list(&v["sites"]).as_slice() {
-        [] => println!("No site has `ai` yet, write it into one in the Nginrfile"),
+        [] => println!("No site has `ai` yet. Open one with `nginr ai open ai.example.com`"),
         s => println!("Address    {}", s.join(", ")),
     }
     println!("\nProviders");
@@ -494,25 +609,58 @@ pub fn site(c: Site) -> i32 {
             site,
             to,
             redirect,
+            spa,
+            php,
+            path,
+            balance,
+            health,
+            login,
             waf,
             allow,
             rate,
             address,
         } => {
-            let kind = if redirect { "redirect" } else { "proxy" };
-            let body = json!({"address": site, "kind": kind, "to": to, "firewall": waf,
-                "allow": allow, "rate": rate});
-            ask(&address, "POST", "/sites", body)
-                .map(|v| println!("✓ {}", v["url"].as_str().unwrap_or("")))
+            let folder = match to.as_slice() {
+                [f] if !redirect && !port(&site) => folder(f),
+                _ => None,
+            };
+            let (kind, to) = match folder {
+                Some(f) => ("files", vec![f]),
+                None if redirect => ("redirect", to),
+                None if port(&site) => ("stream", to),
+                None => ("proxy", to),
+            };
+            let php = match php.map(|p| p.map_or_else(find_php, Ok)).transpose() {
+                Ok(p) => p,
+                Err(e) => return done(Err(e)),
+            };
+            let paths: Vec<Value> = path
+                .chunks(2)
+                .map(|p| json!({"path": p[0], "to": p[1]}))
+                .collect();
+            let login = match login.map(|user| {
+                let what = format!("Password for {user} (stays hidden)");
+                hidden(&what).map(|p| json!({"user": user, "password": p}))
+            }) {
+                Some(Err(e)) => return done(Err(e)),
+                l => l.and_then(Result::ok),
+            };
+            let more = json!({"health": health, "spa": spa, "php": php, "paths": paths});
+            let body = json!({"address": site, "kind": kind, "to": to, "firewall": waf, "balance": balance, "login": login, "more": more,
+                "allow": allow, "rate": rate, "shows_key": true});
+            ask(&address, "POST", "/sites", body).map(|v| {
+                let url = v["url"].as_str().unwrap_or("");
+                println!("✓ {url}");
+                for t in v["tunnels"].as_array().into_iter().flatten() {
+                    at_home(url, t, "--to localhost:3000");
+                }
+            })
         }
-        Site::Remove { site, address } => {
-            let path = format!("/sites?name={}", encoded(&site));
-            ask(&address, "DELETE", &path, Value::Null).map(|_| println!("✓ {site} is removed"))
-        }
+        Site::Remove { site, address } => gone(&address, &site),
         Site::List { address } => ask(&address, "GET", "/sites", Value::Null).map(|v| {
             for s in v["sites"].as_array().into_iter().flatten() {
                 let to = match s["kind"].as_str() {
-                    Some("ai") => "ai".into(),
+                    Some(k @ ("ai" | "ui")) => k.into(),
                     _ => list(&s["to"]).join(", "),
                 };
                 let off = if s["off"] == true { "  (off)" } else { "" };
@@ -531,8 +679,252 @@ pub fn site(c: Site) -> i32 {
     })
 }
 
+fn gone(address: &str, site: &str) -> Result<(), String> {
+    let path = format!("/sites?name={}", encoded(site));
+    ask(address, "DELETE", &path, Value::Null).map(|_| println!("✓ {site} is removed"))
+}
+
+/// The folder that is meant, seen from where the command runs. None if this is an app.
+fn folder(to: &str) -> Option<String> {
+    let looks = to.starts_with(['/', '.']) || (!to.contains(':') && Path::new(to).is_dir());
+    if !looks {
+        return None;
+    }
+    // `..` is taken out here, and a symbolic link stays one: it may lead somewhere else tomorrow
+    let mut p = std::path::PathBuf::new();
+    for c in std::path::absolute(to).ok()?.components() {
+        match c {
+            std::path::Component::ParentDir => {
+                p.pop();
+            }
+            c => p.push(c),
+        }
+    }
+    Some(p.display().to_string())
+}
+
+/// The socket of PHP-FPM where the packages of the distributions put it.
+fn find_php() -> Result<String, String> {
+    let mut all: Vec<_> = ["/run/php", "/run/php-fpm", "/var/run/php"]
+        .iter()
+        .filter_map(|d| std::fs::read_dir(d).ok())
+        .flat_map(|d| d.flatten().map(|f| f.path()))
+        .filter(|f| f.extension().is_some_and(|e| e == "sock"))
+        .collect();
+    all.sort();
+    // the one without a version leads to the one that is in use
+    let plain = all.iter().find(|f| f.ends_with("php-fpm.sock"));
+    let found = plain.or(all.last()).ok_or(
+        "there is no PHP-FPM here that nginr finds. Say where it is, such as --php=127.0.0.1:9000 or --php=unix//run/php/php-fpm.sock",
+    )?;
+    println!("PHP is at {}", found.display());
+    Ok(format!("unix/{}", found.display()))
+}
+
+/// Whether this is a port for TCP or UDP, and not a site.
+fn port(site: &str) -> bool {
+    site.starts_with("tcp/") || site.starts_with("udp/")
+}
+
+pub fn tunnel(c: Tunnel) -> i32 {
+    done(match c {
+        Tunnel::Remove { site, address } => site.iter().try_for_each(|s| gone(&address, s)),
+        Tunnel::Add {
+            site,
+            name,
+            address,
+        } => tunnel_add(&address, site, name),
+    })
+}
+
+fn tunnel_add(address: &str, all: Vec<String>, name: Option<String>) -> Result<(), String> {
+    let (ports, sites): (Vec<_>, Vec<_>) = all.into_iter().partition(|s| port(s));
+    let site = match sites.as_slice() {
+        [] => None,
+        [s] => Some(s.as_str()),
+        [_, more, ..] => {
+            return Err(format!(
+                "one address at a time. Add {more} after it, with --name if it is in the same tunnel"
+            ));
+        }
+    };
+    let Some(name) = name.or_else(|| site.map(first_part)) else {
+        return Err(format!(
+            "say with --name which tunnel, or make one: `nginr tunnel add app.example.com {}`",
+            ports.join(" ")
+        ));
+    };
+    let route = format!("{}{name}", nginr::proxy::home::PREFIX);
+    let have = ask(address, "GET", "/sites", Value::Null)?;
+    let mut used = have["sites"].as_array().into_iter().flatten();
+    let used = used.any(|s| list(&s["to"]).contains(&route.as_str()));
+    let (mut url, mut made, mut apps) = (String::new(), Value::Null, Vec::new());
+    if let Some(s) = site {
+        // one more site in a tunnel is another app, so it needs a name
+        let app = Some(first_part(s)).filter(|a| used && *a != name);
+        let to = app
+            .as_ref()
+            .map_or(route.clone(), |a| format!("{route}/{a}"));
+        let body = json!({"address": s, "kind": "proxy", "to": [to], "shows_key": true});
+        let v = ask(address, "POST", "/sites", body)?;
+        url = v["url"].as_str().unwrap_or("").to_string();
+        println!("✓ {url}");
+        made = v["tunnels"].get(0).cloned().unwrap_or_default();
+        match app {
+            Some(a) => apps.push(format!("--to {a}=localhost:3000")),
+            None if used => println!(
+                "It uses the tunnel {name}, which is there already. For another app add --name with another tunnel, or take an address that begins differently"
+            ),
+            None => apps.push("--to localhost:3000".into()),
+        }
+    }
+    let mut bad = Ok(());
+    for p in &ports {
+        let n = p.rsplit(':').next().unwrap_or("");
+        let body = json!({"address": p, "kind": "stream", "to": [format!("{route}/{n}")]});
+        if let Err(e) = ask(address, "POST", "/sites", body) {
+            // what is there already still needs its key shown
+            bad = Err(format!("{p}: {e}"));
+            break;
+        }
+        println!("✓ {p}");
+        let how = if p.starts_with("udp/") {
+            "--udp"
+        } else {
+            "--to"
+        };
+        apps.push(format!("{how} {n}=localhost:{n}"));
+    }
+    match (made.is_object(), apps.is_empty()) {
+        (true, _) => at_home(&url, &made, &apps.join(" ")),
+        (false, false) => println!(
+            "\nAdd this to `nginr tunnel` on the machine with your app, and start it again.\n\n  {}\n",
+            apps.join(" ")
+        ),
+        _ => {}
+    }
+    bad
+}
+
+/// `app` of `https://app.example.com:8443`.
+pub fn first_part(site: &str) -> String {
+    let host = site.split_once("://").map_or(site, |(_, h)| h);
+    let first = host.split(['.', ':']).next().unwrap_or("").to_lowercase();
+    match nginr::proxy::home::good_name(&first) {
+        true => first,
+        false => "home".into(),
+    }
+}
+
+/// What to run where the app is.
+fn at_home(url: &str, t: &Value, apps: &str) {
+    let [name, key] = ["name", "key"].map(|k| t[k].as_str().unwrap_or(""));
+    // it calls over HTTPS, and a name for many is none to call
+    let server = url.strip_prefix("https://").filter(|h| !h.contains('*'));
+    let server = server.unwrap_or("<a name of this server>");
+    // what `nginr tunnel` takes by itself
+    let name = match first_part(server) == name {
+        true => String::new(),
+        false => format!(" --name {name}"),
+    };
+    println!(
+        "\nRun this on the machine with your app. The key is only shown now.\n\n  \
+         export NGINR_TUNNEL_KEY={key}\n  nginr tunnel {server}{name} {apps}\n"
+    );
+}
+
+pub fn notify(c: Notify) -> i32 {
+    done(match c {
+        Notify::Add {
+            kind,
+            mut to,
+            name,
+            on,
+            after,
+            address,
+        } => {
+            let name = name.unwrap_or_else(|| kind.clone());
+            // also tells whether there is a server before somebody looks for a token
+            let asked = ask(&address, "GET", "/notify", Value::Null).and_then(|_| {
+                let missing: &[&str] = match (kind.as_str(), to.len()) {
+                    ("telegram", 0) => &["Token of the bot, from @BotFather", "Number of the chat"],
+                    ("telegram", 1) => &["Number of the chat"],
+                    ("discord" | "slack" | "webhook", 0) => &["Address of the webhook"],
+                    ("ntfy", 0) => &["Address, such as https://ntfy.sh/my-topic"],
+                    _ => &[],
+                };
+                for m in missing {
+                    to.push(hidden(&format!("{m} (stays hidden)"))?);
+                }
+                Ok(())
+            });
+            let body = json!({"name": name, "kind": kind, "to": to, "on": on, "after": after});
+            asked
+                .and_then(|()| ask(&address, "POST", "/notify", body))
+                .map(|_| println!("✓ {name} works, a first message is on its way to you"))
+        }
+        Notify::Remove { name, address } => {
+            let path = format!("/notify?name={}", encoded(&name));
+            ask(&address, "DELETE", &path, Value::Null).map(|_| println!("✓ {name} is removed"))
+        }
+        Notify::List { address } => ask(&address, "GET", "/notify", Value::Null).map(|v| {
+            let all = v["notify"].as_array().cloned().unwrap_or_default();
+            if all.is_empty() {
+                println!("Nobody hears of anything yet. Add one with `nginr notify add telegram`");
+            }
+            for n in all {
+                let from = if n["from"] == "config" {
+                    "  (Nginrfile)"
+                } else {
+                    ""
+                };
+                let name = n["name"].as_str().unwrap_or("");
+                println!("  {name:<16} {}{from}", list(&n["on"]).join(", "));
+            }
+        }),
+        Notify::Test { text, address } => {
+            ask(&address, "POST", "/notify/test", json!({"text": text})).and_then(|v| {
+                let all = v["sent"].as_array().cloned().unwrap_or_default();
+                if all.is_empty() {
+                    return Err(
+                        "nobody is there to hear it. Add one with `nginr notify add telegram`"
+                            .into(),
+                    );
+                }
+                let mut bad = 0;
+                for n in &all {
+                    let name = n["name"].as_str().unwrap_or("");
+                    match n["error"].as_str() {
+                        None => println!("✓ {name}"),
+                        Some(e) => {
+                            bad += 1;
+                            eprintln!("✗ {name}: {e}");
+                        }
+                    }
+                }
+                match bad {
+                    0 => Ok(()),
+                    n => Err(format!("{n} of {} did not arrive", all.len())),
+                }
+            })
+        }
+    })
+}
+
 pub fn ui(c: Ui) -> i32 {
     done(match c {
+        Ui::Open {
+            site,
+            remove: true,
+            address,
+        } => gone(&address, &site),
+        Ui::Open { site, address, .. } => {
+            let body = json!({"address": site, "kind": "ui"});
+            ask(&address, "POST", "/sites", body).map(|v| {
+                println!("✓ {}", v["url"].as_str().unwrap_or(""));
+                println!("Set your password with `nginr ui password`");
+            })
+        }
         Ui::Password {
             name,
             look,
@@ -574,7 +966,7 @@ fn password(address: &str, name: &str, look: bool) -> Result<(), String> {
     }
     match list(&r["urls"]).as_slice() {
         [] => println!(
-            "! No site has `ui` yet. After `nginr add ui` write it into one in the Nginrfile and reload:\n\n    admin.example.com {{\n    \tui\n    }}"
+            "! No site has `ui` yet. After `sudo nginr add ui` open one with `nginr ui open admin.example.com`"
         ),
         all => println!("  {}", all.join("\n  ")),
     }

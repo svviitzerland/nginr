@@ -51,6 +51,14 @@ where
             return Ok(r);
         }
     };
+    if !rt.global.tunnels.is_empty() && crate::proxy::home::asks(&req) {
+        return Ok(crate::proxy::home::enter(
+            req,
+            &rt.global.tunnels,
+            remote,
+            tls,
+        ));
+    }
     let Some(ListenerKind::Http(router)) = listener(&rt, &key, local, tls).map(|l| &l.kind) else {
         let mut r = crate::http::error_response(StatusCode::MISDIRECTED_REQUEST);
         if req.version() < http::Version::HTTP_2 {

@@ -175,6 +175,30 @@ pub(crate) fn label(v: &str) -> String {
         .replace('\n', "\\n")
 }
 
+/// What is about nginr and not about its requests.
+fn own() -> String {
+    let mut s = String::new();
+    let certs = crate::tls::STORE.lives();
+    if !certs.is_empty() {
+        s.push_str("# HELP nginr_certificate_expiry_timestamp_seconds When the certificate runs out, in seconds since 1970\n# TYPE nginr_certificate_expiry_timestamp_seconds gauge\n");
+    }
+    for (name, _, until) in certs {
+        let _ = writeln!(
+            s,
+            "nginr_certificate_expiry_timestamp_seconds{{name=\"{}\"}} {until}",
+            label(&name)
+        );
+    }
+    let tunnels = crate::proxy::home::status();
+    if !tunnels.is_empty() {
+        s.push_str("# HELP nginr_tunnel_up Whether the tunnel is connected (1 = connected)\n# TYPE nginr_tunnel_up gauge\n");
+    }
+    for (name, is) in tunnels {
+        let _ = writeln!(s, "nginr_tunnel_up{{name=\"{name}\"}} {}", is as u8);
+    }
+    s
+}
+
 pub fn render() -> String {
     let mut s = String::with_capacity(4096);
     let mut c = |name: &str, help: &str, kind: &str, v: u64| {
@@ -388,6 +412,7 @@ pub fn render() -> String {
         &|u| (u.last_latency_ms / 1000.0).to_string(),
     );
     crate::ai::stats::render(&mut s);
+    s.push_str(&own());
     s
 }
 

@@ -307,6 +307,9 @@ pub fn issue(names: &[String]) -> Result<Arc<CertifiedKey>, String> {
     params.distinguished_name = dn;
     params.not_before = days_from_now(-1);
     params.not_after = days_from_now(30);
+    // macOS refuses a certificate that does not say it is for a server
+    params.key_usages = vec![rcgen::KeyUsagePurpose::DigitalSignature];
+    params.extended_key_usages = vec![rcgen::ExtendedKeyUsagePurpose::ServerAuth];
     params.use_authority_key_identifier_extension = true;
     let cert = params.signed_by(&kp, &issuer).map_err(|e| e.to_string())?;
     let chain = format!("{}{}", cert.pem(), ca.cert_pem);

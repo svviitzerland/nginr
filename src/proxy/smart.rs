@@ -316,7 +316,7 @@ impl Agents {
     /// Ask the machines of `ups` every second, for as long as they are in use.
     pub async fn watch(self, ups: Arc<Vec<Upstream>>) {
         let mut hosts: Vec<(&str, Vec<&Upstream>)> = Vec::new();
-        for u in ups.iter().filter(|u| !u.is_unix()) {
+        for u in ups.iter().filter(|u| !u.is_path()) {
             let host = crate::http::strip_port(&u.hostport);
             match hosts.iter_mut().find(|(h, _)| *h == host) {
                 Some((_, all)) => all.push(u),

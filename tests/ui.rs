@@ -342,6 +342,8 @@ async fn sites_without_the_config() {
         ),
         bad("address", json!("x {\n\tfile_server browse\n}")),
         bad("kind", json!("files")),
+        json!({"address": format!("http://b.localhost:{}", n.port), "kind": "files", "to": ["/"]}),
+        bad("more", json!({"paths": [{"path": "/a", "to": to}]})),
         bad("rate", json!("lots")),
         bad("allow", json!(["everybody"])),
         bad("login", json!({"user": "a", "password": ""})),
@@ -356,6 +358,58 @@ async fn sites_without_the_config() {
         200,
         "a refused one changes nothing"
     );
+
+    // a folder from the command line: the page can turn it off and not point it elsewhere
+    let www = n.dir.path().join("www");
+    std::fs::create_dir(&www).unwrap();
+    std::fs::write(www.join("index.html"), "the page").unwrap();
+    let www = www.to_str().unwrap();
+    let f = format!("http://folder.localhost:{}", n.port);
+    let (ok, out) = n.command(&["site", "add", &f, www, "--spa"], "");
+    assert!(ok, "{out}");
+    assert_eq!(n.get("folder.localhost").await, (200, "the page".into()));
+    let mut v = json!({"address": f, "was": f, "kind": "files", "to": ["/"]});
+    assert_eq!(put(v.clone()).await.status(), 400);
+    v["to"] = json!([www]);
+    v["firewall"] = true.into();
+    assert_eq!(put(v).await.status(), 200);
+    let saved = std::fs::read_to_string(n.dir.path().join("data/saved.json")).unwrap();
+    assert!(saved.contains("\"spa\": true"), "{saved}");
+
+    // an app behind a router: the key is in the one answer that makes it
+    let t = format!("http://t.localhost:{}", n.port);
+    let mut v = json!({"address": t, "kind": "proxy", "to": ["tunnel/t"]});
+    assert_eq!(put(v.clone()).await.status(), 400);
+    v["shows_key"] = true.into();
+    let r = put(v).await.text().await.unwrap();
+    let r: Value = serde_json::from_str(&r).unwrap();
+    let key = r["tunnels"][0]["key"].as_str().unwrap();
+    let r = n.api(Method::GET, "/sites", &cookie, Value::Null).await;
+    let text = r.text().await.unwrap();
+    assert!(
+        text.contains(r#"{"name":"t","up":false}"#) && !text.contains(key),
+        "{text}"
+    );
+    // a port is for the command line
+    let v =
+        json!({"address": format!("tcp/:{}", free_port()), "kind": "stream", "to": ["tunnel/t"]});
+    assert_eq!(put(v).await.status(), 400);
+
+    // the interface at another address, and who hears of trouble, are for the command line
+    let i = format!("http://i.localhost:{}", n.port);
+    let v = json!({"address": i, "kind": "ui"});
+    assert_eq!(put(v).await.status(), 400);
+    for (m, p) in [(Method::GET, "/notify"), (Method::POST, "/notify/test")] {
+        assert_eq!(n.api(m, p, &cookie, json!({})).await.status(), 404);
+    }
+    let (ok, out) = n.command(&["ui", "open", &i], "");
+    assert!(ok, "{out}");
+    assert!(n.get("i.localhost").await.1.contains("hello"));
+    assert!(n.command(&["ui", "open", &i, "--remove"], "").0);
+    let l = format!("http://l.localhost:{}", n.port);
+    let (ok, out) = n.command(&["site", "add", &l, &to, "--login", "bob"], "open sesame");
+    assert!(ok, "{out}");
+    assert_eq!(n.get("l.localhost").await.0, 401);
 
     // a login, whose password can not be read and stays when something else changes
     let mut v = json!({"address": a, "was": a, "kind": "proxy", "to": [to],

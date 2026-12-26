@@ -191,7 +191,7 @@ fn parse_var(name: &str) -> Option<Var> {
         "err.status_text" | "http.error.status_text" => Var::ErrText,
         "err.message" | "http.error.message" => Var::Named("err.message".into()),
         "local.port" => Var::Port,
-        "system.hostname" => Var::Fixed(hostname()),
+        "system.hostname" => Var::Fixed(crate::util::hostname()),
         "time.now.unix" => Var::TimeUnix,
         "time.now" | "time.now.rfc3339" => Var::TimeRfc3339,
         "user" | "http.auth.user.id" => Var::User,
@@ -237,14 +237,6 @@ fn parse_var(name: &str) -> Option<Var> {
             return None;
         }
     })
-}
-
-fn hostname() -> String {
-    let mut b = [0u8; 256];
-    // SAFETY: the buffer is as long as we say, and its last byte stays zero.
-    unsafe { libc::gethostname(b.as_mut_ptr().cast(), b.len() - 1) };
-    let end = b.iter().position(|c| *c == 0).unwrap_or(0);
-    String::from_utf8_lossy(&b[..end]).into_owned()
 }
 
 fn render_var(v: &Var, req: &Req, ctx: &Ctx, out: &mut String) {

@@ -48,6 +48,7 @@
       <a href="../docs/" aria-current="page">Docs</a>
     </nav>
     <div class="right">
+      <button class="find" type="button" data-find aria-label="Search"><svg viewBox="0 0 24 24" width="18" height="18" aria-hidden="true"><path fill="none" stroke="currentColor" stroke-width="2.200" stroke-linecap="round" d="M11 4a7 7 0 1 0 0 14a7 7 0 0 0 0-14zM16.200 16.200L20.500 20.500"/></svg><kbd></kbd></button>
       <a class="gh" href="https://github.com/svviitzerland/nginr" aria-label="nginr on GitHub"><svg viewBox="0 0 24 24" width="20" height="20" aria-hidden="true"><path fill="currentColor" d="M12 .7a11.500 11.500 0 0 0-3.640 22.410c.580.100.790-.250.790-.550v-2.150c-3.200.700-3.880-1.360-3.880-1.360-.530-1.330-1.280-1.690-1.280-1.690-1.050-.710.080-.700.080-.700 1.160.080 1.770 1.190 1.770 1.190 1.030 1.760 2.700 1.250 3.360.960.100-.750.400-1.250.730-1.540-2.550-.290-5.240-1.280-5.240-5.690 0-1.260.450-2.290 1.190-3.090-.120-.290-.520-1.460.110-3.050 0 0 .970-.310 3.160 1.180a11 11 0 0 1 5.760 0c2.190-1.490 3.150-1.180 3.150-1.180.630 1.590.230 2.760.120 3.050.740.800 1.180 1.830 1.180 3.090 0 4.420-2.690 5.390-5.260 5.680.410.360.780 1.060.780 2.140v3.170c0 .310.210.670.800.550A11.500 11.500 0 0 0 12 .7z"/></svg><span data-stars hidden><svg viewBox="0 0 24 24" width="15" height="15" aria-hidden="true"><path fill="currentColor" d="M12 2l3.100 6.500 7.100.900-5.200 4.900 1.300 7L12 17.900 5.700 21.300l1.300-7L1.800 9.400l7.100-.900z"/></svg><b></b></span></a>
     </div>
   </div>
@@ -56,7 +57,7 @@
 <main id="main" class="wrap">
   <button class="btn plain doc-menu" type="button" aria-expanded="false">Sections</button>
   <div class="docs">
-    <aside class="side" aria-label="Docs"><a class="first" href="#introduction">All topics</a><h2>Start</h2><a href="#install">Install</a><a href="#quick-start">Your first site</a><a href="#service">Run it as a service</a><a href="#with-an-ai">Let an AI write it</a><a href="#migrate">Move to nginr</a><h2>Sites and apps</h2><a href="#reverse-proxy">Put an app online</a><a href="#static-files">Show files</a><a href="#matchers">Rules for some paths</a><a href="#redirects">Redirects</a><a href="#load-balancing">Several copies of an app</a><a href="#health-checks">Health checks</a><a href="#php">PHP</a><a href="#headers">Headers</a><a href="#compression">Smaller answers</a><a href="#cache">Keep answers</a><a href="#tcp">TCP and UDP</a><h2>Platforms</h2><a href="#kubernetes">Kubernetes</a><a href="#containers">Compose, Swarm and Nomad</a><a href="#options">Options for apps</a><a href="#elsewhere">Somewhere else</a><h2>Safety</h2><a href="#https">HTTPS</a><a href="#access">Limits and passwords</a><a href="#login">Login</a><a href="#countries">Countries</a><a href="#waf">Firewall</a><a href="#bans">Bans and bots</a><a href="#mtls">Client certificates</a><a href="#security">How nginr stays safe</a><h2>AI</h2><a href="#ai">One address for AI</a><a href="#ai-names">Limits and backup models</a><a href="#egress">The way out</a><h2>Day to day</h2><a href="#zero-downtime">Change and update</a><a href="#logging">Logs</a><a href="#admin">Numbers and status</a><a href="#interface">Web interface</a><a href="#site-command">Sites by command</a><a href="#plugins">Plugins</a><h2>Look up</h2><a href="#nginrfile">The Nginrfile</a><a href="#addresses">Site addresses</a><a href="#placeholders">Placeholders</a><a href="#global-options">Global options</a><a href="#cli">Commands</a><a href="#benchmarks">Benchmarks</a></aside>
+    <aside class="side" aria-label="Docs"><a class="first" href="#introduction">All topics</a><h2>Start</h2><a href="#install">Install</a><a href="#quick-start">Your first site</a><a href="#service">Run it as a service</a><a href="#with-an-ai">Let an AI write it</a><a href="#migrate">Move to nginr</a><h2>Sites and apps</h2><a href="#reverse-proxy">Reverse proxy</a><a href="#tunnel">Tunnel</a><a href="#static-files">Static files</a><a href="#matchers">Paths</a><a href="#redirects">Redirects</a><a href="#load-balancing">Load balancing</a><a href="#health-checks">Health checks</a><a href="#php">PHP</a><a href="#headers">Headers</a><a href="#compression">Compression</a><a href="#cache">Cache</a><a href="#tcp">TCP and UDP</a><h2>Platforms</h2><a href="#kubernetes">Kubernetes</a><a href="#containers">Compose, Swarm and Nomad</a><a href="#options">Options for apps</a><a href="#elsewhere">Other platforms</a><h2>Safety</h2><a href="#https">HTTPS</a><a href="#access">Limits and passwords</a><a href="#login">Login</a><a href="#countries">Countries</a><a href="#waf">Firewall</a><a href="#bans">Bans and bots</a><a href="#mtls">Client certificates</a><a href="#security">Security</a><h2>AI</h2><a href="#ai">AI gateway</a><a href="#ai-names">Limits and backup models</a><a href="#egress">Egress proxy</a><h2>Day to day</h2><a href="#zero-downtime">Reload and upgrade</a><a href="#logging">Logs</a><a href="#admin">Metrics</a><a href="#notify">Notifications</a><a href="#interface">Web interface</a><a href="#site-command">Sites by command</a><a href="#plugins">Plugins</a><h2>Look up</h2><a href="#nginrfile">The Nginrfile</a><a href="#addresses">Site addresses</a><a href="#placeholders">Placeholders</a><a href="#global-options">Global options</a><a href="#cli">Commands</a><a href="#benchmarks">Benchmarks</a></aside>
     <article class="prose"><section id="introduction"><h1>What do you want to do?</h1>
 <p class="lead">Pick one, or search for a word.</p>
 <ul class="tasks">
@@ -99,7 +100,16 @@ sudo setcap cap_net_bind_service=+ep /usr/local/bin/nginr</code></pre>
 <pre><code>gh attestation verify nginr-vX.Y.Z-x86_64-unknown-linux-gnu.tar.gz --repo svviitzerland/nginr</code></pre>
 </details>
 </section><section id="quick-start" data-also="begin start hello example"><h2>Your first site</h2>
-<p class="lead">Write a file named <code>Nginrfile</code> and run <code>nginr run</code> in the same folder.</p>
+<p class="lead">Start nginr and say what to show.</p>
+<div class="either"><div data-how="Command"><p class="by"><b>By command</b></p>
+<pre><code>nginr run
+
+# in another terminal
+nginr site add example.com /srv/www
+nginr site add app.example.com localhost:3000</code></pre>
+<p>Each command works at once and is still there after a restart.</p>
+</div><div data-how="Nginrfile"><p class="by"><b>In the Nginrfile</b></p>
+<p>Write this into a file named <code>Nginrfile</code>.</p>
 <pre><code>example.com {
 	root * /srv/www
 	file_server
@@ -108,10 +118,16 @@ sudo setcap cap_net_bind_service=+ep /usr/local/bin/nginr</code></pre>
 app.example.com {
 	reverse_proxy localhost:3000
 }</code></pre>
+<p>Then start it in the same folder.</p>
+<pre><code>nginr run</code></pre>
+<p>After a change run <code>nginr reload</code>.</p>
+</div></div>
 <p>The first site shows files, the second one is an app. Point the names at your server and both get HTTPS by themselves.</p>
+<p>You can use both. The file can do <a href="#nginrfile">everything</a>, the commands what most sites need.</p>
 <p>Keep it running after a restart of the machine with a <a href="#service">service</a>.</p>
-<details id="quick-start-without-a-file"><summary>Without a file</summary>
-<pre><code># serve the current folder on :8080
+<details id="quick-start-without-a-file"><summary>Just for a moment</summary>
+<p>These two need no file and no running nginr. They stop with <code>Ctrl C</code>.</p>
+<pre><code># show the current folder on port 8080
 nginr file-server --browse
 
 # put an app behind HTTPS
@@ -196,11 +212,26 @@ tcp/:5432 {
 <p><a href="https://github.com/svviitzerland/nginr/blob/main/docs/migrate/haproxy.md">Full guide</a></p>
 </details>
 <p>To switch without downtime, <a href="https://github.com/svviitzerland/nginr/blob/main/docs/migrate/README.md">run both next to each other first</a>.</p>
-</section><section id="reverse-proxy" data-also="proxy upstream websocket grpc port node"><h2>Put an app online</h2>
+</section><section id="reverse-proxy" data-also="proxy upstream websocket grpc port node"><h2>Reverse proxy</h2>
 <p class="lead">Say where your app listens. HTTPS and WebSockets work right away.</p>
+<div class="either"><div data-how="Command"><p class="by"><b>By command</b></p>
+<pre><code>nginr site add app.example.com localhost:3000</code></pre>
+<p><code>nginr run</code> has to be running. More of what it can do is in <a href="#site-command">sites by command</a>.</p>
+</div><div data-how="Nginrfile"><p class="by"><b>In the Nginrfile</b></p>
 <pre><code>app.example.com {
 	reverse_proxy localhost:3000
 }</code></pre>
+</div></div>
+<details id="reverse-proxy-just-for-a-moment"><summary>Just for a moment</summary>
+<pre><code>nginr reverse-proxy --to localhost:3000                           # on port 8080
+nginr reverse-proxy --from app.example.com --to localhost:3000    # with a name and HTTPS</code></pre>
+<p>It needs no file and no running nginr, and stops with <code>Ctrl C</code>.</p>
+<div class="tscroll"><table><tr><th>Option</th><th>Effect</th></tr>
+<tr><td><code>--access-log</code></td><td>Show every request</td></tr>
+<tr><td><code>--change-host-header</code></td><td>The app sees its own name instead of the one visitors use</td></tr>
+<tr><td><code>--insecure</code></td><td>Accept any certificate of an app that has HTTPS itself</td></tr>
+</table></div>
+</details>
 <details id="reverse-proxy-other-kinds-of-addresses"><summary>Other kinds of addresses</summary>
 <pre><code>reverse_proxy https://api.internal:8443
 reverse_proxy h2c://grpc:50051
@@ -236,14 +267,87 @@ reverse_proxy unix//run/app.sock</code></pre>
 }</code></pre>
 <p>The status stays. In the block it is <code>{err.status_code}</code>.</p>
 </details>
-</section><section id="static-files" data-also="static html folder spa single page browse error page"><h2>Show files</h2>
+</section><section id="tunnel" data-also="tunnel home router nat cgnat cloudflared ngrok frp vps homelab ssh tcp udp game minecraft wireguard"><h2>Tunnel <sup class="flag">Experimental</sup></h2>
+<p class="lead">Put an app online that is behind a router, without opening a port.</p>
+<p>You need nginr on a public server and on the machine with your app.</p>
+<div class="either"><div data-how="Command"><p class="by"><b>By command</b></p>
+<p>On the server:</p>
+<pre><code>nginr tunnel add cloud.example.com</code></pre>
+<p>It shows a key and the command for the machine with your app:</p>
+<pre><code>export NGINR_TUNNEL_KEY=&lt;your tunnel key&gt;
+nginr tunnel cloud.example.com --to localhost:8080</code></pre>
+</div><div data-how="Nginrfile"><p class="by"><b>In the Nginrfile</b></p>
+<p>Make a key with <code>openssl rand -hex 32</code> and write it into the Nginrfile on the server:</p>
+<pre><code>{
+	tunnel cloud &lt;your tunnel key&gt;
+}
+cloud.example.com {
+	reverse_proxy tunnel/cloud
+}</code></pre>
+<p>On the machine with your app:</p>
+<pre><code>export NGINR_TUNNEL_KEY=&lt;your tunnel key&gt;
+nginr tunnel cloud.example.com --to localhost:8080</code></pre>
+</div></div>
+<details id="tunnel-tcp-and-udp"><summary>SSH, databases and games</summary>
+<p>They get a port of the server, with TCP or UDP.</p>
+<div class="either"><div data-how="Command"><p class="by"><b>By command</b></p>
+<pre><code>nginr tunnel add tcp/:2222 udp/:51820 --name cloud</code></pre>
+<p>On the machine with your app say where each port leads:</p>
+<pre><code>nginr tunnel cloud.example.com --to localhost:8080 \
+  --to 2222=localhost:22 \
+  --udp 51820=localhost:51820</code></pre>
+</div><div data-how="Nginrfile"><p class="by"><b>In the Nginrfile</b></p>
+<pre><code>tcp/:2222 {
+	proxy tunnel/cloud/ssh
+}
+
+udp/:51820 {
+	proxy tunnel/cloud/vpn
+}</code></pre>
+<p>On the machine with your app say where each name leads:</p>
+<pre><code>nginr tunnel cloud.example.com --to localhost:8080 \
+  --to ssh=localhost:22 \
+  --udp vpn=localhost:51820</code></pre>
+</div></div>
+<p>Such a port is open to everybody. Give a database a password, or let only some addresses in with <a href="#tcp"><code>allow</code></a>.</p>
+</details>
+<details id="tunnel-several-apps"><summary>Several apps</summary>
+<p>One tunnel can lead to many. Each one after the first has a name.</p>
+<div class="either"><div data-how="Command"><p class="by"><b>By command</b></p>
+<pre><code>nginr tunnel add blog.example.com --name cloud</code></pre>
+</div><div data-how="Nginrfile"><p class="by"><b>In the Nginrfile</b></p>
+<pre><code>blog.example.com {
+	reverse_proxy tunnel/cloud/blog
+}</code></pre>
+</div></div>
+<p>Then add <code>--to blog=localhost:3000</code> on the machine with your apps.</p>
+</details>
+<details id="tunnel-good-to-know"><summary>Good to know</summary>
+<p>Visitors only see the address of the server. It can read the requests, like any reverse proxy, so use one that you trust.</p>
+<p>The server reaches only what <code>--to</code> and <code>--udp</code> name. A key made by command is only shown once. If you lost it, take the name out with <code>nginr tunnel remove</code> and add it again.</p>
+<p>UDP travels inside a TCP connection, so on a bad line a game notices lost packets more than without a tunnel.</p>
+</details>
+<p><a href="../reverse-proxy/?with=tunnel">See how it works</a> or read the <a href="https://github.com/svviitzerland/nginr/blob/main/docs/tunnel.md">full guide</a></p>
+</section><section id="static-files" data-also="static html folder spa single page browse error page"><h2>Static files</h2>
 <p class="lead">Name the folder. Caching in the browser and resumed downloads work by themselves.</p>
+<div class="either"><div data-how="Command"><p class="by"><b>By command</b></p>
+<pre><code>nginr site add example.com /srv/www
+nginr site add app.example.com /srv/app --spa    # React, Vue and the like</code></pre>
+</div><div data-how="Nginrfile"><p class="by"><b>In the Nginrfile</b></p>
 <pre><code>example.com {
 	root * /srv/www
 	file_server
+}
+
+app.example.com {
+	root * /srv/app
+	try_files {path} /index.html    # React, Vue and the like
+	file_server
 }</code></pre>
-<details id="static-files-an-app-with-one-page-like-react-or-vue"><summary>An app with one page, like React or Vue</summary>
-<pre><code>try_files {path} /index.html</code></pre>
+</div></div>
+<details id="static-files-just-for-a-moment"><summary>Just for a moment</summary>
+<pre><code>nginr file-server --root . --browse    # on port 8080</code></pre>
+<p>It needs no file and no running nginr, and stops with <code>Ctrl C</code>. <code>--listen :3000</code> takes another port and <code>--access-log</code> shows every request.</p>
 </details>
 <details id="static-files-your-own-error-pages"><summary>Your own error pages</summary>
 <pre><code>handle_errors 404 5xx {
@@ -260,8 +364,15 @@ reverse_proxy unix//run/app.sock</code></pre>
 <p>Hidden files such as <code>.git</code> and <code>.env</code> answer 404, except <code>.well-known</code>. Add <code>dotfiles</code> to serve them. Symbolic links are followed.</p>
 <p>With <code>markdown</code>, a client that asks for <code>text/markdown</code>, as AI agents do, gets <code>page.md</code> if there is one. In a <code>route</code>, <code>pass_thru</code> gives what is not a file to the next handler, and <code>pass_thru dirs</code> gives it folders as well.</p>
 </details>
-</section><section id="matchers" data-also="path routing handle location match method host"><h2>Rules for some paths</h2>
-<p class="lead">Give a path after the directive, or a name for a longer rule.</p>
+</section><section id="matchers" data-also="path routing handle location match method host"><h2>Paths</h2>
+<p class="lead">Different paths of one address can do different things.</p>
+<div class="either"><div data-how="Command"><p class="by"><b>By command</b></p>
+<pre><code>nginr site add example.com localhost:3000 \
+  --path /api localhost:9000 \
+  --path /docs localhost:5000</code></pre>
+<p>The app at <code>/api</code> sees <code>/users</code> for <code>/api/users</code>. Any other rule goes into the Nginrfile.</p>
+</div><div data-how="Nginrfile"><p class="by"><b>In the Nginrfile</b></p>
+<p>Give a path after the directive, or a name for a longer rule.</p>
 <pre><code>example.com {
 	reverse_proxy /api/* localhost:9000
 
@@ -275,6 +386,7 @@ reverse_proxy unix//run/app.sock</code></pre>
 
 	file_server
 }</code></pre>
+</div></div>
 <details id="matchers-everything-you-can-ask-for"><summary>Everything you can ask for</summary>
 <p><code>path</code>, <code>path_case</code> where capital letters count, <code>path_regexp</code>, <code>host</code>, <code>method</code>, <code>header</code>, <code>header_regexp</code>, <code>query</code>, <code>remote_ip</code>, <code>client_ip</code>, <a href="#countries"><code>country</code></a>, <code>protocol</code> and <code>not</code>.</p>
 <p>Paths are compared after decoding. <code>/%61dmin</code>, <code>//admin</code> and <code>/x/../admin</code> all match <code>/admin</code>, so a rule can not be dodged by another spelling. <code>/..;/</code> is refused with a 400.</p>
@@ -297,8 +409,18 @@ location ~ \.php$ { reverse_proxy php:9000 }</code></pre>
 </details>
 </section><section id="redirects" data-also="rewrite redir www url"><h2>Redirects</h2>
 <p class="lead">Send visitors to another address.</p>
-<pre><code>redir /old /new permanent
-redir https://new.example.com{uri}    # the whole site</code></pre>
+<div class="either"><div data-how="Command"><p class="by"><b>By command</b></p>
+<pre><code>nginr site add old.example.com https://new.example.com --redirect</code></pre>
+<p>The path goes along. To redirect a single page, use the Nginrfile.</p>
+</div><div data-how="Nginrfile"><p class="by"><b>In the Nginrfile</b></p>
+<pre><code>old.example.com {
+	redir https://new.example.com{uri}    # the whole site
+}
+
+example.com {
+	redir /old /new permanent             # a single page
+}</code></pre>
+</div></div>
 <details id="redirects-change-the-path-without-telling-the-visitor"><summary>Change the path without telling the visitor</summary>
 <pre><code>rewrite /app /app/index.html
 uri strip_prefix /api
@@ -308,12 +430,21 @@ respond /health "ok" 200</code></pre>
 <details id="redirects-redirect-a-form"><summary>Redirect a form</summary>
 <p>Use the code <code>308</code> in place of <code>permanent</code>, and the browser sends the form again.</p>
 </details>
-</section><section id="load-balancing" data-also="balance upstream sticky session retry canary split mirror"><h2>Several copies of an app</h2>
+</section><section id="load-balancing" data-also="balance upstream sticky session retry canary split mirror"><h2>Load balancing</h2>
 <p class="lead">List them and nginr shares the visitors between them.</p>
-<pre><code>reverse_proxy app1:8080 app2:8080 app3:8080 {
-	lb_policy smart
-	lb_retries 2
+<div class="either"><div data-how="Command"><p class="by"><b>By command</b></p>
+<pre><code>nginr site add app.example.com \
+  app1:8080 app2:8080 app3:8080 \
+  --balance smart</code></pre>
+<p>It also takes <code>round_robin</code>, the default, and <code>sticky</code>.</p>
+</div><div data-how="Nginrfile"><p class="by"><b>In the Nginrfile</b></p>
+<pre><code>app.example.com {
+	reverse_proxy app1:8080 app2:8080 app3:8080 {
+		lb_policy smart
+		lb_retries 2
+	}
 }</code></pre>
+</div></div>
 <details id="load-balancing-who-gets-the-next-visitor"><summary>Who gets the next visitor</summary>
 <div class="tscroll"><table><tr><th><code>lb_policy</code></th><th>Picks</th></tr>
 <tr><td><code>smart</code></td><td>The one that will answer soonest</td></tr>
@@ -347,11 +478,11 @@ respond /health "ok" 200</code></pre>
 <p>On the nginr server:</p>
 <pre><code>reverse_proxy 10.0.0.11:3000 10.0.0.12:3000 {
 	lb_policy smart {
-		agent &lt;the key&gt;
+		agent &lt;your agent key&gt;
 	}
 }</code></pre>
 <p>On each app server:</p>
-<pre><code>NGINR_AGENT_KEY=&lt;the key&gt; nginr agent</code></pre>
+<pre><code>NGINR_AGENT_KEY=&lt;your agent key&gt; nginr agent</code></pre>
 <p>The agent answers on UDP port 7401 and only to who has the key. Without an answer <code>smart</code> goes on without it.</p>
 </details>
 <details id="load-balancing-when-one-does-not-answer"><summary>When one does not answer</summary>
@@ -386,22 +517,33 @@ respond /health "ok" 200</code></pre>
 </details>
 </section><section id="health-checks" data-also="alive down probe"><h2>Health checks</h2>
 <p class="lead">nginr asks each copy how it is and leaves out the ones that do not answer.</p>
-<pre><code>reverse_proxy app1:8080 app2:8080 {
-	health_uri /health
-	health_interval 5s
-	health_timeout 2s
-	max_fails 3
-	fail_duration 30s
+<div class="either"><div data-how="Command"><p class="by"><b>By command</b></p>
+<pre><code>nginr site add app.example.com app1:8080 app2:8080 --health /health</code></pre>
+</div><div data-how="Nginrfile"><p class="by"><b>In the Nginrfile</b></p>
+<pre><code>app.example.com {
+	reverse_proxy app1:8080 app2:8080 {
+		health_uri /health
+		health_interval 5s
+		health_timeout 2s
+		max_fails 3
+		fail_duration 30s
+	}
 }</code></pre>
+</div></div>
 <p>A copy that fails requests of visitors is left out as well. If all of them are down, nginr still tries.</p>
 </section><section id="php" data-also="wordpress laravel fpm fastcgi"><h2>PHP</h2>
 <p class="lead">This fits WordPress and Laravel.</p>
+<div class="either"><div data-how="Command"><p class="by"><b>By command</b></p>
+<pre><code>nginr site add example.com /var/www/html --php</code></pre>
+<p>It looks for PHP-FPM itself. If it finds none, say where it is with <code>--php=127.0.0.1:9000</code>.</p>
+</div><div data-how="Nginrfile"><p class="by"><b>In the Nginrfile</b></p>
 <pre><code>example.com {
 	root * /var/www/html
 	encode
 	php_fastcgi unix//run/php/php-fpm.sock
 	file_server
 }</code></pre>
+</div></div>
 <p>A <code>.php</code> file that exists runs, other files are served, and everything else goes to <code>index.php</code>.</p>
 <details id="php-options"><summary>Options</summary>
 <div class="tscroll"><table><tr><th>Option</th><th>Effect</th></tr>
@@ -422,7 +564,7 @@ respond /health "ok" 200</code></pre>
 	?Cache-Control "max-age=60"  # set only if missing
 }</code></pre>
 <p><code>request_header X-Request-Id {request_id}</code> changes what the app gets.</p>
-</section><section id="compression" data-also="gzip brotli zstd encode compression"><h2>Smaller answers</h2>
+</section><section id="compression" data-also="gzip brotli zstd encode compression"><h2>Compression</h2>
 <p class="lead">One word makes text, code and JSON smaller on the way.</p>
 <pre><code>encode</code></pre>
 <details id="compression-choose-how"><summary>Choose how</summary>
@@ -435,7 +577,7 @@ respond /health "ok" 200</code></pre>
 }</code></pre>
 <p>nginr takes the best kind the visitor knows. Answers being compressed may use 256 MB together, and what does not fit is sent as it is.</p>
 </details>
-</section><section id="cache" data-also="cache ttl stale purge"><h2>Keep answers</h2>
+</section><section id="cache" data-also="cache ttl stale purge"><h2>Cache</h2>
 <p class="lead">Keep answers of your app for a while, so it has less to do.</p>
 <pre><code>cache {
 	ttl 1m            # for answers that do not say how long
@@ -459,6 +601,10 @@ reverse_proxy app:8080</code></pre>
 </details>
 </section><section id="tcp" data-also="database postgres dns game wireguard sni passthrough udp"><h2>TCP and UDP</h2>
 <p class="lead">For databases, game servers and everything that is not a website.</p>
+<div class="either"><div data-how="Command"><p class="by"><b>By command</b></p>
+<pre><code>nginr site add tcp/:5432 db1:5432 db2:5432 --allow 10.0.0.0/8
+nginr site add udp/:53 10.0.0.1:53</code></pre>
+</div><div data-how="Nginrfile"><p class="by"><b>In the Nginrfile</b></p>
 <pre><code>tcp/:5432 {
 	proxy db1:5432 db2:5432
 	allow 10.0.0.0/8
@@ -468,6 +614,8 @@ reverse_proxy app:8080</code></pre>
 udp/:53 {
 	proxy 10.0.0.1:53
 }</code></pre>
+</div></div>
+<p>If the app is behind a router, send the port through a <a href="#tunnel">tunnel</a>.</p>
 <details id="tcp-pass-https-on-by-name"><summary>Pass HTTPS on by name</summary>
 <p>nginr reads the name a TLS client asks for and passes the connection on as it is. The certificate stays with the app.</p>
 <pre><code>tcp/:443 {
@@ -583,8 +731,8 @@ networks:
 <details id="options-two-apps-with-the-same-host"><summary>Two apps with the same host</summary>
 <p>They share the visitors. If their options differ, what keeps people out counts for all of them.</p>
 </details>
-</section><section id="elsewhere" data-also="ecs fly autoscaling script list api apps.json dns"><h2>Somewhere else <sup class="flag">Experimental</sup></h2>
-<p class="lead">nginr can follow a name or read a list, so it fits places it does not know.</p>
+</section><section id="elsewhere" data-also="ecs fly autoscaling script list api apps.json dns"><h2>Other platforms <sup class="flag">Experimental</sup></h2>
+<p class="lead">For places like ECS and Fly, or a list of your own.</p>
 <pre><code>app.example.com {
 	reverse_proxy my-app.internal:3000 {
 		resolve
@@ -601,7 +749,7 @@ networks:
 <p>A change of the file counts within a second or so. An address works too, as in <code>apps https://10.0.0.1/apps.json</code>, and is asked every ten seconds. <code>every</code>, <code>token_file</code> and <code>ca_file</code> go in a block. If the list can not be read, the last good one stays in use.</p>
 </details>
 </section><section id="https" data-also="ssl tls certificate letsencrypt wildcard acme http3 quic dns"><h2>HTTPS</h2>
-<p class="lead">You do nothing. Every site with a public name gets a certificate and keeps it fresh.</p>
+<p class="lead">Every site with a public name gets a certificate, and it renews itself.</p>
 <pre><code>{
 	email you@example.com
 }</code></pre>
@@ -637,11 +785,18 @@ networks:
 </details>
 </section><section id="access" data-also="rate limit basic auth allow deny ip block upload size"><h2>Limits and passwords</h2>
 <p class="lead">Decide who gets in and how often.</p>
+<div class="either"><div data-how="Command"><p class="by"><b>By command</b></p>
+<pre><code>nginr site add app.example.com localhost:3000 \
+  --allow 192.168.0.0/16 \
+  --rate 100r/s \
+  --login alice</code></pre>
+<p>Each option also works alone. <code>--login</code> asks for the password, and it counts for the whole site.</p>
+</div><div data-how="Nginrfile"><p class="by"><b>In the Nginrfile</b></p>
 <pre><code>allow 192.168.0.0/16 private_ranges
 deny all
 
 basic_auth /admin/* {
-	alice $2b$12$...        # nginr hash-password
+	alice &lt;your password hash&gt;
 }
 
 rate_limit 100r/s burst 50
@@ -649,6 +804,7 @@ rate_limit 100r/s burst 50
 request_body {
 	max_size 10MB
 }</code></pre>
+</div></div>
 <p>Who asks too often gets a <code>429</code>. <code>limit_conn 20</code> limits requests at the same time.</p>
 <details id="access-count-by-something-else-than-the-address"><summary>Count by something else than the address</summary>
 <pre><code>rate_limit {
@@ -728,11 +884,16 @@ reverse_proxy app:8080 {
 </details>
 </section><section id="waf" data-also="waf attack sql injection xss modsecurity owasp"><h2>Firewall</h2>
 <p class="lead">One word stops common attacks before they reach your app.</p>
+<div class="either"><div data-how="Command"><p class="by"><b>By command</b></p>
+<pre><code>nginr site add example.com localhost:3000 --waf</code></pre>
+<p>It blocks from the start. To only watch for a few days first, use <code>waf detect</code> in the Nginrfile.</p>
+</div><div data-how="Nginrfile"><p class="by"><b>In the Nginrfile</b></p>
 <pre><code>example.com {
 	waf
 	reverse_proxy localhost:3000
 }</code></pre>
 <p>Start with <code>waf detect</code>, which only logs. Look at what it finds for a few days, then remove the word.</p>
+</div></div>
 <p>It is a second line of defence and not a reason to skip updates.</p>
 <details id="waf-it-blocks-something-it-should-not"><summary>It blocks something it should not</summary>
 <p>The answer has a reference that you find in the log, with the number of the rule.</p>
@@ -812,8 +973,8 @@ challenge @pages {
 <p>With <code>mode verify_if_given</code> the others get in too, and <code>{tls_client_subject}</code> is empty for them. There is also <code>{tls_client_issuer}</code>, <code>{tls_client_serial}</code> and <code>{tls_client_fingerprint}</code>.</p>
 <p>Such a site works over HTTP/1.1 and HTTP/2, not over HTTP/3 (yet). Lists of revoked certificates are not read (yet).</p>
 </details>
-</section><section id="security" data-also="security model vulnerability smuggling"><h2>How nginr stays safe</h2>
-<p class="lead">The config you get without asking is the safe one.</p>
+</section><section id="security" data-also="security model vulnerability smuggling"><h2>Security</h2>
+<p class="lead">The defaults are the safe ones.</p>
 <ul>
 <li><b>Memory safe.</b> The server is Rust. Some libraries below it are C, mainly AWS-LC, zstd and the allocator.</li>
 <li><b>Modern TLS.</b> Only TLS 1.2 and 1.3, with post-quantum key exchange preferred.</li>
@@ -830,12 +991,16 @@ challenge @pages {
 <p>The admin API listens on localhost only and refuses a foreign Host or Origin, which stops DNS rebinding.</p>
 </details>
 <p>Found a hole? Please <a href="https://github.com/svviitzerland/nginr/blob/main/SECURITY.md">report it privately</a>.</p>
-</section><section id="ai" data-also="llm openai anthropic claude gpt gemini ollama gateway key"><h2>One address for AI</h2>
-<p class="lead">Your apps talk to nginr, and nginr talks to Claude, GPT, Gemini or the model on your own machine.</p>
+</section><section class="of-ai" id="ai" data-also="llm openai anthropic claude gpt gemini ollama gateway key"><h2>AI gateway</h2>
+<p class="lead">One address for Claude, GPT, Gemini and your own models.</p>
+<div class="either"><div data-how="Command"><p class="by"><b>By command</b></p>
+<pre><code>nginr ai open ai.example.com</code></pre>
+</div><div data-how="Nginrfile"><p class="by"><b>In the Nginrfile</b></p>
 <pre><code>ai.example.com {
 	ai
 }</code></pre>
-<p>The rest is a few commands, and each one works at once.</p>
+</div></div>
+<p>Then add who answers and make a key for your app. Each command works at once.</p>
 <pre><code>nginr ai add anthropic      # asks for your key, checks it and keeps it encrypted
 nginr ai add ollama         # the model on your own machine
 nginr ai key web            # generates a key for your app and shows how to use it
@@ -843,10 +1008,10 @@ nginr ai list               # what there is and whether it works</code></pre>
 <details id="ai-use-it-in-your-app"><summary>Use it in your app</summary>
 <p>It works with the SDK of OpenAI and with that of Anthropic, and either one can use every model.</p>
 <pre><code>export OPENAI_BASE_URL=https://ai.example.com/v1
-export OPENAI_API_KEY=nginr-...
+export OPENAI_API_KEY=&lt;your AI key&gt;
 
 export ANTHROPIC_BASE_URL=https://ai.example.com
-export ANTHROPIC_API_KEY=nginr-...</code></pre>
+export ANTHROPIC_API_KEY=&lt;your AI key&gt;</code></pre>
 <p>A model is <code>&lt;provider&gt;/&lt;model&gt;</code>, such as <code>anthropic/claude-opus-5-6</code> or <code>ollama/qwen3</code>.</p>
 </details>
 <details id="ai-providers-it-knows"><summary>Providers it knows</summary>
@@ -854,7 +1019,7 @@ export ANTHROPIC_API_KEY=nginr-...</code></pre>
 </details>
 <div class="note"><p>Leave <a href="#waf"><code>waf</code></a> off for this site, because questions about code can look like an attack. The keys protect it.</p></div>
 <p><a href="https://github.com/svviitzerland/nginr/blob/main/docs/ai.md">Full guide</a></p>
-</section><section id="ai-names" data-also="fallback token budget model alias"><h2>Limits and backup models</h2>
+</section><section class="of-ai" id="ai-names" data-also="fallback token budget model alias"><h2>Limits and backup models</h2>
 <p class="lead">Give several models one name. If the first does not answer, the next one is asked.</p>
 <pre><code>nginr ai model smart anthropic/claude-opus-5-6 openrouter/openai/gpt-4o ollama/qwen3</code></pre>
 <p>Your app asks for <code>smart</code>. A key can have a limit:</p>
@@ -865,7 +1030,7 @@ export ANTHROPIC_API_KEY=nginr-...</code></pre>
 <p>A day starts at midnight UTC. Without <code>--models</code> a key can use every model, also the expensive ones. <code>nginr ai key web --remove</code> takes a key away.</p>
 <p>The real keys never reach an app, a log or an error message. What people ask and what they get is not logged.</p>
 </details>
-</section><section id="egress" data-also="egress agent sandbox forward proxy api key allowlist"><h2>The way out <sup class="flag">Experimental</sup></h2>
+</section><section class="of-ai" id="egress" data-also="egress agent sandbox forward proxy api key allowlist"><h2>Egress proxy <sup class="flag">Experimental</sup></h2>
 <p class="lead">Let an AI agent or a build reach only the names on your list.</p>
 <pre><code>egress/:3128 {
 	allow api.github.com *.npmjs.org
@@ -878,8 +1043,8 @@ export ANTHROPIC_API_KEY=nginr-...</code></pre>
 <p>Private addresses are refused, also when a public name leads there. <code>private 10.0.0.0/8</code> allows some. Only clients in private networks may use the proxy unless you set <code>clients</code>.</p>
 </details>
 <p><a href="https://github.com/svviitzerland/nginr/blob/main/docs/egress.md">Full guide</a></p>
-</section><section id="zero-downtime" data-also="reload restart upgrade signal stop"><h2>Change and update</h2>
-<p class="lead">Nobody is cut off while you do it.</p>
+</section><section id="zero-downtime" data-also="reload restart upgrade signal stop"><h2>Reload and upgrade</h2>
+<p class="lead">Both work without downtime.</p>
 <pre><code>nginr validate   # is the config right?
 nginr reload     # use the new config
 nginr upgrade    # use the new version of nginr
@@ -924,7 +1089,7 @@ nginr stop       # finish what is running, then exit</code></pre>
 }</code></pre>
 <p>Each request continues the trace in its <code>traceparent</code> header or starts one, and the app gets the header too. The access log has the <code>trace_id</code>. Only <code>trusted_proxies</code> can decide that a request is recorded. Query strings are left out. Sites do not use the fast engines while tracing is on.</p>
 </details>
-</section><section id="admin" data-also="metrics prometheus grafana monitoring admin api"><h2>Numbers and status</h2>
+</section><section id="admin" data-also="metrics prometheus grafana monitoring admin api"><h2>Metrics</h2>
 <p class="lead">nginr answers on <code>localhost:2019</code>, only on the machine itself.</p>
 <div class="tscroll"><table><tr><th>Address</th><th>Shows or does</th></tr>
 <tr><td><code>GET /status</code></td><td>A page with the state of the server</td></tr>
@@ -936,18 +1101,68 @@ nginr stop       # finish what is running, then exit</code></pre>
 <tr><td><code>POST /load</code></td><td>Use a new config</td></tr>
 </table></div>
 <p>To see them from elsewhere, put <code>metrics</code> or <code>status</code> in a site. Both tell a lot about your setup, so add <code>allow</code> or <code>basic_auth</code>.</p>
+</section><section id="notify" data-also="notify alert notification telegram discord slack ntfy webhook down expire"><h2>Notifications <sup class="flag">Experimental</sup></h2>
+<p class="lead">nginr writes to you when an app is down, a certificate runs out or a <a href="#tunnel">tunnel</a> is lost.</p>
+<div class="either"><div data-how="Command"><p class="by"><b>By command</b></p>
+<pre><code>nginr notify add telegram
+<span class="out">Token of the bot, from @BotFather (stays hidden): &lt;your bot token&gt;
+Number of the chat (stays hidden): &lt;your chat number&gt;</span></code></pre>
+<p>It asks for both one after the other, sends you a first message and keeps them encrypted. It also takes <code>discord</code>, <code>slack</code>, <code>ntfy</code> and <code>webhook</code>.</p>
+<pre><code>nginr notify list
+nginr notify test
+nginr notify remove telegram</code></pre>
+</div><div data-how="Nginrfile"><p class="by"><b>In the Nginrfile</b></p>
+<pre><code>{
+	notify telegram {$BOT_TOKEN} {$CHAT_ID}
+}</code></pre>
+<p>It also takes <code>discord</code>, <code>slack</code>, <code>ntfy</code> and <code>webhook</code>, each with an address. After <code>nginr reload</code> send a test with <code>nginr notify test</code>.</p>
+</div></div>
+<p>For the number of the chat, write to your bot once and open <code>https://api.telegram.org/bot&lt;your bot token&gt;/getUpdates</code>. It is the <code>id</code> under <code>chat</code>.</p>
+<details id="notify-choose-what-you-hear"><summary>Choose what you hear</summary>
+<div class="either"><div data-how="Command"><p class="by"><b>By command</b></p>
+<pre><code>nginr notify add discord \
+  --on app --on certificate \
+  --on "errors 20 in 5m" \
+  --after 3m</code></pre>
+</div><div data-how="Nginrfile"><p class="by"><b>In the Nginrfile</b></p>
+<pre><code>{
+	notify discord {$DISCORD_WEBHOOK} {
+		on app certificate
+		on errors 20 in 5m
+		after 3m
+	}
+}</code></pre>
+</div></div>
+<div class="tscroll"><table><tr><th>Word</th><th>You hear when</th></tr>
+<tr><td><code>app</code></td><td>An app does not answer, and when it is back</td></tr>
+<tr><td><code>certificate</code></td><td>One could not be had or runs out soon</td></tr>
+<tr><td><code>tunnel</code></td><td>The other side is not connected</td></tr>
+<tr><td><code>errors 20 in 5m</code></td><td>So many answers had a status of 500 and above</td></tr>
+<tr><td><code>bans 10 in 5m</code></td><td>So many visitors were banned</td></tr>
+<tr><td><code>waf 100 in 5m</code></td><td>The firewall refused so many requests</td></tr>
+</table></div>
+<p>The first three are on by themselves. Once you choose, only what you choose counts. The last one is how long something has to be down first, a minute if you do not say.</p>
+</details>
+<p><a href="https://github.com/svviitzerland/nginr/blob/main/docs/notify.md">Full guide</a></p>
 </section><section id="interface" data-also="ui dashboard gui browser panel"><h2>Web interface</h2>
-<p class="lead">Sites, AI, safety and users in your browser.</p>
+<p class="lead">Manage sites, AI and users in your browser.</p>
+<div class="either"><div data-how="Command"><p class="by"><b>By command</b></p>
+<pre><code>sudo nginr add ui
+nginr ui open admin.example.com
+nginr ui password                # for the user admin</code></pre>
+</div><div data-how="Nginrfile"><p class="by"><b>In the Nginrfile</b></p>
 <pre><code>sudo nginr add ui</code></pre>
 <pre><code>admin.example.com {
 	ui
 }</code></pre>
-<pre><code>sudo systemctl reload nginr
+<pre><code>nginr reload
 nginr ui password                # for the user admin</code></pre>
+</div></div>
 <p><a href="../#interface">Try it</a> before you install it. The <a href="https://github.com/svviitzerland/nginr/blob/main/docs/ui.md">full guide</a> has the rest.</p>
 <details id="interface-more-users"><summary>More users</summary>
 <pre><code>nginr ui password bob --look     # bob may look and change nothing
-nginr ui list</code></pre>
+nginr ui list
+nginr ui remove bob</code></pre>
 </details>
 <details id="interface-keep-it-safe"><summary>Keep it safe</summary>
 <p>It works only with HTTPS or on the machine itself. After five wrong passwords an address has to wait 15 minutes. It can not read or change the Nginrfile, see files, run commands or add plugins.</p>
@@ -956,10 +1171,27 @@ nginr ui list</code></pre>
 </section><section id="site-command" data-also="cli add site without config"><h2>Sites by command</h2>
 <p class="lead">Add a site without a file. It is live at once, with a certificate.</p>
 <pre><code>nginr site add app.example.com localhost:3000
+nginr site add example.com /srv/www
 nginr site list
 nginr site remove app.example.com</code></pre>
+<p>Run <code>add</code> again with the same address to change a site.</p>
 <details id="site-command-options"><summary>Options</summary>
-<p>Name several apps and they share the work. <code>--waf</code> turns the firewall on, <code>--rate 20r/s</code> sets a limit, <code>--allow 10.0.0.0/8</code> lets only that network in and <code>--redirect</code> sends visitors to a URL. If the Nginrfile has the same address, the Nginrfile counts.</p>
+<div class="tscroll"><table><tr><th>Option</th><th>Effect</th></tr>
+<tr><td><code>--path /api localhost:4000</code></td><td><a href="#matchers">Another app below a path</a>, as often as you want</td></tr>
+<tr><td><code>--balance smart</code></td><td>How <a href="#load-balancing">several apps</a> share the visitors, also <code>round_robin</code> and <code>sticky</code></td></tr>
+<tr><td><code>--health /health</code></td><td><a href="#health-checks">Ask every app</a> whether it is well</td></tr>
+<tr><td><code>--spa</code></td><td>The folder is an app with one page, like React or Vue</td></tr>
+<tr><td><code>--php</code></td><td>The folder has <a href="#php">PHP</a> in it</td></tr>
+<tr><td><code>--redirect</code></td><td><a href="#redirects">Send visitors</a> to a URL</td></tr>
+<tr><td><code>--login alice</code></td><td>Ask for a <a href="#access">name and a password</a></td></tr>
+<tr><td><code>--allow 10.0.0.0/8</code></td><td>Let only that network in</td></tr>
+<tr><td><code>--rate 20r/s</code></td><td>How much one visitor may ask for</td></tr>
+<tr><td><code>--waf</code></td><td>Turn the <a href="#waf">firewall</a> on</td></tr>
+</table></div>
+</details>
+<details id="site-command-more"><summary>What else goes by command</summary>
+<p><a href="#tunnel"><code>nginr tunnel add</code></a> adds a tunnel, <a href="#ai"><code>nginr ai open</code></a> opens an address for AI and <a href="#interface"><code>nginr ui open</code></a> one for the web interface. <a href="#notify"><code>nginr notify add</code></a> writes to you when something is down.</p>
+<p>If the Nginrfile has the same address, the Nginrfile counts.</p>
 </details>
 </section><section id="plugins" data-also="extension wasm webassembly add"><h2>Plugins <sup class="flag">Experimental</sup></h2>
 <p class="lead">What only some people need comes as a plugin.</p>
@@ -991,7 +1223,7 @@ example.com, www.example.com {
 <tr><td><code>(name) { ... }</code></td><td>A part to use again, with <code>import name</code></td></tr>
 <tr><td><code>import sites/*.conf</code></td><td>Other files</td></tr>
 </table></div>
-<p><code>nginr validate</code> shows mistakes with the line and a hint. <code>nginr fmt --overwrite</code> tidies up. A <code>Caddyfile</code> works too, nginr looks for <code>Nginrfile</code> first.</p>
+<p><code>nginr validate</code> shows mistakes with the line and a hint. <code>nginr doctor</code> also looks at your apps, DNS and certificates. <code>nginr fmt --overwrite</code> tidies up. A <code>Caddyfile</code> works too, nginr looks for <code>Nginrfile</code> first.</p>
 </section><section id="addresses" data-also="address host port wildcard localhost"><h2>Site addresses</h2>
 <p class="lead">What you write before the braces.</p>
 <div class="tscroll"><table><tr><th>Address</th><th>Meaning</th></tr>
@@ -1001,7 +1233,7 @@ example.com, www.example.com {
 <tr><td><code>http://example.com</code></td><td>Plain HTTP only</td></tr>
 <tr><td><code>:8080</code></td><td>Any host on port 8080, plain HTTP</td></tr>
 <tr><td><code>tcp/:5432</code>, <code>udp/:53</code></td><td><a href="#tcp">TCP and UDP</a></td></tr>
-<tr><td><code>egress/:3128</code></td><td>A proxy for <a href="#egress">the way out</a></td></tr>
+<tr><td><code>egress/:3128</code></td><td>An <a href="#egress">egress proxy</a></td></tr>
 </table></div>
 </section><section id="placeholders" data-also="variable client_ip host uri"><h2>Placeholders</h2>
 <p class="lead">Parts of the request that you can use in any text.</p>
@@ -1029,6 +1261,8 @@ example.com, www.example.com {
 	proxy_protocol 10.0.0.0/8    # balancers that send a PROXY header
 	docker                       # sites from container labels
 	acme_dns cloudflare {$CF_TOKEN}
+	tunnel home {$TUNNEL_KEY}    # who may connect
+	notify ntfy https://ntfy.sh/my-topic
 	servers {
 		protocols h1 h2          # add h3 for HTTP/3, h2c for HTTP/2 without TLS
 		timeouts {
@@ -1040,25 +1274,47 @@ example.com, www.example.com {
 	}
 }</code></pre>
 </section><section id="cli" data-also="cli command line doctor fmt"><h2>Commands</h2>
-<p class="lead">Everything <code>nginr</code> can do in a terminal.</p>
+<p class="lead">Everything <code>nginr</code> can do in a terminal. <code>nginr help</code> shows the options of each.</p>
+<h3>Sites and what they need</h3>
+<p>These talk to the nginr that is running, and count at once.</p>
 <div class="tscroll"><table><tr><th>Command</th><th>Does</th></tr>
-<tr><td><code>nginr run</code></td><td>Run in the foreground. <code>--config</code>, <code>--watch</code>, <code>--log-format json</code></td></tr>
-<tr><td><code>nginr validate</code></td><td>Check a config</td></tr>
-<tr><td><code>nginr doctor</code></td><td>Check a config and what it needs on this machine: apps, DNS, certificates and folders</td></tr>
-<tr><td><code>nginr fmt</code></td><td>Tidy up a config</td></tr>
-<tr><td><code>nginr reload</code></td><td>Use the new config</td></tr>
-<tr><td><code>nginr upgrade</code></td><td>Use the new version of nginr, with zero downtime</td></tr>
+<tr><td><code>nginr site add</code></td><td>Put <a href="#site-command">an app or a folder</a> online. Also <code>remove</code> and <code>list</code></td></tr>
+<tr><td><code>nginr tunnel add</code></td><td>Add <a href="#tunnel">a tunnel</a>. Also <code>remove</code>, on the server</td></tr>
+<tr><td><code>nginr tunnel</code></td><td>Connect <a href="#tunnel">the app</a> to that server</td></tr>
+<tr><td><code>nginr ai add</code></td><td>Add <a href="#ai">a provider of AI models</a>. Also <code>open</code>, <code>model</code>, <code>key</code>, <code>remove</code> and <code>list</code></td></tr>
+<tr><td><code>nginr notify add</code></td><td>Add <a href="#notify">a notification</a>. Also <code>test</code>, <code>remove</code> and <code>list</code></td></tr>
+<tr><td><code>nginr ui open</code></td><td>Open the <a href="#interface">web interface</a>. Also <code>password</code>, <code>remove</code> and <code>list</code> for its users</td></tr>
+</table></div>
+<h3>Just for a moment</h3>
+<p>Without a file and without a running nginr.</p>
+<div class="tscroll"><table><tr><th>Command</th><th>Does</th></tr>
+<tr><td><code>nginr reverse-proxy</code></td><td>Put <a href="#reverse-proxy-just-for-a-moment">an app</a> online</td></tr>
+<tr><td><code>nginr file-server</code></td><td>Show <a href="#static-files-just-for-a-moment">a folder</a></td></tr>
+</table></div>
+<h3>The server</h3>
+<div class="tscroll"><table><tr><th>Command</th><th>Does</th></tr>
+<tr><td><code>nginr run</code></td><td><a href="#quick-start">Start</a> it. <code>--config</code>, <code>--watch</code>, <code>--log-format json</code></td></tr>
+<tr><td><code>nginr reload</code></td><td>Use the <a href="#zero-downtime">new config</a>, with zero downtime</td></tr>
+<tr><td><code>nginr upgrade</code></td><td>Use the <a href="#zero-downtime">new version</a> of nginr, with zero downtime</td></tr>
 <tr><td><code>nginr stop</code></td><td>Finish what is running, then exit</td></tr>
 <tr><td><code>nginr health</code></td><td>Exit with 0 when a server is up. With <code>--ready</code> also that it has read the Kubernetes cluster</td></tr>
-<tr><td><code>nginr file-server</code></td><td>Show a folder with no config</td></tr>
-<tr><td><code>nginr reverse-proxy</code></td><td>Put an app online with no config</td></tr>
-<tr><td><code>nginr adapt</code></td><td>Convert an nginx config</td></tr>
-<tr><td><code>nginr site</code></td><td><code>add</code>, <code>remove</code> and <code>list</code> <a href="#site-command">sites</a> while it runs</td></tr>
-<tr><td><code>nginr ai</code></td><td><code>add</code>, <code>remove</code>, <code>model</code>, <code>key</code> and <code>list</code> for <a href="#ai">AI</a></td></tr>
-<tr><td><code>nginr ui</code></td><td><code>password</code>, <code>list</code> and <code>remove</code> for users of the <a href="#interface">web interface</a></td></tr>
-<tr><td><code>nginr hash-password</code></td><td>Make a hash for <code>basic_auth</code></td></tr>
-<tr><td><code>nginr trust</code></td><td>Trust the certificates that nginr signs itself</td></tr>
+<tr><td><code>nginr agent</code></td><td>Tell nginr <a href="#load-balancing-cpu-and-memory-of-the-machines">how busy a machine is</a></td></tr>
 <tr><td><code>nginr version</code></td><td>Print the version</td></tr>
+</table></div>
+<h3>The Nginrfile</h3>
+<div class="tscroll"><table><tr><th>Command</th><th>Does</th></tr>
+<tr><td><code>nginr validate</code></td><td>Check <a href="#nginrfile">a config</a></td></tr>
+<tr><td><code>nginr doctor</code></td><td>Check a config and what it needs on this machine, such as apps, DNS, certificates and folders</td></tr>
+<tr><td><code>nginr fmt</code></td><td>Tidy up a config</td></tr>
+<tr><td><code>nginr adapt</code></td><td>Convert <a href="#from-nginx">an nginx config</a></td></tr>
+<tr><td><code>nginr hash-password</code></td><td>Make a hash for <a href="#access"><code>basic_auth</code></a></td></tr>
+<tr><td><code>nginr trust</code></td><td>Trust the <a href="#https">certificates</a> that nginr signs itself</td></tr>
+</table></div>
+<h3>Plugins</h3>
+<div class="tscroll"><table><tr><th>Command</th><th>Does</th></tr>
+<tr><td><code>nginr add</code></td><td>Install <a href="#plugins">a plugin</a></td></tr>
+<tr><td><code>nginr remove</code></td><td>Take one out</td></tr>
+<tr><td><code>nginr plugins</code></td><td>What there is and what is installed</td></tr>
 </table></div>
 </section><section id="benchmarks" data-also="speed fast performance nginx caddy requests per second memory"><h2>Benchmarks</h2>
 <p class="lead">nginr next to nginx and Caddy on the same machine. Requests a second unless noted.</p>

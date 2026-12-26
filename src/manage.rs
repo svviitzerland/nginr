@@ -5,9 +5,17 @@ use http::Method;
 use serde_json::{Value, json};
 use std::sync::Arc;
 
+/// Who asks. The page may do less: a stolen login must not open the files of the server.
+#[derive(Clone, Copy, PartialEq)]
+pub enum By {
+    Command,
+    Page,
+}
+
 /// None for a path that is not there. `/ui/people` is not here: it asks for more.
 pub async fn route(
     server: &Arc<Server>,
+    by: By,
     method: &Method,
     path: &str,
     name: Option<&str>,
@@ -22,8 +30,17 @@ pub async fn route(
             let rt = server.current.load_full();
             crate::plugins::store::overview(&rt.doc).await
         }
+        // it holds the way to somebody's phone, and that is not for the page (yet)
+        (_, "/notify" | "/notify/test") if by == By::Page => return None,
+        ("GET", "/notify") => Ok(crate::notify::show(server)),
+        ("POST", "/notify") => crate::notify::add(server, body).await,
+        ("POST", "/notify/test") => crate::notify::test_all(server, body).await,
+        ("DELETE", "/notify") => match named {
+            Ok(n) => crate::notify::remove(server, n).await,
+            Err(e) => Err(e),
+        },
         ("GET", "/sites") => crate::sites::show(server),
-        ("POST", "/sites") => crate::sites::put(server, body).await,
+        ("POST", "/sites") => crate::sites::put(server, by, body).await,
         ("DELETE", "/sites") => match named {
             Ok(n) => crate::sites::remove(server, n).await,
             Err(e) => Err(e),

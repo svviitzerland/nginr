@@ -75,7 +75,7 @@ enum Cmd {
         #[arg(long, default_value = "localhost:2019")]
         address: String,
     },
-    /// Quick reverse proxy: nginr reverse-proxy --from :8080 --to localhost:3000
+    /// Put an app online just for a moment: nginr reverse-proxy --from :8080 --to localhost:3000
     ReverseProxy {
         #[arg(long, default_value = ":8080")]
         from: String,
@@ -91,7 +91,7 @@ enum Cmd {
         #[arg(long)]
         change_host_header: bool,
     },
-    /// Quick static file server: nginr file-server --root ./public --listen :8080 --browse
+    /// Show a folder just for a moment: nginr file-server --root ./public --listen :8080 --browse
     FileServer {
         #[arg(long, default_value = ".")]
         root: PathBuf,
@@ -129,6 +129,40 @@ enum Cmd {
         #[arg(long)]
         key_file: Option<PathBuf>,
     },
+    /// Who hears when an app is down or a certificate runs out: `nginr notify add telegram` (experimental)
+    Notify {
+        #[command(subcommand)]
+        what: cli::Notify,
+    },
+    /// Make an app here reachable through nginr on another machine (experimental)
+    ///
+    /// For an app behind a router. The other nginr
+    /// makes the key with `nginr tunnel add cloud.example.com`, or has `tunnel <name> <key>` in
+    /// its global options and a site with `reverse_proxy tunnel/<name>`.
+    #[command(args_conflicts_with_subcommands = true, subcommand_negates_reqs = true)]
+    Tunnel {
+        #[command(subcommand)]
+        on_the_server: Option<cli::Tunnel>,
+        /// A name that leads to the other nginr, such as cloud.example.com
+        #[arg(required = true)]
+        server: Option<String>,
+        /// The name of the tunnel over there. Without it the first part of the address
+        #[arg(long)]
+        name: Option<String>,
+        /// Where the app is, such as localhost:8080. More of them get a name, as in
+        /// --to ssh=localhost:22, and `tunnel/<tunnel>/ssh` leads there
+        #[arg(long, required_unless_present = "udp", value_name = "[NAME=]APP")]
+        to: Vec<String>,
+        /// The same for an app that speaks UDP, such as vpn=localhost:51820
+        #[arg(long, value_name = "[NAME=]APP")]
+        udp: Vec<String>,
+        /// A file with the key. Else it is in NGINR_TUNNEL_KEY
+        #[arg(long)]
+        key_file: Option<PathBuf>,
+        /// Root certificate of a private CA that the other side has its certificate from
+        #[arg(long)]
+        ca: Option<PathBuf>,
+    },
     /// Convert an nginx config into an Nginrfile
     Adapt {
         /// Path to nginx.conf (or a sites-enabled file)
@@ -165,6 +199,48 @@ fn plugin_work(f: impl Future<Output = i32>) -> i32 {
             1
         }
     }
+}
+
+/// From this file or else from the environment.
+fn secret(file: Option<&Path>, var: &str) -> Result<String, String> {
+    match file {
+        Some(f) => std::fs::read_to_string(f).map_err(|e| format!("{}: {e}", f.display())),
+        None => std::env::var(var).map_err(|_| format!("set {var} or --key-file")),
+    }
+}
+
+async fn asked_to_stop() {
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{SignalKind, signal};
+        if let Ok(mut term) = signal(SignalKind::terminate()) {
+            tokio::select! {
+                _ = term.recv() => {}
+                _ = tokio::signal::ctrl_c() => {}
+            }
+            return;
+        }
+    }
+    let _ = tokio::signal::ctrl_c().await;
+}
+
+fn tunnel(home: nginr::proxy::home::Home) -> i32 {
+    #[cfg(unix)]
+    raise_file_limit();
+    init_logging(false, false);
+    plugin_work(async {
+        let stop = tokio_util::sync::CancellationToken::new();
+        let asked = stop.clone();
+        tokio::spawn(async move {
+            asked_to_stop().await;
+            asked.cancel();
+            // a second time means now
+            asked_to_stop().await;
+            std::process::exit(1);
+        });
+        home.run(stop).await;
+        0
+    })
 }
 
 fn say(r: Result<String, String>) -> i32 {
@@ -260,22 +336,29 @@ fn main() {
             watch,
             log_format,
         } => {
-            let path = config.or_else(default_config);
-            let Some(path) = path else {
-                eprintln!(
-                    "no config: pass --config <file> or create ./Nginrfile\n\nexample Nginrfile:\n\n  example.com {{\n      reverse_proxy localhost:3000\n  }}\n"
-                );
-                std::process::exit(2);
-            };
+            let found = config.or_else(default_config);
+            let empty = found.is_none();
+            // one that is written later is read by `nginr reload`
+            let path = found.unwrap_or_else(|| "Nginrfile".into());
             #[cfg(unix)]
             raise_file_limit();
             let starting = &nginr::saved::STARTING;
             starting.store(true, Ordering::Relaxed);
             let json = log_format == "json";
-            let rt = warned(json, || nginr::config::build::load_file(&path));
+            let rt = warned(json, || match empty {
+                true => nginr::config::build::load_str("", "Nginrfile"),
+                false => nginr::config::build::load_file(&path),
+            });
             starting.store(false, Ordering::Relaxed);
             match rt {
-                Ok(rt) => run(rt, Some(path), watch, json),
+                Ok(rt) => {
+                    if empty && !json {
+                        eprintln!(
+                            "There is no Nginrfile in this folder, so only sites that were added by command are here.\nAdd one in another terminal: nginr site add app.example.com localhost:3000\n"
+                        );
+                    }
+                    run(rt, Some(path), watch, json)
+                }
                 Err(e) => {
                     eprintln!("config error: {e}");
                     2
@@ -366,12 +449,35 @@ fn main() {
                 }
             }
         }
+        Cmd::Notify { what } => cli::notify(what),
+        Cmd::Tunnel {
+            on_the_server: Some(c),
+            ..
+        } => cli::tunnel(c),
+        Cmd::Tunnel {
+            server,
+            name,
+            to,
+            udp,
+            key_file,
+            ca,
+            ..
+        } => {
+            // clap has seen to it that they are there
+            let server = server.unwrap_or_default();
+            let name = name.unwrap_or_else(|| cli::first_part(&server));
+            let home = secret(key_file.as_deref(), "NGINR_TUNNEL_KEY")
+                .and_then(|k| nginr::proxy::home::Home::new(&server, &name, &to, &udp, &k, ca));
+            match home {
+                Ok(h) => tunnel(h),
+                Err(e) => {
+                    eprintln!("{e}");
+                    2
+                }
+            }
+        }
         Cmd::Agent { listen, key_file } => {
-            let key = match &key_file {
-                Some(f) => std::fs::read_to_string(f).map_err(|e| format!("{}: {e}", f.display())),
-                None => std::env::var("NGINR_AGENT_KEY")
-                    .map_err(|_| "set NGINR_AGENT_KEY or --key-file".into()),
-            };
+            let key = secret(key_file.as_deref(), "NGINR_AGENT_KEY");
             let done = key.and_then(|k| nginr::proxy::smart::agent(listen, &k));
             done.map_or_else(
                 |e| {

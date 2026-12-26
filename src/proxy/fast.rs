@@ -765,7 +765,7 @@ impl ReverseProxy {
             && self
                 .ups
                 .iter()
-                .all(|u| u.scheme == super::Scheme::Http && !u.is_unix())
+                .all(|u| u.scheme == super::Scheme::Http && !u.is_path())
     }
 
     /// Serialize the upstream request head for `h` into `out`. False: decline.

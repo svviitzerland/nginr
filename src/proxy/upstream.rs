@@ -226,7 +226,7 @@ pub const UNIX: &str = "unix/";
 #[derive(Clone)]
 pub struct Upstream {
     pub scheme: Scheme,
-    /// host:port as dialed, or `unix//path`
+    /// host:port as dialed, or `unix//path`, or `tunnel/name`, or `tunnel/name/app`
     pub hostport: Arc<str>,
     /// The same as it stands in a URL.
     pub authority: Arc<str>,
@@ -268,6 +268,26 @@ impl Upstream {
             return Ok(Upstream {
                 scheme,
                 authority: super::transport::socket_name(path).into(),
+                state: UpstreamState::get(&format!("{}://{hostport}", scheme.as_str())),
+                hostport: hostport.into(),
+                host: "localhost".into(),
+                weight: 1,
+                max_conns: 0,
+            });
+        }
+        if let Some(name) = rest.strip_prefix(super::home::PREFIX) {
+            if !super::home::good_route(name) {
+                return Err(format!("upstream '{s}' has no good name of a tunnel"));
+            }
+            if scheme == Scheme::Https {
+                return Err(format!(
+                    "upstream '{s}': a tunnel is encrypted already, and leads to an app without TLS"
+                ));
+            }
+            let hostport = format!("{}{name}", super::home::PREFIX);
+            return Ok(Upstream {
+                scheme,
+                authority: super::transport::tunnel_name(name).into(),
                 state: UpstreamState::get(&format!("{}://{hostport}", scheme.as_str())),
                 hostport: hostport.into(),
                 host: "localhost".into(),
@@ -343,11 +363,26 @@ impl Upstream {
             .hostport
             .rsplit(':')
             .next()
-            .filter(|p| !self.is_unix() && *p != "443");
+            .filter(|p| !self.is_path() && *p != "443");
         Some(match port {
             Some(p) => format!("{}:{p}", self.host),
             None => self.host.clone(),
         })
+    }
+
+    /// A path in place of `host:port`.
+    pub fn is_path(&self) -> bool {
+        self.is_unix() || self.tunnel().is_some()
+    }
+
+    /// The name of the tunnel that leads to it.
+    pub fn tunnel(&self) -> Option<&str> {
+        self.route().map(|r| super::home::split(r).0)
+    }
+
+    /// The same with the app behind it, if that has a name.
+    pub fn route(&self) -> Option<&str> {
+        self.hostport.strip_prefix(super::home::PREFIX)
     }
 
     pub fn is_unix(&self) -> bool {

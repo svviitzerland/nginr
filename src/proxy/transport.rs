@@ -35,10 +35,23 @@ pub fn socket_name(path: &str) -> String {
     format!("{i}{SOCKET_NAME}")
 }
 
+/// The same for a tunnel, whose name goes in front of it.
+const TUNNEL_NAME: &str = ".tunnel.nginr.invalid";
+
+/// `home` or `home/app` as a host.
+pub fn tunnel_name(route: &str) -> String {
+    match super::home::split(route) {
+        (tunnel, Some(app)) => format!("{app}.{tunnel}{TUNNEL_NAME}"),
+        (tunnel, None) => format!("{tunnel}{TUNNEL_NAME}"),
+    }
+}
+
 /// A connection to an upstream.
 pub enum Sock {
     Tcp(TokioIo<tokio::net::TcpStream>),
     Unix(TokioIo<tokio::net::UnixStream>),
+    /// Through a connection that the other side has opened.
+    Tunnel(hyper::upgrade::Upgraded),
 }
 
 macro_rules! either {
@@ -46,6 +59,7 @@ macro_rules! either {
         match $me.get_mut() {
             Sock::Tcp($s) => $e,
             Sock::Unix($s) => $e,
+            Sock::Tunnel($s) => $e,
         }
     };
 }
@@ -78,6 +92,7 @@ impl hyper::rt::Write for Sock {
         match self {
             Sock::Tcp(s) => s.is_write_vectored(),
             Sock::Unix(s) => s.is_write_vectored(),
+            Sock::Tunnel(s) => s.is_write_vectored(),
         }
     }
     fn poll_write_vectored(
@@ -93,12 +108,13 @@ impl Connection for Sock {
     fn connected(&self) -> Connected {
         match self {
             Sock::Tcp(s) => s.connected(),
-            Sock::Unix(_) => Connected::new(),
+            Sock::Unix(_) | Sock::Tunnel(_) => Connected::new(),
         }
     }
 }
 
-/// Connects over TCP, or to a unix socket when the host is a [`socket_name`].
+/// Connects over TCP, or to a unix socket when the host is a [`socket_name`], or through a
+/// tunnel.
 #[derive(Clone)]
 pub struct Dial {
     tcp: HttpConnector,
@@ -125,6 +141,15 @@ impl tower_service::Service<http::Uri> for Dial {
                     tokio::time::timeout(limit, tokio::net::UnixStream::connect(path)).await??;
                 Ok(Sock::Unix(TokioIo::new(s)))
             });
+        }
+        if let Some(name) = dst.host().and_then(|h| h.strip_suffix(TUNNEL_NAME)) {
+            let route = match name.split_once('.') {
+                Some((app, tunnel)) => format!("{tunnel}/{app}"),
+                None => name.to_string(),
+            };
+            let limit = self.timeout;
+            let kind = super::home::Kind::Tcp;
+            return Box::pin(async move { Ok(super::home::sock(&route, kind, limit).await?) });
         }
         let f = self.tcp.call(dst);
         Box::pin(async move {

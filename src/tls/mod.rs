@@ -36,6 +36,10 @@ pub static STORE: LazyLock<Arc<CertStore>> = LazyLock::new(|| {
     })
 });
 
+/// The names of the config whose certificate is not from the local authority.
+static OUTSIDE: LazyLock<parking_lot::Mutex<std::collections::BTreeSet<String>>> =
+    LazyLock::new(Default::default);
+
 impl std::fmt::Debug for CertStore {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str("CertStore")
@@ -74,6 +78,7 @@ pub struct Prepared {
     /// Names the config before it had and this one has not.
     gone: Vec<String>,
     internal: Vec<String>,
+    outside: std::collections::BTreeSet<String>,
     /// Those the local authority has just signed.
     signed: HashSet<String>,
     first: Option<String>,
@@ -130,6 +135,9 @@ pub fn prepare(rt: &Runtime, old: Option<&Runtime>) -> Result<Prepared, String> 
         ready: ready.into_iter().chain(signed).collect(),
         gone,
         internal: certs.internal.clone(),
+        outside: (certs.manual.iter().flat_map(|m| &m.0).chain(&certs.acme))
+            .map(|n| n.to_ascii_lowercase())
+            .collect(),
         first: names(certs)
             .find(|n| *n == ANY)
             .or(names(certs).next())
@@ -148,6 +156,7 @@ impl Prepared {
         let others = self.ready.iter().map(|(n, _)| n).chain(&self.gone);
         internal::signed(others, &self.signed);
         internal::set_on_demand(&self.internal);
+        *OUTSIDE.lock() = self.outside;
         if let Some(n) = &self.first {
             STORE.set_default(n);
         }
@@ -203,6 +212,27 @@ impl CertStore {
             return Some(k.clone());
         }
         None
+    }
+
+    /// From when until when the certificates of the config are good, in seconds since 1970.
+    /// Without those of the local authority, which are short and never a matter for anybody.
+    pub fn lives(&self) -> Vec<(String, i64, i64)> {
+        let c = self.certs.load();
+        let mut out = Vec::new();
+        for n in OUTSIDE.lock().iter() {
+            let ck = match n.strip_prefix("*.") {
+                Some(base) => c.wildcard.get(base),
+                None => c.exact.get(n),
+            };
+            let Some(der) = ck.and_then(|c| c.cert.first()) else {
+                continue;
+            };
+            if let Ok((_, x)) = x509_parser::parse_x509_certificate(der) {
+                let v = x.validity();
+                out.push((n.clone(), v.not_before.timestamp(), v.not_after.timestamp()));
+            }
+        }
+        out
     }
 
     pub fn names(&self) -> Vec<String> {

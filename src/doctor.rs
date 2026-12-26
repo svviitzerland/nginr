@@ -272,6 +272,10 @@ async fn upstreams(rt: &Runtime, out: &mut Vec<Finding>) {
         .into_iter()
         .map(|(a, tls)| async move {
             let up = Upstream::parse(&crate::config::lexer::expand_env(&a), tls).ok()?;
+            if up.tunnel().is_some() {
+                // only the nginr that runs knows
+                return None;
+            }
             let dial = async {
                 if up.is_unix() {
                     let path = up.hostport.trim_start_matches("unix/");

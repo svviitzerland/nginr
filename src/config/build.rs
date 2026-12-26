@@ -51,6 +51,9 @@ pub struct GlobalOptions {
     pub apps: Option<crate::apps::list::Cfg>,
     pub dynamic_dns: Option<crate::plugins::dyndns::Cfg>,
     pub crowdsec: Option<crate::crowdsec::Cfg>,
+    pub notify: Vec<crate::notify::Target>,
+    /// Who may connect from behind a router.
+    pub tunnels: Vec<crate::proxy::home::Allowed>,
     pub geoip: Option<Arc<crate::geoip::Geo>>,
     pub tracing: Option<crate::otlp::Cfg>,
     pub debug: bool,
@@ -120,6 +123,8 @@ impl Default for GlobalOptions {
             apps: None,
             dynamic_dns: None,
             crowdsec: None,
+            notify: vec![],
+            tunnels: vec![],
             geoip: None,
             tracing: None,
             debug: false,
@@ -244,6 +249,8 @@ fn parse_global(nodes: &[Node]) -> Result<GlobalOptions, String> {
             "apps" => g.apps = Some(crate::apps::list::Cfg::build(n)?),
             "docker" => g.docker = Some(crate::apps::docker::Cfg::build(n)?),
             "crowdsec" => g.crowdsec = Some(crate::crowdsec::Cfg::build(n)?),
+            "notify" => g.notify.push(crate::notify::Target::build(n)?),
+            "tunnel" => g.tunnels.push(crate::proxy::home::Allowed::build(n)?),
             "debug" => {
                 n.at_most(0)?;
                 g.debug = true
@@ -832,14 +839,34 @@ fn site_tls(site: &SiteBlock) -> Result<Option<SiteTls>, String> {
 }
 
 pub fn build(mut doc: Document, source: String) -> Result<Runtime, String> {
-    let global = parse_global(&doc.global)?;
+    let mut global = parse_global(&doc.global)?;
+    let saved = crate::saved::Saved::load(&global.storage)?;
+    for t in &saved.tunnels {
+        // the key in the file counts
+        if global.tunnels.iter().any(|g| g.name == t.name) {
+            continue;
+        }
+        match crate::proxy::home::Allowed::saved(t) {
+            Some(a) => global.tunnels.push(a),
+            None => tracing::error!(
+                "the saved tunnel {:?} is left out, its key is broken",
+                t.name
+            ),
+        }
+    }
+    for n in &saved.notify {
+        match crate::notify::Target::saved(n, &global.storage) {
+            Ok(t) => global.notify.push(t),
+            Err(e) => tracing::error!("notify {} is left out: {e}", n.name),
+        }
+    }
     let apps = crate::apps::version();
     // last: a host the file serves stays with the file
     let found = crate::apps::sites(&global, &doc.snippets, &doc.sites);
     doc.sites.extend(found);
     let mut b = BuildCtx::new(global.clone());
-    b.saved = crate::saved::Saved::load(&global.storage)?;
-    let more = crate::sites::blocks(&b.saved.sites, &doc.sites, global.admin.as_deref());
+    b.saved = saved;
+    let more = crate::sites::blocks(&b.saved.sites, &doc.sites, &global);
     doc.sites.extend(more);
     let mut listeners: BTreeMap<SocketAddr, ListenerCfg> = BTreeMap::new();
     let mut udp: BTreeMap<SocketAddr, Arc<UdpProxy>> = BTreeMap::new();
@@ -902,6 +929,13 @@ pub fn build(mut doc: Document, source: String) -> Result<Runtime, String> {
                 L4::Egress(_) => vec![],
             };
             for p in pools {
+                for t in p.ups.iter().filter_map(|u| u.tunnel()) {
+                    if !b.global.tunnels.iter().any(|a| a.name == t) {
+                        return Err(at(format!(
+                            "there is no tunnel {t}. The global options need `tunnel {t} <key>`"
+                        )));
+                    }
+                }
                 b.ups.extend(p.ups.iter().map(|u| u.state.clone()));
                 if let Some(w) = p.watch() {
                     b.spawn(w);

@@ -37,9 +37,12 @@ fn configs_in_the_docs_load() {
         let all = all.map(|e| e.unwrap().path());
         files.extend(all.filter(|p| p.extension().is_some_and(|e| e == "md")));
     }
+    let place = regex::Regex::new("<your [a-z]+ key>").unwrap();
     let mut n = 0;
     for f in files {
         let text = std::fs::read_to_string(&f).unwrap();
+        // the places where somebody puts a key
+        let text = place.replace_all(&text, "0123456789abcdef0123456789abcdef");
         for b in blocks(&text.replace("{$CF_TOKEN}", "x")) {
             if let Err(e) = nginr::config::build::load_str(&b, "Nginrfile") {
                 panic!("{}: {e}\n{b}", f.display());

@@ -39,3 +39,9 @@
 /* files and who asks for them */
 .use .scene .laptop + .paint text { fill: #2a1c13; }
 .use .scene .parcel .halo { fill: none; }
+
+/* the line between home and the server: a trace of it until home has called */
+.use .scene .tube { opacity: 0.16; transition: opacity 0.45s cubic-bezier(0.16, 1, 0.3, 1); }
+.use .scene .tube.on { opacity: 1; }
+.use .scene .tube .t { fill: rgb(255 138 80 / 0.42); } .use .scene .tube .l { fill: rgb(207 85 34 / 0.5); } .use .scene .tube .r { fill: rgb(207 85 34 / 0.62); }
+.use .scene .chip { fill: #ff5a5a; }

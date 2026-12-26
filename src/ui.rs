@@ -432,7 +432,17 @@ impl Ui {
                     let name = name.as_deref();
                     let r = match path.as_str() {
                         "/people" => people(&server, &head.method, name, &body).await,
-                        _ => crate::manage::route(&server, &head.method, &path, name, &body).await,
+                        _ => {
+                            crate::manage::route(
+                                &server,
+                                crate::manage::By::Page,
+                                &head.method,
+                                &path,
+                                name,
+                                &body,
+                            )
+                            .await
+                        }
                     };
                     // what was sent can have a key in it and is not for the log
                     if !get && path != "/ai/check" && matches!(r, Some(Ok(_))) {

@@ -71,7 +71,14 @@ Try it right away. This serves the folder you are in on `localhost:8080`.
 nginr file-server --root . --browse
 ```
 
-For your own sites and your AI, write an `Nginrfile` like the one above and start it with `nginr run`. Docker, Kubernetes, systemd and other ways are in the [install guide](docs/install.md). To let an AI write it, give it [llms.txt](https://svviitzerland.github.io/nginr/llms.txt).
+For your own sites start `nginr run` and add them by command, live at once and with HTTPS.
+
+```sh
+nginr site add example.com /srv/www
+nginr site add app.example.com localhost:3000
+```
+
+Or write an `Nginrfile` like the one above, which can do everything. Docker, Kubernetes, systemd and other ways are in the [install guide](docs/install.md). To let an AI write it, give it [llms.txt](https://svviitzerland.github.io/nginr/llms.txt).
 
 ## For the web
 
@@ -113,11 +120,13 @@ Then you set up Certbot, and hope the renewal still works in three months.
 
 </details>
 
-No file at all works too.
+Just for a moment it works without a file and without anything running.
 
 ```sh
 nginr reverse-proxy --from example.com --to localhost:3000
 ```
+
+For an app behind a router there is [`nginr tunnel`](docs/tunnel.md) <sup>experimental</sup>, with no port to open there, also for TCP and UDP. And [`notify`](docs/notify.md) <sup>experimental</sup> tells you on Telegram, Discord and others when an app is down or a certificate runs out.
 
 ## For AI
 
@@ -133,7 +142,7 @@ Point your app at nginr. It keeps the SDK it has.
 
 ```sh
 export OPENAI_BASE_URL=https://ai.example.com/v1
-export OPENAI_API_KEY=nginr-...
+export OPENAI_API_KEY=<your AI key>
 ```
 
 The real keys stay on the server, and each app gets its own, with a limit if you want one. An app made for OpenAI can use Claude and the other way round. If one model is down, the next one answers. [How it works](docs/ai.md)

@@ -20,6 +20,7 @@ pub mod logging;
 pub mod manage;
 pub mod metrics;
 pub mod nginx_import;
+pub mod notify;
 pub mod otlp;
 pub mod plugins;
 pub mod proxy;
