@@ -36,7 +36,7 @@ In a folder without a `Nginrfile`, `nginr run` picks up the `Caddyfile`.
 | plugin `caddy-maxmind-geolocation` | `geoip` in the global options and `deny country RU` or `@m country ID`, built in, countries only |
 | plugin `caddy-geo-ip` | the same, `{geoip.country_code}` works and is empty instead of `--` |
 
-There is no `xcaddy`. The parts above are in the binary, or a [plugin](../plugins.md) that `nginr add` installs without a new build.
+There is no `xcaddy`. The parts above are in the binary, or an experimental [plugin](../plugins.md) that `nginr add` installs without a new build.
 
 ## Things that need a change
 

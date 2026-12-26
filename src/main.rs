@@ -138,18 +138,18 @@ enum Cmd {
         #[arg(long)]
         out: Option<PathBuf>,
     },
-    /// Install plugins, such as login or DNS providers: nginr add oidc
+    /// Install plugins, such as login or DNS providers: nginr add oidc (experimental)
     Add {
         /// Names from `nginr plugins`, or .wasm files of your own
         #[arg(required = true)]
         plugins: Vec<String>,
     },
-    /// Remove a plugin
+    /// Remove a plugin (experimental)
     Remove {
         #[arg(required = true)]
         plugins: Vec<String>,
     },
-    /// List the plugins there are and the ones that are installed
+    /// List the plugins there are and the ones that are installed (experimental)
     Plugins,
     /// Install the local CA root into the system trust store
     Trust,

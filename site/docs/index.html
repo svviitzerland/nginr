@@ -956,7 +956,7 @@ nginr site remove app.example.com</code></pre>
 <details id="site-command-options"><summary>Options</summary>
 <p>Name several apps and they share the work. <code>--waf</code> turns the firewall on, <code>--rate 20r/s</code> sets a limit, <code>--allow 10.0.0.0/8</code> lets only that network in and <code>--redirect</code> sends visitors to a URL. If the Nginrfile has the same address, the Nginrfile counts.</p>
 </details>
-</section><section id="plugins" data-also="extension wasm webassembly add"><h2>Plugins</h2>
+</section><section id="plugins" data-also="extension wasm webassembly add"><h2>Plugins <sup class="flag">Experimental</sup></h2>
 <p class="lead">What only some people need comes as a plugin.</p>
 <pre><code>nginr plugins               # what there is and what you have
 sudo nginr add oidc         # install or update
@@ -969,7 +969,7 @@ sudo nginr remove oidc</code></pre>
 <details id="plugins-write-one"><summary>Write one</summary>
 <p>The <a href="https://github.com/svviitzerland/nginr/blob/main/docs/plugins.md">full guide</a> and the <a href="https://github.com/svviitzerland/nginr-plugins#write-your-own">examples</a> show how.</p>
 </details>
-<div class="note"><p>After an update of nginr a plugin may have to be installed again.</p></div>
+<div class="note"><p>Commands may still change, and a plugin may have to be installed again after an update. <a href="https://github.com/svviitzerland/nginr/issues">Tell us</a> how it works for you.</p></div>
 </section><section id="nginrfile" data-also="config syntax caddyfile snippet import environment variable"><h2>The Nginrfile</h2>
 <p class="lead">A list of sites. Each one starts with its address and holds what it does.</p>
 <pre><code>{

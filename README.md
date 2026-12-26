@@ -295,7 +295,7 @@ nginr is young, so every guide also lists what it can not do yet. If something y
     <td width="33%" valign="top"><b><a href="docs/commands.md">Commands</a></b><br>Check a config, reload it or swap the binary without dropping a connection.</td>
   </tr>
   <tr>
-    <td width="33%" valign="top"><b><a href="docs/plugins.md">Plugins</a></b><br>Login with Google, certificates through your DNS provider and more.</td>
+    <td width="33%" valign="top"><b><a href="docs/plugins.md">Plugins</a></b> <sup>experimental</sup><br>Login with Google, certificates through your DNS provider and more.</td>
     <td width="33%" valign="top"><b><a href="docs/install.md">Install</a></b><br>Docker, Kubernetes, systemd and by hand.</td>
     <td width="33%" valign="top"><b><a href="https://svviitzerland.github.io/nginr/docs/">Every directive</a></b><br>The full reference, with a short example for each part.</td>
   </tr>
