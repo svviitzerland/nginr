@@ -81,7 +81,7 @@
   -v ./Nginrfile:/etc/nginr/Nginrfile:ro -v ./public:/srv:ro -v nginr:/data \
   nginrhq/nginr</code></pre>
 <p>Keep the <code>/data</code> volume, it holds your certificates. Without it every restart asks for new ones until you hit a limit. After a change run <code>docker exec nginr nginr reload</code>.</p>
-<p>The image is a download of about 7 MB, runs without root and works on a read only disk. The same image is on GitHub as <code>ghcr.io/svviitzerland/nginr</code>.</p>
+<p>The image is a download of about 10 MB, runs without root and works on a read only disk. The same image is on GitHub as <code>ghcr.io/svviitzerland/nginr</code>.</p>
 <div class="note"><p>Mount the folder instead of the file if your editor replaces files when it saves. Docker keeps showing the old one otherwise.</p></div>
 </details>
 <details id="install-another-version-or-folder"><summary>Another version or folder</summary>
@@ -160,7 +160,7 @@ nginr.port: 3000</code></pre>
 </details>
 <details id="from-ingress-nginx"><summary>ingress-nginx</summary>
 <p>Your Ingresses can stay as they are, because nginr reads their annotations. Paste one on the <a href="../platforms/#from">platforms page</a> to see what happens to it.</p>
-<p><a href="https://github.com/svviitzerland/nginr/blob/main/docs/platforms.md#coming-from-ingress-nginx">Full guide</a></p>
+<p><a href="https://github.com/svviitzerland/nginr/blob/main/docs/platforms/kubernetes.md#coming-from-ingress-nginx">Full guide</a></p>
 </details>
 <details id="from-npm"><summary>Nginx Proxy Manager</summary>
 <pre><code>app.example.com {
@@ -506,7 +506,7 @@ kubectl annotate service my-app nginr/host=app.example.com</code></pre>
 <details id="kubernetes-who-may-put-an-app-online"><summary>Who may put an app online</summary>
 <p>Everybody who can change a Service. Set <code>serviceAnnotations: false</code> if you do not want that. nginr reads the Secrets of the namespaces it serves, and <code>namespaces</code> limits those.</p>
 </details>
-<p><a href="https://github.com/svviitzerland/nginr/blob/main/docs/platforms.md#kubernetes">Everything about Kubernetes</a></p>
+<p><a href="https://github.com/svviitzerland/nginr/blob/main/docs/platforms/kubernetes.md">Everything about Kubernetes</a></p>
 </section><section id="containers" data-also="docker label podman stack tag container"><h2>Compose, Swarm and Nomad</h2>
 <p class="lead">One line on your app, and nginr finds it.</p>
 <pre><code>services:

@@ -48,11 +48,14 @@ ai.example.com {
 
 The first site puts your app behind HTTPS. The second is one address for Claude, GPT, Ollama and the rest.
 
-It takes the best ideas in web serving and puts them in one small binary.
+Many good projects showed how each part is done best. nginr puts those ideas into one small binary, with its own code.
 
-* **Fast, from nginx:** the worker model. One worker per CPU core, each with its own sockets, caches and upstream pool. Nothing on the request path is shared between cores.
-* **Easy, from Caddy:** HTTPS is automatic. The config is a few readable lines. Errors tell you the file and line.
-* **Secure, inspired by Pingora:** Cloudflare moved off nginx to a Rust proxy to get memory safety at the edge. nginr makes the same choice of language, with its own code and safe defaults on top.
+* **Fast, from nginx:** one worker per CPU core, each with its own connections and file cache, so a busy core never holds up another.
+* **Easy, from Caddy:** HTTPS is automatic. The config is a few readable lines, and errors tell you the file and line.
+* **Memory safe, from Pingora:** Cloudflare moved from nginx to a proxy in Rust. nginr is in Rust as well, with safe defaults on top.
+* **Finds your apps, from Traefik:** one line on a container gives it a site with a certificate.
+* **Shares the visitors well, from Google and Twitter:** their research on load balancing showed how to pick the copy that will answer soonest.
+* **One door for AI, from LiteLLM:** one address for all models, a key for each app, and the next model answers when one is down.
 
 ## Install
 
@@ -68,7 +71,7 @@ Try it right away. This serves the folder you are in on `localhost:8080`.
 nginr file-server --root . --browse
 ```
 
-For your own sites and your AI, write an `Nginrfile` like the one above and start it with `nginr run`. Docker, systemd and other ways are in the [install guide](docs/install.md). To let an AI write it, give it [llms.txt](https://svviitzerland.github.io/nginr/llms.txt).
+For your own sites and your AI, write an `Nginrfile` like the one above and start it with `nginr run`. Docker, Kubernetes, systemd and other ways are in the [install guide](docs/install.md). To let an AI write it, give it [llms.txt](https://svviitzerland.github.io/nginr/llms.txt).
 
 ## For the web
 
@@ -134,6 +137,19 @@ export OPENAI_API_KEY=nginr-...
 ```
 
 The real keys stay on the server, and each app gets its own, with a limit if you want one. An app made for OpenAI can use Claude and the other way round. If one model is down, the next one answers. [How it works](docs/ai.md)
+
+## Where your apps run
+
+You do not have to list your apps. Put one line on each, and nginr finds it, gets the certificate and shares the visitors between its copies.
+
+| | The line on your app |
+|---|---|
+| [Docker and Compose](docs/platforms/docker.md) | `nginr: app.example.com` as a label |
+| [Docker Swarm](docs/platforms/swarm.md) <sup>experimental</sup> | The same label, below `deploy` |
+| [Nomad](docs/platforms/nomad.md) <sup>experimental</sup> | `nginr=app.example.com` as a tag |
+| [Kubernetes](docs/platforms/kubernetes.md) <sup>experimental</sup> | `nginr/host: app.example.com` on a Service, or an Ingress or the Gateway API |
+
+Limits, logins and the firewall are one more line each, and [the same everywhere](docs/platforms/README.md). You can also [copy a recipe](https://svviitzerland.github.io/nginr/platforms/) from the website.
 
 ## Rather click than type? (experimental)
 
@@ -261,6 +277,7 @@ You do not have to decide today. nginr runs next to your current server on anoth
 * **From nginx**, `nginr adapt` converts your config. [Guide](docs/migrate/nginx.md)
 * **From Caddy**, your `Caddyfile` mostly runs as it is. [Guide](docs/migrate/caddy.md)
 * **From Traefik**, you keep container labels and need fewer of them. [Guide](docs/migrate/traefik.md)
+* **From ingress-nginx**, your Ingresses stay as they are. [Guide](docs/platforms/kubernetes.md#coming-from-ingress-nginx)
 * **From somewhere else**, there are guides for [Nginx Proxy Manager](docs/migrate/nginx-proxy-manager.md), [Apache](docs/migrate/apache.md) and [HAProxy](docs/migrate/haproxy.md)
 
 nginr is young, so every guide also lists what it can not do yet. If something you need is on that list, [tell us](https://github.com/svviitzerland/nginr/issues). That decides what we build next.
@@ -269,8 +286,8 @@ nginr is young, so every guide also lists what it can not do yet. If something y
 
 <table>
   <tr>
-    <td width="33%" valign="top"><b><a href="docs/features.md">Features</a></b><br>Static files, PHP, load balancing, caching, HTTP/3 and more, all built in.</td>
-    <td width="33%" valign="top"><b><a href="docs/platforms.md">Docker, Nomad, Kubernetes</a></b><br>One line on your app gives it a site with a certificate. The same line everywhere.</td>
+    <td width="33%" valign="top"><b><a href="docs/features.md">Features</a></b><br>Static files, PHP, caching, TCP, UDP, HTTP/3 and more, all built in.</td>
+    <td width="33%" valign="top"><b><a href="docs/load-balancing.md">Load balancing</a></b><br>Which copy of your app gets the next visitor, and what happens when one is slow or down.</td>
     <td width="33%" valign="top"><b><a href="docs/security.md">Security</a></b><br>What is protected from the start, and how much the firewall catches.</td>
   </tr>
   <tr>
@@ -280,14 +297,14 @@ nginr is young, so every guide also lists what it can not do yet. If something y
   </tr>
   <tr>
     <td width="33%" valign="top"><b><a href="docs/plugins.md">Plugins</a></b> <sup>experimental</sup><br>Login with Google, certificates through your DNS provider and more.</td>
-    <td width="33%" valign="top"><b><a href="docs/install.md">Install</a></b><br>Docker, systemd and by hand.</td>
+    <td width="33%" valign="top"><b><a href="docs/install.md">Install</a></b><br>Docker, Kubernetes, systemd and by hand.</td>
     <td width="33%" valign="top"><b><a href="https://svviitzerland.github.io/nginr/docs/">Every directive</a></b><br>The full reference, with a short example for each part.</td>
   </tr>
 </table>
 
 ## Credits
 
-nginr stands on the shoulders of [nginx](https://nginx.org), [Caddy](https://caddyserver.com) and [Pingora](https://github.com/cloudflare/pingora). Their code and their users taught us what to build. Thank you.
+nginr stands on the shoulders of [nginx](https://nginx.org), [Caddy](https://caddyserver.com), [Pingora](https://github.com/cloudflare/pingora), [Traefik](https://github.com/traefik/traefik), [HAProxy](https://www.haproxy.org), [ingress-nginx](https://github.com/kubernetes/ingress-nginx), [LiteLLM](https://github.com/BerriAI/litellm), [fail2ban](https://github.com/fail2ban/fail2ban) and [CrowdSec](https://github.com/crowdsecurity/crowdsec). It is built with [Tokio](https://tokio.rs), [hyper](https://hyper.rs), [rustls](https://github.com/rustls/rustls) and [Wasmi](https://github.com/wasmi-labs/wasmi). Their code and their users taught us what to build, and so did many others. Thank you.
 
 ## License
 

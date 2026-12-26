@@ -16,7 +16,7 @@ Say "engine rust". It is a project of its own, not a fork of nginx or Caddy. AI,
 - `rate_limit 20r/s` and `ban 10 in 1m for 1h` count for each visitor by address, not for the whole site.
 - Global options go into a block without an address at the top of the file. HTTP/3 is off until `servers { protocols h1 h2 h3 }` is there.
 - Secrets come from the environment as `{$NAME}`, or `{$NAME:default}`. Never write a real key into the file.
-- A directive that nginr does not know is an error, never skipped. From Caddy these are missing: `templates`, `map`, `intercept`, `handle_response`, `invoke`, `@m expression` and on demand TLS.
+- A directive that nginr does not know is an error, never skipped. From Caddy these are missing: `templates`, `map`, `handle_response`, `invoke`, `@m expression` and on demand TLS. `intercept` is `intercept 404 5xx { … }` with directives in the block, not as in Caddy.
 - Always check the result with `nginr validate --config Nginrfile`. Errors name the file and the line. Then `nginr reload` applies it without dropping a connection.
 
 ## Install and run
@@ -103,8 +103,13 @@ An app needs two variables. With the OpenAI SDK they are `OPENAI_BASE_URL=https:
 - [Everything in one file](https://svviitzerland.github.io/nginr/llms-full.txt): this page, the reference and the guides
 - [Reference](https://svviitzerland.github.io/nginr/docs/index.html.md): every directive, matcher, placeholder, global option and command
 - [Install](https://raw.githubusercontent.com/svviitzerland/nginr/main/docs/install.md): script, Docker, systemd and by hand
-- [Where apps run](https://raw.githubusercontent.com/svviitzerland/nginr/main/docs/platforms.md): labels for Docker and Swarm, tags for Nomad, annotations for Kubernetes
+- [Where apps run](https://raw.githubusercontent.com/svviitzerland/nginr/main/docs/platforms/README.md): one line on an app, and every option for it
+- [Docker and Compose](https://raw.githubusercontent.com/svviitzerland/nginr/main/docs/platforms/docker.md): labels on containers
+- [Docker Swarm](https://raw.githubusercontent.com/svviitzerland/nginr/main/docs/platforms/swarm.md): labels below `deploy`
+- [Nomad](https://raw.githubusercontent.com/svviitzerland/nginr/main/docs/platforms/nomad.md): tags on services
+- [Kubernetes](https://raw.githubusercontent.com/svviitzerland/nginr/main/docs/platforms/kubernetes.md): Helm chart, annotations, Ingress and Gateway API
 - [Load balancing](https://raw.githubusercontent.com/svviitzerland/nginr/main/docs/load-balancing.md): which copy of an app gets a request, and how to count CPU and memory
+- [Egress proxy](https://raw.githubusercontent.com/svviitzerland/nginr/main/docs/egress.md): a list of names a program may reach, and keys it never sees
 - [Commands](https://raw.githubusercontent.com/svviitzerland/nginr/main/docs/commands.md): what each one does
 - [Features](https://raw.githubusercontent.com/svviitzerland/nginr/main/docs/features.md): what is built in
 - [AI](https://raw.githubusercontent.com/svviitzerland/nginr/main/docs/ai.md): providers, names for models, limits and what gets lost in translation

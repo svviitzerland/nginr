@@ -385,7 +385,7 @@ spec:
                 port:
                   number: 80`,
       steps: ['Install nginr beside it', 'Try your sites', 'Read the log', 'Point your DNS at nginr'],
-      guide: 'platforms.md#coming-from-ingress-nginx',
+      guide: 'platforms/kubernetes.md#coming-from-ingress-nginx',
     },
     traefik: {
       read: traefik, hint: 'Paste the labels of an app', none: 'There is no label of Traefik in it.',
