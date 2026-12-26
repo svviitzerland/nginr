@@ -47,6 +47,8 @@ SDKs often want some key. Give them any text, nginr puts the real one in its pla
 
 * Names that are not on the list
 * Private addresses, also when a public name leads there, such as the metadata service of a cloud
-* A connection that says one name to the proxy and another one in TLS
+* A connection to port 443 that says one name to the proxy and another one in TLS
+
+On other ports nginr does not check the name in TLS for connections it passes through.
 
 A name on the list can still take data out, so keep it short. `*.example.com` includes every name that somebody else can get there.

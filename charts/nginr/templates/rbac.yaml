@@ -128,7 +128,7 @@ subjects:
     namespace: {{ $.Release.Namespace }}
 {{- end }}
 {{- range .Values.publish }}
-{{- $at := splitList "/" . }}
+{{- $at := splitList "/" (toString .) }}
 {{- if and (eq (len $at) 2) $.Values.namespaces (not (has (first $at) $.Values.namespaces)) (ne (first $at) $.Release.Namespace) }}
 ---
 # the address of a Service somewhere else

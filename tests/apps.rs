@@ -397,6 +397,7 @@ async fn mistakes_stay_shut() {
         one(json!({"host": "http://two.test", "path": "/admin", "allowlist-source-range": ""})),
         one(json!({"host": "http://two.test", "path": "/in", "import": "nowhere"})),
         one(json!({"host": "http://two.test", "path": "/wrong", "import": "wrong"})),
+        one(json!({"host": "http://two.test", "path": "/typo", "alowlist-sourcerange": "10.0.0.1"})),
         one(json!({"host": "http://empty.test", "auth-url": ""})),
         // a new version is no way around a list
         one(json!({"host": "http://can.test"})),
@@ -423,7 +424,7 @@ async fn mistakes_stay_shut() {
         r.status().as_u16()
     };
     assert_eq!(path("two.test", "/").await, 200);
-    for p in ["/admin", "/admin/x", "/in", "/wrong"] {
+    for p in ["/admin", "/admin/x", "/in", "/wrong", "/typo"] {
         assert_eq!(path("two.test", p).await, 503, "{p}");
     }
     assert_ne!(path("empty.test", "/").await, 200);

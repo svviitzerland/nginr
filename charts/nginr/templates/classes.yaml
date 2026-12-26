@@ -16,7 +16,7 @@ spec:
 apiVersion: gateway.networking.k8s.io/v1
 kind: GatewayClass
 metadata:
-  name: {{ first (default (list "nginr") .Values.gatewayApi.classes) }}
+  name: {{ include "nginr.words" (list (first (default (list "nginr") .Values.gatewayApi.classes))) }}
   labels: {{- include "nginr.labels" . | nindent 4 }}
 spec:
   controllerName: svviitzerland.github.io/nginr

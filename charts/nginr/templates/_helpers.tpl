@@ -14,3 +14,10 @@ helm.sh/chart: {{ printf "%s-%s" .Chart.Name .Chart.Version }}
 {{- define "nginr.account" -}}
 {{- if .Values.serviceAccount.create }}{{ default (include "nginr.fullname" .) .Values.serviceAccount.name }}{{ else }}{{ default "default" .Values.serviceAccount.name }}{{ end }}
 {{- end }}
+
+{{/* A list as words. YAML reads a plain `off` as false */}}
+{{- define "nginr.words" -}}
+{{- $w := list }}
+{{- range . }}{{ $w = append $w (ternary "off" (toString .) (eq (toString .) "false")) }}{{ end }}
+{{- join " " $w }}
+{{- end }}

@@ -836,8 +836,8 @@ pub(crate) fn common(
         match n.get("load-balance") {
             None => None,
             Some("round_robin") => Some(vec!["round_robin".into()]),
-            // what it is for: the less busy ones first
-            Some("ewma") => Some(vec!["p2c".into()]),
+            // the same idea as in ingress-nginx
+            Some("smart" | "ewma") => Some(vec!["smart".into()]),
             Some("least_conn") => Some(vec!["least_conn".into()]),
             Some("ip_hash") => Some(vec!["ip_hash".into()]),
             Some(o) => {
@@ -1039,6 +1039,12 @@ pub(crate) fn common(
         .map(|(k, _)| *k)
         .filter(|k| !known(k))
         .collect();
+    // a typo in what keeps people out must not let them in
+    for k in &rest {
+        if let Some(g) = GUARDS.iter().find(|g| crate::util::distance(k, g) <= 2) {
+            return Err(format!("there is no {k}, it is written {g}"));
+        }
+    }
     if !rest.is_empty() {
         warn(format!("nginr does nothing with {}", rest.join(", ")));
     }
