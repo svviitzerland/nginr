@@ -13,8 +13,7 @@
     lists: ['Address lists', window.Iso.ICONS.ban],
     other: ['Extra', 'M8 3h2.500v5h3V3H16v5h2v4a6 6 0 0 1-4.700 5.900V21h-2.600v-3.100A6 6 0 0 1 6 12V8h2z'],
   };
-  // what we can say in plainer words than the list does. The third says that it needs an
-  // account and that nobody has told us yet how it went with a real one.
+  // what we can say in plainer words than the list does
   const WORDS = {
     ui: ['page', 'Sites, AI, safety and users in your browser, with a light and a dark look.'],
     oidc: ['login', 'Visitors log in with Google, Keycloak, Authentik and others.'],

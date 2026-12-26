@@ -9,7 +9,7 @@ what=
 while IFS= read -r f; do
   case "$f" in
     site/llms.txt) what=docs ;;
-    site/* | .github/og.html) what="${what:-site}" ;;
+    site/* | .github/og.html | .github/scripts/og.sh) what="${what:-site}" ;;
     docs/*.md | assets/* | README.md | CHANGELOG.md | CONTRIBUTING.md | SECURITY.md) what=docs ;;
     *) what=code; break ;;
   esac
