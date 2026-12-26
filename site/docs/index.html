@@ -648,7 +648,7 @@ request_body {
 <tr><td><code>login https://auth.example.com/?rd={scheme}://{host}{orig_uri_escaped}</code></td><td>A 401 becomes a redirect to this address</td></tr>
 <tr><td><code>copy_headers</code></td><td>Headers of the service that the app gets. The same ones from a visitor are removed</td></tr>
 <tr><td><code>copy_cookies</code></td><td>Cookies of the service that the visitor gets</td></tr>
-<tr><td><code>send_headers</code></td><td>The only headers the service sees</td></tr>
+<tr><td><code>send_headers</code></td><td>The only headers the service sees, beside Host and Authorization</td></tr>
 <tr><td><code>only_200</code></td><td>Refuse every other 2xx</td></tr>
 <tr><td><code>add_path</code></td><td>Ask with the path of the visitor</td></tr>
 </table></div>
