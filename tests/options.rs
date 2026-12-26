@@ -10,7 +10,7 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::time::sleep;
 
 mod common;
-use common::free_port;
+use common::{alone, free_port};
 
 /// Sends a request down the full pipeline.
 const FULL: &str = "\theader X-Uri {http.request.uri}\n";
@@ -778,7 +778,7 @@ async fn a_question_about_the_server() {
                 "*",
                 &url,
             ];
-            let c = tokio::process::Command::new("curl").args(args).output();
+            let c = alone(|| tokio::process::Command::new("curl").args(args).output());
             let c = c.await.unwrap();
             assert_eq!(String::from_utf8_lossy(&c.stdout), says);
             let to_app = [
@@ -793,7 +793,7 @@ async fn a_question_about_the_server() {
                 &url,
             ];
             app.seen.lock().clear();
-            let c = tokio::process::Command::new("curl").args(to_app).output();
+            let c = alone(|| tokio::process::Command::new("curl").args(to_app).output());
             assert_eq!(c.await.unwrap().stdout, b"a");
             let head = app.seen.lock()[0].clone();
             assert!(head.starts_with("OPTIONS * HTTP/1.1\r\n"), "{head}");
@@ -1489,4 +1489,38 @@ fn every_option_is_tried_somewhere() {
         "only {seen} options were found, look at `options`"
     );
     assert!(missing.is_empty(), "no test tries {missing:#?}");
+}
+
+/// Without `lb_policy` each copy has its turn, the same as with `round_robin`.
+#[tokio::test(flavor = "multi_thread")]
+async fn turns_without_a_word() {
+    for lane in LANES {
+        for policy in ["", "\t\tlb_policy round_robin\n"] {
+            let apps = [
+                App::new("a").await,
+                App::new("b").await,
+                App::new("c").await,
+            ];
+            let port = free_port();
+            let to = apps.each_ref().map(|a| format!("127.0.0.1:{}", a.port));
+            let _s = start(
+                "",
+                &format!(
+                    ":{port} {{\n{lane}\treverse_proxy {} {{\n{policy}\t\thealth_uri /health\n\t}}\n}}\n",
+                    to.join(" ")
+                ),
+            )
+            .await;
+            for _ in 0..90 {
+                ask(port, "/", "").await;
+            }
+            let got = apps.each_ref().map(|a| a.asked("/"));
+            assert_eq!(got.iter().sum::<usize>(), 90);
+            // each worker takes its own turns, so it is not 30 to the last one
+            assert!(
+                got.iter().all(|n| (24..=36).contains(n)),
+                "{policy:?} {got:?}"
+            );
+        }
+    }
 }

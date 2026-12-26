@@ -92,7 +92,7 @@ Paste your old labels on the [website](https://svviitzerland.github.io/nginr/pla
 | Label | Meaning |
 |---|---|
 | `nginr: a.com, www.a.com` | The host names. A container without this label is ignored |
-| `nginr.port: 3000` | The port inside the container. If not set, the lowest one the image exposes |
+| `nginr.port: 3000` | The port inside the container. If not set, the lowest one the image exposes. In Swarm set it, unless the service publishes a port |
 | `nginr.path: /api` | Only this path and what is below it |
 | `nginr.strip-path: true` | Remove that path before the app sees the request |
 | `nginr.import: guard, zip` | Use these snippets of the Nginrfile |

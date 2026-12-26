@@ -8,7 +8,7 @@ use std::process::Command;
 use std::time::Duration;
 
 mod common;
-use common::free_port;
+use common::{Start, free_port};
 
 /// Copied by a process of its own. A file that this one has open for writing is passed on to
 /// whatever another test starts at that moment, and Linux does not run it until that is over.
@@ -27,7 +27,7 @@ impl Drop for Stop {
     fn drop(&mut self) {
         let _ = Command::new(env!("CARGO_BIN_EXE_nginr"))
             .args(["stop", "--address", &self.0])
-            .output();
+            .run();
     }
 }
 
@@ -56,12 +56,7 @@ fn upgrade_twice() {
     let bin = env!("CARGO_BIN_EXE_nginr");
     let address = format!("localhost:{admin}");
     let _stop = Stop(address.clone());
-    let ctl = |cmd: &str| {
-        Command::new(bin)
-            .args([cmd, "--address", &address])
-            .output()
-            .unwrap()
-    };
+    let ctl = |cmd: &str| Command::new(bin).args([cmd, "--address", &address]).run();
     let wait = |up: bool| {
         for _ in 0..100 {
             if ctl("health").status.success() == up {
@@ -75,8 +70,7 @@ fn upgrade_twice() {
         .arg("run")
         .arg("--config")
         .arg(&conf)
-        .spawn()
-        .unwrap();
+        .start();
     wait(true);
     let out = ctl("upgrade");
     assert!(out.status.success());
@@ -151,8 +145,7 @@ fn tunnel_through(upgrades: usize) {
     let ctl = |cmd: &str| {
         Command::new(env!("CARGO_BIN_EXE_nginr"))
             .args([cmd, "--address", &address])
-            .output()
-            .unwrap()
+            .run()
     };
     let wait = |up: bool| {
         for _ in 0..200 {
@@ -167,8 +160,7 @@ fn tunnel_through(upgrades: usize) {
         .arg("run")
         .arg("--config")
         .arg(&conf)
-        .spawn()
-        .unwrap();
+        .start();
     wait(true);
     let mut c = TcpStream::connect(("127.0.0.1", site)).unwrap();
     c.set_read_timeout(Some(Duration::from_secs(10))).unwrap();

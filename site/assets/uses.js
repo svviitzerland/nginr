@@ -73,7 +73,7 @@
         steps: share('smart', 'load-balance', 'smart', 'load-balance'),
       },
       turns: {
-        lede: 'Every copy gets its turn, one after the other. Good if all of them are the same.',
+        lede: 'Every copy gets its turn, one after the other. This is the default, and good if all of them are the same.',
         names: ['copy 1', 'copy 2', 'copy 3'], deeds: ['slow', 'lose'],
         says: 'One, two, three, and again from the start.',
         slow: 'Copy 2 got slow, and still gets every third visitor. They have to wait.',

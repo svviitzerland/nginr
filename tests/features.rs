@@ -10,7 +10,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 
 mod common;
-use common::free_port;
+use common::{Start, free_port};
 
 async fn start_in(dir: &Path, global: &str, src: &str) -> Arc<Server> {
     nginr::init_crypto();
@@ -47,13 +47,12 @@ impl Child {
 }
 
 fn spawn(file: &Path) -> tokio::process::Child {
-    tokio::process::Command::from(common::nginr())
-        .args(["run", "--config"])
+    let mut c = tokio::process::Command::from(common::nginr());
+    c.args(["run", "--config"])
         .arg(file)
         .stdout(std::process::Stdio::null())
-        .kill_on_drop(true)
-        .spawn()
-        .unwrap()
+        .kill_on_drop(true);
+    common::alone(|| c.spawn()).unwrap()
 }
 
 async fn up(port: u16) {
@@ -1684,7 +1683,7 @@ async fn reload_from_the_command_line() {
             if how == "off" {
                 c.env("MAINPID", &pid);
             }
-            c.output().unwrap()
+            c.run()
         };
         write("respond new");
         let o = reload();
