@@ -292,9 +292,18 @@ async fn start_with(api: &Api, port: u16, more: &str) -> Up {
          http://file.test:{port} {{\n\trespond file\n}}\n",
         api.port
     );
-    let rt = nginr::config::build::load_str(&src, "test").unwrap();
-    let server = Server::new(rt, None);
-    server.start().await.unwrap();
+    // what the test before found is still known, with ports its server may not have closed yet
+    let mut tries = 0;
+    let server = loop {
+        let rt = nginr::config::build::load_str(&src, "test").unwrap();
+        let server = Server::new(rt, None);
+        match server.start().await {
+            Ok(()) => break server,
+            Err(e) if tries < 100 && e.to_string().contains("in use") => tries += 1,
+            Err(e) => panic!("{e}"),
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    };
     Up {
         server,
         port,
