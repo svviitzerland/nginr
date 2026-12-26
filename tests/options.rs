@@ -54,7 +54,8 @@ struct App {
 
 impl App {
     async fn new(name: &str) -> Arc<App> {
-        App::on(name, 0).await
+        // one that no other test had, since nginr remembers how an address did
+        App::on(name, free_port()).await
     }
 
     async fn on(name: &str, port: u16) -> Arc<App> {
