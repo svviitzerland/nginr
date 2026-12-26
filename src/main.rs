@@ -149,9 +149,13 @@ enum Cmd {
         /// The name of the tunnel over there. Without it the first part of the address
         #[arg(long)]
         name: Option<String>,
-        /// Where the app is, such as localhost:8080
-        #[arg(long, required = true)]
-        to: Option<String>,
+        /// Where the app is, such as localhost:8080. More of them get a name, as in
+        /// --to ssh=localhost:22, and `tunnel/<tunnel>/ssh` leads there
+        #[arg(long, required_unless_present = "udp", value_name = "[NAME=]APP")]
+        to: Vec<String>,
+        /// The same for an app that speaks UDP, such as vpn=localhost:51820
+        #[arg(long, value_name = "[NAME=]APP")]
+        udp: Vec<String>,
         /// A file with the key. Else it is in NGINR_TUNNEL_KEY
         #[arg(long)]
         key_file: Option<PathBuf>,
@@ -454,15 +458,16 @@ fn main() {
             server,
             name,
             to,
+            udp,
             key_file,
             ca,
             ..
         } => {
             // clap has seen to it that they are there
-            let [server, to] = [server, to].map(Option::unwrap_or_default);
+            let server = server.unwrap_or_default();
             let name = name.unwrap_or_else(|| cli::first_part(&server));
             let home = secret(key_file.as_deref(), "NGINR_TUNNEL_KEY")
-                .and_then(|k| nginr::proxy::home::Home::new(&server, &name, &to, &k, ca));
+                .and_then(|k| nginr::proxy::home::Home::new(&server, &name, &to, &udp, &k, ca));
             match home {
                 Ok(h) => tunnel(h),
                 Err(e) => {

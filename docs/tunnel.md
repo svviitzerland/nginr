@@ -58,9 +58,55 @@ DynamicUser=yes
 WantedBy=multi-user.target
 ```
 
+## SSH, databases and games
+
+What is not a website gets a port of the server, with TCP or UDP. Add it to the tunnel on the server:
+
+```sh
+nginr tunnel add tcp/:2222 udp/:51820 --name cloud
+```
+
+It shows what to add on the machine with your app. Each port is a name there, and you say where it leads:
+
+```sh
+nginr tunnel cloud.example.com --to localhost:8080 \
+  --to 2222=localhost:22 \
+  --udp 51820=localhost:51820
+```
+
+Now `ssh -p 2222 you@cloud.example.com` reaches the SSH server of that machine. The ports can also come with the address, as in `nginr tunnel add cloud.example.com tcp/:2222`. If the server has a firewall, open them there.
+
+In the Nginrfile you choose the names, and all that a [`tcp/` or `udp/` site](https://svviitzerland.github.io/nginr/docs/#tcp) can do works too:
+
+```nginr
+{
+	tunnel cloud 0123456789abcdef0123456789abcdef
+}
+
+tcp/:2222 {
+	proxy tunnel/cloud/ssh
+	allow 203.0.113.0/24
+	deny all
+}
+
+udp/:51820 {
+	proxy tunnel/cloud/vpn
+}
+```
+
+Here it is `--to ssh=localhost:22 --udp vpn=localhost:51820`.
+
+Such a port is open to everybody on the internet, so give a database a password or an `allow` as above. The app sees `nginr tunnel` as its client. With `proxy_protocol v2` inside `proxy` it learns who it was, if it can read that.
+
 ## Several apps
 
-Add each one with `nginr tunnel add`, which gives it a tunnel and a key of its own, and start `nginr tunnel` once for each. Or let one tunnel lead to an nginr there that knows all the apps.
+One tunnel can lead to many. Add the next address with the name of the tunnel, and it says what to add on the other side:
+
+```sh
+nginr tunnel add blog.example.com --name cloud
+```
+
+That is `--to blog=localhost:3000`, and `reverse_proxy tunnel/cloud/blog` in an Nginrfile. Without `--name` an address gets a tunnel and a key of its own, for an app on another machine.
 
 All that `reverse_proxy` can do works here as well, such as limits, a login, `health_uri` or a second app to fall back to:
 
@@ -75,8 +121,8 @@ reverse_proxy tunnel/one tunnel/two {
 * Visitors only see the address of the server. The app finds the address of the visitor in `X-Forwarded-For`
 * The way between both machines is encrypted. The server opens HTTPS to pass a request on, so it can read what goes through, like any reverse proxy. Use a server that you trust
 * Whoever has the key can answer for the app, so treat it like a password. A key that you change or take out ends its connections, with the next reload if it is in the Nginrfile
-* The server can only reach what `--to` names
+* The server can only reach what `--to` and `--udp` name
 * The tunnel uses the HTTPS port of the server, so there is no other port to open
 * If the connection is lost, it connects again by itself. Until then visitors get an error, after a few seconds or up to 25 if the line went silent, and [`notify`](notify.md) can tell you
 * A CDN in front of the server does not let the tunnel through. Use a name that leads straight to the server, such as `direct.example.com` with a site of its own
-* HTTP and WebSockets go through it. `tcp/` and `udp/` sites do not (yet)
+* UDP travels inside a TCP connection. If the line loses packets, a game or a call notices that more than without a tunnel. All visitors go through your server, never straight to the app

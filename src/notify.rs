@@ -659,8 +659,8 @@ async fn unreachable(u: Arc<UpstreamState>) -> (String, Option<String>) {
         }
     } else if let Some(t) = at.strip_prefix(home::PREFIX) {
         // a tunnel that is not there is news of its own
-        match home::connected(t) {
-            true => home::sock(t, LIMIT).await.map(drop),
+        match home::connected(home::split(t).0) {
+            true => home::sock(t, home::Kind::Tcp, LIMIT).await.map(drop),
             false => Ok(()),
         }
     } else {

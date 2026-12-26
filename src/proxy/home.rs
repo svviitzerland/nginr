@@ -13,9 +13,12 @@
 //!
 //! At home: `NGINR_TUNNEL_KEY=... nginr tunnel cloud.example.com --name home --to localhost:8080`
 //!
+//! One tunnel leads to any number of apps. `--to ssh=localhost:22` gives one a name, and
+//! `tcp/:2222 { proxy tunnel/home/ssh }` leads there. `--udp` is the same for UDP.
+//!
 //! It is one connection to the HTTPS port that is there anyway. After the key was checked it
 //! speaks HTTP/2 the other way round: home is the server, and each connection that the proxy
-//! would open to an app is a CONNECT. What keeps it safe:
+//! would open to an app is a CONNECT, and so is each session of UDP. What keeps it safe:
 //! - Home decides where that leads. The other side can not name another place.
 //! - A name can only be taken with its key, and the key is only sent over checked TLS.
 //! - A key that is changed or removed ends its connections with the reload.
@@ -50,6 +53,8 @@ pub const PREFIX: &str = "tunnel/";
 const PATH: &str = "/.well-known/nginr-tunnel";
 const PROTOCOL: &str = "nginr-tunnel";
 const NAME: &str = "nginr-tunnel-name";
+/// Which app of those that home names, such as `tcp/ssh`, or `tcp/` for the one without a name.
+const TO: &str = "nginr-tunnel-to";
 /// Asks home for a new connection, because this process stops.
 const LEAVE: &str = "/leave";
 
@@ -58,9 +63,11 @@ const LEAVE: &str = "/leave";
 const PING: Duration = Duration::from_secs(10);
 /// How much of one answer may wait for a slow visitor, and of all of them together. If all
 /// had to share a small window, a few slow visitors would hold up everybody.
-const STREAM: u32 = 512 * 1024;
+/// This is also what one download can have on its way, so at 100 ms it ends at 160 Mbit/s.
+const STREAM: u32 = 2 * 1024 * 1024;
 const ALL: u32 = 512 * 1024 * 1024;
-const STREAMS: u32 = 1000;
+/// Every open TCP connection and every client of UDP is one.
+const STREAMS: u32 = 20_000;
 /// For so long after it was there a request waits for a tunnel to come back.
 const BACK: Duration = Duration::from_secs(15);
 const DIAL: Duration = Duration::from_secs(10);
@@ -76,6 +83,41 @@ fn hash(key: &str) -> Digest {
 pub fn good_name(n: &str) -> bool {
     let ok = |b: u8| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-';
     (1..=63).contains(&n.len()) && n.bytes().all(ok) && !n.starts_with('-') && !n.ends_with('-')
+}
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Kind {
+    Tcp,
+    Udp,
+}
+
+impl Kind {
+    fn name(self) -> &'static str {
+        match self {
+            Kind::Tcp => "tcp",
+            Kind::Udp => "udp",
+        }
+    }
+    /// How an app of this kind is given at home.
+    fn option(self) -> &'static str {
+        match self {
+            Kind::Tcp => "--to",
+            Kind::Udp => "--udp",
+        }
+    }
+}
+
+/// `home` or `home/ssh`: the tunnel, and the app if it has a name.
+pub fn split(route: &str) -> (&str, Option<&str>) {
+    match route.split_once('/') {
+        Some((tunnel, app)) => (tunnel, Some(app)),
+        None => (route, None),
+    }
+}
+
+pub fn good_route(route: &str) -> bool {
+    let (tunnel, app) = split(route);
+    good_name(tunnel) && app.is_none_or(good_name)
 }
 
 fn good_key(key: &str) -> Result<&str, String> {
@@ -380,9 +422,11 @@ async fn hold(up: Upgraded, mine: Allowed, remote: SocketAddr, place: Arc<ConnSl
     }
 }
 
-/// A connection to the app at home, within `limit`.
-pub async fn sock(name: &str, limit: Duration) -> std::io::Result<Sock> {
-    match tokio::time::timeout(limit, dial(name)).await {
+/// A connection to an app at home, within `limit`. What goes through one for UDP is made of
+/// packets, see [`super::udp`].
+pub async fn sock(route: &str, kind: Kind, limit: Duration) -> std::io::Result<Sock> {
+    let (name, app) = split(route);
+    match tokio::time::timeout(limit, dial(name, app.unwrap_or(""), kind)).await {
         Ok(r) => r.map(Sock::Tunnel),
         Err(_) => Err(Error::new(
             ErrorKind::TimedOut,
@@ -391,7 +435,7 @@ pub async fn sock(name: &str, limit: Duration) -> std::io::Result<Sock> {
     }
 }
 
-async fn dial(name: &str) -> std::io::Result<Upgraded> {
+async fn dial(name: &str, app: &str, kind: Kind) -> std::io::Result<Upgraded> {
     let gone = || {
         let why = format!("the tunnel {name} is not connected");
         Error::new(ErrorKind::NotConnected, why)
@@ -414,7 +458,7 @@ async fn dial(name: &str) -> std::io::Result<Upgraded> {
             tokio::time::timeout(left, came).await.map_err(|_| gone())?;
             continue;
         };
-        match open(to).await {
+        match open(to, app, kind).await {
             Ok(up) => return Ok(up),
             // it was lost in between, and there may be another
             Err(Failed::Link(e)) => {
@@ -432,6 +476,14 @@ async fn dial(name: &str) -> std::io::Result<Upgraded> {
                 let why = format!("nobody answers at the other end of the tunnel {name}");
                 return Err(Error::new(ErrorKind::ConnectionRefused, why));
             }
+            Err(Failed::Unknown) => {
+                let at = if app.is_empty() { "" } else { "=" };
+                let why = format!(
+                    "the other end of the tunnel {name} has no app for this. Start it with `{} {app}{at}localhost:<port>`",
+                    kind.option()
+                );
+                return Err(Error::new(ErrorKind::ConnectionRefused, why));
+            }
         }
     }
 }
@@ -439,7 +491,10 @@ async fn dial(name: &str) -> std::io::Result<Upgraded> {
 enum Failed {
     Link(hyper::Error),
     Stream(hyper::Error),
+    /// It does not answer.
     App,
+    /// Home did not name it.
+    Unknown,
 }
 
 impl From<hyper::Error> for Failed {
@@ -452,13 +507,17 @@ impl From<hyper::Error> for Failed {
     }
 }
 
-async fn open(mut to: Sender) -> Result<Upgraded, Failed> {
+async fn open(mut to: Sender, app: &str, kind: Kind) -> Result<Upgraded, Failed> {
     to.ready().await?;
+    let which = format!("{}/{app}", kind.name());
     let req = Request::builder().method(Method::CONNECT).uri("app:80");
+    let req = req.header(TO, which);
     let req = req.body(Empty::new()).expect("a good request");
     let mut r = to.send_request(req).await?;
-    if r.status() != StatusCode::OK {
-        return Err(Failed::App);
+    match r.status() {
+        StatusCode::OK => {}
+        StatusCode::NOT_FOUND => return Err(Failed::Unknown),
+        _ => return Err(Failed::App),
     }
     Ok(hyper::upgrade::on(&mut r).await?)
 }
@@ -471,14 +530,43 @@ pub struct Home {
     tls: Option<Arc<rustls::ClientConfig>>,
     name: String,
     key: String,
+    apps: Vec<App>,
+}
+
+struct App {
+    kind: Kind,
+    /// Empty for the one that is meant without a name.
+    name: String,
     to: String,
+}
+
+impl App {
+    /// `localhost:8080` or `ssh=localhost:22`.
+    fn parse(kind: Kind, s: &str) -> Result<App, String> {
+        let (name, to) = s.split_once('=').unwrap_or(("", s));
+        if s.contains('=') && !good_name(name) {
+            return Err(format!(
+                "'{name}' can not be the name of an app. It takes small letters, digits and -"
+            ));
+        }
+        let at: Result<http::uri::Authority, _> = to.parse();
+        if !at.is_ok_and(|a| a.port_u16().is_some_and(|p| p > 0) && !a.as_str().contains('@')) {
+            return Err(format!(
+                "{} needs a host and a port, such as localhost:8080, and not '{to}'",
+                kind.option()
+            ));
+        }
+        let (name, to) = (name.to_string(), to.to_string());
+        Ok(App { kind, name, to })
+    }
 }
 
 impl Home {
     pub fn new(
         server: &str,
         name: &str,
-        to: &str,
+        to: &[String],
+        udp: &[String],
         key: &str,
         ca: Option<PathBuf>,
     ) -> Result<Home, String> {
@@ -501,11 +589,24 @@ impl Home {
         if !good_name(name) {
             return Err(format!("'{name}' can not be the name of a tunnel"));
         }
-        let app: Result<http::uri::Authority, _> = to.parse();
-        if !app.is_ok_and(|a| a.port_u16().is_some_and(|p| p > 0) && !a.as_str().contains('@')) {
-            return Err(format!(
-                "--to needs a host and a port, such as localhost:8080, and not '{to}'"
-            ));
+        let tcp = to.iter().map(|t| App::parse(Kind::Tcp, t));
+        let udp = udp.iter().map(|t| App::parse(Kind::Udp, t));
+        let apps = tcp.chain(udp).collect::<Result<Vec<_>, _>>()?;
+        if apps.is_empty() {
+            return Err("say where the app is, such as --to localhost:8080".into());
+        }
+        for (i, a) in apps.iter().enumerate() {
+            let same = |o: &App| o.kind == a.kind && o.name == a.name;
+            if apps[..i].iter().any(same) {
+                return Err(match a.name.as_str() {
+                    "" => format!(
+                        "only one {0} can be without a name. Give the others one, such as {0} blog={1}",
+                        a.kind.option(),
+                        a.to
+                    ),
+                    n => format!("{} {n} is there twice", a.kind.option()),
+                });
+            }
         }
         let port = at.port_u16().unwrap_or(if plain { 80 } else { 443 });
         let tls = match plain {
@@ -518,7 +619,7 @@ impl Home {
             tls,
             name: name.to_string(),
             key: good_key(key)?.to_string(),
-            to: to.to_string(),
+            apps,
         })
     }
 
@@ -536,11 +637,19 @@ impl Home {
             };
             let e = match r {
                 Ok(up) => {
+                    let apps: Vec<_> = me
+                        .apps
+                        .iter()
+                        .map(|a| match a.name.as_str() {
+                            "" => format!("{} {}", a.kind.name(), a.to),
+                            n => format!("{} {n}={}", a.kind.name(), a.to),
+                        })
+                        .collect();
                     tracing::info!(
-                        "tunnel {}: connected to {}, requests go to {}",
+                        "tunnel {}: connected to {}, for {}",
                         me.name,
                         me.server,
-                        me.to
+                        apps.join(", ")
                     );
                     let (since, left) = (Instant::now(), Arc::new(Notify::new()));
                     let work = me.clone().serve(up, left.clone(), stop.clone());
@@ -652,11 +761,43 @@ impl Home {
                     }
                     return Ok::<_, std::convert::Infallible>(r);
                 }
-                // always this one, whatever was asked for
-                let app = match super::dial::tcp(&me.to, DIAL / 2).await {
+                // only one of these, whatever was asked for
+                let which = req.headers().get(TO).and_then(|v| v.to_str().ok());
+                let (kind, name) = which.and_then(|w| w.split_once('/')).unwrap_or(("tcp", ""));
+                let mut apps = me.apps.iter();
+                let Some(app) = apps.find(|a| a.kind.name() == kind && a.name == name) else {
+                    tracing::warn!(
+                        "tunnel {}: {} asks for {kind}/{name:?}, which is not among the apps here",
+                        me.name,
+                        me.server
+                    );
+                    *r.status_mut() = StatusCode::NOT_FOUND;
+                    return Ok(r);
+                };
+                let to = &app.to;
+                if app.kind == Kind::Udp {
+                    let sock = tokio::time::timeout(DIAL / 2, super::udp::open(to)).await;
+                    let sock = match sock.unwrap_or_else(|_| Err(ErrorKind::TimedOut.into())) {
+                        Ok((s, _)) => s,
+                        Err(e) => {
+                            tracing::warn!("tunnel {}: {to} can not be reached: {e}", me.name);
+                            *r.status_mut() = StatusCode::BAD_GATEWAY;
+                            return Ok(r);
+                        }
+                    };
+                    let up = hyper::upgrade::on(&mut req);
+                    tokio::spawn(async move {
+                        if let Ok(up) = up.await {
+                            let e = super::udp::carry(TokioIo::new(up), sock).await;
+                            tracing::debug!("tunnel {}: udp: {e:?}", me.name);
+                        }
+                    });
+                    return Ok(r);
+                }
+                let app = match super::dial::tcp(to, DIAL / 2).await {
                     Ok(s) => s,
                     Err(e) => {
-                        tracing::warn!("tunnel {}: {} can not be reached: {e}", me.name, me.to);
+                        tracing::warn!("tunnel {}: {to} can not be reached: {e}", me.name);
                         *r.status_mut() = StatusCode::BAD_GATEWAY;
                         return Ok(r);
                     }
@@ -711,7 +852,9 @@ mod tests {
 
     #[test]
     fn what_a_tunnel_takes() {
-        let home = |server, name, to, key| Home::new(server, name, to, key, None).map(|h| h.server);
+        let home = |server, name, to: &str, key| {
+            Home::new(server, name, &[to.to_string()], &[], key, None).map(|h| h.server)
+        };
         crate::init_crypto();
         assert_eq!(
             home("a.test", "home", "localhost:80", KEY).unwrap(),
@@ -737,6 +880,28 @@ mod tests {
             ("a.test", "home", "localhost:80", "short"),
         ] {
             assert!(home(server, name, to, key).is_err(), "{server} {name} {to}");
+        }
+        let apps = |to: &[&str], udp: &[&str]| {
+            let [to, udp] = [to, udp].map(|l| l.iter().map(|s| s.to_string()).collect::<Vec<_>>());
+            Home::new("a.test", "home", &to, &udp, KEY, None).map(|h| h.apps.len())
+        };
+        assert_eq!(apps(&["a:1", "ssh=a:22"], &["ssh=a:22", "a:53"]), Ok(4));
+        assert_eq!(apps(&[], &["a:53"]), Ok(1));
+        for (to, udp) in [
+            (&[][..], &[][..]),
+            (&["a:1", "b:1"], &[]),
+            (&["x=a:1", "x=b:1"], &[]),
+            (&["=a:1"], &[]),
+            (&["X=a:1"], &[]),
+            (&["x/y=a:1"], &[]),
+            (&["x="], &[]),
+            (&[], &["a"]),
+        ] {
+            assert!(apps(to, udp).is_err(), "{to:?} {udp:?}");
+        }
+        assert!(good_route("home") && good_route("home/2222"));
+        for bad in ["", "/", "home/", "/ssh", "home/a/b", "home/a b"] {
+            assert!(!good_route(bad), "{bad}");
         }
     }
 

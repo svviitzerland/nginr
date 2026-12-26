@@ -8,7 +8,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::{TcpListener, TcpStream};
+use tokio::net::{TcpListener, TcpStream, UdpSocket};
 
 mod common;
 use common::{free_port, nginr};
@@ -87,11 +87,17 @@ impl Outside {
     }
 
     fn home(&self, name: &str, key: &str, app: u16) -> Running {
+        self.home_with(name, key, &["--to", &format!("127.0.0.1:{app}")])
+    }
+
+    fn home_with(&self, name: &str, key: &str, apps: &[&str]) -> Running {
         let file = self.path("home.log");
         let run = nginr()
             .arg("tunnel")
             .arg(format!("localhost:{}", self.https))
-            .args(["--name", name, "--to", &format!("127.0.0.1:{app}"), "--ca"])
+            .args(["--name", name])
+            .args(apps)
+            .arg("--ca")
             .arg(self.path("data/pki/authorities/local/root.crt"))
             .env("NGINR_TUNNEL_KEY", key)
             .stdout(log(&file))
@@ -158,19 +164,23 @@ async fn answer(mut s: TcpStream) -> (u16, Vec<u8>) {
     (status, all[i + 4..].to_vec())
 }
 
-/// `/` says hello, `/big` sends 20 MB, `/slow` answers after a second, a POST says how much
-/// came, `/ws` sends back what it gets.
-async fn app(port: u16) -> tokio::task::JoinHandle<()> {
+async fn bound(port: u16) -> TcpListener {
     // a connection of another test can sit on the port for a moment
     let mut tries = 0;
-    let l = loop {
+    loop {
         match TcpListener::bind(("127.0.0.1", port)).await {
-            Ok(l) => break l,
+            Ok(l) => return l,
             Err(e) if tries == 50 => panic!("port {port}: {e}"),
             Err(_) => tokio::time::sleep(Duration::from_millis(100)).await,
         }
         tries += 1;
-    };
+    }
+}
+
+/// `/` says hello, `/big` sends 20 MB, `/slow` answers after a second, a POST says how much
+/// came, `/ws` sends back what it gets.
+async fn app(port: u16) -> tokio::task::JoinHandle<()> {
+    let l = bound(port).await;
     tokio::spawn(async move {
         let mut all = tokio::task::JoinSet::new();
         loop {
@@ -539,8 +549,15 @@ fn what_a_config_may_not_say() {
     assert!(e.contains("no tunnel hme"), "{e}");
     bad(&site("reverse_proxy https://tunnel/home"));
     bad(&site("reverse_proxy tunnel/"));
-    bad(&site("reverse_proxy tunnel/home/x"));
-    bad(&format!("{on}tcp/:8080 {{\n\tproxy tunnel/home\n}}"));
+    assert!(nginr::config::build::load_str(&site("reverse_proxy tunnel/home/x"), "t").is_ok());
+    bad(&site("reverse_proxy tunnel/home/x/y"));
+    for l4 in ["tcp", "udp"] {
+        let to = |t: &str| format!("{on}{l4}/:8080 {{\n\tproxy tunnel/{t}\n}}");
+        assert!(nginr::config::build::load_str(&to("home"), "t").is_ok());
+        assert!(nginr::config::build::load_str(&to("home/ssh"), "t").is_ok());
+        assert!(bad(&to("hme/ssh")).contains("no tunnel hme"));
+        bad(&to("home/a/b"));
+    }
     bad("{\n\ttunnel home short\n}\n:8080 {\n\trespond hi\n}");
     bad(&format!(
         "{{\n\ttunnel {KEY}\n}}\n:8080 {{\n\trespond hi\n}}"
@@ -675,4 +692,274 @@ async fn told_by_command() {
     assert!(heard("one two"));
     assert!(run(&["notify", "remove", "webhook"], "").0);
     assert!(!run(&["notify", "test"], "").0);
+}
+
+/// Says back all that it gets.
+async fn lines(port: u16) -> tokio::task::JoinHandle<()> {
+    let l = bound(port).await;
+    tokio::spawn(async move {
+        let mut all = tokio::task::JoinSet::new();
+        loop {
+            let (mut s, _) = l.accept().await.unwrap();
+            all.spawn(async move {
+                let (mut r, mut w) = s.split();
+                let _ = tokio::io::copy(&mut r, &mut w).await;
+                let _ = w.shutdown().await;
+            });
+        }
+    })
+}
+
+/// Sends every packet back.
+async fn packets(port: u16) -> tokio::task::JoinHandle<()> {
+    let mut tries = 0;
+    let s = loop {
+        match UdpSocket::bind(("127.0.0.1", port)).await {
+            Ok(s) => break s,
+            Err(e) if tries == 50 => panic!("port {port}: {e}"),
+            Err(_) => tokio::time::sleep(Duration::from_millis(100)).await,
+        }
+        tries += 1;
+    };
+    tokio::spawn(async move {
+        let mut b = vec![0; 65536];
+        loop {
+            if let Ok((n, a)) = s.recv_from(&mut b).await {
+                let _ = s.send_to(&b[..n], a).await;
+            }
+        }
+    })
+}
+
+async fn client(port: u16) -> UdpSocket {
+    let c = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    c.connect(("127.0.0.1", port)).await.unwrap();
+    c
+}
+
+/// Whether a packet comes back. UDP may lose one, so it is asked again.
+async fn back(c: &UdpSocket, what: &[u8]) -> bool {
+    let mut b = vec![0; 65536];
+    for _ in 0..40 {
+        let _ = c.send(what).await;
+        let r = tokio::time::timeout(Duration::from_millis(500), c.recv(&mut b)).await;
+        if let Ok(Ok(n)) = r {
+            assert!(b[..n] == *what);
+            return true;
+        }
+    }
+    false
+}
+
+/// One tunnel, and behind it a site, two apps for TCP and two for UDP.
+#[tokio::test(flavor = "multi_thread")]
+async fn tcp_and_udp() {
+    let [web, one, two, dns, dead] = std::array::from_fn(|_| free_port());
+    let [t1, t2, t3, tx, u1, u2, u3] = std::array::from_fn(|_| free_port());
+    let _apps = (
+        app(web).await,
+        lines(one).await,
+        lines(two).await,
+        packets(dns).await,
+    );
+    let on = format!("\ttunnel home {KEY}");
+    let site = format!(
+        "\treverse_proxy tunnel/home\n}}\n\
+         tcp/:{t1} {{\n\tproxy tunnel/home/one\n}}\n\
+         tcp/:{t2} {{\n\tproxy tunnel/home/two {{\n\t\tproxy_protocol v1\n\t}}\n}}\n\
+         tcp/:{t3} {{\n\tproxy tunnel/home/three 127.0.0.1:{one} {{\n\t\tlb_policy first\n\t}}\n}}\n\
+         tcp/:{tx} {{\n\tproxy tunnel/home/dns\n}}\n\
+         udp/:{u1} {{\n\tproxy tunnel/home/dns\n}}\n\
+         udp/:{u2} {{\n\tproxy tunnel/home/dns {{\n\t\tresponses 1\n\t}}\n}}\n\
+         udp/:{u3} {{\n\tproxy tunnel/home/dead\n"
+    );
+    let o = Outside::start(&on, &site).await;
+    let apps = [
+        "--to".to_string(),
+        format!("127.0.0.1:{web}"),
+        "--to".into(),
+        format!("one=127.0.0.1:{one}"),
+        "--to".into(),
+        format!("two=127.0.0.1:{two}"),
+        "--udp".into(),
+        format!("dns=127.0.0.1:{dns}"),
+        "--udp".into(),
+        format!("dead=127.0.0.1:{dead}"),
+    ];
+    let apps: Vec<&str> = apps.iter().map(String::as_str).collect();
+    let home = o.home_with("home", KEY, &apps);
+    o.is(200).await;
+
+    // both ways at once, and the end of one side reaches the other
+    let mut c = TcpStream::connect(("127.0.0.1", t1)).await.unwrap();
+    let much: Vec<u8> = (0..8u32 << 20).map(|i| (i % 251) as u8).collect();
+    let (mut r, mut w) = c.split();
+    let mut got = Vec::new();
+    let (a, b) = tokio::join!(
+        async {
+            w.write_all(&much).await?;
+            w.shutdown().await
+        },
+        r.read_to_end(&mut got)
+    );
+    a.unwrap();
+    b.unwrap();
+    assert!(got == much, "{} of {}", got.len(), much.len());
+
+    // who it was goes along
+    let mut c = TcpStream::connect(("127.0.0.1", t2)).await.unwrap();
+    let from = c.local_addr().unwrap();
+    c.write_all(b"hi").await.unwrap();
+    c.shutdown().await.unwrap();
+    let mut got = String::new();
+    c.read_to_string(&mut got).await.unwrap();
+    let head = format!("PROXY TCP4 127.0.0.1 127.0.0.1 {} {t2}\r\nhi", from.port());
+    assert_eq!(got, head);
+
+    // home does not know this name, and the second app is asked
+    let mut c = TcpStream::connect(("127.0.0.1", t3)).await.unwrap();
+    c.write_all(b"hi").await.unwrap();
+    c.shutdown().await.unwrap();
+    got.clear();
+    c.read_to_string(&mut got).await.unwrap();
+    assert_eq!(got, "hi");
+    assert!(
+        o.said().contains("--to three=localhost:<port>"),
+        "{}",
+        o.said()
+    );
+    // an app for UDP is none for TCP
+    let mut c = TcpStream::connect(("127.0.0.1", tx)).await.unwrap();
+    let _ = c.write_all(b"hi").await;
+    got.clear();
+    let _ = c.read_to_string(&mut got).await;
+    assert_eq!(got, "");
+
+    // many clients, each gets its own answers, and no packet is too large or too small
+    let mut all = tokio::task::JoinSet::new();
+    for i in 0..50u16 {
+        all.spawn(async move {
+            let c = client(u1).await;
+            for len in [1, 2, 700, 1400, 9000] {
+                let d = [&i.to_be_bytes()[..], &vec![i as u8; len]].concat();
+                assert!(back(&c, &d).await, "{i} {len}");
+            }
+        });
+    }
+    while let Some(r) = all.join_next().await {
+        r.unwrap();
+    }
+    let c = client(u1).await;
+    assert!(back(&c, b"").await);
+    let c = client(u2).await;
+    for _ in 0..5 {
+        assert!(back(&c, b"question").await);
+    }
+    // nobody is there, and that harms no other
+    let c = client(u3).await;
+    let _ = c.send(b"x").await;
+
+    // a tunnel that comes back serves the same client again
+    let c = client(u1).await;
+    assert!(back(&c, b"before").await);
+    drop(home);
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let _home = o.home_with("home", KEY, &apps);
+    assert!(back(&c, b"after").await, "{}", o.said());
+    o.is(200).await;
+}
+
+/// Ports by command: with a site, later, and without a tunnel.
+#[tokio::test(flavor = "multi_thread")]
+async fn ports_by_command() {
+    let o = Outside::start("", "\trespond \"the file\"").await;
+    let run = |args: &[&str]| {
+        let mut c = nginr();
+        c.args(args);
+        c.arg("--address").arg(format!("localhost:{}", o.admin));
+        let o = c.output().unwrap();
+        let said = String::from_utf8([o.stdout, o.stderr].concat()).unwrap();
+        (o.status.success(), said)
+    };
+    let [web, ssh, dns] = std::array::from_fn(|_| free_port());
+    let _apps = (app(web).await, lines(ssh).await, packets(dns).await);
+    let [https, blog, t, u] = std::array::from_fn(|_| free_port());
+    let (site, blog) = (
+        format!("https://localhost:{https}"),
+        format!("https://blog.localhost:{blog}"),
+    );
+    let (tcp, udp) = (format!("tcp/:{t}"), format!("udp/:{u}"));
+
+    let (ok, said) = run(&["tunnel", "add", &tcp]);
+    assert!(!ok && said.contains("--name"), "{said}");
+    let (ok, said) = run(&["tunnel", "add", &tcp, "--name", "nope"]);
+    assert!(!ok && said.contains("no tunnel nope"), "{said}");
+    let (ok, said) = run(&["tunnel", "add", &site, &tcp]);
+    assert!(ok, "{said}");
+    let key = said
+        .lines()
+        .find_map(|l| l.trim().strip_prefix("export NGINR_TUNNEL_KEY="));
+    let key = key.unwrap().to_string();
+    let line = format!("--to localhost:3000 --to {t}=localhost:{t}");
+    assert!(said.contains(&line), "{said}");
+    // the key is not shown again
+    let (ok, said) = run(&["tunnel", "add", &udp, "--name", "localhost"]);
+    assert!(
+        ok && said.contains(&format!("--udp {u}=localhost:{u}")),
+        "{said}"
+    );
+    assert!(!said.contains("KEY"), "{said}");
+    let (ok, said) = run(&["tunnel", "add", &blog, "--name", "localhost"]);
+    assert!(ok && said.contains("--to blog=localhost:3000"), "{said}");
+
+    let apps = [
+        "--to",
+        &format!("blog=127.0.0.1:{web}"),
+        "--to",
+        &format!("{t}=127.0.0.1:{ssh}"),
+        "--udp",
+        &format!("{u}=127.0.0.1:{dns}"),
+    ];
+    let home = nginr()
+        .args(["tunnel", &format!("localhost:{https}")])
+        .args(apps)
+        .arg("--ca")
+        .arg(o.path("data/pki/authorities/local/root.crt"))
+        .env("NGINR_TUNNEL_KEY", key)
+        .stdout(log(&o.path("home.log")))
+        .spawn();
+    let _home = Running(home.unwrap());
+    let c = client(u).await;
+    assert!(back(&c, b"dns").await, "{}", o.said());
+    let mut c = TcpStream::connect(("127.0.0.1", t)).await.unwrap();
+    c.write_all(b"ssh").await.unwrap();
+    c.shutdown().await.unwrap();
+    let mut got = String::new();
+    c.read_to_string(&mut got).await.unwrap();
+    assert_eq!(got, "ssh");
+
+    // without a tunnel it is a plain proxy, and what is for websites is refused
+    let plain = format!("tcp/:{}", free_port());
+    let to = format!("127.0.0.1:{ssh}");
+    assert!(!run(&["site", "add", &plain, &to, "--waf"]).0);
+    assert!(!run(&["site", "add", &plain, &to, "--health", "/up"]).0);
+    assert!(!run(&["site", "add", &plain, "/srv/www"]).0);
+    let (ok, said) = run(&["site", "add", &plain, &to]);
+    assert!(ok, "{said}");
+    let (_, said) = run(&["site", "list"]);
+    assert!(said.contains(&plain) && said.contains(&udp), "{said}");
+    // a port that somebody has changes nothing
+    let held = std::net::TcpListener::bind("[::]:0").unwrap();
+    let at = format!("tcp/:{}", held.local_addr().unwrap().port());
+    let (ok, said) = run(&["site", "add", &at, &to]);
+    assert!(!ok && !run(&["site", "list"]).1.contains(&at), "{said}");
+
+    let (ok, said) = run(&["tunnel", "remove", &site, &blog, &tcp, &udp]);
+    assert!(ok, "{said}");
+    let saved = std::fs::read_to_string(o.path("data/saved.json")).unwrap();
+    assert!(!saved.contains("sha256:"), "{saved}");
+    wait("the port to close", async || {
+        TcpStream::connect(("127.0.0.1", t)).await.is_err()
+    })
+    .await;
 }

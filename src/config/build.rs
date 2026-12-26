@@ -929,6 +929,13 @@ pub fn build(mut doc: Document, source: String) -> Result<Runtime, String> {
                 L4::Egress(_) => vec![],
             };
             for p in pools {
+                for t in p.ups.iter().filter_map(|u| u.tunnel()) {
+                    if !b.global.tunnels.iter().any(|a| a.name == t) {
+                        return Err(at(format!(
+                            "there is no tunnel {t}. The global options need `tunnel {t} <key>`"
+                        )));
+                    }
+                }
                 b.ups.extend(p.ups.iter().map(|u| u.state.clone()));
                 if let Some(w) = p.watch() {
                     b.spawn(w);

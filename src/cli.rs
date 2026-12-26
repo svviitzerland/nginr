@@ -142,18 +142,22 @@ pub enum Site {
 pub enum Tunnel {
     /// On the server: add a tunnel, `nginr tunnel add app.example.com`
     ///
-    /// It makes a key and says what to run on the machine with the app.
+    /// It makes a key and says what to run on the machine with the app. Add ports for what is
+    /// not a website: `nginr tunnel add app.example.com tcp/:2222 udp/:51820`
     Add {
-        site: String,
-        /// The name of the tunnel. Without it the first part of the address
+        #[arg(required = true, value_name = "ADDRESS")]
+        site: Vec<String>,
+        /// The name of the tunnel. Without it the first part of the address. With one that is
+        /// there already, this is one more app in it
         #[arg(long)]
         name: Option<String>,
         #[arg(long, default_value = ADDRESS)]
         address: String,
     },
-    /// On the server: take the site and its key away
+    /// On the server: take addresses away, and the key with the last one
     Remove {
-        site: String,
+        #[arg(required = true, value_name = "ADDRESS")]
+        site: Vec<String>,
         #[arg(long, default_value = ADDRESS)]
         address: String,
     },
@@ -617,12 +621,13 @@ pub fn site(c: Site) -> i32 {
             address,
         } => {
             let folder = match to.as_slice() {
-                [f] if !redirect => folder(f),
+                [f] if !redirect && !port(&site) => folder(f),
                 _ => None,
             };
             let (kind, to) = match folder {
                 Some(f) => ("files", vec![f]),
                 None if redirect => ("redirect", to),
+                None if port(&site) => ("stream", to),
                 None => ("proxy", to),
             };
             let php = match php.map(|p| p.map_or_else(find_php, Ok)).transpose() {
@@ -647,7 +652,7 @@ pub fn site(c: Site) -> i32 {
                 let url = v["url"].as_str().unwrap_or("");
                 println!("✓ {url}");
                 for t in v["tunnels"].as_array().into_iter().flatten() {
-                    at_home(url, t);
+                    at_home(url, t, "--to localhost:3000");
                 }
             })
         }
@@ -716,29 +721,89 @@ fn find_php() -> Result<String, String> {
     Ok(format!("unix/{}", found.display()))
 }
 
+/// Whether this is a port for TCP or UDP, and not a site.
+fn port(site: &str) -> bool {
+    site.starts_with("tcp/") || site.starts_with("udp/")
+}
+
 pub fn tunnel(c: Tunnel) -> i32 {
-    match c {
-        Tunnel::Remove { site: s, address } => site(Site::Remove { site: s, address }),
+    done(match c {
+        Tunnel::Remove { site, address } => site.iter().try_for_each(|s| gone(&address, s)),
         Tunnel::Add {
             site,
             name,
             address,
-        } => {
-            let name = name.unwrap_or_else(|| first_part(&site));
-            let to = format!("{}{name}", nginr::proxy::home::PREFIX);
-            let body = json!({"address": site, "kind": "proxy", "to": [to], "shows_key": true});
-            done(ask(&address, "POST", "/sites", body).map(|v| {
-                let url = v["url"].as_str().unwrap_or("");
-                println!("✓ {url}");
-                match v["tunnels"][0].is_object() {
-                    true => at_home(url, &v["tunnels"][0]),
-                    false => println!(
-                        "It uses the tunnel {name}, which is there already. For another app use another --name"
-                    ),
-                }
-            }))
+        } => tunnel_add(&address, site, name),
+    })
+}
+
+fn tunnel_add(address: &str, all: Vec<String>, name: Option<String>) -> Result<(), String> {
+    let (ports, sites): (Vec<_>, Vec<_>) = all.into_iter().partition(|s| port(s));
+    let site = match sites.as_slice() {
+        [] => None,
+        [s] => Some(s.as_str()),
+        [_, more, ..] => {
+            return Err(format!(
+                "one address at a time. Add {more} after it, with --name if it is in the same tunnel"
+            ));
+        }
+    };
+    let Some(name) = name.or_else(|| site.map(first_part)) else {
+        return Err(format!(
+            "say with --name which tunnel, or make one: `nginr tunnel add app.example.com {}`",
+            ports.join(" ")
+        ));
+    };
+    let route = format!("{}{name}", nginr::proxy::home::PREFIX);
+    let have = ask(address, "GET", "/sites", Value::Null)?;
+    let mut used = have["sites"].as_array().into_iter().flatten();
+    let used = used.any(|s| list(&s["to"]).contains(&route.as_str()));
+    let (mut url, mut made, mut apps) = (String::new(), Value::Null, Vec::new());
+    if let Some(s) = site {
+        // one more site in a tunnel is another app, so it needs a name
+        let app = Some(first_part(s)).filter(|a| used && *a != name);
+        let to = app
+            .as_ref()
+            .map_or(route.clone(), |a| format!("{route}/{a}"));
+        let body = json!({"address": s, "kind": "proxy", "to": [to], "shows_key": true});
+        let v = ask(address, "POST", "/sites", body)?;
+        url = v["url"].as_str().unwrap_or("").to_string();
+        println!("✓ {url}");
+        made = v["tunnels"].get(0).cloned().unwrap_or_default();
+        match app {
+            Some(a) => apps.push(format!("--to {a}=localhost:3000")),
+            None if used => println!(
+                "It uses the tunnel {name}, which is there already. For another app add --name with another tunnel, or take an address that begins differently"
+            ),
+            None => apps.push("--to localhost:3000".into()),
         }
     }
+    let mut bad = Ok(());
+    for p in &ports {
+        let n = p.rsplit(':').next().unwrap_or("");
+        let body = json!({"address": p, "kind": "stream", "to": [format!("{route}/{n}")]});
+        if let Err(e) = ask(address, "POST", "/sites", body) {
+            // what is there already still needs its key shown
+            bad = Err(format!("{p}: {e}"));
+            break;
+        }
+        println!("✓ {p}");
+        let how = if p.starts_with("udp/") {
+            "--udp"
+        } else {
+            "--to"
+        };
+        apps.push(format!("{how} {n}=localhost:{n}"));
+    }
+    match (made.is_object(), apps.is_empty()) {
+        (true, _) => at_home(&url, &made, &apps.join(" ")),
+        (false, false) => println!(
+            "\nAdd this to `nginr tunnel` on the machine with your app, and start it again.\n\n  {}\n",
+            apps.join(" ")
+        ),
+        _ => {}
+    }
+    bad
 }
 
 /// `app` of `https://app.example.com:8443`.
@@ -752,7 +817,7 @@ pub fn first_part(site: &str) -> String {
 }
 
 /// What to run where the app is.
-fn at_home(url: &str, t: &Value) {
+fn at_home(url: &str, t: &Value, apps: &str) {
     let [name, key] = ["name", "key"].map(|k| t[k].as_str().unwrap_or(""));
     // it calls over HTTPS, and a name for many is none to call
     let server = url.strip_prefix("https://").filter(|h| !h.contains('*'));
@@ -764,7 +829,7 @@ fn at_home(url: &str, t: &Value) {
     };
     println!(
         "\nRun this on the machine with your app. The key is only shown now.\n\n  \
-         export NGINR_TUNNEL_KEY={key}\n  nginr tunnel {server}{name} --to localhost:3000\n"
+         export NGINR_TUNNEL_KEY={key}\n  nginr tunnel {server}{name} {apps}\n"
     );
 }
 

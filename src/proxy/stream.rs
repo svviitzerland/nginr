@@ -26,6 +26,7 @@ use crate::config::parser::Node;
 use crate::http::Ctx;
 use crate::http::Req;
 use crate::http::handlers::limits::Access;
+use hyper_util::rt::TokioIo;
 use std::net::SocketAddr;
 use std::pin::Pin;
 use std::sync::Arc;
@@ -33,6 +34,7 @@ use std::task::{Context, Poll};
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
+use tokio_util::either::Either;
 
 /// How long a client may take to say which name it wants.
 const HELLO: Duration = Duration::from_secs(10);
@@ -85,9 +87,9 @@ impl Pool {
                 continue;
             }
             let mut u = Upstream::parse(s, false).map_err(|e| format!("{}: {e}", n.loc()))?;
-            if u.is_path() {
+            if u.is_unix() {
                 return Err(format!(
-                    "{}: a {kind} proxy can not use a unix socket or a tunnel (yet)",
+                    "{}: a {kind} proxy can not use a unix socket (yet)",
                     n.loc()
                 ));
             }
@@ -446,7 +448,16 @@ impl Route {
             tried.push(i);
             let up = &to.pool.ups[i];
             let t0 = std::time::Instant::now();
-            match super::dial::tcp(&up.hostport, to.pool.dial_timeout).await {
+            let limit = to.pool.dial_timeout;
+            let out = match up.route() {
+                Some(r) => super::home::sock(r, super::home::Kind::Tcp, limit)
+                    .await
+                    .map(|s| Either::Right(TokioIo::new(s))),
+                None => super::dial::tcp(&up.hostport, limit)
+                    .await
+                    .map(Either::Left),
+            };
+            match out {
                 Ok(mut out) => {
                     if to.pool.policy.learns() {
                         up.state.learned.answer(200, Some(t0.elapsed()));
@@ -455,7 +466,9 @@ impl Route {
                     up.state.requests.inc();
                     // finds peers that vanished without a word
                     // the client's side has it from the listener
-                    crate::server::listener::keep_alive(&out);
+                    if let Either::Left(s) = &out {
+                        crate::server::listener::keep_alive(s);
+                    }
                     let mut first = match to.send_proxy {
                         Some(v2) => crate::server::proxy_protocol::header(v2, remote, local),
                         None => Vec::new(),
@@ -472,9 +485,9 @@ impl Route {
                     };
                     return;
                 }
-                _ => {
+                Err(e) => {
                     to.pool.failed(i);
-                    tracing::warn!(upstream = %up.hostport, "tcp: dial failed");
+                    tracing::warn!(upstream = %up.hostport, "tcp: dial failed: {e}");
                     if tried.len() >= to.pool.ups.len() {
                         return;
                     }

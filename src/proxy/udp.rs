@@ -14,7 +14,11 @@
 //! UDP knows no connections. What stands in for one is a session: a client address with a
 //! socket of its own towards one upstream, so that answers find their way back. It ends when
 //! nothing has come from either side for a while.
+//!
+//! Through a tunnel a session is a stream of its own in it, and each packet has its length in
+//! front of it. What does not get through in time is lost, as on any other way.
 
+use super::home::{self, Kind};
 use super::stream::{Pool, rules};
 use super::watch::now_ms;
 use crate::config::parser::Node;
@@ -29,7 +33,7 @@ use std::net::{IpAddr, SocketAddr};
 use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering::Relaxed};
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
-use tokio::io::Interest;
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader, Interest};
 use tokio::net::UdpSocket;
 use tokio::sync::{Notify, mpsc};
 use tokio_util::sync::CancellationToken;
@@ -40,6 +44,10 @@ const READS: usize = 8;
 const READ_SIZE: usize = 64 * 1024;
 /// How many packets of a client wait while its upstream is looked up.
 const WAITING: usize = 32;
+/// How many packets of a client wait for their turn in a tunnel.
+const QUEUE: usize = 256;
+/// How much goes into a tunnel at once, if there is so much.
+const BATCH: usize = 32 * 1024;
 /// After `nginr upgrade` the kernel gives some packets to the old process for as long as it
 /// has its socket, so it goes on for a moment.
 const HANDING_OVER: Duration = Duration::from_secs(5);
@@ -109,9 +117,14 @@ impl UdpProxy {
 /// The client, and which of our addresses it talks to: the answer has to come from there.
 type Key = (SocketAddr, Option<IpAddr>);
 
+enum Out {
+    Socket(UdpSocket),
+    Tunnel(mpsc::Sender<Box<[u8]>>),
+}
+
 struct Session {
     /// Set once an upstream is chosen.
-    out: OnceLock<UdpSocket>,
+    out: OnceLock<Out>,
     waiting: mpsc::Sender<Box<[u8]>>,
     moved: AtomicU64,
     /// The config that this client was checked with last, and the upstream it got.
@@ -291,7 +304,7 @@ impl Port {
         (client, ours): Key,
         p: Arc<UdpProxy>,
         s: Arc<Session>,
-        mut rx: mpsc::Receiver<Box<[u8]>>,
+        rx: mpsc::Receiver<Box<[u8]>>,
     ) {
         let plain = SocketAddr::new(client.ip().to_canonical(), client.port());
         let local = SocketAddr::new(ours.unwrap_or(self.addr.ip()), self.addr.port());
@@ -299,17 +312,27 @@ impl Port {
         let req = http::Request::new(crate::http::empty_body());
         let ctx = Ctx::new(plain, local, false, "/".parse().unwrap());
         let mut tried = Vec::new();
-        let (up, sock, others) = loop {
+        let (up, way) = loop {
             let Some(i) = p.pool.select(&req, &ctx, &tried) else {
                 tracing::warn!(remote = %plain, "udp: no upstream available");
                 return;
             };
             tried.push(i);
             let up = &p.pool.ups[i];
-            match tokio::time::timeout(p.pool.dial_timeout, open(&up.hostport)).await {
-                Ok(Ok((sock, others))) => break (up, sock, others),
+            let limit = p.pool.dial_timeout;
+            let way = async {
+                Ok::<_, std::io::Error>(match up.route() {
+                    Some(r) => Err(home::sock(r, Kind::Udp, limit).await?),
+                    None => Ok(open(&up.hostport).await?),
+                })
+            };
+            match tokio::time::timeout(limit, way).await {
+                Ok(Ok(way)) => break (up, way),
                 r => {
-                    let why = r.map_or("it took too long".into(), |r| r.unwrap_err().to_string());
+                    let why = r.map_or_else(
+                        |_| "it took too long".to_string(),
+                        |r| r.err().map(|e| e.to_string()).unwrap_or_default(),
+                    );
                     tracing::warn!(upstream = %up.hostport, "udp: {why}");
                     p.pool.failed(i);
                 }
@@ -317,21 +340,26 @@ impl Port {
         };
         let _ = s.up.set(up.hostport.clone());
         let _busy = up.state.begin();
+        up.state.requests.inc();
+        let (sock, others) = match way {
+            Ok(s) => s,
+            Err(t) => {
+                let t = hyper_util::rt::TokioIo::new(t);
+                if !self.through(t, (client, ours), &p, &s, rx).await {
+                    p.pool.failed(tried[tried.len() - 1]);
+                }
+                return;
+            }
+        };
         let refuses = || {
             // the name may have another address, and that one is next
             if !refused_by(sock_addr(&s)) || !others {
                 p.pool.failed(tried[tried.len() - 1]);
             }
         };
-        up.state.requests.inc();
-        let sock = s.out.get_or_init(|| sock);
-        while let Ok(d) = rx.try_recv() {
-            s.to(sock, &d);
-        }
-        rx.close();
-        while let Ok(d) = rx.try_recv() {
-            s.to(sock, &d);
-        }
+        let Out::Socket(sock) = s.begin(Out::Socket(sock), rx) else {
+            return;
+        };
         loop {
             let quiet = Duration::from_millis(now_ms().saturating_sub(s.moved.load(Relaxed)));
             let Some(left) = p.idle.checked_sub(quiet).filter(|d| !d.is_zero()) else {
@@ -390,6 +418,57 @@ impl Port {
         }
     }
 
+    /// The same through a tunnel. False if nobody is there.
+    async fn through(
+        &self,
+        t: impl AsyncRead + AsyncWrite,
+        (client, ours): Key,
+        p: &UdpProxy,
+        s: &Session,
+        rx: mpsc::Receiver<Box<[u8]>>,
+    ) -> bool {
+        let (tx, mut asks) = mpsc::channel::<Box<[u8]>>(QUEUE);
+        s.begin(Out::Tunnel(tx), rx);
+        let (r, mut w) = tokio::io::split(t);
+        let there = async {
+            let mut all = Vec::new();
+            while let Some(d) = asks.recv().await {
+                frame(&mut all, &d);
+                while all.len() < BATCH
+                    && let Ok(d) = asks.try_recv()
+                {
+                    frame(&mut all, &d);
+                }
+                put(&mut w, &mut all).await?;
+            }
+            Ok(())
+        };
+        let back = frames(r, |d| {
+            self.send(d, client, ours);
+            s.moved.store(now_ms(), Relaxed);
+            let n = s.count.fetch_add(1, Relaxed) + 1;
+            let asked = s.asked.load(Relaxed);
+            p.responses
+                .is_none_or(|most| n < most.saturating_mul(asked))
+        });
+        let quiet = async {
+            loop {
+                let quiet = Duration::from_millis(now_ms().saturating_sub(s.moved.load(Relaxed)));
+                match p.idle.checked_sub(quiet).filter(|d| !d.is_zero()) {
+                    Some(left) => tokio::time::sleep(left).await,
+                    None => return,
+                }
+            }
+        };
+        let r: std::io::Result<()> = tokio::select! {
+            r = there => r,
+            r = back => r,
+            _ = quiet => Ok(()),
+            _ = s.over.notified() => Ok(()),
+        };
+        r.is_ok() || s.count.load(Relaxed) > 0
+    }
+
     /// To a client. What the system has no room for is lost, as on any other part of the way.
     fn send(&self, d: &[u8], client: SocketAddr, ours: Option<IpAddr>) {
         let t = Transmit {
@@ -425,7 +504,93 @@ impl Drop for Place {
     }
 }
 
+/// A packet as it goes through a tunnel.
+fn frame(to: &mut Vec<u8>, d: &[u8]) {
+    // no packet is larger than this
+    if let Ok(n) = u16::try_from(d.len()) {
+        to.extend_from_slice(&n.to_be_bytes());
+        to.extend_from_slice(d);
+    }
+}
+
+/// Send what is in `all`, and do not keep the memory of a burst.
+async fn put(w: &mut (impl AsyncWrite + Unpin), all: &mut Vec<u8>) -> std::io::Result<()> {
+    w.write_all(all).await?;
+    w.flush().await?;
+    all.clear();
+    all.shrink_to(BATCH / 8);
+    Ok(())
+}
+
+/// Read packets until the end, or until `each` has enough.
+async fn frames(r: impl AsyncRead, mut each: impl FnMut(&[u8]) -> bool) -> std::io::Result<()> {
+    let r = BufReader::with_capacity(BATCH / 8, r);
+    tokio::pin!(r);
+    let mut d = Vec::new();
+    loop {
+        let n = r.read_u16().await? as usize;
+        d.resize(n, 0);
+        r.read_exact(&mut d).await?;
+        if !each(&d) {
+            return Ok(());
+        }
+        d.shrink_to(BATCH / 8);
+    }
+}
+
+/// The other end of a session in a tunnel, where the app is. Runs until one side ends it.
+pub(super) async fn carry(t: impl AsyncRead + AsyncWrite, sock: UdpSocket) -> std::io::Result<()> {
+    let (r, mut w) = tokio::io::split(t);
+    // the error about an earlier packet: nobody listens
+    let refused = |e: &std::io::Error| e.kind() == ErrorKind::ConnectionRefused;
+    let there = frames(r, |d| !sock.try_send(d).is_err_and(|e| refused(&e)));
+    let back = async {
+        let mut all = Vec::new();
+        loop {
+            sock.ready(Interest::READABLE | Interest::ERROR).await?;
+            if let Some(e) = sock.take_error()? {
+                return Err(e);
+            }
+            // seen, or the next wait would end at once
+            let _ = sock.try_io(Interest::ERROR, || {
+                Err::<(), _>(std::io::Error::from(ErrorKind::WouldBlock))
+            });
+            BUF.with_borrow_mut(|b| {
+                b.resize(READ_SIZE, 0);
+                while all.len() < BATCH {
+                    match sock.try_recv(b) {
+                        Ok(n) => frame(&mut all, &b[..n]),
+                        Err(e) if e.kind() == ErrorKind::WouldBlock => break,
+                        Err(e) => return Err(e),
+                    }
+                }
+                Ok(())
+            })?;
+            if !all.is_empty() {
+                put(&mut w, &mut all).await?;
+            }
+        }
+    };
+    tokio::select! {
+        r = there => r,
+        r = back => r,
+    }
+}
+
 impl Session {
+    /// From now on packets go to `out`, and those that waited go first.
+    fn begin(&self, out: Out, mut rx: mpsc::Receiver<Box<[u8]>>) -> &Out {
+        let out = self.out.get_or_init(|| out);
+        while let Ok(d) = rx.try_recv() {
+            self.to(out, &d);
+        }
+        rx.close();
+        while let Ok(d) = rx.try_recv() {
+            self.to(out, &d);
+        }
+        out
+    }
+
     /// Whether the config in use now would have it as well.
     fn stays(&self, p: &Arc<UdpProxy>, client: IpAddr) -> bool {
         let mut checked = self.checked.lock();
@@ -442,7 +607,11 @@ impl Session {
 
     /// To the upstream. The error about an earlier packet is told only once, so it may be here
     /// and not where answers are read.
-    fn to(&self, o: &UdpSocket, d: &[u8]) {
+    fn to(&self, o: &Out, d: &[u8]) {
+        let o = match o {
+            Out::Socket(o) => o,
+            Out::Tunnel(o) => return drop(o.try_send(d.into())),
+        };
         if o.try_send(d)
             .is_err_and(|e| e.kind() == ErrorKind::ConnectionRefused)
         {
@@ -471,7 +640,10 @@ static REFUSED: Mutex<Vec<(SocketAddr, u64)>> = Mutex::new(Vec::new());
 const REST: u64 = 30_000;
 
 fn sock_addr(s: &Session) -> Option<SocketAddr> {
-    s.out.get()?.peer_addr().ok()
+    match s.out.get()? {
+        Out::Socket(o) => o.peer_addr().ok(),
+        Out::Tunnel(_) => None,
+    }
 }
 
 /// Note that nobody listens there. False if that is not known for the first time.
@@ -489,7 +661,7 @@ fn refused_by(a: Option<SocketAddr>) -> bool {
 
 /// A socket to the first address of a name that is not known to refuse, and whether the name
 /// has more of them.
-async fn open(hostport: &str) -> std::io::Result<(UdpSocket, bool)> {
+pub(super) async fn open(hostport: &str) -> std::io::Result<(UdpSocket, bool)> {
     let mut last = std::io::Error::new(ErrorKind::NotFound, "the name has no address");
     let mut all: Vec<_> = tokio::net::lookup_host(hostport).await?.collect();
     if all.len() > 1 {

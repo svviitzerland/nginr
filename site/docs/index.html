@@ -267,7 +267,7 @@ reverse_proxy unix//run/app.sock</code></pre>
 }</code></pre>
 <p>The status stays. In the block it is <code>{err.status_code}</code>.</p>
 </details>
-</section><section id="tunnel" data-also="tunnel home router nat cgnat cloudflared ngrok frp vps homelab"><h2>Tunnel <sup class="flag">Experimental</sup></h2>
+</section><section id="tunnel" data-also="tunnel home router nat cgnat cloudflared ngrok frp vps homelab ssh tcp udp game minecraft wireguard"><h2>Tunnel <sup class="flag">Experimental</sup></h2>
 <p class="lead">Put an app online that is behind a router, without opening a port.</p>
 <p>You need nginr on a public server and on the machine with your app.</p>
 <div class="either"><div data-how="Command"><p class="by"><b>By command</b></p>
@@ -288,10 +288,44 @@ cloud.example.com {
 <pre><code>export NGINR_TUNNEL_KEY=&lt;the key&gt;
 nginr tunnel cloud.example.com --to localhost:8080</code></pre>
 </div></div>
+<details id="tunnel-tcp-and-udp"><summary>SSH, databases and games</summary>
+<p>They get a port of the server, with TCP or UDP.</p>
+<div class="either"><div data-how="Command"><p class="by"><b>By command</b></p>
+<pre><code>nginr tunnel add tcp/:2222 udp/:51820 --name cloud</code></pre>
+<p>On the machine with your app say where each port leads:</p>
+<pre><code>nginr tunnel cloud.example.com --to localhost:8080 \
+  --to 2222=localhost:22 \
+  --udp 51820=localhost:51820</code></pre>
+</div><div data-how="Nginrfile"><p class="by"><b>In the Nginrfile</b></p>
+<pre><code>tcp/:2222 {
+	proxy tunnel/cloud/ssh
+}
+
+udp/:51820 {
+	proxy tunnel/cloud/vpn
+}</code></pre>
+<p>On the machine with your app say where each name leads:</p>
+<pre><code>nginr tunnel cloud.example.com --to localhost:8080 \
+  --to ssh=localhost:22 \
+  --udp vpn=localhost:51820</code></pre>
+</div></div>
+<p>Such a port is open to everybody. Give a database a password, or let only some addresses in with <a href="#tcp"><code>allow</code></a>.</p>
+</details>
+<details id="tunnel-several-apps"><summary>Several apps</summary>
+<p>One tunnel can lead to many. Each one after the first has a name.</p>
+<div class="either"><div data-how="Command"><p class="by"><b>By command</b></p>
+<pre><code>nginr tunnel add blog.example.com --name cloud</code></pre>
+</div><div data-how="Nginrfile"><p class="by"><b>In the Nginrfile</b></p>
+<pre><code>blog.example.com {
+	reverse_proxy tunnel/cloud/blog
+}</code></pre>
+</div></div>
+<p>Then add <code>--to blog=localhost:3000</code> on the machine with your apps.</p>
+</details>
 <details id="tunnel-good-to-know"><summary>Good to know</summary>
 <p>Visitors only see the address of the server. It can read the requests, like any reverse proxy, so use one that you trust.</p>
-<p>The server reaches only what <code>--to</code> names. A key made by command is only shown once. If you lost it, take the name out with <code>nginr tunnel remove</code> and add it again.</p>
-<p>HTTP and WebSockets go through it. <code>tcp/</code> and <code>udp/</code> sites do not (yet).</p>
+<p>The server reaches only what <code>--to</code> and <code>--udp</code> name. A key made by command is only shown once. If you lost it, take the name out with <code>nginr tunnel remove</code> and add it again.</p>
+<p>UDP travels inside a TCP connection, so on a bad line a game notices lost packets more than without a tunnel.</p>
 </details>
 <p><a href="../reverse-proxy/?with=tunnel">See how it works</a> or read the <a href="https://github.com/svviitzerland/nginr/blob/main/docs/tunnel.md">full guide</a></p>
 </section><section id="static-files" data-also="static html folder spa single page browse error page"><h2>Static files</h2>
@@ -567,6 +601,10 @@ reverse_proxy app:8080</code></pre>
 </details>
 </section><section id="tcp" data-also="database postgres dns game wireguard sni passthrough udp"><h2>TCP and UDP</h2>
 <p class="lead">For databases, game servers and everything that is not a website.</p>
+<div class="either"><div data-how="Command"><p class="by"><b>By command</b></p>
+<pre><code>nginr site add tcp/:5432 db1:5432 db2:5432 --allow 10.0.0.0/8
+nginr site add udp/:53 10.0.0.1:53</code></pre>
+</div><div data-how="Nginrfile"><p class="by"><b>In the Nginrfile</b></p>
 <pre><code>tcp/:5432 {
 	proxy db1:5432 db2:5432
 	allow 10.0.0.0/8
@@ -576,6 +614,8 @@ reverse_proxy app:8080</code></pre>
 udp/:53 {
 	proxy 10.0.0.1:53
 }</code></pre>
+</div></div>
+<p>If the app is behind a router, send the port through a <a href="#tunnel">tunnel</a>.</p>
 <details id="tcp-pass-https-on-by-name"><summary>Pass HTTPS on by name</summary>
 <p>nginr reads the name a TLS client asks for and passes the connection on as it is. The certificate stays with the app.</p>
 <pre><code>tcp/:443 {

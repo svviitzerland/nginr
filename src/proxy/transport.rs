@@ -36,7 +36,15 @@ pub fn socket_name(path: &str) -> String {
 }
 
 /// The same for a tunnel, whose name goes in front of it.
-pub const TUNNEL_NAME: &str = ".tunnel.nginr.invalid";
+const TUNNEL_NAME: &str = ".tunnel.nginr.invalid";
+
+/// `home` or `home/app` as a host.
+pub fn tunnel_name(route: &str) -> String {
+    match super::home::split(route) {
+        (tunnel, Some(app)) => format!("{app}.{tunnel}{TUNNEL_NAME}"),
+        (tunnel, None) => format!("{tunnel}{TUNNEL_NAME}"),
+    }
+}
 
 /// A connection to an upstream.
 pub enum Sock {
@@ -135,8 +143,13 @@ impl tower_service::Service<http::Uri> for Dial {
             });
         }
         if let Some(name) = dst.host().and_then(|h| h.strip_suffix(TUNNEL_NAME)) {
-            let (name, limit) = (name.to_string(), self.timeout);
-            return Box::pin(async move { Ok(super::home::sock(&name, limit).await?) });
+            let route = match name.split_once('.') {
+                Some((app, tunnel)) => format!("{tunnel}/{app}"),
+                None => name.to_string(),
+            };
+            let limit = self.timeout;
+            let kind = super::home::Kind::Tcp;
+            return Box::pin(async move { Ok(super::home::sock(&route, kind, limit).await?) });
         }
         let f = self.tcp.call(dst);
         Box::pin(async move {

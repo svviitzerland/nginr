@@ -47,17 +47,32 @@ fn good_address(a: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// `tcp/:2222` or `udp/10.0.0.1:53`: a port for something that is not a website.
+fn good_port(a: &str) -> Result<(), String> {
+    let bad = || format!("'{}' is not a port such as tcp/:2222", clean(a));
+    let at = a.strip_prefix("tcp/").or(a.strip_prefix("udp/"));
+    let at = at.ok_or_else(bad)?;
+    let fits = |c: char| c.is_ascii_digit() || ".:[]abcdef".contains(c);
+    let p = parse_address(a).map_err(|_| bad())?;
+    let ip = p.host.trim_matches(['[', ']']);
+    let here = ip.is_empty() || ip.parse::<std::net::IpAddr>().is_ok();
+    match a.len() <= 60 && at.chars().all(fits) && here && p.port.is_some_and(|p| p > 0) {
+        true => Ok(()),
+        false => Err(bad()),
+    }
+}
+
 fn clean(s: &str) -> String {
     let s: String = s.chars().take(80).collect();
     s.escape_debug().to_string()
 }
 
-/// `localhost:3000`, `https://10.0.0.5:8443` or `tunnel/home`. No path and no unix socket: behind one of
-/// those can be the whole machine.
+/// `localhost:3000`, `https://10.0.0.5:8443`, `tunnel/home` or `tunnel/home/blog`. No path and
+/// no unix socket: behind one of those can be the whole machine.
 fn good_upstream(u: &str, admin: Option<&str>) -> Result<(), String> {
     let bad = || format!("'{}' is not an address such as localhost:3000", clean(u));
     if let Some(name) = u.strip_prefix(home::PREFIX) {
-        return match home::good_name(name) {
+        return match home::good_route(name) {
             true => Ok(()),
             false => Err(format!(
                 "'{}' can not be the name of a tunnel. It takes small letters, digits and -",
@@ -154,12 +169,32 @@ impl Site {
     fn tunnels(&self) -> impl Iterator<Item = &str> {
         let below = self.more.paths.iter().map(|p| &p.to);
         let all = self.to.iter().chain(below);
-        all.filter_map(|u| u.strip_prefix(home::PREFIX))
+        all.filter_map(|u| Some(home::split(u.strip_prefix(home::PREFIX)?).0))
     }
 
     pub fn check(&self, admin: Option<&str>) -> Result<(), String> {
-        good_address(&self.address)?;
         match self.kind.as_str() {
+            "stream" => good_port(&self.address)?,
+            _ => good_address(&self.address)?,
+        }
+        match self.kind.as_str() {
+            "stream" => {
+                if self.to.is_empty() || self.to.len() > 50 {
+                    return Err("say where the app is, such as localhost:5432".into());
+                }
+                if self.to.iter().any(|u| u.contains("://")) {
+                    return Err("behind tcp/ and udp/ an app is only a host and a port".into());
+                }
+                self.to.iter().try_for_each(|u| good_upstream(u, admin))?;
+                let more = self.more.health.is_some() || !self.more.paths.is_empty();
+                if self.firewall || self.rate.is_some() || self.login.is_some() || more {
+                    let what = "--waf, --rate, --login, --health and --path";
+                    return Err(format!("{what} are for websites, not for tcp/ and udp/"));
+                }
+                if self.balance.as_deref() == Some("sticky") {
+                    return Err("there are no cookies in tcp/ and udp/, so not sticky".into());
+                }
+            }
             "proxy" => {
                 if self.to.is_empty() || self.to.len() > 50 {
                     return Err("say where the app is, such as localhost:3000".into());
@@ -179,7 +214,7 @@ impl Site {
                 _ => return Err("a site shows one folder".into()),
             },
             "ai" | "ui" if self.to.is_empty() => {}
-            _ => return Err("a site is a proxy, a redirect, files, ai or ui".into()),
+            _ => return Err("a site is a proxy, a redirect, files, a stream, ai or ui".into()),
         }
         let m = &self.more;
         if self.kind != "files" && (m.spa || m.php.is_some()) {
@@ -273,14 +308,13 @@ impl Site {
             let user = node(&l.user, &[&l.hash], None);
             d.push(node("basic_auth", &[], Some(vec![user])));
         }
+        let to: Vec<&str> = self.to.iter().map(String::as_str).collect();
+        let way = self.balance.as_ref().filter(|_| to.len() > 1);
+        let way = way.map(|b| node("lb_policy", &[b], None));
         match self.kind.as_str() {
+            "stream" => d.push(node("proxy", &to, way.map(|w| vec![w]))),
             "proxy" => {
-                let to: Vec<&str> = self.to.iter().map(String::as_str).collect();
-                let way = self.balance.as_ref().filter(|_| to.len() > 1);
-                let mut how: Vec<Node> = way
-                    .map(|b| node("lb_policy", &[b], None))
-                    .into_iter()
-                    .collect();
+                let mut how: Vec<Node> = way.into_iter().collect();
                 if let Some(h) = &self.more.health {
                     how.push(node("health_uri", &[h], None));
                 }
@@ -463,6 +497,10 @@ pub async fn put(server: &Arc<Server>, by: By, body: &[u8]) -> Result<Value, Str
         if changed {
             return Err("folders are only added on the server, with `nginr site add`".into());
         }
+        let port = |o: &&Site| o.address == address && o.to == n.to;
+        if n.kind == "stream" && same.filter(port).is_none() {
+            return Err("ports are only opened on the server, with `nginr site add`".into());
+        }
         if n.kind == "ui" && same.is_none() {
             return Err("this is only opened on the server, with `nginr ui open`".into());
         }
@@ -501,7 +539,7 @@ pub async fn put(server: &Arc<Server>, by: By, body: &[u8]) -> Result<Value, Str
             new.to[0]
         ));
     }
-    if new.kind != "proxy" || new.to.len() < 2 {
+    if !matches!(new.kind.as_str(), "proxy" | "stream") || new.to.len() < 2 {
         new.balance = None;
     }
     let same = |a: &String| host_of(a) == host_of(&new.address);
@@ -527,6 +565,13 @@ pub async fn put(server: &Arc<Server>, by: By, body: &[u8]) -> Result<Value, Str
             let has = s.tunnels.iter().any(|t| t.name == name);
             if has || rt.global.tunnels.iter().any(|t| t.name == name) {
                 continue;
+            }
+            if new.kind == "stream" {
+                // a port has no name that the other side could call
+                return Err(format!(
+                    "there is no tunnel {name} yet. Make it with an address that leads here, such as `nginr tunnel add {name}.example.com {}`",
+                    new.address
+                ));
             }
             if !shows {
                 return Err(format!(
@@ -616,6 +661,23 @@ mod tests {
         ] {
             assert!(good_address(a).is_err(), "{a}");
         }
+        for a in ["tcp/:22", "udp/:51820", "tcp/10.0.0.1:53", "tcp/[::1]:53"] {
+            assert_eq!(good_port(a), Ok(()), "{a}");
+        }
+        for a in [
+            "",
+            ":22",
+            "tcp/",
+            "tcp/:0",
+            "tcp/:99999",
+            "tcp/a.com:22",
+            "tcp//x:1",
+            "tcp/:1 {",
+            "egress/:1",
+            "tcp/:1-9",
+        ] {
+            assert!(good_port(a).is_err(), "{a}");
+        }
         let admin = Some("localhost:2019");
         for u in [
             "localhost:3000",
@@ -624,6 +686,7 @@ mod tests {
             "[::1]:3000",
             "https://a.com",
             "tunnel/home",
+            "tunnel/home/blog",
         ] {
             assert_eq!(good_upstream(u, admin), Ok(()), "{u}");
         }

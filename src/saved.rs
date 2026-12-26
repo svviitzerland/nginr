@@ -95,7 +95,7 @@ pub struct Model {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Site {
     pub address: String,
-    /// `proxy`, `redirect`, `files`, `ai` or `ui`.
+    /// `proxy`, `redirect`, `files`, `stream` for TCP and UDP, `ai` or `ui`.
     pub kind: String,
     #[serde(default)]
     pub to: Vec<String>,

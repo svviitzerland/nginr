@@ -226,7 +226,7 @@ pub const UNIX: &str = "unix/";
 #[derive(Clone)]
 pub struct Upstream {
     pub scheme: Scheme,
-    /// host:port as dialed, or `unix//path`, or `tunnel/name`
+    /// host:port as dialed, or `unix//path`, or `tunnel/name`, or `tunnel/name/app`
     pub hostport: Arc<str>,
     /// The same as it stands in a URL.
     pub authority: Arc<str>,
@@ -276,7 +276,7 @@ impl Upstream {
             });
         }
         if let Some(name) = rest.strip_prefix(super::home::PREFIX) {
-            if !super::home::good_name(name) {
+            if !super::home::good_route(name) {
                 return Err(format!("upstream '{s}' has no good name of a tunnel"));
             }
             if scheme == Scheme::Https {
@@ -287,7 +287,7 @@ impl Upstream {
             let hostport = format!("{}{name}", super::home::PREFIX);
             return Ok(Upstream {
                 scheme,
-                authority: format!("{name}{}", super::transport::TUNNEL_NAME).into(),
+                authority: super::transport::tunnel_name(name).into(),
                 state: UpstreamState::get(&format!("{}://{hostport}", scheme.as_str())),
                 hostport: hostport.into(),
                 host: "localhost".into(),
@@ -377,6 +377,11 @@ impl Upstream {
 
     /// The name of the tunnel that leads to it.
     pub fn tunnel(&self) -> Option<&str> {
+        self.route().map(|r| super::home::split(r).0)
+    }
+
+    /// The same with the app behind it, if that has a name.
+    pub fn route(&self) -> Option<&str> {
         self.hostport.strip_prefix(super::home::PREFIX)
     }
 
