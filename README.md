@@ -54,8 +54,7 @@ Many good projects showed how each part is done best. nginr puts those ideas int
 * **Easy, from Caddy:** HTTPS is automatic. The config is a few readable lines, and errors tell you the file and line.
 * **Memory safe, from Pingora:** Cloudflare moved from nginx to a proxy in Rust. nginr is in Rust as well, with safe defaults on top.
 * **Finds your apps, from Traefik:** one line on a container gives it a site with a certificate.
-* **Shares the visitors well, from Google and Twitter:** their research on load balancing showed how to pick the copy that will answer soonest.
-* **One door for AI, from LiteLLM:** one address for all models, a key for each app, and the next model answers when one is down.
+* **One door for AI, from LiteLLM and agentgateway:** one address for all models, a key for each app, and the next model answers when one is down.
 
 ## Install
 
@@ -304,7 +303,7 @@ nginr is young, so every guide also lists what it can not do yet. If something y
 
 ## Credits
 
-nginr stands on the shoulders of [nginx](https://nginx.org), [Caddy](https://caddyserver.com), [Pingora](https://github.com/cloudflare/pingora), [Traefik](https://github.com/traefik/traefik), [HAProxy](https://www.haproxy.org), [ingress-nginx](https://github.com/kubernetes/ingress-nginx), [LiteLLM](https://github.com/BerriAI/litellm), [fail2ban](https://github.com/fail2ban/fail2ban) and [CrowdSec](https://github.com/crowdsecurity/crowdsec). It is built with [Tokio](https://tokio.rs), [hyper](https://hyper.rs), [rustls](https://github.com/rustls/rustls) and [Wasmi](https://github.com/wasmi-labs/wasmi). Their code and their users taught us what to build, and so did many others. Thank you.
+nginr stands on the shoulders of [nginx](https://nginx.org), [Caddy](https://caddyserver.com), [Pingora](https://github.com/cloudflare/pingora), [Traefik](https://github.com/traefik/traefik), [LiteLLM](https://github.com/BerriAI/litellm) and [agentgateway](https://github.com/agentgateway/agentgateway). Their code and their users taught us what to build. Thank you.
 
 ## License
 
