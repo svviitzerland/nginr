@@ -92,8 +92,14 @@ impl App {
             Some("internal") => Tls::Internal,
             Some(o) => return Err(format!("tls is off or internal, not {o}")),
         };
+        // more names of a site without TLS have none either
+        let plain = all.iter().all(|h| h.starts_with("http://"));
+        let also = split(&also).into_iter().map(|h| match plain {
+            true if !h.contains("://") => format!("http://{h}"),
+            _ => h,
+        });
         let mut out = Vec::new();
-        for h in all.into_iter().chain(split(&also)) {
+        for h in all.into_iter().chain(also) {
             let a = parse_address(&h)?;
             let name = a.host.strip_prefix("*.").unwrap_or(&a.host);
             if a.tcp || a.udp || name.is_empty() || !crate::http::valid_host(name.as_bytes()) {
