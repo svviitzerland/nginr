@@ -20,16 +20,16 @@ nginr ai list               # what there is and whether it works
 
 In a container it is `docker exec -it nginr nginr ai add anthropic`.
 
-Your app needs the address, its key and the name of a model.
+Your app needs the address, the name of a model and its key, which `nginr ai key web` shows once.
 
 ```sh
 # whatever uses the OpenAI SDK
 export OPENAI_BASE_URL=https://ai.example.com/v1
-export OPENAI_API_KEY=nginr-...
+export OPENAI_API_KEY=<your AI key>
 
 # whatever uses the Anthropic SDK
 export ANTHROPIC_BASE_URL=https://ai.example.com
-export ANTHROPIC_API_KEY=nginr-...
+export ANTHROPIC_API_KEY=<your AI key>
 ```
 
 Every model of a provider you added is there as `<provider>/<model>`, such as `anthropic/claude-opus-5-6` or `openrouter/openai/gpt-4o`. nginr does not guess. With a name alone the app is told which ones there are, because the same model can have another price somewhere else.

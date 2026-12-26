@@ -19,7 +19,7 @@ You install [nginr on both machines](install.md), and `cloud.example.com` points
 2. **On the machine with your app** run that command with the port of the app:
 
    ```sh
-   export NGINR_TUNNEL_KEY=<the key>
+   export NGINR_TUNNEL_KEY=<your tunnel key>
    nginr tunnel cloud.example.com --to localhost:8080
    ```
 
@@ -29,11 +29,11 @@ If you lost the key, run `nginr tunnel remove cloud.example.com` and add it agai
 
 ### In the Nginrfile
 
-The same without `nginr tunnel add`, for example to add a login or limits. Make a key with `openssl rand -hex 32`, write it into the Nginrfile and run `nginr reload`:
+The same without `nginr tunnel add`, for example to add a login or limits. Make a key with `openssl rand -hex 32`, put it in the place of `<your tunnel key>` and run `nginr reload`:
 
 ```nginr
 {
-	tunnel cloud 0123456789abcdef0123456789abcdef
+	tunnel cloud <your tunnel key>
 }
 
 cloud.example.com {
@@ -41,7 +41,7 @@ cloud.example.com {
 }
 ```
 
-Use your own key. To keep it out of the file, write `{$TUNNEL_KEY}` and set it in the environment of nginr. The other command is the same. The name of the tunnel is the first part of the address, and `--name` sets another one.
+To keep it out of the file, write `{$TUNNEL_KEY}` and set it in the environment of nginr. The other command is the same. The name of the tunnel is the first part of the address, and `--name` sets another one.
 
 ### Start it with the machine
 
@@ -50,7 +50,7 @@ Put this into `/etc/systemd/system/nginr-tunnel.service` and run `sudo systemctl
 ```ini
 [Service]
 ExecStart=/usr/local/bin/nginr tunnel cloud.example.com --to localhost:8080
-Environment=NGINR_TUNNEL_KEY=<the key>
+Environment=NGINR_TUNNEL_KEY=<your tunnel key>
 Restart=always
 DynamicUser=yes
 
@@ -80,7 +80,7 @@ In the Nginrfile you choose the names, and all that a [`tcp/` or `udp/` site](ht
 
 ```nginr
 {
-	tunnel cloud 0123456789abcdef0123456789abcdef
+	tunnel cloud <your tunnel key>
 }
 
 tcp/:2222 {

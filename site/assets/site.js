@@ -53,6 +53,86 @@ window.nginrAt = document.currentScript.src;
 })();
 
 (() => {
+  // Keys in the examples are only places for one. Each is marked, and a line under the code
+  // says where the real one comes from.
+  const MADE = 'Made by `openssl rand -hex 32`, the same on both sides';
+  const YOURS = {
+    'your tunnel key': how => (how === 'Nginrfile' ? MADE : 'Shown once by `nginr tunnel add`'),
+    'your agent key': () => MADE,
+    'your AI key': () => 'Shown once by `nginr ai key web`',
+    'your password hash': () => 'Made from your password by `nginr hash-password`',
+  };
+  const VARIABLES = {
+    CF_TOKEN: 'An API token from your Cloudflare account',
+    HETZNER_TOKEN: 'An API token from your Hetzner account',
+    OPENAI_API_KEY: 'Your key from OpenAI',
+    BOT_TOKEN: 'What @BotFather on Telegram gives you',
+    CHAT_ID: 'The chat that gets the messages',
+    DISCORD_WEBHOOK: 'The webhook address from the settings of your channel',
+    CROWDSEC_KEY: 'What `cscli bouncers add nginr` shows',
+    TUNNEL_KEY: 'A key you made with `openssl rand -hex 32`',
+    ID: 'The client ID from where your users log in',
+    SECRET: 'The client secret from the same place',
+  };
+  const PLACE = /<(your [A-Za-z ]+)>|\{\$([A-Z_]+)\}/g;
+  const words = (to, text) => text.split('`').forEach((t, i) => {
+    const e = i % 2 ? document.createElement('code') : null;
+    if (e) e.textContent = t;
+    to.append(e || t);
+  });
+  window.secrets = (code, how) => {
+    const found = new Map();
+    const walk = document.createTreeWalker(code, NodeFilter.SHOW_TEXT);
+    const all = [];
+    while (walk.nextNode()) all.push(walk.currentNode);
+    all.forEach(n => {
+      const parts = [];
+      let at = 0;
+      for (const m of n.data.matchAll(PLACE)) {
+        const says = m[1] ? YOURS[m[1]]?.(how) : VARIABLES[m[2]] && `${VARIABLES[m[2]]}. Set it as a variable where nginr runs`;
+        if (!says) continue;
+        const e = document.createElement('span');
+        e.className = 'fill';
+        e.textContent = m[0];
+        parts.push(n.data.slice(at, m.index), e);
+        at = m.index + m[0].length;
+        found.set(m[0], says);
+      }
+      if (parts.length) n.replaceWith(...parts, n.data.slice(at));
+    });
+    if (!found.size) return null;
+    const from = document.createElement('div');
+    from.className = 'whence';
+    found.forEach((says, what) => {
+      const p = document.createElement('p');
+      const b = document.createElement('b');
+      b.textContent = what.replace(/[<>{}$]/g, '').replace(/^y/, 'Y');
+      p.append(b);
+      words(p, says);
+      from.append(p);
+    });
+    return from;
+  };
+  window.copied = (b, code) => {
+    const open = [...code.querySelectorAll('.fill')];
+    const mine = open.find(f => f.textContent.startsWith('<'));
+    b.textContent = mine ? `Copied, now put in ${mine.textContent.slice(1, -1)}` : 'Copied';
+    b.classList.add('done');
+    open.forEach(f => f.classList.add('look'));
+    clearTimeout(b.wait);
+    b.wait = setTimeout(() => {
+      b.textContent = 'Copy';
+      b.classList.remove('done');
+      open.forEach(f => f.classList.remove('look'));
+    }, mine ? 3500 : 1400);
+  };
+  document.querySelectorAll('.prose pre').forEach(pre => {
+    const from = window.secrets(pre.querySelector('code'), pre.closest('[data-how]')?.dataset.how);
+    if (!from) return;
+    pre.classList.add('asks');
+    pre.after(from);
+  });
+
   // copy buttons: on command lines and on every docs code block
   document.querySelectorAll('.prose pre').forEach(pre => {
     const b = document.createElement('button');
@@ -66,11 +146,7 @@ window.nginrAt = document.currentScript.src;
     if (!b) return;
     const code = b.parentElement.querySelector('code');
     if (!code || !navigator.clipboard) return;
-    navigator.clipboard.writeText(code.innerText.trim()).then(() => {
-      b.textContent = 'Copied';
-      b.classList.add('done');
-      setTimeout(() => { b.textContent = 'Copy'; b.classList.remove('done'); }, 1400);
-    });
+    navigator.clipboard.writeText(code.innerText.trim()).then(() => window.copied(b, code));
   });
 
   // docs: section menu on small screens
@@ -386,7 +462,7 @@ window.remember = async (url, pick = x => x) => {
   // what somebody reads there, with a space between the blocks
   const text = (e, without) => {
     const c = e.cloneNode(true);
-    c.querySelectorAll(`${without}, .flag, .copy, .how, .by`).forEach(x => x.remove());
+    c.querySelectorAll(`${without}, .flag, .copy, .how, .by, .whence`).forEach(x => x.remove());
     c.querySelectorAll('p, li, pre, td, th, h3').forEach(x => x.append(' '));
     return flat(c);
   };

@@ -142,7 +142,7 @@ Point your app at nginr. It keeps the SDK it has.
 
 ```sh
 export OPENAI_BASE_URL=https://ai.example.com/v1
-export OPENAI_API_KEY=nginr-...
+export OPENAI_API_KEY=<your AI key>
 ```
 
 The real keys stay on the server, and each app gets its own, with a limit if you want one. An app made for OpenAI can use Claude and the other way round. If one model is down, the next one answers. [How it works](docs/ai.md)

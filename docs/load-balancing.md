@@ -58,7 +58,7 @@ Without this only the nginr server needs nginr, and `smart` works as well.
 2. **On each app server** [install nginr](install.md) and start the agent:
 
    ```sh
-   NGINR_AGENT_KEY=<the key> nginr agent
+   NGINR_AGENT_KEY=<your agent key> nginr agent
    ```
 
 3. **On the nginr server** write the key into the Nginrfile and run `nginr reload`:
@@ -66,7 +66,7 @@ Without this only the nginr server needs nginr, and `smart` works as well.
    ```
    reverse_proxy 10.0.0.11:3000 10.0.0.12:3000 {
    	lb_policy smart {
-   		agent <the key>
+   		agent <your agent key>
    	}
    }
    ```
@@ -80,7 +80,7 @@ To start the agent with the machine, stop the one from step 2, put this into `/e
 ```ini
 [Service]
 ExecStart=/usr/local/bin/nginr agent
-Environment=NGINR_AGENT_KEY=<the key>
+Environment=NGINR_AGENT_KEY=<your agent key>
 Restart=always
 DynamicUser=yes
 

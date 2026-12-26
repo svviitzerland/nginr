@@ -96,7 +96,7 @@ nginr ai key web             # generates a key for one app
 nginr ai model smart anthropic/claude-opus-5-6 ollama/qwen3     # the second answers when the first is down
 ```
 
-An app needs two variables. With the OpenAI SDK they are `OPENAI_BASE_URL=https://ai.example.com/v1` and `OPENAI_API_KEY=nginr-...`. With the Anthropic SDK they are `ANTHROPIC_BASE_URL=https://ai.example.com` and `ANTHROPIC_API_KEY=nginr-...`. A model is called `<provider>/<model>`, or by a name made with `nginr ai model`. Either SDK can chat with every model. `nginr ai list` shows which models there are.
+An app needs two variables. With the OpenAI SDK they are `OPENAI_BASE_URL=https://ai.example.com/v1` and `OPENAI_API_KEY=<your AI key>`. With the Anthropic SDK they are `ANTHROPIC_BASE_URL=https://ai.example.com` and `ANTHROPIC_API_KEY=<your AI key>`. A model is called `<provider>/<model>`, or by a name made with `nginr ai model`. Either SDK can chat with every model. `nginr ai list` shows which models there are.
 
 ## Docs
 

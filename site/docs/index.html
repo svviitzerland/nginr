@@ -274,18 +274,18 @@ reverse_proxy unix//run/app.sock</code></pre>
 <p>On the server:</p>
 <pre><code>nginr tunnel add cloud.example.com</code></pre>
 <p>It shows a key and the command for the machine with your app:</p>
-<pre><code>export NGINR_TUNNEL_KEY=&lt;the key&gt;
+<pre><code>export NGINR_TUNNEL_KEY=&lt;your tunnel key&gt;
 nginr tunnel cloud.example.com --to localhost:8080</code></pre>
 </div><div data-how="Nginrfile"><p class="by"><b>In the Nginrfile</b></p>
-<p>Make a key with <code>openssl rand -hex 32</code> and write it down on the server:</p>
+<p>Make a key with <code>openssl rand -hex 32</code> and write it into the Nginrfile on the server:</p>
 <pre><code>{
-	tunnel cloud {$TUNNEL_KEY}
+	tunnel cloud &lt;your tunnel key&gt;
 }
 cloud.example.com {
 	reverse_proxy tunnel/cloud
 }</code></pre>
 <p>On the machine with your app:</p>
-<pre><code>export NGINR_TUNNEL_KEY=&lt;the key&gt;
+<pre><code>export NGINR_TUNNEL_KEY=&lt;your tunnel key&gt;
 nginr tunnel cloud.example.com --to localhost:8080</code></pre>
 </div></div>
 <details id="tunnel-tcp-and-udp"><summary>SSH, databases and games</summary>
@@ -478,11 +478,11 @@ respond /health "ok" 200</code></pre>
 <p>On the nginr server:</p>
 <pre><code>reverse_proxy 10.0.0.11:3000 10.0.0.12:3000 {
 	lb_policy smart {
-		agent &lt;the key&gt;
+		agent &lt;your agent key&gt;
 	}
 }</code></pre>
 <p>On each app server:</p>
-<pre><code>NGINR_AGENT_KEY=&lt;the key&gt; nginr agent</code></pre>
+<pre><code>NGINR_AGENT_KEY=&lt;your agent key&gt; nginr agent</code></pre>
 <p>The agent answers on UDP port 7401 and only to who has the key. Without an answer <code>smart</code> goes on without it.</p>
 </details>
 <details id="load-balancing-when-one-does-not-answer"><summary>When one does not answer</summary>
@@ -796,7 +796,7 @@ networks:
 deny all
 
 basic_auth /admin/* {
-	alice $2b$12$...        # nginr hash-password
+	alice &lt;your password hash&gt;
 }
 
 rate_limit 100r/s burst 50
@@ -1008,10 +1008,10 @@ nginr ai list               # what there is and whether it works</code></pre>
 <details id="ai-use-it-in-your-app"><summary>Use it in your app</summary>
 <p>It works with the SDK of OpenAI and with that of Anthropic, and either one can use every model.</p>
 <pre><code>export OPENAI_BASE_URL=https://ai.example.com/v1
-export OPENAI_API_KEY=nginr-...
+export OPENAI_API_KEY=&lt;your AI key&gt;
 
 export ANTHROPIC_BASE_URL=https://ai.example.com
-export ANTHROPIC_API_KEY=nginr-...</code></pre>
+export ANTHROPIC_API_KEY=&lt;your AI key&gt;</code></pre>
 <p>A model is <code>&lt;provider&gt;/&lt;model&gt;</code>, such as <code>anthropic/claude-opus-5-6</code> or <code>ollama/qwen3</code>.</p>
 </details>
 <details id="ai-providers-it-knows"><summary>Providers it knows</summary>

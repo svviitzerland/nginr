@@ -37,8 +37,8 @@
     Nginrfile: [INSTALL, dns('ai.example.com'), site('ai.example.com {\n\tai\n}', 'ai'), RUN, ...rest],
   });
   const app = model => ['Tell your app', [
-    ['Terminal', `export OPENAI_BASE_URL=https://ai.example.com/v1\nexport OPENAI_API_KEY=nginr-...\n\n# the model to ask for\n${model}`],
-    ['Terminal', `export ANTHROPIC_BASE_URL=https://ai.example.com\nexport ANTHROPIC_API_KEY=nginr-...\n\n# the model to ask for\n${model}`],
+    ['Terminal', `export OPENAI_BASE_URL=https://ai.example.com/v1\nexport OPENAI_API_KEY=<your AI key>\n\n# the model to ask for\n${model}`],
+    ['Terminal', `export ANTHROPIC_BASE_URL=https://ai.example.com\nexport ANTHROPIC_API_KEY=<your AI key>\n\n# the model to ask for\n${model}`],
   ], ['OpenAI SDK', 'Anthropic SDK']];
 
   // the last word of each says on which machine it is done
@@ -139,15 +139,15 @@
             [...dns('app.example.com'), null, SERVER],
             [...RUN, null, SERVER],
             [...add('Add the tunnel', 'nginr tunnel add app.example.com'), null, SERVER],
-            ['Run what it shows you', [['Terminal', 'export NGINR_TUNNEL_KEY=<the key>\nnginr tunnel app.example.com --to localhost:3000', ['nginr tunnel']]], null, HOME],
+            ['Run what it shows you', [['Terminal', 'export NGINR_TUNNEL_KEY=<your tunnel key>\nnginr tunnel app.example.com --to localhost:3000', ['nginr tunnel']]], null, HOME],
           ],
           Nginrfile: [
             [...INSTALL, null, BOTH],
             [...dns('app.example.com'), null, SERVER],
             ['Make a key', [['Terminal', 'openssl rand -hex 32']], null, SERVER],
-            ['Write the Nginrfile', [['Nginrfile', '{\n\ttunnel app <the key>\n}\n\napp.example.com {\n\treverse_proxy tunnel/app\n}', ['tunnel', 'reverse_proxy']]], null, SERVER],
+            ['Write the Nginrfile', [['Nginrfile', '{\n\ttunnel app <your tunnel key>\n}\n\napp.example.com {\n\treverse_proxy tunnel/app\n}', ['tunnel', 'reverse_proxy']]], null, SERVER],
             [...RUN, null, SERVER],
-            ['Connect your app', [['Terminal', 'export NGINR_TUNNEL_KEY=<the key>\nnginr tunnel app.example.com --to localhost:3000', ['nginr tunnel']]], null, HOME],
+            ['Connect your app', [['Terminal', 'export NGINR_TUNNEL_KEY=<your tunnel key>\nnginr tunnel app.example.com --to localhost:3000', ['nginr tunnel']]], null, HOME],
           ],
         },
       },
@@ -188,8 +188,8 @@
   ];
   const AGENT = [
     ['Make a key', [['Terminal', 'openssl rand -hex 32']], null, FRONT],
-    ['Install nginr, start the agent', [['Terminal', `${INSTALL[1][0][1]}\n\nNGINR_AGENT_KEY=<the key> nginr agent`, ['NGINR_AGENT_KEY=<the key>']]], null, APPS],
-    ['Write the key into the Nginrfile', [['Nginrfile', 'app.example.com {\n\treverse_proxy 10.0.0.11:3000 10.0.0.12:3000 {\n\t\tlb_policy smart {\n\t\t\tagent <the key>\n\t\t}\n\t}\n}', ['agent']]], null, FRONT],
+    ['Install nginr, start the agent', [['Terminal', `${INSTALL[1][0][1]}\n\nNGINR_AGENT_KEY=<your agent key> nginr agent`, ['NGINR_AGENT_KEY=<your agent key>']]], null, APPS],
+    ['Write the key into the Nginrfile', [['Nginrfile', 'app.example.com {\n\treverse_proxy 10.0.0.11:3000 10.0.0.12:3000 {\n\t\tlb_policy smart {\n\t\t\tagent <your agent key>\n\t\t}\n\t}\n}', ['agent']]], null, FRONT],
     ['Let only nginr ask the agent', [['Terminal', '# 10.0.0.2 is the nginr server\nsudo ufw allow from 10.0.0.2 \\\n  to any port 7401 proto udp']], null, APPS],
   ];
 
@@ -200,7 +200,7 @@
       code.append(hot.some(h => `${l.trim()} `.startsWith(`${h} `) || l.includes(`nginr.${h}`) || l.includes(`nginr/${h}`)) ? make('span', 'k', l) : l.startsWith('#') ? make('span', 'c', l) : l);
     });
   };
-  const cards = (to, steps, moved) => {
+  const cards = (to, steps, moved, how) => {
     const before = [...to.children].map(b => b.textContent);
     to.replaceChildren();
     steps.forEach(([title, files, names, where], i) => {
@@ -221,16 +221,15 @@
       file.append(top, pre);
       copy.addEventListener('click', e => {
         e.stopPropagation();
-        navigator.clipboard?.writeText(code.textContent).then(() => {
-          copy.textContent = 'Copied';
-          copy.classList.add('done');
-          setTimeout(() => { copy.textContent = 'Copy'; copy.classList.remove('done'); }, 1400);
-        });
+        navigator.clipboard?.writeText(code.textContent).then(() => window.copied(copy, code));
       });
       const put = n => {
         const [f, text, hot] = files[n];
         name.textContent = f;
         paint(code, text, hot);
+        $('.whence', file)?.remove();
+        const from = window.secrets(code, how);
+        if (from) file.append(from);
       };
       paper.append(file);
       if (names) {
@@ -595,12 +594,12 @@
     const names = Object.keys(use.how);
     const pill = window.choice(names, 'How to set it up', n => {
       try { localStorage.setItem('nginr how', n); } catch { /* storage is off */ }
-      cards(steps, use.how[n], true);
+      cards(steps, use.how[n], true, n);
     });
     row.replaceChildren(title, pill);
     const now = window.chosen(names);
     pill.set(now);
-    cards(steps, use.how[now]);
+    cards(steps, use.how[now], false, now);
   };
 
   const ways = [...document.querySelectorAll('[data-way]')];
