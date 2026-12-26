@@ -133,6 +133,15 @@ impl Template {
         self.parts.iter().any(|p| matches!(p, Part::Var(Var::User)))
     }
 
+    /// Whether this tells visitors apart by a cookie.
+    pub fn uses_cookie(&self) -> bool {
+        self.parts.iter().any(|p| match p {
+            Part::Var(Var::Cookie(_)) => true,
+            Part::Var(Var::Header(h)) => *h == http::header::COOKIE,
+            _ => false,
+        })
+    }
+
     pub fn raw(&self) -> &str {
         &self.raw
     }

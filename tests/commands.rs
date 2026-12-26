@@ -337,3 +337,26 @@ fn client_certificates_come_along_from_nginx() {
         }
     }
 }
+
+/// What a config warns about is said before the server runs, and by `validate`.
+#[test]
+fn a_config_says_what_is_odd() {
+    let dir = tempfile::tempdir().unwrap();
+    let p = free_port();
+    let file = dir.path().join("Nginrfile");
+    let site = format!("http://localhost:{p} {{\n\trespond a\n}}\n");
+    std::fs::write(&file, format!("{{\n\tadmin off\n}}\n{site}{site}")).unwrap();
+    let file = file.to_str().unwrap();
+    let (code, _, err) = run(&["validate", "--config", file], "", dir.path());
+    assert!(code == 0 && err.contains("another site has"), "{err}");
+
+    let mut c = common::nginr();
+    c.args(["run", "--config", file])
+        .env("NGINR_DATA", dir.path());
+    c.stdin(Stdio::null()).stdout(Stdio::null());
+    let mut server = Running(c.stderr(Stdio::piped()).start());
+    let mut said = String::new();
+    let err = server.0.stderr.take().unwrap();
+    std::io::BufRead::read_line(&mut std::io::BufReader::new(err), &mut said).unwrap();
+    assert!(said.contains("another site has"), "{said}");
+}

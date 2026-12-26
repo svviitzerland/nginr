@@ -1,0 +1,236 @@
+{
+  "repo_notes": [
+    {
+      "content": "Take facts from docs/ and site/docs/index.html first, then from the comments at the top of each file in src/. Those are kept up to date. Do not fill gaps with what other servers do. If the code does not show a feature, do not describe it."
+    },
+    {
+      "content": "Copy config examples from docs/, docker/ and site/docs/index.html as they are. Do not write new ones and do not shorten them. A directive exists only if the code reads it."
+    },
+    {
+      "content": "Say that these are experimental, on every page that describes them: Kubernetes, Docker Swarm, Nomad, the `apps` list and `resolve`, `lb_policy smart` and `nginr agent`, the egress proxy, and plugins. The AI gateway, the web interface and Docker labels are not experimental."
+    },
+    {
+      "content": "Do not say that something is certified, compliant, guaranteed or fully compatible. Take numbers about speed and memory only from docs/benchmarks.md and say where they come from."
+    },
+    {
+      "content": "HTTP/3 is off until `servers { protocols h1 h2 h3 }` turns it on. The default `lb_policy` is `round_robin`."
+    }
+  ],
+  "pages": [
+    {
+      "title": "Overview",
+      "purpose": "What nginr is, what it does and how the parts fit together. Start from README.md and docs/features.md."
+    },
+    {
+      "title": "Getting Started & Installation",
+      "purpose": "Install nginr with the script, a container, systemd or Cargo, and the first commands. Source is docs/install.md and docs/commands.md.",
+      "parent": "Overview",
+      "page_notes": [
+        {
+          "content": "`nginr file-server` listens on port 8080 of all addresses, not only on localhost. `--listen 127.0.0.1:8080` keeps it on the own machine."
+        },
+        {
+          "content": "Released programs are also built with a profile of real use (PGO, .github/scripts/build.sh). A plain `cargo build --release` works the same and is slower."
+        }
+      ]
+    },
+    {
+      "title": "Configuration (Nginrfile) & Migration",
+      "purpose": "The Nginrfile, how src/config reads it, and how to move from nginx, Caddy, Apache, Traefik, HAProxy and Nginx Proxy Manager. Source is docs/migrate/.",
+      "parent": "Overview",
+      "page_notes": [
+        {
+          "content": "Labels of Traefik are not read. docs/migrate/traefik.md shows which label of nginr takes the place of which one."
+        }
+      ]
+    },
+    {
+      "title": "Core Server & Network Engine",
+      "purpose": "The parent page for workers, the fast lane and the request pipeline."
+    },
+    {
+      "title": "Server Lifecycle, Workers & Zero-Downtime Upgrades",
+      "purpose": "Workers, sockets, reloads, draining and upgrades in src/server/.",
+      "parent": "Core Server & Network Engine"
+    },
+    {
+      "title": "Fast Lane & Protocol Engines (HTTP/1.1, HTTP/2, HTTP/3)",
+      "purpose": "The engines in src/fast/ and HTTP/3 in src/server/h3.rs and quic.rs.",
+      "parent": "Core Server & Network Engine"
+    },
+    {
+      "title": "HTTP Request Pipeline & Built-in Handlers",
+      "purpose": "The order of directives, matchers, placeholders and the handlers in src/http/.",
+      "parent": "Core Server & Network Engine",
+      "page_notes": [
+        {
+          "content": "The order of directives is the list ORDER in src/http/route.rs."
+        },
+        {
+          "content": "`cache` with only a `ttl` does not store the answer to a request that has a cookie, unless Cache-Control of the app allows it or the key names the cookie. See the section on the cache in site/docs/index.html."
+        }
+      ]
+    },
+    {
+      "title": "Proxying & Load Balancing",
+      "purpose": "The parent page for the reverse proxy, load balancing, TCP and UDP, PHP and the egress proxy."
+    },
+    {
+      "title": "Reverse Proxy & Fast Proxy Lane",
+      "purpose": "src/proxy/mod.rs, fast.rs, the connection pools, retries and tunnels.",
+      "parent": "Proxying & Load Balancing",
+      "page_notes": [
+        {
+          "content": "The directives are `lb_retries`, `lb_try_duration` and `lb_retry_on`. Names of fields in the code are not directives."
+        }
+      ]
+    },
+    {
+      "title": "Load Balancing & Upstream Health Checks",
+      "purpose": "The policies of `lb_policy`, what counts as down, and health checks. Source is docs/load-balancing.md.",
+      "parent": "Proxying & Load Balancing",
+      "page_notes": [
+        {
+          "content": "Without `lb_policy` it is `round_robin`."
+        },
+        {
+          "content": "Active health checks (`health_uri`, `health_interval`) are `active_health` in src/proxy/mod.rs. src/proxy/watch.rs does something else: it notices when a connection to an app has gone silent."
+        },
+        {
+          "content": "`smart` works without an agent. `nginr agent` is optional and adds CPU and memory of the app servers."
+        }
+      ]
+    },
+    {
+      "title": "Layer 4, FastCGI & Egress Proxying",
+      "purpose": "TCP and UDP sites, PHP-FPM, the PROXY protocol and the egress proxy. Source is docs/egress.md for the last one.",
+      "parent": "Proxying & Load Balancing"
+    },
+    {
+      "title": "Security, TLS & Access Control",
+      "purpose": "The parent page for certificates, the firewall, limits and logins. Source is docs/security.md.",
+      "page_notes": [
+        {
+          "content": "The order is allow and deny, ban, waf, challenge, rate_limit, limit_conn, basic_auth, forward_auth, then the app. `ban` comes before `waf`."
+        }
+      ]
+    },
+    {
+      "title": "TLS, ACME & Client Authentication (mTLS)",
+      "purpose": "Certificates, the internal CA, ACME with HTTP-01 and DNS-01, and client certificates in src/tls/.",
+      "parent": "Security, TLS & Access Control",
+      "page_notes": [
+        {
+          "content": "aws-lc-rs is used without its FIPS feature. Do not call nginr FIPS compliant."
+        },
+        {
+          "content": "For client certificates describe only what src/tls/client_auth.rs does, and nothing that rustls could do besides."
+        },
+        {
+          "content": "Nothing about a client certificate is sent to the app by itself. The config does that with placeholders such as `{tls_client_subject}` or `{tls_client_fingerprint}` in `header_up`."
+        },
+        {
+          "content": "The internal CA makes ECDSA keys, not RSA or Ed25519."
+        }
+      ]
+    },
+    {
+      "title": "WAF, Rate Limiting, IP Bans & Challenges",
+      "purpose": "waf, rate_limit, limit_conn, ban, challenge, countries and CrowdSec.",
+      "parent": "Security, TLS & Access Control",
+      "page_notes": [
+        {
+          "content": "`waf` refuses a request when its score reaches the threshold, 5 if not set."
+        },
+        {
+          "content": "`challenge` does not look for suspicious traffic. Every request its matcher fits has to solve it, except from addresses under `allow`."
+        },
+        {
+          "content": "`rate_limit` is a token bucket (`Rate` in src/limits.rs), not a sliding window. `PerIp`, which counts connections, uses locks in shards. The firewall uses neither."
+        },
+        {
+          "content": "`allow` for a path lets only those addresses in there, unless a `deny` for the same path stands beside it."
+        }
+      ]
+    },
+    {
+      "title": "Authentication & Forward Auth",
+      "purpose": "basic_auth, the kinds of password hashes, and forward_auth.",
+      "parent": "Security, TLS & Access Control"
+    },
+    {
+      "title": "AI Gateway & Extensibility",
+      "purpose": "The parent page for the AI gateway and plugins."
+    },
+    {
+      "title": "AI Gateway",
+      "purpose": "Providers, models, keys, limits, translation between APIs and streaming in src/ai/. Source is docs/ai.md.",
+      "parent": "AI Gateway & Extensibility"
+    },
+    {
+      "title": "WebAssembly Plugin System",
+      "purpose": "How plugins run and what they may do. Source is docs/plugins.md.",
+      "parent": "AI Gateway & Extensibility"
+    },
+    {
+      "title": "Service Discovery & Orchestration",
+      "purpose": "The parent page for Docker, Swarm, Nomad, Kubernetes and lists of apps. Source is docs/platforms/README.md."
+    },
+    {
+      "title": "Kubernetes Ingress & Gateway API",
+      "purpose": "src/kubernetes/ and charts/nginr. Source is docs/platforms/kubernetes.md.",
+      "parent": "Service Discovery & Orchestration",
+      "page_notes": [
+        {
+          "content": "Nearly all annotations of ingress-nginx work, not all. A path with server-snippet, auth-snippet, stream-snippet or modsecurity-snippet answers 503. configuration-snippet works as long as it only sets headers. ExtensionRef is not there yet."
+        }
+      ]
+    },
+    {
+      "title": "Docker, Swarm & Nomad Service Discovery",
+      "purpose": "Labels and tags in src/apps/. Source is docs/platforms/.",
+      "parent": "Service Discovery & Orchestration",
+      "page_notes": [
+        {
+          "content": "Show docker/swarm.yaml as it is. nginr does not get the Docker socket there. It asks a socket proxy that may only list, because whoever has the socket controls the whole Swarm."
+        },
+        {
+          "content": "A service in a Nomad job needs `provider = \"nomad\"`. Without it Nomad registers the service in Consul and nginr does not find it. Copy the example from docs/platforms/nomad.md."
+        }
+      ]
+    },
+    {
+      "title": "Operations, Observability & Testing",
+      "purpose": "The parent page for the admin API, logs, metrics and tests."
+    },
+    {
+      "title": "Admin API, CLI & Web UI",
+      "purpose": "The admin API, the commands, `nginr doctor` and the web interface. Source is docs/commands.md and docs/ui.md.",
+      "parent": "Operations, Observability & Testing"
+    },
+    {
+      "title": "Logging, Metrics & OpenTelemetry Tracing",
+      "purpose": "src/logging.rs, src/metrics.rs and src/otlp.rs.",
+      "parent": "Operations, Observability & Testing"
+    },
+    {
+      "title": "Testing, Fuzzing & CI/CD Pipelines",
+      "purpose": "The tests, the fuzz targets, and the workflows for CI and releases.",
+      "parent": "Operations, Observability & Testing",
+      "page_notes": [
+        {
+          "content": "The fuzz targets are the files in fuzz/fuzz_targets. There is none for QPACK alone. CI only checks that they still build, it does not run them."
+        }
+      ]
+    },
+    {
+      "title": "Glossary",
+      "purpose": "Terms and types that come up often, with the file where each one is.",
+      "page_notes": [
+        {
+          "content": "`HostRouter` and `CertPlan` are in src/config/build.rs. `Guard` in src/fast/mod.rs watches a connection for its time limit and for shutdown and has nothing to do with logins. `Pace` in the same file is the one timer of a connection."
+        }
+      ]
+    }
+  ]
+}

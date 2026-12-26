@@ -21,6 +21,8 @@ struct Rule {
     nets: IpSet,
     countries: Countries,
     all: bool,
+    /// An `allow` that no `deny` stands beside, so it is meant for those it lets in.
+    only: bool,
 }
 
 /// The `allow` and `deny` lines of one block, with nginx semantics: rules are checked in
@@ -28,16 +30,18 @@ struct Rule {
 /// admits only 10/8, `deny 10.0.0.5` + `allow 10.0.0.0/8` + `deny all` admits the rest of
 /// it. A nested block adds its own rules to those around it, it never lifts them.
 pub struct Access {
-    /// There is no `deny`, so the rules are meant for those they let in.
-    only: bool,
     rules: Vec<Rule>,
     by_country: bool,
 }
 
 impl Access {
-    pub fn build(nodes: &[(Option<Arc<MatcherSet>>, Node)], only: bool) -> Result<Access, String> {
+    /// `only` says for each rule, by its place, whether no `deny` stands beside it.
+    pub fn build(
+        nodes: &[(Option<Arc<MatcherSet>>, Node)],
+        only: impl Fn(usize) -> bool,
+    ) -> Result<Access, String> {
         let mut rules = Vec::new();
-        for (matcher, n) in nodes {
+        for (i, (matcher, n)) in nodes.iter().enumerate() {
             let usage = || {
                 format!(
                     "{}: {} needs an address, CIDR, 'all', 'file <path>' or 'country <codes>'",
@@ -74,14 +78,11 @@ impl Access {
                 nets: IpSet::new(&nets),
                 countries,
                 all,
+                only: n.name == "allow" && only(i),
             });
         }
         let by_country = rules.iter().any(|r| r.countries.asks());
-        Ok(Access {
-            rules,
-            only,
-            by_country,
-        })
+        Ok(Access { rules, by_country })
     }
 
     /// Whether the rules let `ip` in. `asked` says if a rule's matcher fits.
@@ -101,7 +102,7 @@ impl Access {
                     let at = || geo.map_or(Place::Nowhere, |g| g.place(ip));
                     r.countries.contain(*place.get_or_insert_with(at))
                 };
-            if (hit || self.only) && r.matcher.as_deref().is_none_or(&mut asked) {
+            if (hit || r.only) && r.matcher.as_deref().is_none_or(&mut asked) {
                 if hit {
                     return r.allow;
                 }

@@ -292,17 +292,26 @@ pub fn compile_block(nodes: &[Node], b: &mut BuildCtx, sorted: bool) -> Result<V
                     while i < items.len() && rule(&items[i]) {
                         i += 1;
                     }
-                    let rules = items[..i]
-                        .iter()
-                        .copied()
-                        .filter(rule)
+                    let list = || items[..i].iter().copied().filter(rule);
+                    // `allow /admin/* 10.0.0.0/8` keeps everyone else out of /admin, also
+                    // when a `deny` for something else is in the same block
+                    let place = |n: &Node| {
+                        let own = first_arg_is_matcher(n) && n.args[0] != "*";
+                        own.then(|| n.args[0].clone())
+                    };
+                    let only: Vec<bool> = list()
+                        .map(|n| {
+                            let at = place(n);
+                            !items
+                                .iter()
+                                .any(|d| d.name == "deny" && (at.is_none() || place(d) == at))
+                        })
+                        .collect();
+                    let rules = list()
                         .map(|n| n.no_block().and_then(|()| take_matcher(n, b)))
                         .collect::<Result<Vec<_>, _>>()?;
                     let by_path = rules.iter().any(|(m, _)| m.is_some());
-                    let handler: SharedHandler = Arc::new(Access::build(
-                        &rules,
-                        !items.iter().any(|n| n.name == "deny"),
-                    )?);
+                    let handler: SharedHandler = Arc::new(Access::build(&rules, |i| only[i])?);
                     if by_path && last_rewrite.is_some() {
                         again = Some(handler.clone());
                     }

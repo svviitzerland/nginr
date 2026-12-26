@@ -349,6 +349,31 @@ async fn access_rules_keep_their_order() {
     assert_eq!(get(d, "/").await, 200);
 }
 
+/// `allow` for a path keeps everyone else out of it, whatever else the block denies.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_allow_for_a_path_stays_closed() {
+    let (a, b, c, d) = (free_port(), free_port(), free_port(), free_port());
+    let _s = start(
+        "",
+        &format!(
+            ":{a} {{\n\tallow /admin/* 10.0.0.0/8\n\tdeny 203.0.113.7\n\trespond in\n}}\n\
+             :{b} {{\n\t@adm path /admin/*\n\tdeny /x/* all\n\tallow @adm 10.0.0.0/8\n\trespond in\n}}\n\
+             :{c} {{\n\tallow /admin/* 127.0.0.1\n\tdeny 203.0.113.7\n\trespond in\n}}\n\
+             :{d} {{\n\tdeny /admin/* 203.0.113.7\n\tallow /admin/* 10.0.0.0/8\n\tallow 10.0.0.0/8\n\trespond in\n}}\n"
+        ),
+    )
+    .await;
+    for p in [a, b] {
+        assert_eq!(get(p, "/admin/x").await, 403);
+        assert_eq!(get(p, "/").await, 200);
+    }
+    assert_eq!(get(b, "/x/y").await, 403);
+    assert_eq!(get(c, "/admin/x").await, 200);
+    // a `deny` for the same place, and one next to an `allow` for all: the rest gets in
+    assert_eq!(get(d, "/admin/x").await, 200);
+    assert_eq!(get(d, "/").await, 200);
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn dotfiles_are_not_served() {
     let d = site_files();
@@ -853,9 +878,36 @@ async fn the_cache_keeps_nothing_private() {
         let h = format!("Authorization: Basic {cred}\r\n");
         assert_eq!(text(user, "/", &h).await.1, name);
     }
-    // what is public is still cached
+    // a visitor with a cookie may be logged in, so that page is not for the next one
     assert_eq!(text(open, "/", "Cookie: first\r\n").await.1, "first");
-    assert_eq!(text(open, "/", "").await.1, "first");
+    assert_eq!(text(open, "/", "").await.1, "nobody");
+    // what everyone gets is still cached, and visitors with a cookie get it too
+    assert_eq!(text(open, "/", "Cookie: second\r\n").await.1, "nobody");
+
+    // the app says that it is for all, or the key tells visitors apart
+    let up = cookie_echo("Cache-Control: max-age=60\r\n").await;
+    let plain = cookie_echo("").await;
+    let (said, keyed) = (free_port(), free_port());
+    let _s = start(
+        "",
+        &format!(
+            ":{said} {{\n\tcache\n\treverse_proxy 127.0.0.1:{up}\n}}\n\
+             :{keyed} {{\n\tcache {{\n\t\tttl 5m\n\t\tkey {{uri}}{{cookie.id}}\n\t}}\n\treverse_proxy 127.0.0.1:{plain}\n}}\n"
+        ),
+    )
+    .await;
+    assert_eq!(text(said, "/", "Cookie: first\r\n").await.1, "first");
+    assert_eq!(text(said, "/", "").await.1, "first");
+    for (cookie, want) in [
+        ("id=1; n=1", "id=1; n=1"),
+        ("id=1; n=2", "id=1; n=1"),
+        ("id=2", "id=2"),
+    ] {
+        assert_eq!(
+            text(keyed, "/", &format!("Cookie: {cookie}\r\n")).await.1,
+            want
+        );
+    }
 }
 
 #[tokio::test(flavor = "multi_thread")]

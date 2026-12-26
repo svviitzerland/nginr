@@ -26,6 +26,7 @@
   <img alt="Rust" src="https://img.shields.io/badge/rust-2024-B7410E?logo=rust">
   <img alt="Status" src="https://img.shields.io/badge/status-early-555">
   <a href="https://rustyard.store/apps/nginr/"><img alt="Listed on Rustyard" src="https://rustyard.store/badge.svg"></a>
+  <a href="https://deepwiki.com/svviitzerland/nginr"><img alt="Ask DeepWiki" src="https://deepwiki.com/badge.svg"></a>
 </p>
 
 <p align="center">

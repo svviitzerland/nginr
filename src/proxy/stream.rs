@@ -136,7 +136,8 @@ pub(super) fn rules(directives: &[Node]) -> Result<Access, String> {
     let rule = |n: &&Node| matches!(n.name.as_str(), "allow" | "deny");
     let all = directives.iter().filter(rule);
     let all: Vec<_> = all.map(|n| (None, n.clone())).collect();
-    Access::build(&all, !all.iter().any(|(_, n)| n.name == "deny"))
+    let only = !all.iter().any(|(_, n)| n.name == "deny");
+    Access::build(&all, |_| only)
 }
 
 struct Route {

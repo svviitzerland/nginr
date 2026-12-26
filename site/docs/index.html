@@ -444,6 +444,9 @@ respond /health "ok" 200</code></pre>
 }
 reverse_proxy app:8080</code></pre>
 <p><code>Cache-Control</code> and <code>Expires</code> of your app count. Answers carry <code>X-Cache: HIT</code> or <code>MISS</code>.</p>
+<details id="cache-visitors-who-are-logged-in"><summary>Visitors who are logged in</summary>
+<p>The answer to a visitor with a cookie is only kept when your app says so, with <code>Cache-Control: max-age=60</code> for example. <code>ttl</code> alone is not enough, because that page may be for this visitor only. What is already kept goes to everyone. To keep pages per visitor, name the cookie in the key, as in <code>key {uri}{cookie.session}</code>.</p>
+</details>
 <details id="cache-when-many-ask-at-once"><summary>When many ask at once</summary>
 <p>One request gets the new answer while the others wait, at most 5 seconds. Event streams pass through as they come. So does an answer without a length that takes longer than 250 ms, and it is still kept if it ends. Formats like <code>application/x-ndjson</code> are only kept when the app says for how long.</p>
 </details>
@@ -655,6 +658,7 @@ request_body {
 </details>
 <details id="access-lists-of-addresses"><summary>Lists of addresses</summary>
 <p>The first rule that fits decides. A nested block can add rules but not lift the ones around it.</p>
+<p><code>allow /admin/* 10.0.0.0/8</code> keeps everyone else out of <code>/admin</code>. Only a <code>deny</code> for the same path changes that, then add <code>deny /admin/* all</code> at the end.</p>
 <p><code>deny file /etc/nginr/blocked.txt</code> reads a list with one address or network per line. <code>deny spamhaus-drop</code> uses one that a <a href="#plugins">plugin</a> keeps up to date.</p>
 </details>
 <details id="access-behind-a-cdn-or-a-load-balancer"><summary>Behind a CDN or a load balancer</summary>
@@ -743,7 +747,7 @@ reverse_proxy app:8080 {
 </details>
 <details id="waf-what-it-looks-at"><summary>What it looks at</summary>
 <p>The path, query, cookies, headers, form fields, JSON, XML and names of uploads. It knows SQL and NoSQL injection, XSS, command injection, path traversal, template injection, Log4Shell, XXE, metadata SSRF, probes for secret files and known scanners.</p>
-<p>What is inside uploaded files is not inspected, and neither are bodies sent as images, video or another binary type. So make sure your app checks the <code>Content-Type</code>. A long upload is checked part by part while it passes. A body nginr can not read counts as an attack.</p>
+<p>What is inside uploaded files is not inspected, and neither are bodies sent as images, video or another binary type, unless they turn out to be JSON. So make sure your app checks the <code>Content-Type</code>. A long upload is checked part by part while it passes. A body nginr can not read counts as an attack.</p>
 </details>
 <details id="waf-how-much-it-finds"><summary>How much it finds</summary>
 <div class="tscroll"><table><tr><th>Test set</th><th>Requests</th><th>Blocked</th></tr>
