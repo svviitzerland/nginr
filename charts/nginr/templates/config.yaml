@@ -27,11 +27,9 @@ data:
     		allow_external_names
     {{- end }}
     	}
-    {{- if .Values.service.http3 }}
     	servers {
-    		protocols h1 h2 h3
+    		protocols h1 h2 h2c{{ if .Values.service.http3 }} h3{{ end }}
     	}
-    {{- end }}
     {{- with .Values.config.global }}
     {{- . | trim | nindent 4 }}
     {{- end }}

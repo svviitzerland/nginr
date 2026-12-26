@@ -546,9 +546,14 @@ impl HostRouter {
                 HostPattern::Exact(e) => {
                     self.exact.entry(e.clone()).or_insert_with(|| site.clone());
                 }
-                HostPattern::Wildcard(_) => self.wildcard.push((h.clone(), site.clone())),
+                _ => self.wildcard.push((h.clone(), site.clone())),
             }
         }
+        // the one that says most comes first
+        self.wildcard.sort_by_key(|(h, _)| match h {
+            HostPattern::Deep(w) => (std::cmp::Reverse(w.len()), 1),
+            HostPattern::Wildcard(w) | HostPattern::Exact(w) => (std::cmp::Reverse(w.len()), 0),
+        });
     }
     pub fn route(&self, host: &str) -> Option<&Arc<Site>> {
         if let Some(s) = self.exact.get(host) {
@@ -566,6 +571,10 @@ impl HostRouter {
                 .wildcard
                 .iter()
                 .any(|(o, _)| matches!(o, HostPattern::Wildcard(o) if o == w)),
+            HostPattern::Deep(w) => self
+                .wildcard
+                .iter()
+                .any(|(o, _)| matches!(o, HostPattern::Deep(o) if o == w)),
         }
     }
     /// Whether every site passes all its requests on.
@@ -912,7 +921,9 @@ pub fn build(mut doc: Document, source: String) -> Result<Runtime, String> {
         // Group addresses into (port, tls) listeners.
         let mut per_listener: BTreeMap<(u16, bool), (Vec<HostPattern>, bool)> = BTreeMap::new();
         for a in &addrs {
-            let host = a.host.clone();
+            // written for the Gateway API, where a wildcard stands for any depth
+            let deep = a.host.strip_prefix("*").filter(|h| h.starts_with("*."));
+            let host = deep.unwrap_or(&a.host).to_string();
             let has_host = !host.is_empty() && host != "*";
             let mode = if a.scheme.is_none() && a.port == Some(global.http_port) && addrs.len() > 1
             {
@@ -1021,7 +1032,10 @@ pub fn build(mut doc: Document, source: String) -> Result<Runtime, String> {
                 ));
             }
             match has_host {
-                true => e.0.push(HostPattern::parse(&host)),
+                true => e.0.push(match deep {
+                    Some(h) => HostPattern::Deep(h[1..].to_ascii_lowercase()),
+                    None => HostPattern::parse(&host),
+                }),
                 false => e.1 = true,
             }
         }

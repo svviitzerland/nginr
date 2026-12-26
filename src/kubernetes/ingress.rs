@@ -240,16 +240,19 @@ impl Cors {
             }
         }
         let asks = vec![
-            from.clone(),
+            set("header", &["Origin"]),
             set("method", &["OPTIONS"]),
             set("header", &["Access-Control-Request-Method"]),
         ];
+        let preflight = [vec![from.clone()], asks.clone()].concat();
         vec![
             block("@cors", &[], vec![from]),
-            block("@preflight", &[], asks),
+            block("@preflight", &[], preflight),
+            block("@asks", &[], asks),
             block("header", &["@cors"], fields),
             block("header", &["@preflight"], before),
-            set("respond", &["@preflight", "204"]),
+            // the app is not asked, or it could allow what is not allowed here
+            set("respond", &["@asks", "204"]),
         ]
     }
 }
@@ -738,6 +741,7 @@ fn proxy(c: &Common, shares: &[Share]) -> Node {
         return super::nobody();
     }
     let mut opts = c.proxy.clone();
+    opts.push(super::steady());
     if weighted && !opts.iter().any(|o| o.name == "lb_policy") {
         opts.push(set("lb_policy", &["round_robin"]));
     }
@@ -964,9 +968,9 @@ impl One<'_> {
             }
         } else {
             match (exact, base) {
-                (true, b) => vec![set("path", &[b])],
+                (true, b) => vec![set("path_case", &[b])],
                 (_, "") => vec![],
-                (_, b) => vec![set("path", &[b, &below])],
+                (_, b) => vec![set("path_case", &[b, &below])],
             }
         };
 
@@ -997,7 +1001,8 @@ impl One<'_> {
             name: self.full.to_string(),
             host: host.clone(),
             port: None,
-            len: p.len(),
+            // `/a/` takes `/a` too, and an exact `/a` counts more
+            len: base.len().max(1),
             exact,
             rank,
             born: String::new(),

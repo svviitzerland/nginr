@@ -313,7 +313,9 @@ async fn https_beside_other_names() {
     ))
     .await;
     let https = format!("https://near.test:{port} {{\n\ttls internal\n\trespond near\n}}\n");
-    let tcp = format!("tcp/:{port} {{\n\tsni far.test {{\n\t\tproxy 127.0.0.1:{inner}\n\t}}\n}}\n");
+    let tcp = format!(
+        "tcp/:{port} {{\n\tsni far.test {{\n\t\tproxy 127.0.0.1:{inner}\n\t}}\n\tsni old.near.test {{\n\t\tclose\n\t}}\n}}\n"
+    );
     // everything for the others would leave nothing for HTTPS
     let all = format!("tcp/:{port} {{\n\tproxy 127.0.0.1:{inner}\n}}\n");
     for bad in [
@@ -337,15 +339,17 @@ async fn https_beside_other_names() {
                 assert_eq!(r.unwrap().text().await.unwrap(), want);
             }
         }
-        // a name that nobody has does not get the certificate of another
-        let c = reqwest::Client::builder()
-            .no_proxy()
-            .danger_accept_invalid_certs(true)
-            .resolve("no.test", ([127, 0, 0, 1], port).into())
-            .build()
-            .unwrap();
-        let r = c.get(format!("https://no.test:{port}/")).send().await;
-        assert!(r.is_err());
+        // a name that nobody has, or that is closed, does not get the certificate of another
+        for no in ["no.test", "old.near.test"] {
+            let c = reqwest::Client::builder()
+                .no_proxy()
+                .danger_accept_invalid_certs(true)
+                .resolve(no, ([127, 0, 0, 1], port).into())
+                .build()
+                .unwrap();
+            let r = c.get(format!("https://{no}:{port}/")).send().await;
+            assert!(r.is_err());
+        }
         // the hello comes in pieces
         let slow = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let at = slow.local_addr().unwrap();

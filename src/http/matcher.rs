@@ -80,6 +80,8 @@ pub enum HostPattern {
     Exact(String),
     /// `*.example.com` stored as `.example.com`
     Wildcard(String),
+    /// `**.example.com`, of any depth, stored in the same way.
+    Deep(String),
 }
 
 impl HostPattern {
@@ -88,6 +90,7 @@ impl HostPattern {
         match self {
             HostPattern::Exact(e) => e.clone(),
             HostPattern::Wildcard(w) => format!("*{w}"),
+            HostPattern::Deep(w) => format!("**{w}"),
         }
     }
     /// Whether there can be a host like that.
@@ -111,6 +114,7 @@ impl HostPattern {
                     && !host[..host.len() - suf.len()].contains('.')
                     && host.len() > suf.len()
             }
+            HostPattern::Deep(suf) => host.len() > suf.len() && host.ends_with(suf.as_str()),
         }
     }
 }
@@ -118,6 +122,9 @@ impl HostPattern {
 #[derive(Debug, Clone)]
 pub enum Cond {
     Path(Vec<PathPattern>),
+    /// Paths as they are written, large and small letters are not the same. With `*` at the
+    /// end what is below too.
+    PathCase(Vec<String>),
     /// The names its captures go by, as in `{re.name.1}`.
     PathRegexp(Vec<String>, Regex),
     Host(Vec<HostPattern>),
@@ -167,6 +174,7 @@ impl MatcherSet {
         for old in &mut self.conds {
             match (old, &c) {
                 (Cond::Path(a), Cond::Path(b)) => return a.extend(b.iter().cloned()),
+                (Cond::PathCase(a), Cond::PathCase(b)) => return a.extend(b.iter().cloned()),
                 (Cond::Host(a), Cond::Host(b)) => return a.extend(b.iter().cloned()),
                 (Cond::Method(a), Cond::Method(b)) => return a.extend(b.iter().cloned()),
                 (Cond::Query(a), Cond::Query(b)) => return a.extend(b.iter().cloned()),
@@ -235,6 +243,21 @@ fn parse_cond(name: &str, args: &[String], n: &Node) -> Result<Cond, String> {
                 ));
             }
             Cond::Path(args.iter().map(|a| PathPattern::parse(a)).collect())
+        }
+        "path_case" => {
+            need(1)?;
+            let odd = |a: &&String| {
+                let plain = a.strip_suffix('*').unwrap_or(a);
+                !a.starts_with('/') || plain.contains('*')
+            };
+            if let Some(a) = args.iter().find(odd) {
+                return Err(format!(
+                    "{}: '{a}' does not start with /, or has a * before its end",
+                    n.loc()
+                ));
+            }
+            let plain = |a: &String| super::canonical_path(a).into_owned();
+            Cond::PathCase(args.iter().map(plain).collect())
         }
         "path_regexp" => {
             need(1)?;
@@ -424,6 +447,13 @@ fn cond_matches(c: &Cond, req: &Req, ctx: &mut Ctx) -> bool {
             let path = super::canonical_path(req.uri().path());
             ps.iter().any(|p| p.matches(&path))
         }
+        Cond::PathCase(all) => {
+            let path = super::canonical_path(req.uri().path());
+            all.iter().any(|p| match p.strip_suffix('*') {
+                Some(p) => path.starts_with(p),
+                None => *path == **p,
+            })
+        }
         Cond::PathRegexp(cap, re) => {
             let raw = req.uri().path();
             let path = super::canonical_path(raw);
@@ -551,6 +581,9 @@ mod tests {
         assert!(HostPattern::parse("*.example.com").matches("a.example.com"));
         assert!(!HostPattern::parse("*.example.com").matches("a.b.example.com"));
         assert!(!HostPattern::parse("*.example.com").matches("example.com"));
+        let deep = HostPattern::Deep(".example.com".into());
+        assert!(deep.matches("a.example.com") && deep.matches("a.b.example.com"));
+        assert!(!deep.matches("example.com") && !deep.matches("aexample.com"));
     }
 
     #[test]

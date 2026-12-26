@@ -66,8 +66,7 @@ fn literal(v: &str) -> Result<String, String> {
     }
 }
 
-/// The names that both allow. `*.a.com` stands for any depth here, but nginr serves only one
-/// level of it.
+/// The names that both allow. `*.a.com` stands for any depth here.
 fn both(a: Option<&str>, b: Option<&str>) -> Option<Option<String>> {
     let covers = |w: &str, h: &str| w.strip_prefix('*').is_some_and(|e| h.ends_with(e));
     match (a, b) {
@@ -327,6 +326,7 @@ fn pods(b: &Backends, scheme: &str, mut opts: Vec<Node>, name: &str) -> Option<N
     if ups.is_empty() {
         return None;
     }
+    opts.push(super::steady());
     if weighted {
         opts.push(set("lb_policy", &["round_robin"]));
     }
@@ -393,8 +393,8 @@ fn matches(kind: Kind, m: &Value) -> Result<Match, String> {
             ("", m) => out
                 .conds
                 .push(set("path_regexp", &[&format!("^/[^/]+/{m}$")])),
-            (s, "") => out.conds.push(set("path", &[&format!("/{s}/*")])),
-            (s, m) => out.conds.push(set("path", &[&format!("/{s}/{m}")])),
+            (s, "") => out.conds.push(set("path_case", &[&format!("/{s}/*")])),
+            (s, m) => out.conds.push(set("path_case", &[&format!("/{s}/{m}")])),
         }
         out.exact = !service.is_empty() && !method.is_empty();
         out.len = 1 + service.len() * 100 + method.len();
@@ -406,12 +406,15 @@ fn matches(kind: Kind, m: &Value) -> Result<Match, String> {
         match how {
             "Exact" => {
                 out.exact = true;
-                out.conds.push(set("path", &[p]));
+                out.conds.push(set("path_case", &[p]));
             }
             "PathPrefix" => {
                 let base = p.trim_end_matches('/');
+                // `/a/` takes `/a` too, and an exact `/a` counts more
+                out.len = base.len().max(1);
                 if !base.is_empty() {
-                    out.conds.push(set("path", &[base, &format!("{base}/*")]));
+                    out.conds
+                        .push(set("path_case", &[base, &format!("{base}/*")]));
                 }
             }
             "RegularExpression" => {
@@ -616,7 +619,10 @@ fn http(
             }
             out.push(Rule {
                 name: format!("{}/{}", r.key.0, r.key.1),
-                host: host.map(str::to_string),
+                host: host.map(|h| match h.starts_with("*.") {
+                    true => format!("*{h}"),
+                    false => h.to_string(),
+                }),
                 port: Some(l.port),
                 len: m1.len,
                 exact: m1.exact,

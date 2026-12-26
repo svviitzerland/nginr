@@ -1180,6 +1180,51 @@ async fn automatic_https() {
     }
 }
 
+/// Paths as Kubernetes means them, and names of any depth.
+#[tokio::test(flavor = "multi_thread")]
+async fn large_and_small_letters() {
+    for lane in LANES {
+        let port = free_port();
+        let _s = start(
+            "\tauto_https off",
+            &format!(
+                "http://**.b.localhost:{port} {{\n\trespond deep\n}}\nhttp://*.c.b.localhost:{port} {{\n\trespond one\n}}\nhttp://localhost:{port} {{\n{lane}\t@a path_case /App /Low/*\n\theader X-To {{orig_uri_escaped}}\n\trespond @a yes\n\trespond no\n}}\n"
+            ),
+        )
+        .await;
+        let c = client();
+        let ask = async |host: &str, path: &str| {
+            let r = c.get(format!("http://{host}:{port}{path}")).send().await;
+            let r = r.unwrap();
+            let to = r
+                .headers()
+                .get("x-to")
+                .map(|v| v.to_str().unwrap().to_string());
+            (r.text().await.unwrap(), to)
+        };
+        for (path, want) in [
+            ("/App", "yes"),
+            ("/%41pp", "yes"),
+            ("/app", "no"),
+            ("/App/x", "no"),
+            ("/Low/x", "yes"),
+            ("/low/x", "no"),
+        ] {
+            assert_eq!(ask("localhost", path).await.0, want, "{path}");
+        }
+        let to = ask("localhost", "/App?a=1&b=2").await.1;
+        assert_eq!(to.unwrap(), "%2FApp%3Fa%3D1%26b%3D2");
+        for (host, want) in [
+            ("x.b.localhost", "deep"),
+            ("x.y.b.localhost", "deep"),
+            ("x.c.b.localhost", "one"),
+            ("x.y.c.b.localhost", "deep"),
+        ] {
+            assert_eq!(ask(host, "/").await.0, want, "{host}");
+        }
+    }
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn the_name_of_the_server() {
     let app = App::new("a").await;

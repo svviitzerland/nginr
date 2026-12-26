@@ -154,7 +154,7 @@ nginr fmt --overwrite</code></pre>
 
 	file_server
 }</code></pre>
-<p>Matchers: <code>path</code>, <code>path_regexp</code>, <code>host</code>, <code>method</code>, <code>header</code>, <code>header_regexp</code>, <code>query</code>, <code>remote_ip</code>, <code>client_ip</code>, <a href="#countries"><code>country</code></a>, <code>protocol</code> and <code>not</code>.</p>
+<p>Matchers: <code>path</code>, <code>path_case</code> where capital letters count, <code>path_regexp</code>, <code>host</code>, <code>method</code>, <code>header</code>, <code>header_regexp</code>, <code>query</code>, <code>remote_ip</code>, <code>client_ip</code>, <a href="#countries"><code>country</code></a>, <code>protocol</code> and <code>not</code>.</p>
 <p>Paths are compared after decoding. <code>/%61dmin</code>, <code>//admin</code> and <code>/x/../admin</code> all match <code>/admin</code>, so a rule can not be dodged by spelling a path another way. The upstream still gets the path as it was sent. <code>/..;/</code>, which some app servers read as <code>/../</code>, is refused with a 400.</p>
 <h3>handle and handle_path</h3>
 <p><code>handle</code> blocks are exclusive. The most specific one wins. <code>handle_path</code> also strips the matched prefix.</p>
@@ -343,7 +343,7 @@ reverse_proxy app:8080</code></pre>
 	proxy 127.0.0.1:8443
 }</code></pre>
 <p>The last <code>proxy</code> takes all other names and clients without TLS. Leave it out and they are turned away. Postgres asks for TLS in its own way first, so it needs <code>sslnegotiation=direct</code> in the client.</p>
-<p>Your own HTTPS sites can use the same port. Leave out the last <code>proxy</code>, and every name without <code>sni</code> goes to them. A name that none of your sites has is closed.</p>
+<p>Your own HTTPS sites can use the same port. Leave out the last <code>proxy</code>, and every name without <code>sni</code> goes to them. A name that none of your sites has is closed, and <code>sni old.example.com { close }</code> closes one yourself.</p>
 <h3>UDP</h3>
 <p>For DNS, game servers, WireGuard or syslog.</p>
 <pre><code>udp/:53 {

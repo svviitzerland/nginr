@@ -456,6 +456,12 @@ fn block(name: &str, args: &[&str], inner: Vec<Node>) -> Node {
     node(name, args, Some(inner))
 }
 
+/// The cluster says which pods are well. Without this one slow answer would send everybody
+/// to the others for ten seconds, also away from what a weight says.
+fn steady() -> Node {
+    set("max_fails", &["0"])
+}
+
 fn nobody() -> Node {
     set("respond", &["*", "no pod is ready", "503"])
 }
@@ -1177,6 +1183,17 @@ fn since(new: &mut Value, old: &Value, now: &str) -> bool {
     }
 }
 
+/// Others may have something to say in the same place.
+fn theirs(new: &mut Value, old: &Value) {
+    if let Some(ours) = new.get_mut("conditions").and_then(Value::as_array_mut) {
+        for c in old["conditions"].as_array().into_iter().flatten() {
+            if !ours.iter().any(|o| o["type"] == c["type"]) {
+                ours.push(c.clone());
+            }
+        }
+    }
+}
+
 /// Write what the objects say about themselves, where it changed. False if that did not
 /// work. After the first failure it is `silent` until it works again.
 async fn publish(sh: &Shared, status: Vec<gateway::Status>, silent: &mut bool) -> bool {
@@ -1193,13 +1210,12 @@ async fn publish(sh: &Shared, status: Vec<gateway::Status>, silent: &mut bool) -
             let Some(v) = c.get(kind, &ns, &name) else {
                 continue;
             };
-            // others may have something to say there too
-            if let Some(ours) = new.get_mut("conditions").and_then(Value::as_array_mut) {
-                let all = v["status"]["conditions"].as_array().into_iter().flatten();
-                for c in all {
-                    if !ours.iter().any(|o| o["type"] == c["type"]) {
-                        ours.push(c.clone());
-                    }
+            theirs(&mut new, &v["status"]);
+            let ls = new.get_mut("listeners").and_then(Value::as_array_mut);
+            for l in ls.into_iter().flatten() {
+                let old = v["status"]["listeners"].as_array().into_iter().flatten();
+                if let Some(old) = old.into_iter().find(|o| o["name"] == l["name"]) {
+                    theirs(l, old);
                 }
             }
             if !since(&mut new, &v["status"], &time) {
