@@ -128,7 +128,10 @@ async fn start(alone: &Alone, global: &str, sites: &str) -> Up {
     // the port is open with and without apps
     let sites = format!("http://own.test:PORT {{\n\trespond own\n}}\n{sites}");
     let sites = sites.replace("PORT", &port.to_string());
-    let rt = load(&format!("\thttp_port {port}\n{global}"), &sites);
+    // apps with TLS that a test before this one left behind can not have port 443 everywhere
+    let tls = free_port();
+    let global = format!("\thttp_port {port}\n\thttps_port {tls}\n{global}");
+    let rt = load(&global, &sites);
     let server = Server::new(rt.unwrap(), None);
     server.start().await.unwrap();
     Up {
