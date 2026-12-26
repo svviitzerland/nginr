@@ -40,6 +40,7 @@ fn services(c: &Cluster, cfg: &Cfg) -> Vec<(Key, Value)> {
             .collect();
         let tls = match (n.get("tls"), n.get("tls-secret")) {
             (Some("off"), _) => json!([]),
+            (Some("internal"), _) => json!([{"internal": true}]),
             (_, Some(s)) => json!([{"secretName": s}]),
             _ => json!([{}]),
         };
@@ -163,6 +164,10 @@ impl One<'_> {
             if !hosts.is_empty() && !hosts.iter().any(fits) {
                 continue;
             }
+            // only from an annotation, an Ingress has no such field
+            if t["internal"] == true {
+                return Tls::Internal;
+            }
             let Some(s) = t["secretName"].as_str().filter(|s| !s.is_empty()) else {
                 return Tls::Auto;
             };
@@ -259,20 +264,23 @@ mod tests {
     use super::*;
     use crate::apps::options::{NEEDED, NOT_NEEDED, OURS, PARTS};
 
-    /// The page about Kubernetes on the website says what is true.
+    /// The page about platforms on the website says what is true.
     #[test]
     fn the_website_knows_every_annotation() {
         let root = Path::new(env!("CARGO_MANIFEST_DIR"));
-        let Ok(js) = std::fs::read_to_string(root.join("site/assets/k8s-data.js")) else {
+        let Ok(js) = std::fs::read_to_string(root.join("site/assets/platforms-data.js")) else {
             return; // the crate comes without the website
         };
         let after = |name: &str| {
             let t = js.split_once(name).unwrap().1;
             &t[t.find('[').unwrap()..t.find("];").unwrap() + 1]
         };
-        let notes = after("K8S_NOTES").replace("],\n]", "]]");
+        let notes = after("OPTIONS").replace("],\n]", "]]");
         let notes: Vec<[String; 4]> = serde_json::from_str(&notes).unwrap();
-        let skip: Vec<String> = serde_json::from_str(after("K8S_SKIP")).unwrap();
+        // groups of names, each with a reason
+        let skip: Vec<(String, String, Vec<String>)> =
+            serde_json::from_str(&after("NOT_NEEDED").replace("],\n]", "]]")).unwrap();
+        let skip: Vec<String> = skip.into_iter().flat_map(|s| s.2).collect();
         let options = include_str!("../apps/options.rs");
         let me = [
             options.split_once("struct Notes").unwrap().1,

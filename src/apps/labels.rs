@@ -85,6 +85,7 @@ impl App {
             out.push(match (h.strip_prefix("http://"), self.get("tls")) {
                 (Some(h), _) => (h.to_string(), Tls::None),
                 (None, Some("off")) => (h, Tls::None),
+                (None, Some("internal")) => (h, Tls::Internal),
                 _ => (h, Tls::Auto),
             });
         }
@@ -344,6 +345,25 @@ mod tests {
             assert!(s.contains(want), "{want}: {s}");
         }
         assert!(e.len() == 1 && e[0].starts_with("c: waf is on"), "{e:?}");
+    }
+
+    #[test]
+    fn logins_and_certificates() {
+        let hash = "$2y$05$Ch8iNFXYf.iXYXGUwIVUPOyLzrvEBbGAZ0Hzw4SbVjFJQjPvnQVtK";
+        let two = format!("ana:{hash}, bob:{hash}");
+        let l = [
+            ("nginr", "a.internal"),
+            ("nginr.tls", "internal"),
+            ("nginr.auth-users", &two),
+            ("nginr.compress", "true"),
+        ];
+        let (s, e) = sites(vec![app("x", &l)]);
+        assert_eq!(e, [""; 0]);
+        for want in ["tls internal", "encode", "ana $2y$", "bob $2y$"] {
+            assert!(s.contains(want), "{want}: {s}");
+        }
+        let (s, e) = sites(vec![app("x", &[l[0], ("nginr.auth-users", "ana:secret")])]);
+        assert!(s.contains("503") && e.len() == 1, "{s}");
     }
 
     #[test]

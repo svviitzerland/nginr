@@ -63,7 +63,12 @@ The redirect, the certificate and its renewal, HTTP/2, the forwarded headers and
 | `add_header X-Frame-Options DENY;` | `header X-Frame-Options DENY` |
 | `client_max_body_size 10m;` | `request_body { max_size 10MB }` |
 | `limit_req_zone` and `limit_req` | `rate_limit 10r/s burst 20` |
-| `limit_conn` | `max_connections_per_ip 50` in the global options |
+| `limit_conn` | `limit_conn 50` |
+| `split_clients` | `split { 9 { … } 1 { … } }` |
+| `mirror` | `mirror app-new:8080` |
+| `proxy_intercept_errors` with `error_page` | `intercept 5xx { reverse_proxy error-pages:80 }` |
+| `proxy_next_upstream http_503` | `lb_retry_on 503` in `reverse_proxy` |
+| `access_log off` in a location | `skip_log /health` |
 | `auth_basic` | `basic_auth { alice <hash> }`, with the hash from your password file |
 | `auth_request /auth;` | `forward_auth auth:4180 { uri /auth }` |
 | `allow 10.0.0.0/8; deny all;` | `allow 10.0.0.0/8` and `deny all` |

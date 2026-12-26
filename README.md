@@ -270,7 +270,7 @@ nginr is young, so every guide also lists what it can not do yet. If something y
 <table>
   <tr>
     <td width="33%" valign="top"><b><a href="docs/features.md">Features</a></b><br>Static files, PHP, load balancing, caching, HTTP/3 and more, all built in.</td>
-    <td width="33%" valign="top"><b><a href="docs/containers.md">Containers</a></b><br>Put a label on a container and it gets its own site with a certificate.</td>
+    <td width="33%" valign="top"><b><a href="docs/platforms.md">Docker, Nomad, Kubernetes</a></b><br>One line on your app gives it a site with a certificate. The same line everywhere.</td>
     <td width="33%" valign="top"><b><a href="docs/security.md">Security</a></b><br>What is protected from the start, and how much the firewall catches.</td>
   </tr>
   <tr>

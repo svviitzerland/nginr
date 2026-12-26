@@ -1,0 +1,198 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Platforms | nginr</title>
+<meta name="description" content="Put an app online with one line, the same one in Docker Compose, Swarm, Nomad and Kubernetes. nginr finds the app and gets the certificate.">
+<meta name="theme-color" content="#14110f">
+<meta property="og:title" content="Platforms | nginr">
+<meta property="og:description" content="Put an app online with one line, the same one in Docker Compose, Swarm, Nomad and Kubernetes. nginr finds the app and gets the certificate.">
+<meta property="og:type" content="website">
+<meta property="og:url" content="https://svviitzerland.github.io/nginr/docs/platforms/">
+<meta property="og:image" content="https://svviitzerland.github.io/nginr/assets/og.png">
+<meta property="og:image:width" content="1200">
+<meta property="og:image:height" content="630">
+<meta property="og:image:alt" content="A castle with the nginr sign over its gate guards a small town. Fast as nginx. Easy as Caddy. Secure for web and AI.">
+<meta name="twitter:card" content="summary_large_image">
+<link rel="icon" href="../../favicon.svg" type="image/svg+xml">
+<link rel="alternate" type="text/plain" href="../../llms.txt" title="For AI">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Onest:wght@400..800&amp;display=swap">
+<link rel="stylesheet" href="../../assets/style.css">
+<link rel="stylesheet" href="../../assets/platforms.css">
+<script src="../../assets/site.js" defer></script>
+<script src="../../assets/iso.js" defer></script>
+<script src="../../assets/platforms-data.js" defer></script>
+<script src="../../assets/platforms-recipes.js" defer></script>
+<script src="../../assets/platforms.js" defer></script>
+</head>
+<body>
+<a class="skip" href="#main">Skip to content</a>
+<header class="nav">
+  <div class="bar">
+    <a class="brand" href="../../" aria-label="nginr, home"><img src="../../assets/logo.svg" alt="" width="22" height="24">nginr</a>
+    <nav aria-label="Main">
+      <a href="../../architecture/">Architecture</a>
+      <a href="../../docs/platforms/" aria-current="page">Platforms</a>
+      <a href="../../plugins/">Plugins</a>
+      <a href="../../docs/">Docs</a>
+    </nav>
+    <div class="right">
+      <a class="gh" href="https://github.com/svviitzerland/nginr" aria-label="nginr on GitHub"><svg viewBox="0 0 24 24" width="20" height="20" aria-hidden="true"><path fill="currentColor" d="M12 .7a11.500 11.500 0 0 0-3.640 22.410c.580.100.790-.250.790-.550v-2.150c-3.200.700-3.880-1.360-3.880-1.360-.530-1.330-1.280-1.690-1.280-1.690-1.050-.710.080-.700.080-.700 1.160.080 1.770 1.190 1.770 1.190 1.030 1.760 2.700 1.250 3.360.960.100-.750.400-1.250.730-1.540-2.550-.290-5.240-1.280-5.240-5.690 0-1.260.450-2.290 1.190-3.090-.120-.290-.520-1.460.110-3.050 0 0 .970-.310 3.160 1.180a11 11 0 0 1 5.760 0c2.190-1.490 3.150-1.180 3.150-1.180.630 1.590.230 2.760.120 3.050.740.800 1.180 1.830 1.180 3.090 0 4.420-2.690 5.390-5.260 5.680.410.360.780 1.060.780 2.140v3.170c0 .310.210.670.800.550A11.500 11.500 0 0 0 12 .7z"/></svg><span data-stars hidden><svg viewBox="0 0 24 24" width="15" height="15" aria-hidden="true"><path fill="currentColor" d="M12 2l3.100 6.500 7.100.900-5.200 4.900 1.300 7L12 17.900 5.700 21.300l1.300-7L1.800 9.400l7.100-.900z"/></svg><b></b></span></a>
+    </div>
+  </div>
+</header>
+
+<main id="main" class="kube">
+<section class="wrap dock">
+  <div>
+    <h1>Runs where your apps run</h1>
+    <p class="lede">You put one line on your app. nginr finds it, gets the certificate and keeps going when things change. The line is the same everywhere.</p>
+    <div class="keys"><a class="btn" href="#start">Put an app online</a><a class="btn plain" href="#from">I use something else now</a></div>
+  </div>
+  <div class="scene">
+    <svg data-scene aria-hidden="true"></svg>
+    <div class="tabs" role="group" aria-label="Try it">
+      <button type="button" data-do="add">Add an app</button>
+      <button type="button" data-do="lose">Lose a copy</button>
+      <button type="button" data-do="roll">Update nginr</button>
+    </div>
+    <p data-says aria-live="polite">Visitors come in on the left, nginr is in the middle, and your apps are on the right. Pick one.</p>
+  </div>
+</section>
+
+<div class="wrap where">
+  <div class="tabs" role="group" aria-label="Where your apps run">
+    <button type="button" data-place="compose" aria-pressed="true">Docker Compose</button>
+    <button type="button" data-place="swarm" aria-pressed="false">Swarm</button>
+    <button type="button" data-place="nomad" aria-pressed="false">Nomad</button>
+    <button type="button" data-place="kubernetes" aria-pressed="false">Kubernetes</button>
+  </div>
+</div>
+
+<section class="wrap band first" id="start">
+  <span class="flag" data-new hidden>Experimental</span>
+  <h2>Two steps with <span data-name>Docker Compose</span></h2>
+  <div class="two">
+    <div><h3>Set up nginr once</h3><div class="paper" data-set><div class="file"><header><b></b><button class="copy" type="button">Copy</button></header><pre><code></code></pre></div><p class="why" aria-live="polite"></p></div></div>
+    <div><h3>Put an app online</h3><div class="paper" data-first><div class="tabs" role="group" aria-label="How" hidden><button type="button" data-way="service" aria-pressed="true">On a Service</button><button type="button" data-way="gateway" aria-pressed="false">With the Gateway API</button></div><div class="file"><header><b></b><button class="copy" type="button">Copy</button></header><pre><code></code></pre></div><p class="why" aria-live="polite"></p></div></div>
+  </div>
+</section>
+
+<section class="wrap band" id="recipes">
+  <h2>What do you need?</h2>
+  <p class="say">Pick one and copy it. Most of them are one more line on your app.<span data-only="kubernetes" hidden> They work on a Service, an Ingress and an HTTPRoute.</span></p>
+  <div class="pick" data-wants>
+    <div class="wants"></div>
+    <div class="paper" ><div class="file"><header><b></b><button class="copy" type="button">Copy</button></header><pre><code></code></pre></div><p class="why" aria-live="polite"></p></div>
+  </div>
+</section>
+
+<section class="wrap band" id="more">
+  <h2>Your place is not here?</h2>
+  <p class="say">Two ways work with everything else, such as Amazon ECS, Fly or a script of your own.</p>
+  <div class="two">
+    <div><h3>A name for all copies</h3><div class="paper"><div class="file"><header><b>Nginrfile</b><button class="copy" type="button">Copy</button></header><pre><code>app.example.com {
+	reverse_proxy my-app.internal:3000 {
+		resolve
+	}
+}</code></pre></div><p class="why">nginr looks the name up every five seconds, and each address behind it gets its share of the visitors. One that is dead is left out.</p></div></div>
+    <div><h3>A list of apps</h3><div class="paper"><div class="file"><header><b>apps.json</b><button class="copy" type="button">Copy</button></header><pre><code>[
+  {
+    "host": "app.example.com",
+    "to": ["10.0.0.5:3000", "10.0.0.6:3000"],
+    "limit-rps": 10
+  }
+]</code></pre></div><p class="why">Put <code>apps /etc/nginr/apps.json</code> into the global options, or the address of a page that answers with such a list. The options are the same as above, and a change counts at once.</p></div></div>
+  </div>
+</section>
+
+<section class="wrap band" id="from">
+  <h2>What do you use now?</h2>
+  <div class="tabs from" role="group" aria-label="What you use now"><button type="button" data-from="traefik" aria-pressed="true">Traefik</button><button type="button" data-from="nginx" aria-pressed="false">ingress-nginx</button></div>
+  <p class="say" data-from-say></p>
+  <div class="check2">
+    <textarea data-paste spellcheck="false" autocapitalize="off" autocomplete="off" aria-label="What you have now"></textarea>
+    <div class="found" data-found aria-live="polite"></div>
+  </div>
+  <ol class="steps4"></ol>
+  <details class="unneeded" data-unneeded hidden><summary>Settings you no longer need</summary><p class="say">These choose how nginx works inside. nginr has nothing to choose there. It says so once in its log, and your site works without them.</p><div></div></details>
+  <p class="say">There are guides for <a href="https://github.com/svviitzerland/nginr/blob/main/docs/migrate/README.md">nginx, Caddy, HAProxy, Apache and Nginx Proxy Manager</a> too.</p>
+</section>
+
+<section class="wrap band" id="support">
+  <h2>Every option</h2>
+  <p class="say">Write them like <code data-form>nginr.waf: "on"</code>. What protects an app is never left out in silence. If nginr can not do it, the site answers 503 and the log says why.</p>
+  <div class="tools">
+    <div class="tabs" role="group" aria-label="Show" hidden>
+      <button type="button" data-show="options" aria-pressed="true">Options</button>
+      <button type="button" data-show="gateway" aria-pressed="false">Gateway API</button>
+    </div>
+    <input type="search" data-search placeholder="Search, for example cookie" aria-label="Search">
+  </div>
+  <div class="list" data-list tabindex="0" role="region" aria-label="Every option"></div>
+  <noscript><p class="say">The list needs JavaScript. You can also read the guide <a href="https://github.com/svviitzerland/nginr/blob/main/docs/platforms.md">on GitHub</a>.</p></noscript>
+</section>
+
+<section class="wrap band" id="care">
+  <h2>What it takes care of</h2>
+  <div class="duo">
+    <div class="card wide2"><h3>Updates nobody notices</h3><p>A new copy of your app gets visitors only when it is healthy, and an old one finishes what it has begun.</p></div>
+    <div class="card"><h3>One mistake stays alone</h3><p>A wrong option on one app does not stop the others. The log names the app and the option.</p></div>
+    <div class="card"><h3>No way in through a label</h3><p>A label can not carry config or read the secrets of nginr. That is how clusters with ingress-nginx could be taken over in 2025.</p></div>
+    <div class="card"><h3>Your file comes first</h3><p>A site in your Nginrfile stays yours. An app that asks for the same name does not get it.</p></div>
+    <div class="card" data-only="other"><h3>Private by default</h3><p>An app without a label of nginr is not public, and nginr does not touch it.</p></div>
+    <div class="card" data-only="kubernetes" hidden><h3>Certificates for all replicas</h3><p>One replica orders, and the others get it through a Secret within a second or so. If that one goes away, another takes over.</p></div>
+  </div>
+</section>
+
+<section class="wrap band" id="limits">
+  <h2>Good to know</h2>
+  <div class="duo">
+    <div class="card"><h3>What is new</h3><p>Docker Compose has been there for a while. Swarm, Nomad, Kubernetes and the list are experimental, so how you set them up may still change.</p></div>
+    <div class="card"><h3>Each nginr counts alone</h3><p>Rate limits, bans and the cache are not shared. With three of them a visitor can get up to three times the limit.</p></div>
+    <div class="card" data-only="other"><h3>Several machines</h3><p>Only in Kubernetes do several nginr share their certificates (yet). Elsewhere run one, or give them your own certificate.</p></div>
+    <div class="card" data-only="kubernetes" hidden><h3>What it may read</h3><p>nginr reads the Secrets of the namespaces it serves, because certificates are there. Set <code>namespaces</code> to those it should see.</p></div>
+    <div class="card" data-only="kubernetes" hidden><h3>What is missing (yet)</h3><p>Objects of Traefik such as IngressRoute, and an own address for each Gateway.</p></div>
+    <div class="card"><h3>The rest</h3><p>The <a href="https://github.com/svviitzerland/nginr/blob/main/docs/platforms.md">guide</a> has every detail<span data-only="kubernetes" hidden>, and the <a href="https://github.com/svviitzerland/nginr/blob/main/charts/nginr/values.yaml">values of the chart</a> have all settings</span>.</p></div>
+  </div>
+</section>
+</main>
+
+<footer>
+  <div class="wrap foot">
+    <div>
+      <a class="brand" href="../../"><img src="../../assets/logo.svg" alt="" width="28" height="30">nginr</a>
+      <p>For your web and your AI. Free, open source and written in Rust, with thanks to nginx, Caddy and Pingora for the ideas.</p>
+    </div>
+    <nav aria-label="Start">
+      <h2>Start</h2>
+      <a href="../../docs/#install">Install</a>
+      <a href="../../docs/#quick-start">Quick start</a>
+      <a href="../../docs/#migrate">Move to nginr</a>
+    </nav>
+    <nav aria-label="Learn">
+      <h2>Learn</h2>
+      <a href="../../architecture/">Architecture</a>
+      <a href="../../docs/platforms/">Platforms</a>
+      <a href="../../#ai">AI</a>
+      <a href="../../#interface">Web interface</a>
+      <a href="../../docs/">Docs</a>
+      <a href="../../plugins/">Plugins</a>
+      <a href="../../docs/#benchmarks">Benchmarks</a>
+      <a href="../../llms.txt">For AI assistants</a>
+    </nav>
+    <nav aria-label="Project">
+      <h2>Project</h2>
+      <a href="https://github.com/svviitzerland/nginr">GitHub</a>
+      <a href="https://github.com/svviitzerland/nginr/releases">Releases</a>
+      <a href="https://github.com/svviitzerland/nginr/blob/main/SECURITY.md">Report a problem</a>
+      <a href="https://github.com/svviitzerland/nginr/blob/main/LICENSE">License, Apache 2.0</a>
+    </nav>
+  </div>
+  <canvas class="field-3d" data-field aria-hidden="true"></canvas>
+</footer>
+</body>
+</html>

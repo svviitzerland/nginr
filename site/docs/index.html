@@ -30,7 +30,7 @@
     <a class="brand" href="../" aria-label="nginr, home"><img src="../assets/logo.svg" alt="" width="22" height="24">nginr</a>
     <nav aria-label="Main">
       <a href="../architecture/">Architecture</a>
-      <a href="../docs/kubernetes/">Kubernetes</a>
+      <a href="../docs/platforms/">Platforms</a>
       <a href="../plugins/">Plugins</a>
       <a href="../docs/" aria-current="page">Docs</a>
     </nav>
@@ -250,9 +250,36 @@ reverse_proxy unix//run/app.sock</code></pre>
 <tr><td><code>header X</code>, <code>cookie X</code></td><td>Sticky by a header or by a cookie of your app. Without one it is random</td></tr>
 <tr><td><code>ketama {key}</code></td><td>Sticky by any placeholder</td></tr>
 </table></div>
-<p>The cookie of <code>sticky</code> is called <code>lb</code>, change that with <code>sticky my_cookie</code>. If the upstream is down the client gets another one and stays there.</p>
+<p>The cookie of <code>sticky</code> is called <code>lb</code>, change that with <code>sticky my_cookie</code>. A block after it takes <code>path</code>, <code>domain</code>, <code>max_age</code>, <code>same_site</code> and <code>secure</code>. If the upstream is down the client gets another one and stays there.</p>
 <p>Hash policies use Ketama consistent hashing, so adding a server moves as few clients as possible.</p>
 <p>Retries also work with a single upstream. <code>lb_try_duration 5s</code> keeps trying for that long, which covers the restart of an app.</p>
+<div class="tscroll"><table><tr><th>Option</th><th>Effect</th></tr>
+<tr><td><code>lb_retry_on 502 503</code></td><td>An answer with this status leads to another try</td></tr>
+<tr><td><code>lb_backoff 100ms</code></td><td>Wait before the next try, twice as long each time</td></tr>
+<tr><td><code>request_timeout 30s</code></td><td>The time for all tries together</td></tr>
+<tr><td><code>buffer_requests 1MB</code></td><td>Read a body up to this size first, so that it can be sent again</td></tr>
+<tr><td><code>resolve</code></td><td>Look a name up every five seconds and use all addresses behind it. <code>resolve 30s</code> for another pace</td></tr>
+</table></div>
+<h3>New versions</h3>
+<pre><code># one in ten requests goes to the new one
+split {
+	9 {
+		reverse_proxy app:8080
+	}
+	1 {
+		reverse_proxy app-new:8080
+	}
+}
+
+# or it gets copies, and nobody sees its answers
+mirror app-new:8080 {
+	percent 10
+}</code></pre>
+<h3>Pages for errors of an app</h3>
+<pre><code>intercept 404 5xx {
+	reverse_proxy error-pages:8080
+}</code></pre>
+<p>The status stays. In the block it is <code>{err.status_code}</code>.</p>
 </section><section id="health-checks"><h2>Health checks</h2>
 <pre><code>reverse_proxy app1:8080 app2:8080 {
 	health_uri /health
@@ -277,7 +304,8 @@ reverse_proxy unix//run/app.sock</code></pre>
 <tr><td><code>read_timeout 5m</code></td><td>How long PHP may be silent. The default is a minute</td></tr>
 </table></div>
 <p>Use several addresses to spread the load, for example <code>php_fastcgi php1:9000 php2:9000</code>. nginr needs to see the files too, so share the folder with it.</p>
-</section><section id="containers"><h2>Container labels</h2>
+</section><section id="containers"><h2>Sites from your apps</h2>
+<p>You put one line on your app, and nginr adds the site with its certificate. The options are the same in Docker Compose, Swarm, Nomad and Kubernetes. The <a href="platforms/">page about platforms</a> has all of them to copy.</p>
 <pre><code># Nginrfile
 {
 	docker
@@ -289,26 +317,23 @@ services:
     image: my/app
     labels:
       nginr: app.example.com
-      nginr.port: 3000</code></pre>
-<p>nginr follows Docker and adds the site with its certificate when the container is up. Containers without an <code>nginr</code> label are ignored.</p>
-<div class="tscroll"><table><tr><th>Label</th><th>Meaning</th></tr>
-<tr><td><code>nginr</code></td><td>Host names, separated by commas</td></tr>
-<tr><td><code>nginr.port</code></td><td>Port in the container. The lowest one it exposes if not set</td></tr>
-<tr><td><code>nginr.path</code></td><td>Only this path and what is below it</td></tr>
-<tr><td><code>nginr.strip_path</code></td><td><code>true</code> removes that path from the request</td></tr>
-<tr><td><code>nginr.import</code></td><td>Snippets of the Nginrfile to use</td></tr>
-<tr><td><code>nginr.network</code></td><td>Network to reach it on. Also an option of <code>docker</code> for all</td></tr>
+      nginr.port: 3000
+      nginr.limit-rps: 10</code></pre>
+<div class="tscroll"><table><tr><th>Global option</th><th>Meaning</th></tr>
+<tr><td><code>docker</code></td><td>Containers with a label, and services of Swarm if nginr reaches a manager</td></tr>
+<tr><td><code>docker tcp://docker:2375 { network web }</code></td><td>Another address, and the network to use</td></tr>
+<tr><td><code>nomad</code></td><td>Services of Nomad with a tag <code>nginr=app.example.com</code>, experimental</td></tr>
+<tr><td><code>nomad https://10.0.0.1:4646 { token_file /path }</code></td><td>From outside. <code>ca_file</code> and <code>namespace</code> can be set too</td></tr>
+<tr><td><code>apps /etc/nginr/apps.json</code></td><td>A list from a file or an address, experimental. An address is asked <code>every 10s</code></td></tr>
 </table></div>
-<p>Containers with the same host share the load. A host that is in the Nginrfile stays with the Nginrfile. A container has one port and one path. One that asks for a snippet that does not exist, or that clashes with another site, is not served. The log says why, and the others keep running.</p>
+<p>Apps with the same host share the load. A host that is in the Nginrfile stays with the Nginrfile. One that asks for a snippet that does not exist, or for protection that can not be done, is not served. The log says why, and the others keep running.</p>
 <div class="note"><p>Access to the Docker socket is control over the machine. If nginr runs in a container, put a socket proxy in between and use <code>docker tcp://docker:2375</code>. The <a href="https://github.com/svviitzerland/nginr/blob/main/docker/compose.labels.yaml">compose file</a> does that. If nginr runs as a <a href="#service">service</a>, add <code>SupplementaryGroups=docker</code> with <code>sudo systemctl edit nginr</code>, under <code>[Service]</code>.</p></div>
 </section><section id="kubernetes"><h2>Kubernetes <sup class="flag">Experimental</sup></h2>
-<p>nginr serves Ingresses, the Gateway API and plain Services from one small program.</p>
 <pre><code>helm install nginr oci://ghcr.io/svviitzerland/charts/nginr -n nginr --create-namespace \
   --set-string config.global="email you@example.com"</code></pre>
 <p>Then one annotation puts an app online, with a certificate. You need no Ingress and no cert-manager for it.</p>
 <pre><code>kubectl annotate service my-app nginr/host=app.example.com</code></pre>
-<p>Ingresses with <code>ingressClassName: nginr</code> work as well, and so do Gateways with routes for HTTP, gRPC, TLS, TCP and UDP. Several replicas share their certificates through Secrets.</p>
-<p>The <a href="kubernetes/">Kubernetes page</a> has recipes to copy, every annotation, and a check for the Ingresses you have.</p>
+<p>Gateways with routes for HTTP, gRPC, TLS, TCP and UDP work as well, and so do Ingresses made for ingress-nginx. Several replicas share their certificates through Secrets. More is on the <a href="platforms/?on=kubernetes">page about platforms</a>.</p>
 </section><section id="cache"><h2>Response cache</h2>
 <pre><code>cache {
 	ttl 1m            # for responses without cache headers
@@ -496,7 +521,7 @@ reverse_proxy app:8080 {
 	}
 	reverse_proxy localhost:3000
 }</code></pre>
-<p>The service is asked before every request. If it answers with 2xx the request goes on, with the headers in <code>copy_headers</code> added. Any other answer goes to the browser, usually a redirect to the login page. Headers with those names that a client sends itself are removed. If the service is down nobody gets in. With <code>login https://auth.example.com/?rd={scheme}://{host}{orig_uri_escaped}</code> a 401 becomes a redirect to that address.</p>
+<p>The service is asked before every request. If it answers with 2xx the request goes on, with the headers in <code>copy_headers</code> added. Any other answer goes to the browser, usually a redirect to the login page. Headers with those names that a client sends itself are removed. If the service is down nobody gets in. With <code>login https://auth.example.com/?rd={scheme}://{host}{orig_uri_escaped}</code> a 401 becomes a redirect to that address. <code>only_200</code> refuses every other 2xx, <code>add_path</code> asks with the path of the visitor, <code>send_headers</code> names the only headers the service sees, and <code>copy_cookies</code> hands its cookies to the visitor.</p>
 <h3 id="login">Login with Google, Keycloak and others</h3>
 <p>Without a service of your own, the plugin <code>oidc</code> does the login. <a href="#plugins">Plugins</a> are experimental.</p>
 <pre><code>sudo nginr add oidc</code></pre>
@@ -542,6 +567,7 @@ reverse_proxy app:8080 {
 </table></div>
 <p>Requests per second, median of five runs. Requests with a body take the full pipeline and cost more. Without <code>waf</code> in the config the rules are never loaded.</p>
 <h3>ban</h3>
+<p><code>limit_conn 20</code> is for requests at the same time, so one client can not hold all of a slow app.</p>
 <p><code>ban 10 in 1m for 1h</code> shuts out a client after ten answers of 401, 403 or 429 within a minute. It counts failed logins, <code>waf</code>, <code>rate_limit</code> and your app alike. Choose other codes with <code>status</code>. Bans are shared by all sites that use <code>ban</code> and survive a reload and a restart. IPv6 clients are banned per /64. Addresses in <code>trusted_proxies</code> are never banned.</p>
 <pre><code>curl localhost:2019/bans                          # who is banned
 curl -X DELETE 'localhost:2019/bans?ip=1.2.3.4'   # lift one, or all without ip</code></pre>
@@ -604,7 +630,7 @@ nginr site remove app.example.com</code></pre>
 	}
 }</code></pre>
 <p><code>logrotate</code> works too, without <code>copytruncate</code> and without a signal. nginr sees within a second that the file was moved and starts a new one. With <code>compress</code> add <code>delaycompress</code>, or the lines of that second can be lost.</p>
-<p>Each worker collects its own lines and a background thread writes them every 100 ms, so logging costs a request almost nothing and a slow disk never slows one. Lines from different workers can land slightly out of order. Sort on <code>ts</code> if order matters. Sites with <code>log</code> still run on the fast engines.</p>
+<p>Each worker collects its own lines and a background thread writes them every 100 ms, so logging costs a request almost nothing and a slow disk never slows one. Lines from different workers can land slightly out of order. Sort on <code>ts</code> if order matters. Sites with <code>log</code> still run on the fast engines. <code>skip_log /health</code> leaves requests out.</p>
 <h3>Tracing</h3>
 <pre><code>{
 	tracing {
@@ -815,8 +841,8 @@ tcp/:5432 {
     </nav>
     <nav aria-label="Learn">
       <h2>Learn</h2>
-      <a href="../architecture/">How it works</a>
-      <a href="../docs/kubernetes/">Kubernetes</a>
+      <a href="../architecture/">Architecture</a>
+      <a href="../docs/platforms/">Platforms</a>
       <a href="../#ai">AI</a>
       <a href="../#interface">Web interface</a>
       <a href="../docs/">Docs</a>

@@ -24,7 +24,7 @@ docker run -d --name nginr -p 80:80 -p 443:443 \
 
 Keep the `/data` volume, it holds your certificates. After you change the config run `docker exec nginr nginr reload`. There is a [compose file](../docker/compose.yaml) to copy from. The same image is on GitHub as `ghcr.io/svviitzerland/nginr`.
 
-nginr can also find your containers by itself, see [sites from container labels](containers.md).
+nginr can also find your containers by itself, see [where your apps run](platforms.md).
 
 ## Start with the machine
 

@@ -8,8 +8,7 @@ nginr serves your websites and is one address for your AI models. Start with [In
 | [Features](features.md) | Everything that is built in |
 | [AI](ai.md) | One address for Claude, GPT, Ollama and others, experimental |
 | [Web interface](ui.md) | Sites, AI and safety in the browser, experimental |
-| [Containers](containers.md) | Sites from container labels |
-| [Kubernetes](kubernetes.md) | Ingress, Gateway API, Helm and moving from ingress-nginx, experimental |
+| [Where your apps run](platforms.md) | Docker Compose, Swarm, Nomad and Kubernetes, with the same options |
 | [The way out](egress.md) | A list of names an agent may reach, and keys it never sees, experimental |
 | [Security](security.md) | What is on by default, and the firewall with its numbers |
 | [Plugins](plugins.md) | Login, DNS providers and lists of addresses |

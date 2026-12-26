@@ -246,6 +246,7 @@ footer { position: relative; padding: 40px 0 0; overflow: hidden; }
 
 .sr { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
 /* the bar gives up what it can spare before anything is cut off */
-@media (max-width: 560px) { .nav .right { display: none; } .bar { padding-right: 8px; } }
 @media (max-width: 419px) { .nav nav a { padding: 8px 8px; font-size: 13.5px; } }
 @media (max-width: 359px) { .nav .brand { display: none; } .bar { justify-content: center; padding-inline: 6px; } }
+@media (max-width: 640px) { .nav .right { display: none; } .bar { padding-right: 8px; } }
+.prose p code, .prose li code { overflow-wrap: anywhere; }

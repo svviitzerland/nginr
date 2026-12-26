@@ -482,7 +482,7 @@ pub(crate) fn common(
     let login = n
         .all
         .iter()
-        .any(|(k, _)| *k == "auth-type" || *k == "auth-url");
+        .any(|(k, _)| ["auth-type", "auth-url", "auth-users"].contains(k));
     // who has to log in
     let mut who = "*";
     for (k, what) in [
@@ -601,6 +601,29 @@ pub(crate) fn common(
     }
 
     // logins
+    let mut basic = |lines: &str| -> Result<(), String> {
+        let mut users = Vec::new();
+        for l in lines.lines().map(str::trim).filter(|l| !l.is_empty()) {
+            let (user, hash) = l.split_once(':').unwrap_or((l, ""));
+            if !crate::http::handlers::htpasswd::known(hash) {
+                return Err(format!(
+                    "the password of {user} is no hash nginr knows. Make one with `htpasswd -B`"
+                ));
+            }
+            users.push(set(user, &[hash]));
+        }
+        if users.is_empty() {
+            return Err("there are no users to log in".into());
+        }
+        let realm = n.plain("auth-realm")?.unwrap_or("Authentication Required");
+        // a path would be taken for a matcher
+        let realm = realm.trim_start_matches(['/', '@', '*']);
+        before.push(block("basic_auth", &[who, realm], users));
+        Ok(())
+    };
+    if let Some(all) = n.plain("auth-users")? {
+        basic(&all.replace(',', "\n"))?;
+    }
     match n.get("auth-type") {
         None => {}
         Some("basic") => {
@@ -614,23 +637,7 @@ pub(crate) fn common(
                 }
                 _ => text("auth").ok_or("the secret of auth-secret has no 'auth'")?,
             };
-            let mut users = Vec::new();
-            for l in lines.lines().map(str::trim).filter(|l| !l.is_empty()) {
-                let (user, hash) = l.split_once(':').unwrap_or((l, ""));
-                if !crate::http::handlers::htpasswd::known(hash) {
-                    return Err(format!(
-                        "the password of {user} is no hash nginr knows. Make one with `htpasswd -B`"
-                    ));
-                }
-                users.push(set(user, &[hash]));
-            }
-            if users.is_empty() {
-                return Err("the secret of auth-secret has no users".into());
-            }
-            let realm = n.plain("auth-realm")?.unwrap_or("Authentication Required");
-            // a path would be taken for a matcher
-            let realm = realm.trim_start_matches(['/', '@', '*']);
-            before.push(block("basic_auth", &[who, realm], users));
+            basic(&lines)?;
         }
         Some(other) => return Err(format!("nginr can not do auth-type {other}")),
     }
@@ -643,6 +650,9 @@ pub(crate) fn common(
         Some("on" | "true" | "block") => before.push(set("waf", &[])),
         Some("detect") => before.push(set("waf", &["detect"])),
         Some(o) => return Err(format!("waf is on, off or detect, not {o}")),
+    }
+    if n.on("compress") {
+        before.push(set("encode", &[]));
     }
     if let Some(ttl) = n.plain("cache")?.filter(|v| *v != "off") {
         before.push(block("cache", &[], vec![set("ttl", &[ttl])]));
