@@ -1,6 +1,6 @@
 # Docker and Compose
 
-Put one label on your container. nginr finds it, gets the certificate, and removes the site when the container is gone. It works with Podman as well.
+Put one label on your container. nginr finds it, gets the certificate, and removes the site when the container is gone. It works with Podman as well, with the path of its socket in the compose file.
 
 ## Set it up
 

@@ -75,7 +75,7 @@ Without this only the nginr server needs nginr, and `smart` works as well.
 
 If an agent does not answer, the log of nginr says so after a few seconds. To keep the key out of the file, write `{$NGINR_AGENT_KEY}` and set it in the environment of nginr.
 
-To start the agent with the machine, put this into `/etc/systemd/system/nginr-agent.service` on each app server and run `sudo systemctl enable --now nginr-agent`:
+To start the agent with the machine, stop the one from step 2, put this into `/etc/systemd/system/nginr-agent.service` on each app server and run `sudo systemctl enable --now nginr-agent`:
 
 ```ini
 [Service]
