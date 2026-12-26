@@ -42,7 +42,7 @@
   ], ['OpenAI SDK', 'Anthropic SDK']];
 
   // the last word of each says on which machine it is done
-  const [FRONT, APPS, SERVER, HOME, BOTH] = ['nginr server', 'each app server', 'your server', 'at home', 'both'];
+  const [FRONT, APPS, SERVER, HOME, BOTH] = ['nginr server', 'each app server', 'your server', 'your machine', 'both'];
 
   // `pick` says which one gets the next visitor, `v` is who asks
   const least = all => all.reduce((a, b) => ((b.open + 1) * b.ms < (a.open + 1) * a.ms ? b : a));
@@ -130,9 +130,9 @@
         how: either(['example.com'], 'Add your apps', 'nginr site add example.com localhost:3000 \\\n  --path /api localhost:4000 \\\n  --path /docs localhost:5000', 'example.com {\n\thandle_path /api/* {\n\t\treverse_proxy localhost:4000\n\t}\n\thandle_path /docs/* {\n\t\treverse_proxy localhost:5000\n\t}\n\thandle {\n\t\treverse_proxy localhost:3000\n\t}\n}', 'reverse_proxy'),
       },
       tunnel: {
-        lede: 'Your app runs at home, behind a router. Visitors reach it through your server, and you open no port.',
+        lede: 'For an app behind a router. Visitors reach it through your server, and you open no port.',
         names: [], deeds: ['knock', 'cut'], home: true, docs: 'tunnel',
-        says: 'Home calls your server and stays connected. Visitors come in through that line.',
+        says: 'Your machine connects to the server. Visitors come in through that line.',
         how: {
           Command: [
             [...INSTALL, null, BOTH],
@@ -147,7 +147,7 @@
             ['Make a key', [['Terminal', 'openssl rand -hex 32']], null, SERVER],
             ['Write the Nginrfile', [['Nginrfile', '{\n\ttunnel app <the key>\n}\n\napp.example.com {\n\treverse_proxy tunnel/app\n}', ['tunnel', 'reverse_proxy']]], null, SERVER],
             [...RUN, null, SERVER],
-            ['Connect from home', [['Terminal', 'export NGINR_TUNNEL_KEY=<the key>\nnginr tunnel app.example.com --to localhost:3000', ['nginr tunnel']]], null, HOME],
+            ['Connect your app', [['Terminal', 'export NGINR_TUNNEL_KEY=<the key>\nnginr tunnel app.example.com --to localhost:3000', ['nginr tunnel']]], null, HOME],
           ],
         },
       },
@@ -296,7 +296,7 @@
     s.sign(desk, 4.98, mid - 0.5, 0.5, 1, '../assets/logo-dark.svg');
     me.wall = s.group('server');
     s.block(wall, 0.6, 0, 0.3, 7.5, 0.9, '', me.wall);
-    s.paint(me.wall, wall, 2.05, 0.24, 0.52, 'home').firstChild.setAttribute('text-anchor', 'middle');
+    s.paint(me.wall, wall, 2.05, 0.24, 0.52, 'router').firstChild.setAttribute('text-anchor', 'middle');
     s.block(-6.5, -0.7, -0.35, 8.1, 10.1, 0.35, 'ground');
     [0, 1, 2].forEach(i => s.path([[-4, Y(i), 0], [side, Y(i), 0], [side, mid, 0]], 'wire'));
     s.path([[side, mid, 0], [-1.8, mid, 0]], 'wire');
@@ -478,7 +478,7 @@
       await go(me, [[-4.2, Y(2), 0], [3.9, Y(2), 0]], { v: 7, tone: 'evil', under: me.front });
       if (now !== me) return;
       me.s.burst([3.9, Y(2), 0.5], 'evil');
-      say('Your router lets nobody in, as before. Only home can start the line.');
+      say('Your router lets nobody in, as before. Only your machine can start the line.');
       me.held = false;
       await wait(2600);
     }],
@@ -488,7 +488,7 @@
       say('The line is gone, so visitors get an error for a moment.');
       await wait(3000);
       if (now !== me) return;
-      say('Home calls again by itself.');
+      say('Your machine connects again by itself.');
       await me.call();
       if (now !== me) return;
       me.lost = false;

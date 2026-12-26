@@ -10,7 +10,7 @@ nginr serves your websites and is one address for your AI models. Start with [In
 | [Web interface](ui.md) | Sites, AI and safety in the browser |
 | [Where your apps run](platforms/README.md) | [Docker](platforms/docker.md), [Swarm](platforms/swarm.md), [Nomad](platforms/nomad.md) and [Kubernetes](platforms/kubernetes.md), with the same options |
 | [Load balancing](load-balancing.md) | Which copy of an app gets a request |
-| [Tunnel](tunnel.md) | An app at home, reachable from the internet without opening a port, experimental |
+| [Tunnel](tunnel.md) | Reach an app behind a router without opening a port, experimental |
 | [Messages](notify.md) | Telegram, Discord and others when an app is down or a certificate runs out, experimental |
 | [The way out](egress.md) | A list of names an agent may reach, and keys it never sees, experimental |
 | [Security](security.md) | What is on by default, and the firewall with its numbers |

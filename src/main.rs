@@ -136,7 +136,7 @@ enum Cmd {
     },
     /// Make an app here reachable through nginr on another machine (experimental)
     ///
-    /// For an app behind a router that lets nobody in, such as one at home. The other nginr
+    /// For an app behind a router. The other nginr
     /// makes the key with `nginr tunnel add cloud.example.com`, or has `tunnel <name> <key>` in
     /// its global options and a site with `reverse_proxy tunnel/<name>`.
     #[command(args_conflicts_with_subcommands = true, subcommand_negates_reqs = true)]

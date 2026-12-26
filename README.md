@@ -126,7 +126,7 @@ Just for a moment it works without a file and without anything running.
 nginr reverse-proxy --from example.com --to localhost:3000
 ```
 
-Is the app at home, behind a router? [`nginr tunnel`](docs/tunnel.md) <sup>experimental</sup> makes it reachable through your server, with no port to open. And [`notify`](docs/notify.md) <sup>experimental</sup> tells you on Telegram, Discord and others when an app is down or a certificate runs out.
+For an app behind a router there is [`nginr tunnel`](docs/tunnel.md) <sup>experimental</sup>, with no port to open. And [`notify`](docs/notify.md) <sup>experimental</sup> tells you on Telegram, Discord and others when an app is down or a certificate runs out.
 
 ## For AI
 

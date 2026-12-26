@@ -86,7 +86,7 @@ pub enum Site {
     /// Put an app or a folder on the internet: `nginr site add app.example.com localhost:3000`
     ///
     /// The certificate comes by itself. Several apps share the work.
-    /// For an app at home there is `nginr tunnel add`.
+    /// For an app behind a router there is `nginr tunnel add`.
     Add {
         site: String,
         /// Where the app is, or a folder such as /srv/www
@@ -140,9 +140,9 @@ pub enum Site {
 
 #[derive(Subcommand)]
 pub enum Tunnel {
-    /// On the server: show an app at home, `nginr tunnel add app.example.com`
+    /// On the server: add a tunnel, `nginr tunnel add app.example.com`
     ///
-    /// It makes a key and says what to run at home.
+    /// It makes a key and says what to run on the machine with the app.
     Add {
         site: String,
         /// The name of the tunnel. Without it the first part of the address
@@ -763,7 +763,7 @@ fn at_home(url: &str, t: &Value) {
         false => format!(" --name {name}"),
     };
     println!(
-        "\nRun this at home, with the port of your app. The key is only shown now.\n\n  \
+        "\nRun this on the machine with your app. The key is only shown now.\n\n  \
          export NGINR_TUNNEL_KEY={key}\n  nginr tunnel {server}{name} --to localhost:3000\n"
     );
 }

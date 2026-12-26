@@ -84,7 +84,7 @@ nginr site remove app.example.com
 
 Options such as `--spa`, `--php`, `--path`, `--balance` and `--health` are in `nginr site add --help`. Folders are only added there and not in the web interface, so that a stolen login can not open the files of the server.
 
-For an app at home there is [`nginr tunnel add`](tunnel.md).
+For an app behind a router there is [`nginr tunnel add`](tunnel.md).
 
 ## What keeps it safe
 

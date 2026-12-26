@@ -15,7 +15,7 @@ What nginr has built in. How to configure each part is in the [docs](https://svv
 * [Load balancing](load-balancing.md) that picks the copy which will answer soonest, experimental
 * Round robin, weighted, least connections, power of two choices, IP hash, URI hash, header hash, cookie hash and Ketama consistent hashing
 * Active and passive health checks, retries and failover
-* [Tunnel](tunnel.md) to an app at home, without opening a port, experimental
+* [Tunnel](tunnel.md) for an app behind a router, experimental
 * Response cache with a cache lock, so a burst of misses hits your app once
 * TCP proxy with `tcp/` site addresses, also by the name a TLS client asks for (`sni`)
 * UDP proxy with `udp/` site addresses

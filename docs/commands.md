@@ -9,8 +9,8 @@ These talk to the nginr that is running. What they do counts at once and is stil
 | Command | What it does |
 |---|---|
 | `nginr site add <address> <app or folder>`, `remove`, `list` | Sites without the Nginrfile |
-| `nginr tunnel add <address>`, `remove` | On the server, make a key for [an app at home](tunnel.md) (experimental) |
-| `nginr tunnel <server> --to <app>` | At home, connect [the app](tunnel.md) to that server (experimental) |
+| `nginr tunnel add <address>`, `remove` | On the server, add a [tunnel](tunnel.md) (experimental) |
+| `nginr tunnel <server> --to <app>` | Connect an app to that server (experimental) |
 | `nginr ai add`, `open`, `model`, `key`, `remove`, `list` | Providers, models and keys of [`ai`](ai.md) |
 | `nginr notify add`, `test`, `remove`, `list` | Who gets [messages](notify.md) when something is down (experimental) |
 | `nginr ui open`, `password`, `remove`, `list` | Address and users of the [web interface](ui.md) |

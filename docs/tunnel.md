@@ -1,6 +1,6 @@
-# Tunnel to an app at home
+# Tunnel
 
-Your app runs at home, on a machine that nobody can reach from the internet. You have a small server that everybody can reach. `nginr tunnel` connects the two, so `cloud.example.com` shows the app at home. No port of your router is opened, and it works behind a provider that gives you no address of your own.
+Put an app online that is behind a router, through a server of yours. No port is opened, and it works without a public address of your own.
 
 This is experimental, so how it is set up may still change.
 
@@ -14,16 +14,16 @@ You install [nginr on both machines](install.md), and `cloud.example.com` points
    nginr tunnel add cloud.example.com
    ```
 
-   It makes a key and shows the command for the other side. The key is only shown then.
+   It shows a key, only this once, and the command for the next step.
 
-2. **At home** run that command with the port of your app. There is no Nginrfile:
+2. **On the machine with your app** run that command with the port of the app:
 
    ```sh
    export NGINR_TUNNEL_KEY=<the key>
    nginr tunnel cloud.example.com --to localhost:8080
    ```
 
-It says `connected` and the site is online. `--to` can also be another machine at home, such as `192.168.1.20:8123`.
+It says `connected` and the site is online. `--to` can also be another machine in that network, such as `192.168.1.20:8123`.
 
 If you lost the key, run `nginr tunnel remove cloud.example.com` and add it again. The old key ends with that.
 
@@ -41,11 +41,11 @@ cloud.example.com {
 }
 ```
 
-Use your own key. To keep it out of the file, write `{$TUNNEL_KEY}` and set it in the environment of nginr. The command at home is the same. The name of the tunnel is the first part of the address, and `--name` sets another one.
+Use your own key. To keep it out of the file, write `{$TUNNEL_KEY}` and set it in the environment of nginr. The other command is the same. The name of the tunnel is the first part of the address, and `--name` sets another one.
 
 ### Start it with the machine
 
-To start it with the machine at home, put this into `/etc/systemd/system/nginr-tunnel.service` and run `sudo systemctl enable --now nginr-tunnel`:
+Put this into `/etc/systemd/system/nginr-tunnel.service` and run `sudo systemctl enable --now nginr-tunnel`:
 
 ```ini
 [Service]
@@ -60,23 +60,23 @@ WantedBy=multi-user.target
 
 ## Several apps
 
-Add each one with `nginr tunnel add`, which gives it a tunnel and a key of its own, and start `nginr tunnel` once for each. Or put an nginr at home too, and let the tunnel lead to that one.
+Add each one with `nginr tunnel add`, which gives it a tunnel and a key of its own, and start `nginr tunnel` once for each. Or let one tunnel lead to an nginr there that knows all the apps.
 
 All that `reverse_proxy` can do works here as well, such as limits, a login, `health_uri` or a second app to fall back to:
 
 ```
-reverse_proxy tunnel/home tunnel/office {
+reverse_proxy tunnel/one tunnel/two {
 	lb_policy first
 }
 ```
 
 ## Good to know
 
-* Visitors see the address of the server and never the one at home. The app finds the address of the visitor in `X-Forwarded-For`
+* Visitors only see the address of the server. The app finds the address of the visitor in `X-Forwarded-For`
 * The way between both machines is encrypted. The server opens HTTPS to pass a request on, so it can read what goes through, like any reverse proxy. Use a server that you trust
 * Whoever has the key can answer for the app, so treat it like a password. A key that you change or take out ends its connections, with the next reload if it is in the Nginrfile
-* The server can only reach what `--to` names, and nothing else at home
+* The server can only reach what `--to` names
 * The tunnel uses the HTTPS port of the server, so there is no other port to open
-* If the connection is lost, home connects again by itself. Until then visitors get an error, after a few seconds or up to 25 if the line went silent, and [`notify`](notify.md) can tell you
+* If the connection is lost, it connects again by itself. Until then visitors get an error, after a few seconds or up to 25 if the line went silent, and [`notify`](notify.md) can tell you
 * A CDN in front of the server does not let the tunnel through. Use a name that leads straight to the server, such as `direct.example.com` with a site of its own
 * HTTP and WebSockets go through it. `tcp/` and `udp/` sites do not (yet)

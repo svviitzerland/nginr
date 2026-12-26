@@ -374,7 +374,7 @@ window.remember = async (url, pick = x => x) => {
     ['', 'Home', 'Start, config builder and web interface', 'try demo builder generator'],
     ['web-server/', 'Web server', 'Show files, an app or PHP', 'static react vue wordpress laravel folder'],
     ['reverse-proxy/', 'Reverse proxy', 'Put an app online', 'websocket'],
-    ['reverse-proxy/?with=tunnel', 'Tunnel', 'Show an app that runs at home', 'router ngrok cloudflared homelab'],
+    ['reverse-proxy/?with=tunnel', 'Tunnel', 'Reach an app behind a router', 'router ngrok cloudflared homelab'],
     ['load-balancer/', 'Load balancer', 'Share the visitors', 'smart sticky'],
     ['ai-gateway/', 'AI gateway', 'One address for all models', 'claude gpt gemini ollama openai llm'],
     ['architecture/', 'Architecture', 'What happens inside', 'how it works'],
