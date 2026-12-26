@@ -501,11 +501,8 @@ pub async fn put(server: &Arc<Server>, by: By, body: &[u8]) -> Result<Value, Str
             return Err("folders are only added on the server, with `nginr site add`".into());
         }
         let port = |o: &&Site| o.address == address && o.to == n.to;
-        // A tunnel only leads to what the other side names. Anything else could be a database
-        // or the SSH of this server.
-        let tunnel = !n.to.is_empty() && n.to.iter().all(|t| t.trim().starts_with(home::PREFIX));
-        if n.kind == "stream" && !tunnel && same.filter(port).is_none() {
-            return Err("a port that does not lead into a tunnel is only opened on the server, with `nginr site add`".into());
+        if n.kind == "stream" && same.filter(port).is_none() {
+            return Err("ports are only opened on the server, with `nginr site add`".into());
         }
         if n.kind == "ui" && same.is_none() {
             return Err("this is only opened on the server, with `nginr ui open`".into());

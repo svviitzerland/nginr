@@ -64,7 +64,7 @@ admin.example.com {
 | Page | |
 |---|---|
 | Overview | Traffic, how each copy of your apps is doing, requests and errors by site |
-| Sites | Add, change, turn off and remove sites, with a login, a firewall, a limit and allowed networks. With several apps you choose how they share the requests. An app behind a router gets a [tunnel](tunnel.md) here too, and you see which ones are connected |
+| Sites | Add, change, turn off and remove sites, with a login, a firewall, a limit and allowed networks. With several apps you choose how they share the requests |
 | AI | [Providers, names for models, and keys](ai.md) with their limits |
 | Safety | What was kept out, bans, certificates and plugins |
 | Users | Who may come in, what they may do, and your password |
@@ -84,7 +84,7 @@ nginr site remove app.example.com
 
 Options such as `--spa`, `--php`, `--path`, `--balance` and `--health` are in `nginr site add --help`. Folders are only added there and not in the web interface, so that a stolen login can not open the files of the server.
 
-A port for TCP or UDP can only lead into a tunnel from here, because what is behind one is chosen on the other machine. A port that leads to an app of the server itself is added with `nginr site add`. Tunnels need version 0.3.0 of the plugin, and `sudo nginr add ui` gets the newest one.
+For an app behind a router there is [`nginr tunnel add`](tunnel.md).
 
 ## What keeps it safe
 
