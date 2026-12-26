@@ -372,6 +372,8 @@ async fn weights() {
                 "round_robin" | "weighted_round_robin" => {
                     assert!((55..=65).contains(&a), "{a} {b}")
                 }
+                // it also goes by the time, and that varies here
+                "smart" => assert!(a > b && b > 0, "{a} {b}"),
                 _ => assert!(a > b && b > 5, "{policy}: {a} {b}"),
             }
         }
