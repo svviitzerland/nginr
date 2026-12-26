@@ -139,7 +139,7 @@
             [...dns('app.example.com'), null, SERVER],
             ['Start it', [['Terminal', START]], null, SERVER],
             ['Add the tunnel', files, CHOICE, SERVER],
-            ['Run what it shows you', [['Terminal', 'NGINR_TUNNEL_KEY=<the key> \\\n  nginr tunnel app.example.com \\\n  --name home --to localhost:3000', ['nginr tunnel']]], null, HOME],
+            ['Run what it shows you', [['Terminal', 'NGINR_TUNNEL_KEY=<the key> \\\n  nginr tunnel app.example.com \\\n  --name app --to localhost:3000', ['nginr tunnel']]], null, HOME],
           ],
           [
             [...INSTALL, null, BOTH],
@@ -150,7 +150,7 @@
             ['Connect from home', [['Terminal', 'NGINR_TUNNEL_KEY=<the key> \\\n  nginr tunnel app.example.com \\\n  --name home --to localhost:3000', ['nginr tunnel']]], null, HOME],
           ],
         ])([
-          ['Terminal', '# in another terminal\nnginr site add \\\n  app.example.com tunnel/home', ['nginr site add']],
+          ['Terminal', '# in another terminal\nnginr tunnel add app.example.com', ['nginr tunnel add']],
           ['Nginrfile', '{\n\ttunnel home <the key>\n}\n\napp.example.com {\n\treverse_proxy tunnel/home\n}', ['tunnel', 'reverse_proxy']],
         ]),
       },

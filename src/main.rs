@@ -139,17 +139,21 @@ enum Cmd {
     /// Make an app here reachable through nginr on another machine (experimental)
     ///
     /// For an app behind a router that lets nobody in, such as one at home. The other nginr
-    /// needs `tunnel <name> <key>` in its global options and a site with
-    /// `reverse_proxy tunnel/<name>`.
+    /// makes the key with `nginr tunnel add cloud.example.com`, or has `tunnel <name> <key>` in
+    /// its global options and a site with `reverse_proxy tunnel/<name>`.
+    #[command(args_conflicts_with_subcommands = true, subcommand_negates_reqs = true)]
     Tunnel {
+        #[command(subcommand)]
+        on_the_server: Option<cli::Tunnel>,
         /// A name that leads to the other nginr, such as cloud.example.com
-        server: String,
+        #[arg(required = true)]
+        server: Option<String>,
         /// The name of the tunnel over there
-        #[arg(long)]
-        name: String,
+        #[arg(long, required = true)]
+        name: Option<String>,
         /// Where the app is, such as localhost:8080
-        #[arg(long)]
-        to: String,
+        #[arg(long, required = true)]
+        to: Option<String>,
         /// A file with the key. Else it is in NGINR_TUNNEL_KEY
         #[arg(long)]
         key_file: Option<PathBuf>,
@@ -467,12 +471,19 @@ fn main() {
             }
         },
         Cmd::Tunnel {
+            on_the_server: Some(c),
+            ..
+        } => cli::tunnel(c),
+        Cmd::Tunnel {
             server,
             name,
             to,
             key_file,
             ca,
+            ..
         } => {
+            // clap has seen to it that they are there
+            let [server, name, to] = [server, name, to].map(Option::unwrap_or_default);
             let home = secret(key_file.as_deref(), "NGINR_TUNNEL_KEY")
                 .and_then(|k| nginr::proxy::home::Home::new(&server, &name, &to, &k, ca));
             match home {

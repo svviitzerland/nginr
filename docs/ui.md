@@ -80,7 +80,7 @@ nginr site list
 nginr site remove app.example.com
 ```
 
-`nginr site add cloud.example.com tunnel/home` shows [an app at home](tunnel.md).
+For an app at home there is [`nginr tunnel add`](tunnel.md).
 
 ## What keeps it safe
 

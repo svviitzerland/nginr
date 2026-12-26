@@ -13,11 +13,12 @@
 | `nginr stop` | Stop gracefully |
 | `nginr health` | Check that a server is up, for containers. With `--ready` also that it has read the Kubernetes cluster |
 | `nginr agent` | Tell nginr how busy a machine is, for [`lb_policy smart`](load-balancing.md#cpu-and-memory-experimental) |
+| `nginr tunnel add <address>`, `remove` | On the server, make a key for [an app at home](tunnel.md) (experimental) |
 | `nginr tunnel <server>` | Make [an app at home](tunnel.md) reachable through nginr on a server (experimental) |
 | `nginr notify` | Send a test [message](notify.md) (experimental) |
 | `nginr adapt` | Convert an nginx config |
 | `nginr hash-password` | Make a bcrypt hash for basic auth |
-| `nginr site add <address> <app>`, `remove`, `list` | Sites without the Nginrfile, live at once. The app can also be [`tunnel/home`](tunnel.md) |
+| `nginr site add <address> <app>`, `remove`, `list` | Sites without the Nginrfile, live at once. |
 | `nginr ui password [user]`, `list`, `remove` | Users of the [web interface](ui.md), `--look` for one who changes nothing |
 | `nginr ai add`, `remove`, `model`, `key`, `list` | Providers, models and keys of [`ai`](ai.md), while nginr runs |
 | `nginr trust` | Trust the local CA |

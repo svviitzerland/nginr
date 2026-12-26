@@ -76,7 +76,7 @@ pub enum Site {
     /// Put an app on the internet: `nginr site add app.example.com localhost:3000`
     ///
     /// The certificate comes by itself. Several apps share the work.
-    /// `tunnel/home` is an app at home, and this says what to run there (experimental).
+    /// For an app at home there is `nginr tunnel add`.
     Add {
         site: String,
         /// Where the app is
@@ -105,6 +105,27 @@ pub enum Site {
     },
     /// Show all sites
     List {
+        #[arg(long, default_value = ADDRESS)]
+        address: String,
+    },
+}
+
+#[derive(Subcommand)]
+pub enum Tunnel {
+    /// On the server: show an app at home, `nginr tunnel add app.example.com`
+    ///
+    /// It makes a key and says what to run at home.
+    Add {
+        site: String,
+        /// The name of the tunnel. Without it the first part of the address
+        #[arg(long)]
+        name: Option<String>,
+        #[arg(long, default_value = ADDRESS)]
+        address: String,
+    },
+    /// On the server: take the site and its key away
+    Remove {
+        site: String,
         #[arg(long, default_value = ADDRESS)]
         address: String,
     },
@@ -535,6 +556,41 @@ pub fn site(c: Site) -> i32 {
             }
         }),
     })
+}
+
+pub fn tunnel(c: Tunnel) -> i32 {
+    match c {
+        Tunnel::Remove { site: s, address } => site(Site::Remove { site: s, address }),
+        Tunnel::Add {
+            site,
+            name,
+            address,
+        } => {
+            let name = name.unwrap_or_else(|| first_part(&site));
+            let to = format!("{}{name}", nginr::proxy::home::PREFIX);
+            let body = json!({"address": site, "kind": "proxy", "to": [to], "shows_key": true});
+            done(ask(&address, "POST", "/sites", body).map(|v| {
+                let url = v["url"].as_str().unwrap_or("");
+                println!("✓ {url}");
+                match v["tunnels"][0].is_object() {
+                    true => at_home(url, &v["tunnels"][0]),
+                    false => println!(
+                        "It uses the tunnel {name}, which is there already. For another app use another --name"
+                    ),
+                }
+            }))
+        }
+    }
+}
+
+/// `app` of `https://app.example.com:8443`.
+fn first_part(site: &str) -> String {
+    let host = site.split_once("://").map_or(site, |(_, h)| h);
+    let first = host.split(['.', ':']).next().unwrap_or("").to_lowercase();
+    match nginr::proxy::home::good_name(&first) {
+        true => first,
+        false => "home".into(),
+    }
 }
 
 /// What to run where the app is.

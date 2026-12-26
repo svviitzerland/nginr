@@ -544,9 +544,9 @@ async fn by_command() {
     let out = Outside::start("", "\trespond \"the file\"").await;
     let port = free_port();
     let _app = app(port).await;
-    let site = |args: &[&str]| {
+    let run = |args: &[&str]| {
         let mut c = nginr();
-        c.arg("site").args(args);
+        c.args(args);
         c.arg("--address").arg(format!("localhost:{}", out.admin));
         let o = c.output().unwrap();
         let said = [o.stdout, o.stderr].concat();
@@ -555,18 +555,18 @@ async fn by_command() {
     // on ports that nothing listened on until now
     let https = free_port();
     let name = format!("https://localhost:{https}");
-    let (ok, said) = site(&["add", &name, "tunnel/home"]);
+    let (ok, said) = run(&["tunnel", "add", &name]);
     assert!(ok, "{said}");
     let line = said.lines().find(|l| l.contains("NGINR_TUNNEL_KEY="));
     let line = line.unwrap_or_else(|| panic!("{said}")).trim();
     let line = line.strip_prefix("NGINR_TUNNEL_KEY=").unwrap();
     let (key, rest) = line.split_once(' ').unwrap();
-    let want = format!("nginr tunnel localhost:{https} --name home --to localhost:3000");
+    let want = format!("nginr tunnel localhost:{https} --name localhost --to localhost:3000");
     assert_eq!(rest, want);
     let saved = || std::fs::read_to_string(out.path("data/saved.json")).unwrap();
     assert!(!saved().contains(key) && saved().contains("sha256:"));
 
-    let _home = out.home("home", key, port);
+    let _home = out.home("localhost", key, port);
     let ca = std::fs::read(out.path("data/pki/authorities/local/root.crt")).unwrap();
     let ca = reqwest::Certificate::from_pem(&ca).unwrap();
     let web = reqwest::Client::builder().add_root_certificate(ca);
@@ -581,17 +581,22 @@ async fn by_command() {
 
     // a second site takes the same tunnel, and there is no new key to show
     let second = format!("http://localhost:{}", free_port());
-    let (ok, said) = site(&["add", &second, "tunnel/home"]);
+    let (ok, said) = run(&["site", "add", &second, "tunnel/localhost"]);
     assert!(ok && !said.contains("KEY"), "{said}");
-    let (ok, said) = site(&["add", "http://x.localhost", "tunnel/Home"]);
+    let (ok, said) = run(&["tunnel", "add", "http://localhost.test"]);
+    assert!(ok && said.contains("there already"), "{said}");
+    assert!(run(&["tunnel", "remove", "http://localhost.test"]).0);
+    // at home nothing may be left out
+    assert!(!run(&["tunnel", "localhost"]).0);
+    let (ok, said) = run(&["tunnel", "add", "http://x.localhost", "--name", "Home"]);
     assert!(!ok && said.contains("name of a tunnel"), "{said}");
 
     // the key ends with the last site that uses it
-    assert!(site(&["remove", &name]).0);
+    assert!(run(&["tunnel", "remove", &name]).0);
     assert!(saved().contains("sha256:"));
     let r = web.get(&second).send().await.unwrap();
     assert_eq!(r.text().await.unwrap(), "hello from home");
-    assert!(site(&["remove", &second]).0);
+    assert!(run(&["site", "remove", &second]).0);
     assert!(!saved().contains("sha256:"));
     wait("the end of the key", async || {
         out.said().contains("its key is not in the config anymore")

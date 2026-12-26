@@ -386,7 +386,7 @@ pub async fn put(server: &Arc<Server>, body: &[u8]) -> Result<Value, String> {
             }
             if !shows {
                 return Err(format!(
-                    "there is no tunnel {name}. `nginr site add {} tunnel/{name}` on the server makes one and shows its key",
+                    "there is no tunnel {name}. `nginr tunnel add {} --name {name}` on the server makes one and shows its key",
                     new.address
                 ));
             }

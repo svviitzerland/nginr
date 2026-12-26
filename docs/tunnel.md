@@ -8,10 +8,10 @@ This is experimental, so how it is set up may still change.
 
 You install [nginr on both machines](install.md), and `cloud.example.com` points at the server.
 
-1. **On the server**, where nginr is running, add the site:
+1. **On the server**, where nginr is running, add the name:
 
    ```sh
-   nginr site add cloud.example.com tunnel/home
+   nginr tunnel add cloud.example.com
    ```
 
    It makes a key and shows the command for the other side. The key is only shown then.
@@ -19,16 +19,16 @@ You install [nginr on both machines](install.md), and `cloud.example.com` points
 2. **At home** run that command with the port of your app. There is no Nginrfile:
 
    ```sh
-   NGINR_TUNNEL_KEY=<the key> nginr tunnel cloud.example.com --name home --to localhost:8080
+   NGINR_TUNNEL_KEY=<the key> nginr tunnel cloud.example.com --name cloud --to localhost:8080
    ```
 
 It says `connected` and the site is online. `--to` can also be another machine at home, such as `192.168.1.20:8123`.
 
-If you lost the key, remove the site with `nginr site remove cloud.example.com` and add it again. The key ends with the last site that was added for it.
+If you lost the key, run `nginr tunnel remove cloud.example.com` and add it again. The old key ends with that.
 
 ### In the Nginrfile
 
-The same without `nginr site add`, for example to add a login or limits. Make a key with `openssl rand -hex 32`, write it into the Nginrfile and run `nginr reload`:
+The same without `nginr tunnel add`, for example to add a login or limits. Make a key with `openssl rand -hex 32`, write it into the Nginrfile and run `nginr reload`:
 
 ```nginr
 {
@@ -40,7 +40,7 @@ cloud.example.com {
 }
 ```
 
-Use your own key. To keep it out of the file, write `{$TUNNEL_KEY}` and set it in the environment of nginr. The command at home is the same.
+Use your own key. To keep it out of the file, write `{$TUNNEL_KEY}` and set it in the environment of nginr. The command at home is the same with `--name home`.
 
 ### Start it with the machine
 
@@ -48,7 +48,7 @@ To start it with the machine at home, put this into `/etc/systemd/system/nginr-t
 
 ```ini
 [Service]
-ExecStart=/usr/local/bin/nginr tunnel cloud.example.com --name home --to localhost:8080
+ExecStart=/usr/local/bin/nginr tunnel cloud.example.com --name cloud --to localhost:8080
 Environment=NGINR_TUNNEL_KEY=<the key>
 Restart=always
 DynamicUser=yes
@@ -59,7 +59,7 @@ WantedBy=multi-user.target
 
 ## Several apps
 
-Give each one a name and a key of its own, and start `nginr tunnel` once for each. Or put an nginr at home too, and let the tunnel lead to that one.
+Add each one with `nginr tunnel add`, which gives it a tunnel and a key of its own, and start `nginr tunnel` once for each. Or put an nginr at home too, and let the tunnel lead to that one.
 
 All that `reverse_proxy` can do works here as well, such as limits, a login, `health_uri` or a second app to fall back to:
 
