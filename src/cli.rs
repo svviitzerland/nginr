@@ -522,6 +522,7 @@ pub fn site(c: Site) -> i32 {
                 let from = match s["from"].as_str() {
                     Some("docker") => "(container)",
                     Some("kubernetes") => "(Ingress)",
+                    Some("apps") => "(found)",
                     _ => "(Nginrfile)",
                 };
                 println!("  {:<32} {from}", s["url"].as_str().unwrap_or(""));

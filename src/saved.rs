@@ -93,6 +93,9 @@ pub struct Site {
     pub kind: String,
     #[serde(default)]
     pub to: Vec<String>,
+    /// How several apps share the requests, one of `sites::WAYS`.
+    #[serde(default)]
+    pub balance: Option<String>,
     #[serde(default)]
     pub firewall: bool,
     /// Only these addresses get in. Empty: all.

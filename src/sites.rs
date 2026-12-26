@@ -15,6 +15,9 @@ use std::sync::Arc;
 /// What stands where the file name of a directive is.
 const FROM: &str = "<saved>";
 
+/// The `lb_policy` that a site with several apps can have.
+pub const WAYS: [&str; 3] = ["smart", "round_robin", "sticky"];
+
 fn node(name: &str, args: &[&str], block: Option<Vec<Node>>) -> Node {
     Node {
         name: name.into(),
@@ -116,6 +119,14 @@ impl Site {
             "ai" if self.to.is_empty() => {}
             _ => return Err("a site is a proxy, a redirect or ai".into()),
         }
+        if let Some(b) = &self.balance
+            && !WAYS.contains(&b.as_str())
+        {
+            return Err(format!(
+                "'{}' is not a way to share requests, use smart, round_robin or sticky",
+                clean(b)
+            ));
+        }
         for a in &self.allow {
             if crate::util::Cidr::parse(a).is_none() {
                 return Err(format!(
@@ -160,7 +171,9 @@ impl Site {
             "proxy" => {
                 d.push(node("encode", &[], None));
                 let to: Vec<&str> = self.to.iter().map(String::as_str).collect();
-                d.push(node("reverse_proxy", &to, None));
+                let way = self.balance.as_ref().filter(|_| to.len() > 1);
+                let way = way.map(|b| vec![node("lb_policy", &[b], None)]);
+                d.push(node("reverse_proxy", &to, way));
             }
             "redirect" => {
                 // the path goes along if the target has none of its own
@@ -243,7 +256,9 @@ pub fn show(server: &Server) -> Result<Value, String> {
                 "from": if s.line == 0 { &*s.file } else { "config" }})
         })
         .collect();
-    Ok(json!({"sites": mine, "others": file, "ai": with_ai(&rt)}))
+    Ok(json!({"sites": mine, "others": file, "ai": with_ai(&rt),
+        // the page offers only what this nginr knows
+        "balance": WAYS}))
 }
 
 #[derive(Deserialize)]
@@ -253,6 +268,8 @@ struct New {
     kind: String,
     #[serde(default)]
     to: Vec<String>,
+    #[serde(default)]
+    balance: Option<String>,
     #[serde(default)]
     firewall: bool,
     #[serde(default)]
@@ -301,10 +318,11 @@ pub async fn put(server: &Arc<Server>, body: &[u8]) -> Result<Value, String> {
             user: l.user,
         }),
     };
-    let new = Site {
+    let mut new = Site {
         address,
         kind: n.kind,
         to: n.to.iter().map(|t| t.trim().to_string()).collect(),
+        balance: n.balance,
         firewall: n.firewall,
         allow: n.allow,
         rate: n.rate.filter(|r| !r.is_empty()),
@@ -312,6 +330,9 @@ pub async fn put(server: &Arc<Server>, body: &[u8]) -> Result<Value, String> {
         off: n.off,
     };
     new.check(rt.global.admin.as_deref())?;
+    if new.kind != "proxy" || new.to.len() < 2 {
+        new.balance = None;
+    }
     let same = |a: &String| host_of(a) == host_of(&new.address);
     if others(&rt).iter().any(|s| s.addresses.iter().any(same)) {
         return Err(format!("{} is in the Nginrfile already", new.address));
