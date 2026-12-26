@@ -74,8 +74,8 @@ impl By {
 
 static FOUND: LazyLock<Mutex<BTreeMap<By, Found>>> = LazyLock::new(Default::default);
 /// What each had found last, before anything was left out.
-static LAST: LazyLock<Mutex<BTreeMap<By, (String, u64, Instant)>>> =
-    LazyLock::new(Default::default);
+static LAST: LazyLock<Mutex<BTreeMap<By, Last>>> = LazyLock::new(Default::default);
+type Last = (String, u64, Instant);
 static VERSION: AtomicU64 = AtomicU64::new(0);
 /// The config that each was started with.
 static RUNNING: LazyLock<Mutex<BTreeMap<By, (String, CancellationToken)>>> =
@@ -230,9 +230,7 @@ pub(crate) async fn take(server: &Arc<Server>, by: By, news: News, told: &mut Ve
         let (news, doc) = ((&news.found, &news.errors, &news.notes), &now.doc);
         format!("{news:?}{own:?}{:?}{:?}", doc.global, doc.snippets.len())
     };
-    let same = |l: &(String, u64, Instant)| {
-        l.0 == raw && l.1 == version() && l.2.elapsed() < Duration::from_secs(60)
-    };
+    let same = |l: &Last| l.0 == raw && l.1 == version() && l.2.elapsed() < Duration::from_secs(60);
     if LAST.lock().get(&by).is_some_and(same) {
         return true;
     }
@@ -353,11 +351,10 @@ fn taken(by: By, sites: &[SiteBlock], now: &Runtime) -> Vec<(&'static str, Strin
         .collect()
 }
 
-/// Whether a file of ours is in use.
-pub(crate) fn uses(by: By, file: &str) -> bool {
+/// Where the names of all our files that are in use are found.
+pub(crate) fn used(by: By) -> String {
     let all = FOUND.lock();
-    all.get(&by)
-        .is_some_and(|f| format!("{f:?}").contains(file))
+    all.get(&by).map_or(String::new(), |f| format!("{f:?}"))
 }
 
 pub(crate) fn items(v: &Value) -> impl Iterator<Item = &Value> {
@@ -556,9 +553,19 @@ pub(crate) fn compile(all: &Found, snippets: &Snippets, ports: (u16, u16)) -> Ve
             None => Cow::Borrowed(r),
         })
         .collect();
+    // what an Ingress and a route of a Gateway say about a name on the usual port is one site
+    let mut usual: HashMap<&str, bool> = HashMap::new();
+    for r in rules.iter().filter(|r| r.port.is_none()) {
+        if let Some(h) = r.host.as_deref() {
+            *usual.entry(h).or_default() |= r.tls != Tls::None;
+        }
+    }
     for r in rules.iter().map(|r| &**r) {
-        let tls = r.port.is_some() && r.tls != Tls::None;
-        let of = hosts.entry((r.host.as_deref(), r.port, tls));
+        let ends = r.tls != Tls::None;
+        let own = if ends { ports.1 } else { ports.0 };
+        let too = r.host.as_deref().and_then(|h| usual.get(h));
+        let port = r.port.filter(|p| *p != own || too != Some(&ends));
+        let of = hosts.entry((r.host.as_deref(), port, port.is_some() && ends));
         of.or_default().push(r);
     }
     let mut out = Vec::new();
@@ -574,8 +581,8 @@ pub(crate) fn compile(all: &Found, snippets: &Snippets, ports: (u16, u16)) -> Ve
         // all Gateways are one server here, and a route of one must not take over a name that
         // another serves. What has no name belongs to nobody
         if host.is_some() {
-            let first = rules.iter().map(|r| &r.owner).min().cloned().flatten();
-            rules.retain(|r| r.owner == first);
+            let first = rules.iter().filter_map(|r| r.owner.clone()).min();
+            rules.retain(|r| r.owner.is_none() || r.owner == first);
         }
         rules.sort_by(|a, b| {
             let k = |r: &Rule| (std::cmp::Reverse((r.len, r.exact, r.rank)), r.born.clone());

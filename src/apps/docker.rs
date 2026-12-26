@@ -216,17 +216,18 @@ fn pick(nets: &[Net], want: Option<&str>, ours: &[String]) -> Result<String, Str
 }
 
 fn container(v: &Value, cfg: &Cfg, ours: &[String]) -> Vec<Result<App, String>> {
-    // one that is not ready would answer with errors, and a paused one takes connections
-    // without ever answering
+    // a paused one takes connections without ever answering
     let state = v["Status"].as_str().unwrap_or("");
-    let not = ["(unhealthy)", "(health: starting)", "(Paused)"];
-    if not.iter().any(|n| state.contains(n)) {
+    if state.contains("(Paused)") {
         return Vec::new();
     }
+    let ill = ["(unhealthy)", "(health: starting)"];
+    let ill = ill.iter().any(|n| state.contains(n));
     let name = v["Names"][0].as_str().unwrap_or("?");
     let name = name.trim_start_matches('/');
     let all = App::read(name, texts(&v["Labels"])).into_iter();
     all.map(|mut a| {
+        a.ill = ill;
         let known = items(&v["Ports"]).filter(|p| p["Type"] == "tcp");
         let known = known.filter_map(|p| p["PrivatePort"].as_u64()?.try_into().ok());
         let port = a.port(known);

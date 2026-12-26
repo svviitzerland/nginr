@@ -71,7 +71,7 @@ docker run -d --network apps --label nginr=app.example.com --label nginr.port=30
 
 nginr has to share a network with the app, or the app publishes its port. The [compose file](../docker/compose.labels.yaml) starts nginr and makes the network `apps`. Whoever can write to the Docker socket controls the machine, so a small proxy that only allows reading stands in between. With several networks `nginr.network` says which one to use.
 
-A container with a health check gets visitors once it is healthy.
+Copies that are healthy get the visitors. Is none of them healthy (yet), nginr still tries those that run, so a slow health check does not take your site away.
 
 ## Docker Swarm
 

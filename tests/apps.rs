@@ -375,3 +375,61 @@ async fn what_is_not_taken() {
     assert!(proxy("https://a.test https://b.test").is_err());
     assert!(load("", "reverse_proxy a:1 {\n\tresolve 1s 2s\n}").is_err());
 }
+
+/// A mistake in what keeps people out must not let them in, and nobody else is touched.
+#[tokio::test(flavor = "multi_thread")]
+async fn mistakes_stay_shut() {
+    let alone = alone().await;
+    let (a, b) = (app("127.0.0.1:0", "a").await, app("127.0.0.1:0", "b").await);
+    let one = |of: serde_json::Value| {
+        let mut v = json!({"to": format!("127.0.0.1:{a}")});
+        v.as_object_mut()
+            .unwrap()
+            .extend(of.as_object().unwrap().clone());
+        v
+    };
+    let taken = free_port();
+    let _busy = std::net::TcpListener::bind(("0.0.0.0", taken)).unwrap();
+    let apps = json!([
+        one(json!({"host": "http://good.test"})),
+        // the open part of a host does not get what was meant for the closed one
+        one(json!({"host": "http://two.test"})),
+        one(json!({"host": "http://two.test", "path": "/admin", "allowlist-source-range": ""})),
+        one(json!({"host": "http://two.test", "path": "/in", "import": "nowhere"})),
+        one(json!({"host": "http://two.test", "path": "/wrong", "import": "wrong"})),
+        one(json!({"host": "http://empty.test", "auth-url": ""})),
+        // a new version is no way around a list
+        one(json!({"host": "http://can.test"})),
+        {"host": "http://can.test", "to": [format!("127.0.0.1:{b}")], "canary": "yes",
+            "canary-weight": "50", "denylist-source-range": "127.0.0.0/8"},
+        // words for yes and no
+        one(json!({"host": "http://word.test", "waf": "false", "strip-path": "1", "path": "/x"})),
+        one(json!({"host": "own.test, www.own.test", "tls": "off"})),
+        one(json!({"host": "http://alias.test", "server-alias": "second.test"})),
+        one(json!({"host": format!("http://port.test:{taken}")})),
+        // the Nginrfile has it, with whatever scheme
+        one(json!({"host": "mine.test"})),
+    ]);
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("apps.json");
+    std::fs::write(&file, apps.to_string()).unwrap();
+    let sites = "http://mine.test:PORT {\n\trespond file\n}\n(wrong) {\n\treverse_proxy a:1 {\n\t\tnonsense\n\t}\n}\n";
+    let up = start(&alone, &format!("\tapps {}", file.display()), sites).await;
+    up.until("good.test", &["a"]).await;
+    let path = async |host: &str, path: &str| {
+        let r = reqwest::Client::builder().no_proxy().build().unwrap();
+        let r = r.get(format!("http://127.0.0.1:{}{path}", up.port));
+        let r = r.header("host", host).send().await.unwrap();
+        r.status().as_u16()
+    };
+    assert_eq!(path("two.test", "/").await, 200);
+    for p in ["/admin", "/admin/x", "/in", "/wrong"] {
+        assert_eq!(path("two.test", p).await, 503, "{p}");
+    }
+    assert_ne!(path("empty.test", "/").await, 200);
+    assert_eq!(up.who("can.test").await, ["403"]);
+    assert_eq!(path("word.test", "/x/y").await, 200);
+    assert_eq!(up.ask("second.test").await, "a");
+    assert_eq!(up.ask("mine.test").await, "file");
+    assert_eq!(up.ask("www.own.test").await, "a");
+}

@@ -129,7 +129,8 @@ fn app(i: usize, v: &Value) -> Result<App, String> {
     let name = match v["name"].as_str() {
         Some(n) => n.to_string(),
         None if host.is_empty() => format!("number {}", i + 1),
-        None => host.to_string(),
+        // two entries can be about two paths of a host
+        None => format!("{host}{}", v["path"].as_str().unwrap_or("")),
     };
     let bad = |e: String| format!("{name} is not served: {e}");
     let all = v.as_object().into_iter().flatten();

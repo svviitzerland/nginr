@@ -28,6 +28,8 @@ pub(crate) struct App {
     pub ups: Vec<String>,
     /// Why it can not be served.
     pub wrong: Option<String>,
+    /// Its health check is not good, or not yet.
+    pub ill: bool,
 }
 
 impl App {
@@ -56,6 +58,7 @@ impl App {
             labels,
             ups: Vec::new(),
             wrong: None,
+            ill: false,
         });
         all.filter(|a| a.get("host").is_some()).collect()
     }
@@ -261,8 +264,12 @@ pub(super) async fn serve(
     take(server, by, news, told).await
 }
 
+/// Where they run. The ones that are not healthy are asked only if there is no other: a check
+/// that comes once a minute, or is wrong itself, must not keep a whole app away.
 fn addresses(apps: &[&App]) -> Vec<String> {
-    let mut all: Vec<String> = apps.iter().flat_map(|a| a.ups.iter().cloned()).collect();
+    let well = apps.iter().any(|a| !a.ill);
+    let good = apps.iter().filter(|a| !well || !a.ill);
+    let mut all: Vec<String> = good.flat_map(|a| a.ups.iter().cloned()).collect();
     all.sort();
     all.dedup();
     all
