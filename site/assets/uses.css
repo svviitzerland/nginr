@@ -45,3 +45,18 @@
 .use .scene .tube.on { opacity: 1; }
 .use .scene .tube .t { fill: rgb(255 138 80 / 0.42); } .use .scene .tube .l { fill: rgb(207 85 34 / 0.5); } .use .scene .tube .r { fill: rgb(207 85 34 / 0.62); }
 .use .scene .chip { fill: #ff5a5a; }
+
+/* how to set it up: asked first, beside the title, and the steps below follow */
+.use .ask { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 18px 24px; }
+.use .how { position: relative; display: flex; gap: 2px; padding: 5px; border-radius: 99px; background: var(--panel); }
+.use .how i { position: absolute; left: 0; top: 0; border-radius: 99px; background: var(--rust); transition: transform 0.4s cubic-bezier(0.16, 1, 0.3, 1), width 0.4s cubic-bezier(0.16, 1, 0.3, 1); }
+.use .how button { position: relative; display: flex; align-items: center; gap: 9px; min-height: 44px; padding: 0 20px 0 16px; border: 0; border-radius: 99px; background: none; color: var(--soft); font: 650 16px/1 var(--sans); white-space: nowrap; cursor: pointer; transition: color 0.2s; }
+.use .how button:hover { color: var(--ink); }
+.use .how button[aria-pressed="true"] { color: #1b0d05; }
+.use .how svg { flex: none; width: 21px; height: 21px; fill: none; stroke: currentColor; stroke-width: 1.9; stroke-linecap: round; stroke-linejoin: round; }
+@media (max-width: 560px) {
+  .use .how button { min-height: 42px; padding: 0 14px 0 11px; gap: 7px; font-size: 15px; }
+  .use .how button:nth-last-child(4), .use .how button:nth-last-child(4) ~ button { padding: 0 9px; font-size: 13.5px; }
+  .use .how button:nth-last-child(4) svg, .use .how button:nth-last-child(4) ~ button svg { display: none; }
+}
+@media (prefers-reduced-motion: reduce) { .use .how i { transition: none; } }

@@ -8,7 +8,7 @@ ai.example.com {
 }
 ```
 
-That is all the config needs. The rest is a few commands, and each one works at once without a restart.
+That is all the config needs. `nginr ai open ai.example.com` does the same without the file. The rest is a few commands, and each one works at once without a restart.
 
 ```sh
 nginr ai add anthropic      # asks for your key, checks it and keeps it encrypted

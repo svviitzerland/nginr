@@ -99,7 +99,13 @@ sudo setcap cap_net_bind_service=+ep /usr/local/bin/nginr</code></pre>
 <pre><code>gh attestation verify nginr-vX.Y.Z-x86_64-unknown-linux-gnu.tar.gz --repo svviitzerland/nginr</code></pre>
 </details>
 </section><section id="quick-start" data-also="begin start hello example"><h2>Your first site</h2>
-<p class="lead">Write a file named <code>Nginrfile</code> and run <code>nginr run</code> in the same folder.</p>
+<p class="lead">Start nginr, then say what to show. Each command works at once.</p>
+<pre><code>nginr run
+
+# in another terminal
+nginr site add example.com /srv/www
+nginr site add app.example.com localhost:3000</code></pre>
+<p>Or write the same into a file named <code>Nginrfile</code> and run <code>nginr run</code> in its folder. The file can do <a href="#nginrfile">everything</a>, the commands what most sites need.</p>
 <pre><code>example.com {
 	root * /srv/www
 	file_server
@@ -110,7 +116,7 @@ app.example.com {
 }</code></pre>
 <p>The first site shows files, the second one is an app. Point the names at your server and both get HTTPS by themselves.</p>
 <p>Keep it running after a restart of the machine with a <a href="#service">service</a>.</p>
-<details id="quick-start-without-a-file"><summary>Without a file</summary>
+<details id="quick-start-without-a-file"><summary>Just for a moment</summary>
 <pre><code># serve the current folder on :8080
 nginr file-server --browse
 
@@ -201,6 +207,7 @@ tcp/:5432 {
 <pre><code>app.example.com {
 	reverse_proxy localhost:3000
 }</code></pre>
+<p>Or by command, <code>nginr site add app.example.com localhost:3000</code>.</p>
 <details id="reverse-proxy-other-kinds-of-addresses"><summary>Other kinds of addresses</summary>
 <pre><code>reverse_proxy https://api.internal:8443
 reverse_proxy h2c://grpc:50051
@@ -242,14 +249,15 @@ reverse_proxy unix//run/app.sock</code></pre>
 <p>On the server, where nginr is running:</p>
 <pre><code>nginr tunnel add cloud.example.com</code></pre>
 <p>It makes a key and shows the command for the other side. Run that at home, with the port of your app:</p>
-<pre><code>NGINR_TUNNEL_KEY=&lt;the key&gt; nginr tunnel cloud.example.com --name cloud --to localhost:8080</code></pre>
+<pre><code>export NGINR_TUNNEL_KEY=&lt;the key&gt;
+nginr tunnel cloud.example.com --to localhost:8080</code></pre>
 <details id="tunnel-nginrfile"><summary>In the Nginrfile</summary>
-<p>Make a key with <code>openssl rand -hex 32</code> and write it down here. The command at home is the same with <code>--name home</code>.</p>
+<p>Make a key with <code>openssl rand -hex 32</code> and write it down here. The command at home is the same.</p>
 <pre><code>{
-	tunnel home {$TUNNEL_KEY}
+	tunnel cloud {$TUNNEL_KEY}
 }
 cloud.example.com {
-	reverse_proxy tunnel/home
+	reverse_proxy tunnel/cloud
 }</code></pre>
 </details>
 <details id="tunnel-good-to-know"><summary>Good to know</summary>
@@ -264,6 +272,7 @@ cloud.example.com {
 	root * /srv/www
 	file_server
 }</code></pre>
+<p>Or by command, <code>nginr site add example.com /srv/www</code>. For React or Vue add <code>--spa</code>.</p>
 <details id="static-files-an-app-with-one-page-like-react-or-vue"><summary>An app with one page, like React or Vue</summary>
 <pre><code>try_files {path} /index.html</code></pre>
 </details>
@@ -336,6 +345,7 @@ respond /health "ok" 200</code></pre>
 	lb_policy smart
 	lb_retries 2
 }</code></pre>
+<p>Or by command, <code>nginr site add app.example.com app1:8080 app2:8080 app3:8080 --balance smart</code>.</p>
 <details id="load-balancing-who-gets-the-next-visitor"><summary>Who gets the next visitor</summary>
 <div class="tscroll"><table><tr><th><code>lb_policy</code></th><th>Picks</th></tr>
 <tr><td><code>smart</code></td><td>The one that will answer soonest</td></tr>
@@ -424,6 +434,7 @@ respond /health "ok" 200</code></pre>
 	php_fastcgi unix//run/php/php-fpm.sock
 	file_server
 }</code></pre>
+<p>Or by command, <code>nginr site add example.com /var/www/html --php</code>. It looks for PHP-FPM itself, else say <code>--php=127.0.0.1:9000</code>.</p>
 <p>A <code>.php</code> file that exists runs, other files are served, and everything else goes to <code>index.php</code>.</p>
 <details id="php-options"><summary>Options</summary>
 <div class="tscroll"><table><tr><th>Option</th><th>Effect</th></tr>
@@ -857,7 +868,7 @@ challenge @pages {
 <pre><code>ai.example.com {
 	ai
 }</code></pre>
-<p>The rest is a few commands, and each one works at once.</p>
+<p>Or by command, <code>nginr ai open ai.example.com</code>. The rest is a few commands, and each one works at once.</p>
 <pre><code>nginr ai add anthropic      # asks for your key, checks it and keeps it encrypted
 nginr ai add ollama         # the model on your own machine
 nginr ai key web            # generates a key for your app and shows how to use it
@@ -994,9 +1005,17 @@ nginr ui list</code></pre>
 </section><section id="site-command" data-also="cli add site without config"><h2>Sites by command</h2>
 <p class="lead">Add a site without a file. It is live at once, with a certificate.</p>
 <pre><code>nginr site add app.example.com localhost:3000
+nginr site add example.com /srv/www
 nginr site list
 nginr site remove app.example.com</code></pre>
 <details id="site-command-options"><summary>Options</summary>
+<div class="tscroll"><table><tr><th>Option</th><th>Effect</th></tr>
+<tr><td><code>--spa</code></td><td>The folder is an app with one page, like React or Vue</td></tr>
+<tr><td><code>--php</code></td><td>The folder has PHP in it</td></tr>
+<tr><td><code>--path /api localhost:4000</code></td><td>Another app below a path, as often as you want. It sees <code>/users</code> for <code>/api/users</code></td></tr>
+<tr><td><code>--balance smart</code></td><td>How several apps share the visitors, also <code>round_robin</code> and <code>sticky</code></td></tr>
+<tr><td><code>--health /health</code></td><td>Ask every app whether it is well</td></tr>
+</table></div>
 <p>Name several apps and they share the work. <code>--waf</code> turns the firewall on, <code>--rate 20r/s</code> sets a limit, <code>--allow 10.0.0.0/8</code> lets only that network in and <code>--redirect</code> sends visitors to a URL. If the Nginrfile has the same address, the Nginrfile counts. For an app at home there is <a href="#tunnel"><code>nginr tunnel add</code></a>.</p>
 </details>
 </section><section id="plugins" data-also="extension wasm webassembly add"><h2>Plugins <sup class="flag">Experimental</sup></h2>

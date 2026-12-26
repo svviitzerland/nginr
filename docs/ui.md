@@ -76,9 +76,12 @@ The same works in a terminal, also without the plugin.
 
 ```sh
 nginr site add app.example.com localhost:3000
+nginr site add example.com /srv/www
 nginr site list
 nginr site remove app.example.com
 ```
+
+Options such as `--spa`, `--php`, `--path`, `--balance` and `--health` are in `nginr site add --help`. Folders are only added there and not in the web interface, so that a stolen login can not open the files of the server.
 
 For an app at home there is [`nginr tunnel add`](tunnel.md).
 

@@ -19,7 +19,8 @@ You install [nginr on both machines](install.md), and `cloud.example.com` points
 2. **At home** run that command with the port of your app. There is no Nginrfile:
 
    ```sh
-   NGINR_TUNNEL_KEY=<the key> nginr tunnel cloud.example.com --name cloud --to localhost:8080
+   export NGINR_TUNNEL_KEY=<the key>
+   nginr tunnel cloud.example.com --to localhost:8080
    ```
 
 It says `connected` and the site is online. `--to` can also be another machine at home, such as `192.168.1.20:8123`.
@@ -32,15 +33,15 @@ The same without `nginr tunnel add`, for example to add a login or limits. Make 
 
 ```nginr
 {
-	tunnel home 0123456789abcdef0123456789abcdef
+	tunnel cloud 0123456789abcdef0123456789abcdef
 }
 
 cloud.example.com {
-	reverse_proxy tunnel/home
+	reverse_proxy tunnel/cloud
 }
 ```
 
-Use your own key. To keep it out of the file, write `{$TUNNEL_KEY}` and set it in the environment of nginr. The command at home is the same with `--name home`.
+Use your own key. To keep it out of the file, write `{$TUNNEL_KEY}` and set it in the environment of nginr. The command at home is the same. The name of the tunnel is the first part of the address, and `--name` sets another one.
 
 ### Start it with the machine
 
@@ -48,7 +49,7 @@ To start it with the machine at home, put this into `/etc/systemd/system/nginr-t
 
 ```ini
 [Service]
-ExecStart=/usr/local/bin/nginr tunnel cloud.example.com --name cloud --to localhost:8080
+ExecStart=/usr/local/bin/nginr tunnel cloud.example.com --to localhost:8080
 Environment=NGINR_TUNNEL_KEY=<the key>
 Restart=always
 DynamicUser=yes

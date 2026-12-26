@@ -16,26 +16,33 @@
   const RUN = ['Start it', [['Terminal', 'nginr run']]];
   const site = (text, hot = 'reverse_proxy') => ['Write the Nginrfile', [['Nginrfile', text, [hot]]]];
 
-  // one app can be added by a command or in the file. The command needs an nginr that runs,
-  // so what comes before it is another list, and the card with the choice stays where it is
-  const CHOICE = ['Command', 'Nginrfile'];
-  const START = 'touch Nginrfile\nnginr run';
-  const either = (names, command, file) => {
-    const files = [['Terminal', `# in another terminal\n${command}`, ['nginr site add']], ['Nginrfile', file, ['reverse_proxy']]];
-    return [
-      [['Install nginr and start it', [['Terminal', `${INSTALL[1][0][1]}\n\n${START}`]]], dns(...names), [names[1] ? 'Add your apps' : 'Add your app', files, CHOICE]],
-      [INSTALL, dns(...names), [names[1] ? 'Add your apps' : 'Add your app', files, CHOICE], RUN],
-    ];
+  // The same thing can be said in several ways. Each has steps of its own, and which one is
+  // meant is asked above them.
+  const START = ['Install nginr and start it', [['Terminal', `${INSTALL[1][0][1]}\n\nnginr run`]]];
+  const add = (title, text) => [title, [['Terminal', `# in another terminal\n${text}`, ['nginr']]]];
+  const either = (names, title, command, file, hot) => ({
+    Command: [START, dns(...names), add(title, command)],
+    Nginrfile: [INSTALL, dns(...names), site(file, hot), RUN],
+  });
+  const HOWS = {
+    Command: 'M5 7l5 5-5 5M13 17h6',
+    Nginrfile: 'M7 3h7l4 4v14H7zM10 11h5M10 15h5',
+    Compose: 'M4 13h16l-2 6H6zM7 13V9h4v4M11 13V9h4v4M11 9V5h4v4',
+    Kubernetes: 'M12 3l8 4.500v9L12 21l-8-4.500v-9zM12 8v8M8.500 10l7 4M15.500 10l-7 4',
   };
 
-  // the same choice in the three places it can be written
-  const share = (line, label, value, hot) => [['Say how to share', [
-    ['Nginrfile', `app.example.com {\n\treverse_proxy app1:3000 app2:3000 app3:3000 {\n\t\tlb_policy ${line}\n\t\thealth_uri /health\n\t}\n}`, ['lb_policy'], 'nginr reload'],
-    ['compose.yaml', `services:\n  app:\n    image: my/app\n    deploy:\n      replicas: 3\n    labels:\n      nginr: app.example.com\n      nginr.port: "3000"\n      nginr.${label}: ${value}`, [hot], 'docker compose up -d'],
-    ['service.yaml', `apiVersion: v1\nkind: Service\nmetadata:\n  name: app\n  annotations:\n    nginr/host: app.example.com\n    nginr/${label}: ${value}\nspec:\n  selector:\n    app: app\n  ports:\n    - port: 80\n      targetPort: 3000`, [hot], 'kubectl apply -f service.yaml'],
-  ], ['Nginrfile', 'Compose', 'Kubernetes']], ['Turn it on', [['Terminal', '']]]];
+  // the same choice in the places it can be written
+  const share = (way, line, label, value, hot) => ({
+    ...either(['app.example.com'], 'Add your copies', `nginr site add app.example.com \\\n  app1:3000 app2:3000 app3:3000 \\\n  --balance ${way} --health /health`,
+      `app.example.com {\n\treverse_proxy app1:3000 app2:3000 app3:3000 {\n\t\tlb_policy ${line}\n\t\thealth_uri /health\n\t}\n}`, 'lb_policy'),
+    Compose: [['Say how to share', [['compose.yaml', `services:\n  app:\n    image: my/app\n    deploy:\n      replicas: 3\n    labels:\n      nginr: app.example.com\n      nginr.port: "3000"\n      nginr.${label}: ${value}`, [hot]]]], ['Turn it on', [['Terminal', 'docker compose up -d']]]],
+    Kubernetes: [['Say how to share', [['service.yaml', `apiVersion: v1\nkind: Service\nmetadata:\n  name: app\n  annotations:\n    nginr/host: app.example.com\n    nginr/${label}: ${value}\nspec:\n  selector:\n    app: app\n  ports:\n    - port: 80\n      targetPort: 3000`, [hot]]]], ['Turn it on', [['Terminal', 'kubectl apply -f service.yaml']]]],
+  });
 
-  const AI = ['Open an address for AI', [['Nginrfile', 'ai.example.com {\n\tai\n}', ['ai']]]];
+  const withAi = (...rest) => ({
+    Command: [START, dns('ai.example.com'), add('Open an address for AI', 'nginr ai open ai.example.com'), ...rest],
+    Nginrfile: [INSTALL, dns('ai.example.com'), site('ai.example.com {\n\tai\n}', 'ai'), RUN, ...rest],
+  });
   const app = model => ['Tell your app', [
     ['Terminal', `export OPENAI_BASE_URL=https://ai.example.com/v1\nexport OPENAI_API_KEY=nginr-...\n\n# the model to ask for\n${model}`],
     ['Terminal', `export ANTHROPIC_BASE_URL=https://ai.example.com\nexport ANTHROPIC_API_KEY=nginr-...\n\n# the model to ask for\n${model}`],
@@ -54,21 +61,21 @@
         names: ['pages', 'styles', 'images'], files: true, deeds: ['again', 'missing'],
         asks: [['/', 0], ['/style.css', 1], ['/cat.jpg', 2]],
         says: 'Pages and styles get smaller on the way. Images are small already.',
-        steps: [INSTALL, dns('example.com'), site('example.com {\n\troot * /srv/www\n\tencode\n\tfile_server\n}', 'file_server'), RUN],
+        how: either(['example.com'], 'Show your folder', 'nginr site add example.com /srv/www', 'example.com {\n\troot * /srv/www\n\tencode\n\tfile_server\n}', 'file_server'),
       },
       app: {
         lede: 'For React, Vue and the like. Every address of the app leads to the same page.',
         names: ['page', 'scripts', 'images'], files: true, deeds: ['again', 'hidden'],
         asks: [['/', 0], ['/about', 0], ['/cart', 0], ['/app.js', 1], ['/about', 0], ['/logo.png', 2]],
         says: 'There is no file for /about or /cart, so index.html answers. The app does the rest.',
-        steps: [INSTALL, dns('example.com'), site('example.com {\n\troot * /srv/app\n\tencode\n\ttry_files {path} /index.html\n\tfile_server\n}', 'try_files'), RUN],
+        how: either(['example.com'], 'Show your app', 'nginr site add example.com /srv/app --spa', 'example.com {\n\troot * /srv/app\n\tencode\n\ttry_files {path} /index.html\n\tfile_server\n}', 'try_files'),
       },
       php: {
         lede: 'For WordPress, Laravel and your own scripts. PHP makes the pages, nginr does the rest.',
         names: ['PHP', null, 'images'], files: true, deeds: ['hidden'],
         asks: [['/', 0], ['/blog', 0], ['/cat.jpg', 2]],
         says: 'Pages go through PHP. Images come straight from the disk.',
-        steps: [INSTALL, dns('example.com'), site('example.com {\n\troot * /var/www/html\n\tencode\n\tphp_fastcgi unix//run/php/php-fpm.sock\n\tfile_server\n}', 'php_fastcgi'), RUN],
+        how: either(['example.com'], 'Show your folder', 'nginr site add example.com /var/www/html --php', 'example.com {\n\troot * /var/www/html\n\tencode\n\tphp_fastcgi unix//run/php/php-fpm.sock\n\tfile_server\n}', 'php_fastcgi'),
       },
     },
     'load-balancer': {
@@ -85,7 +92,7 @@
           (idle || best).passed = 0;
           return idle || best;
         },
-        steps: share('smart', 'load-balance', 'smart', 'load-balance'),
+        how: share('smart', 'smart', 'load-balance', 'smart', 'load-balance'),
       },
       turns: {
         lede: 'Every copy gets its turn, one after the other. This is the default, and good if all of them are the same.',
@@ -93,7 +100,7 @@
         says: 'One, two, three, and again from the start.',
         slow: 'Copy 2 got slow, and still gets every third visitor. They have to wait.',
         pick: (up, v, me) => up[(me.turn += 1) % up.length],
-        steps: share('round_robin', 'load-balance', 'round_robin', 'load-balance'),
+        how: share('round_robin', 'round_robin', 'load-balance', 'round_robin', 'load-balance'),
       },
       stay: {
         lede: 'A visitor always comes back to the same copy. For apps that keep a login or a cart in memory.',
@@ -104,7 +111,7 @@
           if (!up.includes(at)) me.home[v] = up[(v * 2 + 1) % up.length];
           return me.home[v];
         },
-        steps: share('sticky', 'affinity', 'cookie', 'affinity'),
+        how: share('sticky', 'sticky', 'affinity', 'cookie', 'affinity'),
       },
     },
     'reverse-proxy': {
@@ -113,46 +120,43 @@
         names: [null, 'app', null], deeds: ['plain', 'chat'],
         says: 'The certificate comes by itself and renews itself.',
         pick: up => up[0],
-        either: either(['app.example.com'], 'nginr site add \\\n  app.example.com localhost:3000', 'app.example.com {\n\treverse_proxy localhost:3000\n}'),
+        how: either(['app.example.com'], 'Add your app', 'nginr site add app.example.com localhost:3000', 'app.example.com {\n\treverse_proxy localhost:3000\n}'),
       },
       more: {
         lede: 'Any number of apps on one server. Each has its own name and its own certificate.',
         names: ['app', 'blog', 'wiki'], deeds: ['plain', 'chat'], paint: true,
         says: 'The name in the address says which app it is.',
         pick: (up, v, me) => up[(me.turn += 1) % up.length],
-        either: either(['app.example.com', 'blog.example.com', 'wiki.example.com'], 'nginr site add \\\n  app.example.com localhost:3000\n\nnginr site add \\\n  blog.example.com localhost:4000\n\nnginr site add \\\n  wiki.example.com localhost:5000', 'app.example.com {\n\treverse_proxy localhost:3000\n}\n\nblog.example.com {\n\treverse_proxy localhost:4000\n}\n\nwiki.example.com {\n\treverse_proxy localhost:5000\n}'),
+        how: either(['app.example.com', 'blog.example.com', 'wiki.example.com'], 'Add your apps', 'nginr site add app.example.com localhost:3000\nnginr site add blog.example.com localhost:4000\nnginr site add wiki.example.com localhost:5000', 'app.example.com {\n\treverse_proxy localhost:3000\n}\n\nblog.example.com {\n\treverse_proxy localhost:4000\n}\n\nwiki.example.com {\n\treverse_proxy localhost:5000\n}'),
       },
       path: {
         lede: 'One name for everything. What comes after the slash decides which app answers.',
         names: ['/', '/api', '/docs'], deeds: ['plain', 'chat'], paint: true,
         says: 'The path in the address says which app it is.',
         pick: (up, v, me) => up[(me.turn += 1) % up.length],
-        steps: [INSTALL, dns('example.com'), site('example.com {\n\thandle_path /api/* {\n\t\treverse_proxy localhost:4000\n\t}\n\thandle_path /docs/* {\n\t\treverse_proxy localhost:5000\n\t}\n\thandle {\n\t\treverse_proxy localhost:3000\n\t}\n}'), RUN],
+        how: either(['example.com'], 'Add your apps', 'nginr site add example.com localhost:3000 \\\n  --path /api localhost:4000 \\\n  --path /docs localhost:5000', 'example.com {\n\thandle_path /api/* {\n\t\treverse_proxy localhost:4000\n\t}\n\thandle_path /docs/* {\n\t\treverse_proxy localhost:5000\n\t}\n\thandle {\n\t\treverse_proxy localhost:3000\n\t}\n}', 'reverse_proxy'),
       },
       tunnel: {
         lede: 'Your app runs at home, behind a router. Visitors reach it through your server, and you open no port.',
         names: [], deeds: ['knock', 'cut'], home: true, docs: 'tunnel',
         says: 'Home calls your server and stays connected. Visitors come in through that line.',
-        either: (files => [
-          [
+        how: {
+          Command: [
             [...INSTALL, null, BOTH],
             [...dns('app.example.com'), null, SERVER],
-            ['Start it', [['Terminal', START]], null, SERVER],
-            ['Add the tunnel', files, CHOICE, SERVER],
-            ['Run what it shows you', [['Terminal', 'NGINR_TUNNEL_KEY=<the key> \\\n  nginr tunnel app.example.com \\\n  --name app --to localhost:3000', ['nginr tunnel']]], null, HOME],
+            [...RUN, null, SERVER],
+            [...add('Add the tunnel', 'nginr tunnel add app.example.com'), null, SERVER],
+            ['Run what it shows you', [['Terminal', 'export NGINR_TUNNEL_KEY=<the key>\nnginr tunnel app.example.com --to localhost:3000', ['nginr tunnel']]], null, HOME],
           ],
-          [
+          Nginrfile: [
             [...INSTALL, null, BOTH],
             [...dns('app.example.com'), null, SERVER],
             ['Make a key', [['Terminal', 'openssl rand -hex 32']], null, SERVER],
-            ['Add the tunnel', files, CHOICE, SERVER],
+            ['Write the Nginrfile', [['Nginrfile', '{\n\ttunnel app <the key>\n}\n\napp.example.com {\n\treverse_proxy tunnel/app\n}', ['tunnel', 'reverse_proxy']]], null, SERVER],
             [...RUN, null, SERVER],
-            ['Connect from home', [['Terminal', 'NGINR_TUNNEL_KEY=<the key> \\\n  nginr tunnel app.example.com \\\n  --name home --to localhost:3000', ['nginr tunnel']]], null, HOME],
+            ['Connect from home', [['Terminal', 'export NGINR_TUNNEL_KEY=<the key>\nnginr tunnel app.example.com --to localhost:3000', ['nginr tunnel']]], null, HOME],
           ],
-        ])([
-          ['Terminal', '# in another terminal\nnginr tunnel add app.example.com', ['nginr tunnel add']],
-          ['Nginrfile', '{\n\ttunnel home <the key>\n}\n\napp.example.com {\n\treverse_proxy tunnel/home\n}', ['tunnel', 'reverse_proxy']],
-        ]),
+        },
       },
     },
     'ai-gateway': {
@@ -161,7 +165,7 @@
         names: ['Claude', 'GPT', 'Gemini'], deeds: [],
         says: 'Your app names a model, and nginr knows where it is.',
         pick: (up, v, me) => up[(me.turn += 1) % up.length],
-        steps: [AI, ['Add your providers', [['Terminal', 'nginr ai add anthropic\nnginr ai add openai\nnginr ai add gemini']]], ['Make a key for your app', [['Terminal', 'nginr ai key web --limit 1M/day']]], app('anthropic/claude-opus-5-6')],
+        how: withAi(['Add your providers', [['Terminal', 'nginr ai add anthropic\nnginr ai add openai\nnginr ai add gemini']]], ['Make a key for your app', [['Terminal', 'nginr ai key web --limit 1M/day']]], app('anthropic/claude-opus-5-6')),
       },
       next: {
         lede: 'If a provider is down or refuses, the next one answers.',
@@ -169,14 +173,14 @@
         says: 'All go to the first one, as long as it answers.',
         lost: 'The first one is down. The next one answers.', back: 'It is back, and gets all requests again.',
         pick: up => up[0],
-        steps: [AI, ['Add your providers', [['Terminal', 'nginr ai add anthropic\nnginr ai add openai\nnginr ai add ollama']]], ['Give them one name', [['Terminal', 'nginr ai model smart \\\n  anthropic/claude-opus-5-6 \\\n  openai/gpt-4o \\\n  ollama/qwen3\n\nnginr ai key web --models smart']]], app('smart')],
+        how: withAi(['Add your providers', [['Terminal', 'nginr ai add anthropic\nnginr ai add openai\nnginr ai add ollama']]], ['Give them one name', [['Terminal', 'nginr ai model smart \\\n  anthropic/claude-opus-5-6 \\\n  openai/gpt-4o \\\n  ollama/qwen3\n\nnginr ai key web --models smart']]], app('smart')),
       },
       own: {
         lede: 'Your own machines and the big providers behind one address.',
         names: ['gpu 1', 'gpu 2', 'Claude'], deeds: ['lose'],
         says: 'The machine that has the least to do gets the next request.',
         pick: (up, v, me) => ((me.turn += 1) % 4 ? least(up.filter(c => c.i < 2)) : up[up.length - 1]),
-        steps: [AI, ['Add your machines', [['Terminal', 'nginr ai add gpu \\\n  http://10.0.0.5:8000 \\\n  http://10.0.0.6:8000\n\nnginr ai add anthropic']]], ['Make a key for your app', [['Terminal', 'nginr ai key web']]], app('gpu/qwen3')],
+        how: withAi(['Add your machines', [['Terminal', 'nginr ai add gpu \\\n  http://10.0.0.5:8000 \\\n  http://10.0.0.6:8000\n\nnginr ai add anthropic']]], ['Make a key for your app', [['Terminal', 'nginr ai key web']]], app('gpu/qwen3')),
       },
     },
   };
@@ -198,10 +202,9 @@
       code.append(hot.some(h => `${l.trim()} `.startsWith(`${h} `) || l.includes(`nginr.${h}`) || l.includes(`nginr/${h}`)) ? make('span', 'k', l) : l.startsWith('#') ? make('span', 'c', l) : l);
     });
   };
-  let kind = 0;
-  const cards = (to, steps, again) => {
+  const cards = (to, steps, moved) => {
+    const before = [...to.children].map(b => b.textContent);
     to.replaceChildren();
-    const after = [];
     steps.forEach(([title, files, names, where], i) => {
       const box = make('div');
       const h = make('h3');
@@ -227,12 +230,10 @@
         });
       });
       const put = n => {
-        const [f, text, hot, then] = files[n];
+        const [f, text, hot] = files[n];
         name.textContent = f;
         paint(code, text, hot);
-        if (then) after.forEach(a => a(then));
       };
-      after.push(then => { if (!files[0][1]) paint(code, then); });
       paper.append(file);
       if (names) {
         const tabs = make('div', 'tabs');
@@ -241,27 +242,21 @@
         const all = names.map((n, k) => {
           const b = make('button', '', n);
           b.type = 'button';
-          b.addEventListener('click', () => {
-            const before = b.getBoundingClientRect().top;
-            kind = k;
-            if (!again) { press(all, b); put(k); return; }
-            // other steps around it, and the button stays under the finger
-            again();
-            const me = [...to.querySelectorAll('.paper .tabs button')].find(x => x.textContent === n);
-            me.focus({ preventScroll: true });
-            scrollBy({ top: me.getBoundingClientRect().top - before, behavior: 'instant' });
-          });
+          b.addEventListener('click', () => { press(all, b); put(k); });
           return b;
         });
         tabs.append(...all);
         paper.append(tabs);
-        press(all, all[Math.min(kind, all.length - 1)]);
+        press(all, all[0]);
       }
       box.append(h, paper);
       to.append(box);
-      box.put = () => put(names ? Math.min(kind, files.length - 1) : 0);
+      put(0);
+      // only what is another step now comes in anew
+      if (moved && !calm && before[i] !== box.textContent) {
+        box.animate([{ opacity: 0, transform: 'translateY(18px)' }, { opacity: 1, transform: 'none' }], { duration: 420, delay: i * 55, easing: 'cubic-bezier(0.16, 1, 0.3, 1)', fill: 'backwards' });
+      }
     });
-    [...to.children].reverse().forEach(b => b.put());
   };
   const press = (list, one) => list.forEach(b => b.setAttribute('aria-pressed', String(b === one)));
 
@@ -592,6 +587,50 @@
     deeds.hidden = !me.use.deeds.length;
   };
 
+  // How to set it up. The choice stays when another tab is opened.
+  const steps = $('[data-steps]');
+  const how = make('div', 'how');
+  const thumb = make('i');
+  how.setAttribute('role', 'group');
+  how.setAttribute('aria-label', 'How to set it up');
+  const title = $('#start h2');
+  const row = make('div', 'ask');
+  title.before(row);
+  row.append(title, how);
+  let chosen = 'Command';
+  const slide = () => {
+    const b = $('[aria-pressed="true"]', how);
+    if (b) Object.assign(thumb.style, { width: `${b.offsetWidth}px`, height: `${b.offsetHeight}px`, transform: `translate(${b.offsetLeft}px, ${b.offsetTop}px)` });
+  };
+  new ResizeObserver(slide).observe(how);
+  const choose = use => {
+    const names = Object.keys(use.how);
+    const now = () => (names.includes(chosen) ? chosen : names[0]);
+    const all = names.map(n => {
+      const b = make('button');
+      b.type = 'button';
+      const svg = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
+      const path = document.createElementNS('http://www.w3.org/2000/svg', 'path');
+      svg.setAttribute('viewBox', '0 0 24 24');
+      svg.setAttribute('aria-hidden', 'true');
+      path.setAttribute('d', HOWS[n]);
+      svg.append(path);
+      b.append(svg, n);
+      b.addEventListener('click', () => {
+        if (now() === n) return;
+        chosen = n;
+        press(all, b);
+        slide();
+        cards(steps, use.how[n], true);
+      });
+      return b;
+    });
+    how.replaceChildren(thumb, ...all);
+    press(all, all[names.indexOf(now())]);
+    slide();
+    cards(steps, use.how[now()]);
+  };
+
   const ways = [...document.querySelectorAll('[data-way]')];
   const all = USES[page.dataset.use];
   const move = (name, keep) => {
@@ -601,8 +640,7 @@
     buttons(me);
     says.textContent = use.says;
     $('[data-lede]').textContent = use.lede;
-    const list = () => cards($('[data-steps]'), use.either ? use.either[Math.min(kind, 1)] : use.steps, use.either && list);
-    list();
+    choose(use);
     document.querySelectorAll('[data-only]').forEach(e => { e.hidden = !e.dataset.only.split(' ').includes(name); });
     const docs = $('[data-docs]');
     if (docs) docs.href = `../docs/#${use.docs || page.dataset.use}`;

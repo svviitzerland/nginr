@@ -71,7 +71,14 @@ Try it right away. This serves the folder you are in on `localhost:8080`.
 nginr file-server --root . --browse
 ```
 
-For your own sites and your AI, write an `Nginrfile` like the one above and start it with `nginr run`. Docker, Kubernetes, systemd and other ways are in the [install guide](docs/install.md). To let an AI write it, give it [llms.txt](https://svviitzerland.github.io/nginr/llms.txt).
+For your own sites start `nginr run` and add them by command, live at once and with HTTPS.
+
+```sh
+nginr site add example.com /srv/www
+nginr site add app.example.com localhost:3000
+```
+
+Or write an `Nginrfile` like the one above, which can do everything. Docker, Kubernetes, systemd and other ways are in the [install guide](docs/install.md). To let an AI write it, give it [llms.txt](https://svviitzerland.github.io/nginr/llms.txt).
 
 ## For the web
 
