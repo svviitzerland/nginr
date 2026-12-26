@@ -18,7 +18,7 @@ What nginr has built in. How to configure each part is in the [docs](https://svv
 * TCP proxy with `tcp/` site addresses, also by the name a TLS client asks for (`sni`)
 * UDP proxy with `udp/` site addresses
 * PROXY protocol, in both directions
-* Sites from labels of your apps in [Docker Compose, Swarm, Nomad and Kubernetes](platforms.md), the last three experimental
+* Sites from labels of your apps in [Docker, Swarm, Nomad and Kubernetes](platforms.md), the last three experimental
 * Names that lead to many copies, looked up again and again with `resolve`
 * Copies of requests to a second app, shares between versions, and second tries by status
 * [Egress proxy](egress.md) with a list of names and keys that programs never see, experimental

@@ -1,10 +1,10 @@
 # Where your apps run
 
-You put one line on your app. nginr finds it, gets the certificate, and removes the site when the app is gone. The line is the same in Docker Compose, Docker Swarm, Nomad and Kubernetes.
+You put one line on your app. nginr finds it, gets the certificate, and removes the site when the app is gone. The line is the same in Docker, Docker Swarm, Nomad and Kubernetes.
 
 | Place | How you write it | Turn it on |
 |---|---|---|
-| Docker Compose, Podman | `nginr: app.example.com` as a label | `docker` |
+| Docker, Compose, Podman | `nginr: app.example.com` as a label | `docker` |
 | Docker Swarm (experimental) | The same label, below `deploy` | `docker` on a manager |
 | Nomad (experimental) | `"nginr=app.example.com"` as a tag | `nomad` |
 | Kubernetes (experimental) | `nginr/host: app.example.com` as an annotation | [Helm chart](#kubernetes) |
@@ -49,18 +49,27 @@ labels:
 
 A label can not hold directives, so an app can pick from what you allow and nothing more. A host that is in the Nginrfile stays with the Nginrfile. An option that protects something and can not be done, or a snippet that does not exist, keeps the app from being served, and the log says why.
 
-## Docker Compose
+## Docker
 
 ```yaml
 services:
   app:
     image: my/app
+    networks: [apps]
     labels:
       nginr: app.example.com
       nginr.port: 3000
+networks:
+  apps: { external: true }
 ```
 
-The [compose file](../docker/compose.labels.yaml) has the whole setup. Whoever can write to the Docker socket controls the machine, so a small proxy that only allows reading stands in between. With several networks `nginr.network` says which one to use.
+Without Compose it is the same:
+
+```sh
+docker run -d --network apps --label nginr=app.example.com --label nginr.port=3000 my/app
+```
+
+nginr has to share a network with the app, or the app publishes its port. The [compose file](../docker/compose.labels.yaml) starts nginr and makes the network `apps`. Whoever can write to the Docker socket controls the machine, so a small proxy that only allows reading stands in between. With several networks `nginr.network` says which one to use.
 
 A container with a health check gets visitors once it is healthy.
 

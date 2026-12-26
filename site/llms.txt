@@ -103,7 +103,7 @@ An app needs two variables. With the OpenAI SDK they are `OPENAI_BASE_URL=https:
 - [Everything in one file](https://svviitzerland.github.io/nginr/llms-full.txt): this page, the reference and the guides
 - [Reference](https://svviitzerland.github.io/nginr/docs/index.html.md): every directive, matcher, placeholder, global option and command
 - [Install](https://raw.githubusercontent.com/svviitzerland/nginr/main/docs/install.md): script, Docker, systemd and by hand
-- [Where apps run](https://raw.githubusercontent.com/svviitzerland/nginr/main/docs/platforms.md): labels for Docker Compose and Swarm, tags for Nomad, annotations for Kubernetes
+- [Where apps run](https://raw.githubusercontent.com/svviitzerland/nginr/main/docs/platforms.md): labels for Docker and Swarm, tags for Nomad, annotations for Kubernetes
 - [Commands](https://raw.githubusercontent.com/svviitzerland/nginr/main/docs/commands.md): what each one does
 - [Features](https://raw.githubusercontent.com/svviitzerland/nginr/main/docs/features.md): what is built in
 - [AI](https://raw.githubusercontent.com/svviitzerland/nginr/main/docs/ai.md): providers, names for models, limits and what gets lost in translation

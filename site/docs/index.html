@@ -43,7 +43,7 @@
 <main id="main" class="wrap">
   <button class="btn plain doc-menu" type="button" aria-expanded="false">Sections</button>
   <div class="docs">
-    <aside class="side" aria-label="Docs"><a class="first" href="#introduction">All topics</a><h2>Start</h2><a href="#install">Install</a><a href="#quick-start">Your first site</a><a href="#service">Run it as a service</a><a href="#with-an-ai">Let an AI write it</a><a href="#migrate">Move to nginr</a><h2>Sites and apps</h2><a href="#reverse-proxy">Put an app online</a><a href="#static-files">Show files</a><a href="#matchers">Rules for some paths</a><a href="#redirects">Redirects</a><a href="#load-balancing">Several copies of an app</a><a href="#health-checks">Health checks</a><a href="#php">PHP</a><a href="#headers">Headers</a><a href="#compression">Smaller answers</a><a href="#cache">Keep answers</a><a href="#tcp">TCP and UDP</a><h2>Platforms</h2><a href="#kubernetes">Kubernetes</a><a href="#containers">Compose, Swarm and Nomad</a><a href="#options">Options for apps</a><a href="#elsewhere">Somewhere else</a><h2>Safety</h2><a href="#https">HTTPS</a><a href="#access">Limits and passwords</a><a href="#login">Login</a><a href="#countries">Countries</a><a href="#waf">Firewall</a><a href="#bans">Bans and bots</a><a href="#mtls">Client certificates</a><a href="#security">How nginr stays safe</a><h2>AI</h2><a href="#ai">One address for AI</a><a href="#ai-names">Limits and backup models</a><a href="#egress">The way out</a><h2>Day to day</h2><a href="#zero-downtime">Change and update</a><a href="#logging">Logs</a><a href="#admin">Numbers and status</a><a href="#interface">Web interface</a><a href="#site-command">Sites by command</a><a href="#plugins">Plugins</a><h2>Look up</h2><a href="#nginrfile">The Nginrfile</a><a href="#addresses">Site addresses</a><a href="#placeholders">Placeholders</a><a href="#global-options">Global options</a><a href="#cli">Commands</a><a href="#benchmarks">Benchmarks</a></aside>
+    <aside class="side" aria-label="Docs"><a class="first" href="#introduction">All topics</a><h2>Start</h2><a href="#install">Install</a><a href="#quick-start">Your first site</a><a href="#service">Run it as a service</a><a href="#with-an-ai">Let an AI write it</a><a href="#migrate">Move to nginr</a><h2>Sites and apps</h2><a href="#reverse-proxy">Put an app online</a><a href="#static-files">Show files</a><a href="#matchers">Rules for some paths</a><a href="#redirects">Redirects</a><a href="#load-balancing">Several copies of an app</a><a href="#health-checks">Health checks</a><a href="#php">PHP</a><a href="#headers">Headers</a><a href="#compression">Smaller answers</a><a href="#cache">Keep answers</a><a href="#tcp">TCP and UDP</a><h2>Platforms</h2><a href="#kubernetes">Kubernetes</a><a href="#containers">Docker, Swarm and Nomad</a><a href="#options">Options for apps</a><a href="#elsewhere">Somewhere else</a><h2>Safety</h2><a href="#https">HTTPS</a><a href="#access">Limits and passwords</a><a href="#login">Login</a><a href="#countries">Countries</a><a href="#waf">Firewall</a><a href="#bans">Bans and bots</a><a href="#mtls">Client certificates</a><a href="#security">How nginr stays safe</a><h2>AI</h2><a href="#ai">One address for AI</a><a href="#ai-names">Limits and backup models</a><a href="#egress">The way out</a><h2>Day to day</h2><a href="#zero-downtime">Change and update</a><a href="#logging">Logs</a><a href="#admin">Numbers and status</a><a href="#interface">Web interface</a><a href="#site-command">Sites by command</a><a href="#plugins">Plugins</a><h2>Look up</h2><a href="#nginrfile">The Nginrfile</a><a href="#addresses">Site addresses</a><a href="#placeholders">Placeholders</a><a href="#global-options">Global options</a><a href="#cli">Commands</a><a href="#benchmarks">Benchmarks</a></aside>
     <article class="prose"><section id="introduction"><h1>What do you want to do?</h1>
 <p class="lead">Pick one, or search for a word.</p>
 <ul class="tasks">
@@ -478,15 +478,23 @@ kubectl annotate service my-app nginr/host=app.example.com</code></pre>
 <p>Everybody who can change a Service. Set <code>serviceAnnotations: false</code> if you do not want that. nginr reads the Secrets of the namespaces it serves, and <code>namespaces</code> limits those.</p>
 </details>
 <p><a href="https://github.com/svviitzerland/nginr/blob/main/docs/platforms.md#kubernetes">Everything about Kubernetes</a></p>
-</section><section id="containers" data-also="docker label podman stack tag container"><h2>Compose, Swarm and Nomad</h2>
+</section><section id="containers" data-also="compose docker label podman stack tag container"><h2>Docker, Swarm and Nomad</h2>
 <p class="lead">One line on your app, and nginr finds it.</p>
 <pre><code>services:
   app:
     image: my/app
+    networks: [apps]
     labels:
       nginr: app.example.com
-      nginr.port: 3000</code></pre>
-<p>In Swarm the labels go below <code>deploy</code>. In Nomad it is a tag, <code>"nginr=app.example.com"</code>. The <a href="../platforms/?on=compose">platforms page</a> has the files to set it up, and <a href="#options">these options</a> work in all of them. Swarm and Nomad are experimental.</p>
+      nginr.port: 3000
+networks:
+  apps: { external: true }</code></pre>
+<p>nginr has to share a network with the app. In Swarm the labels go below <code>deploy</code>. In Nomad it is a tag, <code>"nginr=app.example.com"</code>. The <a href="../platforms/?on=docker">platforms page</a> has the files to set it up, and <a href="#options">these options</a> work in all of them. Swarm and Nomad are experimental.</p>
+<details id="containers-without-compose"><summary>Without Compose</summary>
+<pre><code>docker run -d --network apps \
+  --label nginr=app.example.com --label nginr.port=3000 \
+  my/app</code></pre>
+</details>
 <details id="containers-turn-it-on"><summary>Turn it on</summary>
 <p>One word in the global options of nginr.</p>
 <div class="tscroll"><table><tr><th>Global option</th><th>Finds</th></tr>
@@ -501,10 +509,10 @@ kubectl annotate service my-app nginr/host=app.example.com</code></pre>
 <p>If nginr runs as a <a href="#service">service</a>, add <code>SupplementaryGroups=docker</code> with <code>sudo systemctl edit nginr</code>, under <code>[Service]</code>.</p>
 </details>
 <details id="containers-my-app-does-not-show-up"><summary>My app does not show up</summary>
-<p>The log of nginr says why. A host that is in the Nginrfile stays with the Nginrfile. An app that asks for a snippet that does not exist, or for protection that can not be done, is not served. One with a health check waits until it is healthy.</p>
+<p>The log of nginr says why. Often they do not share a network. A host that is in the Nginrfile stays with the Nginrfile. An app that asks for a snippet that does not exist, or for protection that can not be done, is not served. One with a health check waits until it is healthy.</p>
 </details>
 </section><section id="options" data-also="label annotation tag middleware"><h2>Options for apps</h2>
-<p class="lead">The same everywhere. Write <code>nginr.limit-rps</code> in Compose, Swarm and Nomad, and <code>nginr/limit-rps</code> in Kubernetes.</p>
+<p class="lead">The same everywhere. Write <code>nginr.limit-rps</code> in Docker, Swarm and Nomad, and <code>nginr/limit-rps</code> in Kubernetes.</p>
 <div class="tscroll"><table><tr><th>Option</th><th>Meaning</th></tr>
 <tr><td><code>nginr</code>, in Kubernetes <code>nginr/host</code></td><td>Host names, separated by commas</td></tr>
 <tr><td><code>port</code></td><td>Where the app listens</td></tr>

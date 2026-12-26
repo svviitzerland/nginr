@@ -6,6 +6,8 @@
 #   }
 #
 # docker compose -f compose.labels.yaml up -d
+#
+# Apps from other files join the network `apps`, and so does `docker run --network apps`.
 services:
   nginr:
     image: nginrhq/nginr:latest
@@ -40,6 +42,8 @@ services:
       nginr.port: 80
 
 networks:
+  default:
+    name: apps
   docker:
     internal: true
 
