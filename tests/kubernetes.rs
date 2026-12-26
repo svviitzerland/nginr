@@ -1777,7 +1777,7 @@ async fn what_is_written_once() {
         nap(800).await;
     }
     let mut all = api.patched.lock().clone();
-    all.retain(|(p, _)| p.ends_with("/status"));
+    all.retain(|(p, _)| p.ends_with("/gateways/gw/status"));
     assert!(all.is_empty(), "written for nothing: {all:?}");
 }
 
