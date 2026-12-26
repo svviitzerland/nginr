@@ -189,8 +189,7 @@ pub fn pick(mut c: Vec<usize>, ups: &[Upstream]) -> Option<usize> {
     }
     let now = clock();
     let seen: Vec<Seen> = c.iter().map(|&i| seen(&ups[i], now)).collect();
-    let known: Vec<f32> = seen.iter().filter_map(|s| s.ln).collect();
-    let mean = known.iter().sum::<f32>() / known.len().max(1) as f32;
+    let mean = usual(&seen);
     let cost: Vec<f32> = seen.iter().map(|s| cost(s, mean)).collect();
     let least = cost.iter().copied().fold(f32::MAX, f32::min);
     let mut at = 0;
@@ -202,6 +201,18 @@ pub fn pick(mut c: Vec<usize>, ups: &[Upstream]) -> Option<usize> {
         true => super::upstream::weighted_random(&c, ups),
         false => c.get(fastrand::usize(..c.len().max(1))).copied(),
     }
+}
+
+/// The usual time of all of them, its logarithm. What is old counts less here as well. Else a
+/// copy that was slow once would be compared with its own bad time, and nobody tries it again.
+fn usual(seen: &[Seen]) -> f32 {
+    let (mut sum, mut all) = (0.0, 0.0);
+    for (ln, s) in seen.iter().filter_map(|s| Some((s.ln?, s))) {
+        let w = s.trust.max(0.001);
+        sum += ln * w;
+        all += w;
+    }
+    if all > 0.0 { sum / all } else { 0.0 }
 }
 
 fn cost(s: &Seen, mean: f32) -> f32 {
@@ -538,6 +549,30 @@ mod tests {
         assert!(ln.exp() > 19.0 && bad > 0.9, "{ln} {bad}");
         assert!(l.trust(now) == 1.0 && l.trust(now + 15_000) < 0.06);
         assert_eq!(l.trust(now - 1), 1.0);
+    }
+
+    /// Two copies, and one of them was slow a while ago.
+    #[test]
+    fn slow_once_is_not_slow_for_ever() {
+        let copy = |ms: f32, since: f32| Seen {
+            ln: Some((ms + NOISE).ln()),
+            bad: 0.0,
+            trust: (-since / MEMORY).exp(),
+            more: 1.0,
+        };
+        let dearer = |ms, since| {
+            let both = [copy(ms, since), copy(1.0, 0.0)];
+            let mean = usual(&both);
+            cost(&both[0], mean) / cost(&both[1], mean)
+        };
+        for ms in [40.0, 1000.0] {
+            assert!(dearer(ms, 0.0) > 5.0);
+            assert!(dearer(ms, 1000.0) > CLOSE);
+            assert!(dearer(ms, 30_000.0) < CLOSE, "{}", dearer(ms, 30_000.0));
+        }
+        // nothing is known, or only what is very old
+        assert_eq!(usual(&[]), 0.0);
+        assert!(usual(&[copy(20.0, 1e9), copy(20.0, 1e9)]).is_finite());
     }
 
     #[test]

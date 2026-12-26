@@ -762,6 +762,16 @@ mod tests {
         }
     }
 
+    /// Where all answer equally soon, the weights say who gets how much.
+    #[test]
+    fn smart_and_weights() {
+        let u = ups(&[3, 1]);
+        let p = Policy::Smart(None);
+        let first = |_: &i32| p.pick(&u, &[], |_| String::new()) == Some(0);
+        let n = (0..4000).filter(first).count();
+        assert!((2800..=3200).contains(&n), "{n}");
+    }
+
     /// Whatever turn a worker starts at, places that are empty change nothing.
     #[test]
     fn turns_with_empty_places() {
