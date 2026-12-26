@@ -510,6 +510,8 @@ pub struct ListenerCfg {
     pub addr: SocketAddr,
     pub tls: bool,
     pub kind: ListenerKind,
+    /// Names on an HTTPS port whose connections go elsewhere unread.
+    pub through: Option<Arc<StreamProxy>>,
 }
 
 impl ListenerCfg {
@@ -852,8 +854,20 @@ pub fn build(mut doc: Document, source: String) -> Result<Runtime, String> {
                         addr: sa,
                         tls: false,
                         kind,
+                        through: None,
                     };
-                    listeners.insert(sa, l).is_some()
+                    match listeners.get_mut(&sa) {
+                        None => listeners.insert(sa, l).is_some(),
+                        // the names of `sni`, and HTTPS for all others
+                        Some(o) if o.tls && o.through.is_none() => match l.kind {
+                            ListenerKind::Tcp(sp) if sp.only_names() => {
+                                o.through = Some(sp);
+                                false
+                            }
+                            _ => true,
+                        },
+                        Some(_) => true,
+                    }
                 };
                 let taken = match &sp {
                     L4::Tcp(sp) => tcp(ListenerKind::Tcp(sp.clone())),
@@ -1076,7 +1090,16 @@ pub fn build(mut doc: Document, source: String) -> Result<Runtime, String> {
                     addr: sa,
                     tls,
                     kind: ListenerKind::Http(HostRouter::default()),
+                    through: None,
                 });
+                if let ListenerKind::Tcp(sp) = &l.kind
+                    && tls
+                    && sp.only_names()
+                {
+                    l.through = Some(sp.clone());
+                    l.kind = ListenerKind::Http(HostRouter::default());
+                    l.tls = true;
+                }
                 if l.tls != tls {
                     return Err(format!(
                         "{}:{}: port {port} is used for both HTTP and HTTPS sites; use a different port or scheme",
@@ -1097,7 +1120,7 @@ pub fn build(mut doc: Document, source: String) -> Result<Runtime, String> {
                     }
                     ListenerKind::Tcp(_) | ListenerKind::Egress(_) => {
                         return Err(format!(
-                            "{}:{}: port {port} already used by a tcp/ or egress/ server",
+                            "{}:{}: port {port} already used by a tcp/ or egress/ server. Next to HTTPS a tcp/ site can only have `sni` with names",
                             site.file, site.line
                         ));
                     }
@@ -1113,6 +1136,7 @@ pub fn build(mut doc: Document, source: String) -> Result<Runtime, String> {
             addr: sa,
             tls: false,
             kind: ListenerKind::Http(HostRouter::default()),
+            through: None,
         });
         if let ListenerKind::Http(r) = &mut l.kind {
             for (host, port) in &redirect_hosts {

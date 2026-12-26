@@ -22,6 +22,8 @@ serviceAnnotations: true
 gatewayApi:
   # Make a GatewayClass called nginr. Needs the Gateway API in the cluster
   createClass: false
+  # Open the ports of the listeners of Gateways on the Service below, and close them again
+  openPorts: true
 
 # Only these namespaces. Empty for all
 namespaces: []
@@ -49,7 +51,7 @@ service:
   http: 80
   https: 443
   http3: false
-  # More ports for listeners of a Gateway or for sites with tcp/ and udp/
+  # More ports, for sites with tcp/ and udp/
   # - { name: postgres, port: 5432, protocol: TCP }
   extraPorts: []
 

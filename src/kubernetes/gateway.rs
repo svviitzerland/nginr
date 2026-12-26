@@ -24,6 +24,8 @@ pub(super) struct Found {
     pub rules: Vec<Rule>,
     pub streams: Vec<Stream>,
     pub status: Vec<Status>,
+    /// What listeners want to be reached at.
+    pub ports: std::collections::BTreeSet<(u16, &'static str)>,
     pub errors: Vec<String>,
 }
 
@@ -175,12 +177,18 @@ fn listeners<'a>(
         let clash = out
             .iter()
             .find(|o| o.port == port && (o.protocol == "UDP") == (protocol == "UDP"))
-            .filter(|o| o.protocol != protocol || o.host == host);
+            .filter(|o| {
+                // both say in the TLS hello which one is meant
+                let named = |p: &str| matches!(p, "HTTPS" | "TLS");
+                let same = o.protocol == protocol || named(o.protocol) && named(protocol);
+                !same || o.host == host
+            });
         let accepted = if can.is_empty() {
-            Some((
-                "UnsupportedProtocol",
-                format!("nginr can not do {protocol} with {mode}"),
-            ))
+            let why = match protocol {
+                "TLS" => "UnsupportedValue",
+                _ => "UnsupportedProtocol",
+            };
+            Some((why, format!("nginr can not do {protocol} with {mode}")))
         } else if let Some(o) = clash {
             let why = match o.protocol == protocol {
                 true => "HostnameConflict",
@@ -651,6 +659,12 @@ pub(super) fn found(c: &Cluster, cfg: &Cfg, dir: &Path) -> Found {
         ls.extend(listeners(c, k, g, dir, &mut f.errors));
     }
 
+    f.ports = ls
+        .iter()
+        .filter(|l| l.tls.is_some())
+        .map(|l| (l.port, if l.protocol == "UDP" { "UDP" } else { "TCP" }))
+        .collect();
+
     let mut routes = Vec::new();
     for kind in [Kind::Http, Kind::Grpc, Kind::Tls, Kind::Tcp, Kind::Udp] {
         routes.extend(c.of(kind).map(|(key, v)| Route { kind, key, v }));
@@ -837,10 +851,24 @@ fn serve(
     if let Some(proxy) = pods(&b, "", vec![], "proxy") {
         let udp = r.kind == Kind::Udp;
         for h in hosts {
+            let address = format!("{}/:{}", if udp { "udp" } else { "tcp" }, l.port);
+            let sni = h.clone().filter(|_| r.kind == Kind::Tls);
+            // the first one is the oldest
+            let had = f
+                .streams
+                .iter()
+                .find(|s| s.address == address && s.sni == sni);
+            if let Some(s) = had {
+                f.errors.push(format!(
+                    "{}/{}: {} has {address} already",
+                    r.key.0, r.key.1, s.name
+                ));
+                continue;
+            }
             f.streams.push(Stream {
                 name: format!("{}/{}", r.key.0, r.key.1),
-                address: format!("{}/:{}", if udp { "udp" } else { "tcp" }, l.port),
-                sni: h.clone().filter(|_| r.kind == Kind::Tls),
+                address,
+                sni,
                 proxy: proxy.clone(),
             });
         }

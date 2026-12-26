@@ -50,6 +50,8 @@ pub struct Cfg {
     namespaces: Vec<String>,
     /// Where nginr can be reached from outside: addresses, or `namespace/service`.
     publish: Vec<String>,
+    /// Our own Service, which gets the ports that Gateways ask for.
+    open: Option<Key>,
     /// Whether a Service of the type ExternalName may lead to any host nginr can reach.
     external: bool,
     /// Whether an annotation on a Service is enough.
@@ -82,6 +84,7 @@ impl Cfg {
             classes: Vec::new(),
             namespaces: Vec::new(),
             publish: Vec::new(),
+            open: None,
             external: false,
             services: false,
             share: share::home(),
@@ -96,12 +99,18 @@ impl Cfg {
                 ("publish", [_, ..]) => cfg.publish.extend(c.args.iter().cloned()),
                 ("allow_external_names", []) => cfg.external = true,
                 ("services", []) => cfg.services = true,
+                ("open_ports", [v]) => {
+                    let (ns, name) = v.split_once('/').ok_or_else(|| {
+                        format!("{}: open_ports takes namespace/service", c.loc())
+                    })?;
+                    cfg.open = Some((ns.to_string(), name.to_string()));
+                }
                 ("share_certificates", [v]) => {
                     cfg.share = Some(v.clone()).filter(|v| v != "off");
                 }
                 _ => {
                     return Err(format!(
-                        "{}: kubernetes takes api, token_file, ca_file, class, namespace, publish and share_certificates with a value, and services and allow_external_names",
+                        "{}: kubernetes takes api, token_file, ca_file, class, namespace, publish, open_ports and share_certificates with a value, and services and allow_external_names",
                         c.loc()
                     ));
                 }
@@ -545,10 +554,12 @@ fn compile(all: &Found, snippets: &Snippets, ports: (u16, u16)) -> Vec<SiteBlock
         })
     };
     for ((host, port, _), mut rules) in hosts {
-        // all Gateways are one server here, and a route of one must not take over what another
-        // serves
-        let first = rules.iter().map(|r| &r.owner).min().cloned().flatten();
-        rules.retain(|r| r.owner == first);
+        // all Gateways are one server here, and a route of one must not take over a name that
+        // another serves. What has no name belongs to nobody
+        if host.is_some() {
+            let first = rules.iter().map(|r| &r.owner).min().cloned().flatten();
+            rules.retain(|r| r.owner == first);
+        }
         rules.sort_by(|a, b| {
             let k = |r: &Rule| (std::cmp::Reverse((r.len, r.exact, r.rank)), r.born.clone());
             k(a).cmp(&k(b))
@@ -744,6 +755,7 @@ pub fn start(server: &Arc<Server>, want: Option<&Cfg>) {
 struct Shared {
     cfg: Cfg,
     now: Mutex<Cluster>,
+    ports: Mutex<std::collections::BTreeSet<(u16, &'static str)>>,
     news: tokio::sync::Notify,
 }
 
@@ -760,6 +772,7 @@ async fn follow(server: Arc<Server>, cfg: Cfg) {
         .publish
         .iter()
         .filter_map(|p| Some(p.split_once('/')?.0))
+        .chain(cfg.open.iter().map(|k| k.0.as_str()))
     {
         let one = (Kind::Service, Some(ns.to_string()));
         if !cfg.namespaces.is_empty() && !lists.contains(&one) {
@@ -779,6 +792,7 @@ async fn follow(server: Arc<Server>, cfg: Cfg) {
         }),
         cfg,
         news: tokio::sync::Notify::new(),
+        ports: Default::default(),
     });
     // they end together with this function
     let mut all = tokio::task::JoinSet::new();
@@ -786,9 +800,20 @@ async fn follow(server: Arc<Server>, cfg: Cfg) {
         all.spawn(mirror(sh.clone(), kind, ns));
     }
     all.spawn(share::run(sh.cfg.clone()));
-    let (mut told, mut silent) = (Vec::new(), false);
+    let (mut told, mut silent, mut shut) = (Vec::new(), false, false);
+    let mut again = None;
     loop {
-        sh.news.notified().await;
+        // try again, also if nothing else happens
+        let late = async {
+            match again {
+                Some(at) => tokio::time::sleep_until(at).await,
+                None => std::future::pending().await,
+            }
+        };
+        tokio::select! {
+            _ = sh.news.notified() => {}
+            _ = late => {}
+        }
         // a rollout changes much within a moment
         for _ in 0..10 {
             let more = tokio::time::timeout(Duration::from_millis(200), sh.news.notified());
@@ -810,11 +835,15 @@ async fn follow(server: Arc<Server>, cfg: Cfg) {
             Some(s) => publish(&sh, s, &mut silent).await,
             None => false,
         };
-        if !good {
-            // try again, also if nothing else happens
-            tokio::time::sleep(Duration::from_secs(5)).await;
-            sh.news.notify_one();
-        }
+        let opened = open(&sh).await.inspect_err(|e| {
+            if !std::mem::replace(&mut shut, true) {
+                tracing::warn!("kubernetes: the ports of our own Service: {e}. Trying again");
+            }
+        });
+        shut &= opened.is_err();
+        // what changes until then does not wait for it
+        let bad = !good || opened.is_err();
+        again = bad.then(|| tokio::time::Instant::now() + Duration::from_secs(5));
     }
 }
 
@@ -1012,6 +1041,7 @@ async fn apply(
         let (rules, mut errors) = ingress::rules(&c, &sh.cfg, &dir);
         let g = gateway::found(&c, &sh.cfg, &dir);
         errors.extend(g.errors);
+        *sh.ports.lock() = g.ports;
         let mut found = Found {
             rules,
             streams: g.streams,
@@ -1180,6 +1210,65 @@ async fn publish(sh: &Shared, status: Vec<gateway::Status>, silent: &mut bool) -
     }
     *silent &= !good;
     good
+}
+
+/// Ports of our own Service, as many as the Gateways need. The others there belong to
+/// somebody else, and the cluster knows which are whose.
+async fn open(sh: &Shared) -> Result<(), String> {
+    let Some((ns, name)) = &sh.cfg.open else {
+        return Ok(());
+    };
+    let mut want = sh.ports.lock().clone();
+    let (mut have, mut other) = (std::collections::BTreeSet::new(), Vec::new());
+    {
+        let c = sh.now.lock();
+        let Some(s) = c.get(Kind::Service, ns, name) else {
+            if want.is_empty() {
+                return Ok(());
+            }
+            return Err(format!("there is no Service {ns}/{name}"));
+        };
+        for p in s["spec"]["ports"].as_array().into_iter().flatten() {
+            let udp = p["protocol"] == "UDP";
+            let at = (
+                p["port"].as_u64().unwrap_or(0) as u16,
+                if udp { "UDP" } else { "TCP" },
+            );
+            match p["name"]
+                .as_str()
+                .is_some_and(|n| n.starts_with("gateway-"))
+            {
+                true => have.insert(at),
+                false => {
+                    other.push(at);
+                    false
+                }
+            };
+        }
+    }
+    want.retain(|p| !other.contains(p));
+    if want == have {
+        return Ok(());
+    }
+    let ports: Vec<Value> = want
+        .iter()
+        .map(|(port, is)| {
+            let name = format!("gateway-{}-{port}", is.to_lowercase());
+            json!({"name": name, "port": port, "targetPort": port, "protocol": is})
+        })
+        .collect();
+    let body = json!({
+        "apiVersion": "v1",
+        "kind": "Service",
+        "metadata": {"name": name, "namespace": ns},
+        "spec": {"ports": ports},
+    });
+    let at = Kind::Service.at(Some(ns), "");
+    let at = format!("{at}/{name}?fieldManager=nginr-gateways&force=true");
+    whole(call(&sh.cfg, Method::PATCH, &at, Some(body.to_string())).await?).await?;
+    let all: Vec<String> = want.iter().map(|(p, is)| format!("{p}/{is}")).collect();
+    tracing::info!("kubernetes: open for Gateways: {}", all.join(" "));
+    Ok(())
 }
 
 // ---- talking to it ----

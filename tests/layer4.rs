@@ -303,3 +303,76 @@ async fn tcp_by_name() {
     assert_eq!(talk(strict, &hello("a.example.com"), 9999).await, Some('A'));
     assert_eq!(talk(strict, &hello("other.org"), 9999).await, None);
 }
+
+/// HTTPS of our own and connections that pass through unread, on one port.
+#[tokio::test(flavor = "multi_thread")]
+async fn https_beside_other_names() {
+    let (inner, port) = (free_port(), free_port());
+    let _inner = start(&format!(
+        "https://far.test:{inner} {{\n\ttls internal\n\trespond \"far {{host}}\"\n}}\n"
+    ))
+    .await;
+    let https = format!("https://near.test:{port} {{\n\ttls internal\n\trespond near\n}}\n");
+    let tcp = format!("tcp/:{port} {{\n\tsni far.test {{\n\t\tproxy 127.0.0.1:{inner}\n\t}}\n}}\n");
+    // everything for the others would leave nothing for HTTPS
+    let all = format!("tcp/:{port} {{\n\tproxy 127.0.0.1:{inner}\n}}\n");
+    for bad in [
+        format!("{https}{all}"),
+        format!("{all}{https}"),
+        format!("{tcp}{https}{tcp}"),
+    ] {
+        assert!(nginr::config::build::load_str(&config(&bad), "test").is_err());
+    }
+    for src in [format!("{https}{tcp}"), format!("{tcp}{https}")] {
+        let _up = start(&src).await;
+        for (host, want) in [("far.test", "far far.test"), ("near.test", "near")] {
+            let c = reqwest::Client::builder()
+                .no_proxy()
+                .danger_accept_invalid_certs(true)
+                .resolve(host, ([127, 0, 0, 1], port).into())
+                .build()
+                .unwrap();
+            for _ in 0..3 {
+                let r = c.get(format!("https://{host}:{port}/")).send().await;
+                assert_eq!(r.unwrap().text().await.unwrap(), want);
+            }
+        }
+        // the hello comes in pieces
+        let slow = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let at = slow.local_addr().unwrap();
+        tokio::spawn(async move {
+            while let Ok((c, _)) = slow.accept().await {
+                let up = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+                up.set_nodelay(true).unwrap();
+                let ((mut cr, mut cw), (mut ur, mut uw)) = (c.into_split(), up.into_split());
+                tokio::spawn(async move { tokio::io::copy(&mut ur, &mut cw).await });
+                tokio::spawn(async move {
+                    let mut b = [0; 100];
+                    while let Ok(n @ 1..) = cr.read(&mut b).await {
+                        uw.write_all(&b[..n]).await.unwrap();
+                        sleep(Duration::from_millis(4)).await;
+                    }
+                });
+            }
+        });
+        for (host, want) in [("far.test", "far far.test"), ("near.test", "near")] {
+            let c = reqwest::Client::builder()
+                .no_proxy()
+                .danger_accept_invalid_certs(true)
+                .resolve(host, at)
+                .build()
+                .unwrap();
+            let r = c.get(format!("https://{host}:{}/", at.port())).send().await;
+            assert_eq!(r.unwrap().text().await.unwrap(), want);
+        }
+        // one that is none
+        let mut s = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+        s.write_all(b"GET / HTTP/1.1\r\n\r\n").await.unwrap();
+        let mut b = Vec::new();
+        let _ = timeout(Duration::from_secs(5), s.read_to_end(&mut b))
+            .await
+            .unwrap();
+        drop(_up);
+        sleep(Duration::from_millis(300)).await;
+    }
+}

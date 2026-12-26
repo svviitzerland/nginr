@@ -261,7 +261,7 @@ async fn start(api: &Api) -> Up {
     std::fs::write(dir.join("token"), "secret\n").unwrap();
     let (port, tls, d) = (free_port(), free_port(), dir.display());
     let src = format!(
-        "{{\n\tadmin off\n\tstorage {d}\n\thttp_port {port}\n\thttps_port {tls}\n\tkubernetes {{\n\t\tapi http://127.0.0.1:{}\n\t\ttoken_file {d}/token\n\t\tpublish 192.0.2.7 lb.example.com\n\t\tservices\n\t}}\n}}\n\
+        "{{\n\tadmin off\n\tstorage {d}\n\thttp_port {port}\n\thttps_port {tls}\n\tkubernetes {{\n\t\tapi http://127.0.0.1:{}\n\t\ttoken_file {d}/token\n\t\tpublish 192.0.2.7 lb.example.com\n\t\tservices\n\t\tshare_certificates d\n\t\topen_ports d/edge\n\t}}\n\tacme_ca http://127.0.0.1:1/dir\n}}\n\
          (inside) {{\n\tdeny all\n}}\n\
          http://file.test:{port} {{\n\trespond file\n}}\n",
         api.port
@@ -549,6 +549,71 @@ async fn certificates_from_secrets() {
     }
 }
 
+/// Another replica has the Lease here, or rather nobody gets it.
+#[tokio::test(flavor = "multi_thread")]
+async fn certificates_of_other_replicas() {
+    let _one = ONE.lock().await;
+    use base64::Engine;
+    let b = |s: String| base64::engine::general_purpose::STANDARD.encode(s);
+    let a = app("a").await;
+    let api = Api::start(false).await;
+    api.service("one", &[a]);
+    let spec = json!({"tls": [{}], "rules": [rule("auto.example.com", "/", "Prefix", "one")]});
+    api.ingress("auto", json!({}), spec);
+    let up = start(&api).await;
+    let shown = async || {
+        let c = reqwest::Client::builder()
+            .no_proxy()
+            .tls_info(true)
+            .danger_accept_invalid_certs(true)
+            .resolve("auto.example.com", ([127, 0, 0, 1], up.tls).into());
+        let to = format!("https://auto.example.com:{}/", up.tls);
+        let r = c.build().unwrap().get(to).send().await.ok()?;
+        let info = r.extensions().get::<reqwest::tls::TlsInfo>()?;
+        info.peer_certificate().map(<[u8]>::to_vec)
+    };
+
+    // the CA asks us for what another one has ordered
+    let shared = |name: &str, kind: &str, file: &str, data: Value| {
+        api.put(
+            SECRET,
+            json!({"metadata": {"namespace": "d", "name": name,
+            "labels": {"nginr/shared": kind}, "annotations": {"nginr/file": file}}, "data": data}),
+        );
+    };
+    let data = json!({"token": b("tok".into()), "answer": b("tok.key".into())});
+    shared("c", "challenge", "", data);
+    let path = "/.well-known/acme-challenge/tok";
+    up.gives("auto.example.com", path, 200, "tok.key").await;
+
+    // and its certificate is used at once
+    let c = rcgen::generate_simple_self_signed(vec!["auto.example.com".to_string()]).unwrap();
+    let data = json!({"tls.crt": b(c.cert.pem()), "tls.key": b(c.signing_key.serialize_pem())});
+    let folder = "certificates/127.0.0.1-1/auto.example.com";
+    shared(
+        "x",
+        "certificate",
+        "certificates/../../out.crt",
+        data.clone(),
+    );
+    shared(
+        "y",
+        "certificate",
+        &format!("{folder}/auto.example.com.crt"),
+        data,
+    );
+    let mut got = None;
+    for _ in 0..60 {
+        got = shown().await;
+        if got.is_some() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(got.as_deref() == Some(c.cert.der().as_ref()), "not used");
+    assert!(!up.dir.join("../out.crt").exists() && !up.dir.join("out.crt").exists());
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn annotations_of_ingress_nginx() {
     let _one = ONE.lock().await;
@@ -818,8 +883,27 @@ async fn gateway_api() {
     );
     api.put(list("tcproutes"), json!({"metadata": meta("d", "tcp"), "spec": {"parentRefs": [{"name": "gw"}], "rules": [{"backendRefs": [to("two", 1)]}]}}));
 
+    api.put(SERVICE, json!({"metadata": {"namespace": "d", "name": "edge"}, "spec": {"ports": [{"name": "http", "port": 80}]}}));
     let up = start(&api).await;
     let m: &'static str = format!("m.test:{web}").leak();
+    // the ports are opened on our own Service, without those it has
+    for _ in 0..60 {
+        if api.patched.lock().iter().any(|(p, _)| p.ends_with("/edge")) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let opened = api
+        .patched
+        .lock()
+        .iter()
+        .rev()
+        .find(|(p, _)| p.ends_with("/services/edge"))
+        .cloned();
+    let mut want = [web, raw];
+    want.sort();
+    let want = want.map(|p| json!({"name": format!("gateway-tcp-{p}"), "port": p, "targetPort": p, "protocol": "TCP"}));
+    assert_eq!(opened.unwrap().1["spec"]["ports"], json!(want));
     up.gives(m, "/x", 200, "a /x ").await;
     for (path, h, want) in [
         ("/exact", &[][..], "b /exact "),

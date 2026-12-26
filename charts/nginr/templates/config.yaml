@@ -17,6 +17,9 @@ data:
     {{- with .Values.namespaces }}
     		namespace {{ join " " . }}
     {{- end }}
+    {{- if and .Values.gatewayApi.createClass .Values.gatewayApi.openPorts }}
+    		open_ports {{ .Release.Namespace }}/{{ include "nginr.fullname" . }}
+    {{- end }}
     {{- if .Values.serviceAnnotations }}
     		services
     {{- end }}

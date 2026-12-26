@@ -238,6 +238,53 @@ impl StreamProxy {
             .or(self.rest.as_ref())
     }
 
+    /// Whether it has names and nothing for the others.
+    pub fn only_names(&self) -> bool {
+        self.rest.is_none()
+    }
+
+    /// Whether the client asks for one of the names. Nothing is taken from the connection.
+    pub async fn takes(&self, s: &TcpStream) -> bool {
+        let mut b = vec![0; 4096];
+        let end = tokio::time::Instant::now() + HELLO;
+        let mut had = 0;
+        loop {
+            let Ok(Ok(n)) = tokio::time::timeout_at(end, s.peek(&mut b)).await else {
+                return false;
+            };
+            if n == 0 || b[0] != 22 {
+                return false;
+            }
+            if n > had {
+                let mut tls = rustls::server::Acceptor::default();
+                let mut new = &b[..n];
+                while !new.is_empty() {
+                    if tls.read_tls(&mut new).unwrap_or(0) == 0 {
+                        break;
+                    }
+                    match tls.accept() {
+                        Ok(Some(a)) => return self.route(a.client_hello().server_name()).is_some(),
+                        Ok(None) => {}
+                        Err(_) => return false,
+                    }
+                }
+            }
+            if n == b.len() {
+                if n >= HELLO_MAX {
+                    return false;
+                }
+                b.resize(2 * n, 0);
+            } else {
+                // the rest is on its way, and what is there already would wake us at once
+                if tokio::time::Instant::now() >= end {
+                    return false;
+                }
+                tokio::time::sleep(Duration::from_millis(3)).await;
+            }
+            had = n;
+        }
+    }
+
     pub async fn serve(
         self: Arc<Self>,
         mut inbound: TcpStream,

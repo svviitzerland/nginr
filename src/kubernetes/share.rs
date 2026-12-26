@@ -10,7 +10,7 @@ use parking_lot::Mutex;
 use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::path::{Component, Path};
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, LazyLock};
 use std::time::{Duration, Instant};
 
@@ -40,6 +40,9 @@ struct Share {
     turn: Mutex<Turn>,
     answers: Mutex<HashMap<String, String>>,
 }
+
+/// Set once nginr is about to stop.
+static LEFT: AtomicBool = AtomicBool::new(false);
 
 static SHARE: LazyLock<Mutex<Option<Arc<Share>>>> = LazyLock::new(Default::default);
 
@@ -80,6 +83,11 @@ fn short(s: &str) -> String {
 }
 
 impl Share {
+    fn lease(&self) -> String {
+        let ns = &self.ns;
+        format!("/apis/coordination.k8s.io/v1/namespaces/{ns}/leases/nginr-certificates")
+    }
+
     fn at(&self, name: &str) -> String {
         format!("{}/{name}", Kind::Secret.at(Some(&self.ns), ""))
     }
@@ -181,7 +189,7 @@ pub(super) fn take(c: &Cluster, storage: &Path) -> Vec<String> {
         let p = Path::new(file);
         // it stays below our own folder
         let inside = |c: Component| matches!(c, Component::Normal(_));
-        if !p.starts_with("acme") || !p.components().all(inside) {
+        if !p.starts_with(acme::FOLDER) || !p.components().all(inside) {
             continue;
         }
         for (k, end) in parts {
@@ -221,6 +229,27 @@ pub(super) fn left(c: &Cluster, cfg: &AcmeCfg, names: &[String]) -> Vec<[std::pa
     all.collect()
 }
 
+/// We stop, so another one can order at once and does not wait until we are missed.
+pub async fn leave() {
+    LEFT.store(true, Ordering::Release);
+    let Some(s) = now() else { return };
+    let ours = matches!(*s.turn.lock(), Turn::Ours(_));
+    *s.turn.lock() = Turn::Other;
+    let done = async {
+        let at = s.lease();
+        let mut v = whole(call(&s.cfg, Method::GET, &at, None).await?).await?;
+        if v["spec"]["holderIdentity"] != s.me.as_str() {
+            return Ok(());
+        }
+        v["spec"]["holderIdentity"] = "".into();
+        let _ = call(&s.cfg, Method::PUT, &at, Some(v.to_string())).await?;
+        Ok::<_, String>(())
+    };
+    if ours && let Err(e) = done.await {
+        tracing::debug!("kubernetes: the lease runs out by itself: {e}");
+    }
+}
+
 /// Take part. Runs until cancelled.
 pub(super) async fn run(cfg: Cfg) {
     let Some(ns) = cfg.share.clone() else {
@@ -237,6 +266,9 @@ pub(super) async fn run(cfg: Cfg) {
     });
     *SHARE.lock() = Some(s.clone());
     loop {
+        if LEFT.load(Ordering::Acquire) {
+            return;
+        }
         let began = Instant::now();
         let next = match hold(&s).await {
             Ok(true) => Turn::Ours(began),
@@ -253,6 +285,11 @@ pub(super) async fn run(cfg: Cfg) {
                 *s.turn.lock()
             }
         };
+        if LEFT.load(Ordering::Acquire) && next == Turn::Ours(began) {
+            // it came while we were leaving
+            *s.turn.lock() = next;
+            return leave().await;
+        }
         let old = std::mem::replace(&mut *s.turn.lock(), next);
         if matches!(next, Turn::Ours(_)) && !matches!(old, Turn::Ours(_)) {
             tracing::info!("kubernetes: this one orders the certificates");
@@ -268,7 +305,7 @@ pub(super) async fn run(cfg: Cfg) {
 /// Get the Lease or keep it. False if somebody else has it.
 async fn hold(s: &Share) -> Result<bool, String> {
     let all = format!("/apis/coordination.k8s.io/v1/namespaces/{}/leases", s.ns);
-    let one = format!("{all}/nginr-certificates");
+    let one = s.lease();
     let time = time::OffsetDateTime::now_utc();
     let form = &time::format_description::well_known::Rfc3339;
     let stamp = |t: time::OffsetDateTime| {

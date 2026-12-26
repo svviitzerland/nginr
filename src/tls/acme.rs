@@ -76,6 +76,9 @@ impl Stored {
     }
 }
 
+/// Where certificates and accounts are, below the storage.
+pub const FOLDER: &str = "certificates";
+
 fn ca_dir(cfg: &AcmeCfg) -> PathBuf {
     let host = cfg
         .ca
@@ -86,7 +89,7 @@ fn ca_dir(cfg: &AcmeCfg) -> PathBuf {
         .next()
         .unwrap_or("ca")
         .replace(':', "-");
-    cfg.storage.join("certificates").join(host)
+    cfg.storage.join(FOLDER).join(host)
 }
 
 pub fn cert_paths(cfg: &AcmeCfg, domain: &str) -> (PathBuf, PathBuf) {

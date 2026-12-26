@@ -77,6 +77,12 @@ rules:
   - apiGroups: [""]
     resources: [services]
     verbs: [get, list, watch]
+  {{- if and .Values.gatewayApi.createClass .Values.gatewayApi.openPorts }}
+  - apiGroups: [""]
+    resources: [services]
+    resourceNames: [{{ include "nginr.fullname" . }}]
+    verbs: [patch]
+  {{- end }}
   - apiGroups: [coordination.k8s.io]
     resources: [leases]
     verbs: [get, create, update]

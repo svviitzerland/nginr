@@ -1087,6 +1087,46 @@ fn groups(to: &str) -> String {
 mod tests {
     use super::*;
 
+    /// The page about Kubernetes on the website says what is true.
+    #[test]
+    fn the_website_knows_every_annotation() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let Ok(js) = std::fs::read_to_string(root.join("site/assets/k8s-data.js")) else {
+            return; // the crate comes without the website
+        };
+        let after = |name: &str| {
+            let t = js.split_once(name).unwrap().1;
+            &t[t.find('[').unwrap()..t.find("];").unwrap() + 1]
+        };
+        let notes = after("K8S_NOTES").replace("],\n]", "]]");
+        let notes: Vec<[String; 4]> = serde_json::from_str(&notes).unwrap();
+        let skip: Vec<String> = serde_json::from_str(after("K8S_SKIP")).unwrap();
+        let me = include_str!("ingress.rs");
+        let me = me.split_once("struct Notes").unwrap().1;
+        let me = me.split_once("mod tests").unwrap().0;
+        let used = |k: &str| me.contains(&format!("\"{k}\""));
+        let of = |s: &str| {
+            let all = notes.iter().filter(|n| n[1] == s);
+            all.map(|n| n[0].trim_start_matches(OURS))
+                .collect::<Vec<_>>()
+        };
+        for k in of("works") {
+            assert!(used(k), "{k} is not done");
+        }
+        for k in &skip {
+            assert!(!used(k), "{k} is done");
+            let known = NO_MATTER.contains(&&**k) || PARTS.contains(&&**k);
+            assert!(known, "{k} is unknown");
+        }
+        let stop = of("stop");
+        assert!(NEEDED.iter().all(|k| stop.contains(k)));
+        assert_eq!(stop.len(), NEEDED.len() + 1, "and satisfy");
+        for k in NO_MATTER.iter().chain(PARTS) {
+            let told = skip.iter().any(|s| s == k) || notes.iter().any(|n| n[0].ends_with(k));
+            assert!(told, "the website does not know {k}");
+        }
+    }
+
     #[test]
     fn values() {
         let is = |s: &str, want: Option<&str>| assert_eq!(vars(s).as_deref(), want, "{s}");

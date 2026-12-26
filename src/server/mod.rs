@@ -534,6 +534,18 @@ impl Server {
             ListenerKind::Http(router) => {
                 let fast = router.fast;
                 if lcfg.tls {
+                    if let Some(sp) = &lcfg.through
+                        && sp.takes(&stream).await
+                    {
+                        let sp = sp.clone();
+                        return Box::pin(async {
+                            tokio::select! {
+                                _ = sp.serve(stream, remote, local) => {}
+                                _ = me.shutdown_deadline() => {}
+                            }
+                        })
+                        .await;
+                    }
                     let server = me.clone();
                     Box::pin(server.tls_connection(stream, key, remote, local, rt, slot)).await;
                     return;
@@ -924,6 +936,7 @@ impl Server {
         self.generation.lock().cancel();
         crate::admin::stop();
         self.conns.close();
+        tokio::spawn(crate::kubernetes::share::leave());
         let grace = self.grace();
         let n = self.active.load(Ordering::Relaxed);
         if n > 0 {
