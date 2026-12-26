@@ -1769,12 +1769,14 @@ async fn an_ingress_beside_a_route() {
     up.gives("m.test", "/gw", 200, "b /gw").await;
     up.gives("m.test", "/", 200, "a /").await;
     // a service that is not there has its share of errors
+    // which one is a matter of luck, so ask often enough for the half to show
     let mut codes = Vec::new();
-    for _ in 0..20 {
+    for _ in 0..200 {
         codes.push(up.ask("m.test", "/half").await.0);
     }
     let bad = codes.iter().filter(|c| **c == 500).count();
-    assert!((5..=15).contains(&bad), "{codes:?}");
+    assert!((60..=140).contains(&bad), "{codes:?}");
+    assert!(codes.iter().all(|c| [200, 500].contains(c)), "{codes:?}");
     // no certificate without a name, and no plain HTTP on that port
     assert_eq!(up.ask(&format!("who.test:{tls}"), "/").await.0, 0);
     assert_eq!(up.ask(&format!("a.some.test:{other}"), "/").await.0, 0);
