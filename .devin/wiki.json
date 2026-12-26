@@ -73,11 +73,11 @@
     },
     {
       "title": "Proxying & Load Balancing",
-      "purpose": "The parent page for the reverse proxy, load balancing, TCP and UDP, PHP and the egress proxy."
+      "purpose": "The parent page for the reverse proxy, load balancing, TCP and UDP, PHP, the egress proxy and tunnels."
     },
     {
       "title": "Reverse Proxy & Fast Proxy Lane",
-      "purpose": "src/proxy/mod.rs, fast.rs, the connection pools, retries and tunnels.",
+      "purpose": "src/proxy/mod.rs, fast.rs, the connection pools, retries and WebSockets.",
       "parent": "Proxying & Load Balancing",
       "page_notes": [
         {
@@ -105,6 +105,28 @@
       "title": "Layer 4, FastCGI & Egress Proxying",
       "purpose": "TCP and UDP sites, PHP-FPM, the PROXY protocol and the egress proxy. Source is docs/egress.md for the last one.",
       "parent": "Proxying & Load Balancing"
+    },
+    {
+      "title": "Tunnel for Apps behind a Router",
+      "purpose": "`nginr tunnel` puts an app online that is behind a router, for websites, TCP and UDP. Source is docs/tunnel.md, src/proxy/home.rs and src/proxy/udp.rs.",
+      "parent": "Proxying & Load Balancing",
+      "page_notes": [
+        {
+          "content": "`nginr tunnel add` runs on the server and shows the key once. `nginr tunnel <server> --to ...` runs on the machine with the app and connects to the HTTPS port of the server."
+        },
+        {
+          "content": "The server can only reach what `--to` and `--udp` name on the other machine."
+        },
+        {
+          "content": "The way between both machines is encrypted, but the server can read what goes through. Do not call it end-to-end encrypted. Visitors never connect straight to the app, there is no peer-to-peer."
+        },
+        {
+          "content": "UDP travels inside a TCP connection."
+        },
+        {
+          "content": "Keys are always placeholders such as `<your tunnel key>`. Do not make up an example key."
+        }
+      ]
     },
     {
       "title": "Security, TLS & Access Control",
@@ -201,17 +223,38 @@
     },
     {
       "title": "Operations, Observability & Testing",
-      "purpose": "The parent page for the admin API, logs, metrics and tests."
+      "purpose": "The parent page for the admin API, logs, metrics, notifications and tests."
     },
     {
       "title": "Admin API, CLI & Web UI",
       "purpose": "The admin API, the commands, `nginr doctor` and the web interface. Source is docs/commands.md and docs/ui.md.",
-      "parent": "Operations, Observability & Testing"
+      "parent": "Operations, Observability & Testing",
+      "page_notes": [
+        {
+          "content": "The web interface is a plugin that `nginr add ui` installs. It adds websites behind a router and shows which tunnels are connected, from version 0.3.0 of the plugin. Folders and ports for TCP and UDP are only added on the server, and notifications are not in it."
+        }
+      ]
     },
     {
       "title": "Logging, Metrics & OpenTelemetry Tracing",
       "purpose": "src/logging.rs, src/metrics.rs and src/otlp.rs.",
       "parent": "Operations, Observability & Testing"
+    },
+    {
+      "title": "Notifications",
+      "purpose": "`nginr notify` and the `notify` option write to Telegram, Discord, Slack, ntfy or a webhook when something is wrong. Source is docs/notify.md and src/notify.rs.",
+      "parent": "Operations, Observability & Testing",
+      "page_notes": [
+        {
+          "content": "Without `on` it tells about `app`, `certificate` and `tunnel`. `errors`, `bans` and `waf` only count when they are written."
+        },
+        {
+          "content": "nginr can not tell that it is down itself."
+        },
+        {
+          "content": "Tokens and addresses of webhooks are secrets. Show them as placeholders."
+        }
+      ]
     },
     {
       "title": "Testing, Fuzzing & CI/CD Pipelines",
