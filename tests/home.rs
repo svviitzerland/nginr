@@ -608,9 +608,10 @@ async fn by_command() {
     let second = format!("http://localhost:{}", free_port());
     let (ok, said) = run(&["site", "add", &second, "tunnel/localhost"]);
     assert!(ok && !said.contains("KEY"), "{said}");
-    let (ok, said) = run(&["tunnel", "add", "http://localhost.test"]);
+    let third = format!("http://localhost.test:{}", free_port());
+    let (ok, said) = run(&["tunnel", "add", &third]);
     assert!(ok && said.contains("there already"), "{said}");
-    assert!(run(&["tunnel", "remove", "http://localhost.test"]).0);
+    assert!(run(&["tunnel", "remove", &third]).0);
     // at home nothing may be left out
     assert!(!run(&["tunnel", "localhost"]).0);
     let (ok, said) = run(&["tunnel", "add", "http://x.localhost", "--name", "Home"]);
