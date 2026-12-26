@@ -5,6 +5,7 @@ use crate::http::matcher::{HostPattern, MatcherSet};
 use crate::http::route::{Entry, compile_block};
 use crate::logging::AccessLog;
 use crate::proxy::stream::StreamProxy;
+use crate::tls::client_auth::ClientAuth;
 use crate::tls::dns::Dns;
 use crate::util::{Cidr, parse_duration};
 use parking_lot::Mutex;
@@ -37,6 +38,8 @@ pub struct GlobalOptions {
     pub https_port: u16,
     pub auto_https: AutoHttps,
     pub grace_period: Duration,
+    /// The same after `nginr upgrade`, where a new process serves already.
+    pub upgrade_grace_period: Duration,
     pub trusted_proxies: Vec<Cidr>,
     /// Balancers that start each connection with a PROXY header.
     pub proxy_protocol: Vec<Cidr>,
@@ -103,6 +106,7 @@ impl Default for GlobalOptions {
             https_port: 443,
             auto_https: AutoHttps::On,
             grace_period: Duration::from_secs(10),
+            upgrade_grace_period: Duration::from_secs(3600),
             trusted_proxies: vec![],
             proxy_protocol: vec![],
             docker: None,
@@ -134,19 +138,69 @@ fn parse_global(nodes: &[Node]) -> Result<GlobalOptions, String> {
     for n in nodes {
         let a0 = n.args.first().map(String::as_str);
         let need = || a0.ok_or_else(|| format!("{}: {} needs a value", n.loc(), n.name));
+        if matches!(
+            n.name.as_str(),
+            "admin"
+                | "email"
+                | "acme_ca"
+                | "acme_ca_root"
+                | "storage"
+                | "http_port"
+                | "https_port"
+                | "auto_https"
+                | "grace_period"
+                | "shutdown_timeout"
+                | "upgrade_grace_period"
+                | "workers"
+                | "default_bind"
+                | "server_header"
+                | "fast_lane"
+                | "cpu_affinity"
+        ) {
+            n.at_most(1)?;
+        }
+        let switch = || match a0 {
+            None | Some("on") => Ok(true),
+            Some("off") => Ok(false),
+            Some(o) => Err(format!("{}: {} is on or off, not '{o}'", n.loc(), n.name)),
+        };
         match n.name.as_str() {
             "admin" => {
                 g.admin = if a0 == Some("off") {
                     None
                 } else {
-                    Some(need()?.to_string())
+                    let a = need()?;
+                    let port = a.rsplit_once(':').map(|(_, p)| p.parse::<u16>());
+                    if !matches!(port, Some(Ok(_))) {
+                        return Err(format!(
+                            "{}: admin needs an address such as localhost:2019, or off",
+                            n.loc()
+                        ));
+                    }
+                    Some(a.to_string())
                 }
             }
-            "email" => g.email = Some(need()?.to_string()),
-            "acme_ca" => g.acme_ca = need()?.to_string(),
+            "email" => {
+                let a = need()?;
+                if !a.is_empty() && !a.contains('@') {
+                    return Err(format!("{}: '{a}' is no email address", n.loc()));
+                }
+                // empty: a variable that is not set
+                g.email = Some(a.to_string()).filter(|a| !a.is_empty())
+            }
+            "acme_ca" => {
+                let url = need()?;
+                if !url.starts_with("https://") && !url.starts_with("http://") {
+                    return Err(format!("{}: acme_ca needs a URL, not '{url}'", n.loc()));
+                }
+                g.acme_ca = url.to_string()
+            }
             "acme_ca_root" => g.acme_ca_root = Some(need()?.into()),
             "acme_dns" => g.acme_dns = Some(Arc::new(Dns::build(n)?)),
-            "acme_staging" => g.acme_ca = LETS_ENCRYPT_STAGING.into(),
+            "acme_staging" => {
+                n.at_most(0)?;
+                g.acme_ca = LETS_ENCRYPT_STAGING.into()
+            }
             "storage" => g.storage = need()?.into(),
             "http_port" => {
                 g.http_port = need()?
@@ -170,12 +224,19 @@ fn parse_global(nodes: &[Node]) -> Result<GlobalOptions, String> {
                 g.grace_period =
                     parse_duration(need()?).ok_or_else(|| format!("{}: bad duration", n.loc()))?
             }
+            "upgrade_grace_period" => {
+                g.upgrade_grace_period =
+                    parse_duration(need()?).ok_or_else(|| format!("{}: bad duration", n.loc()))?
+            }
             "trusted_proxies" => g.trusted_proxies.extend(n.networks()?),
             "proxy_protocol" => g.proxy_protocol.extend(n.networks()?),
             "dynamic_dns" => g.dynamic_dns = Some(crate::plugins::dyndns::Cfg::build(n)?),
             "docker" => g.docker = Some(crate::docker::Cfg::build(n)?),
             "crowdsec" => g.crowdsec = Some(crate::crowdsec::Cfg::build(n)?),
-            "debug" => g.debug = true,
+            "debug" => {
+                n.at_most(0)?;
+                g.debug = true
+            }
             "workers" => {
                 g.workers = Some(
                     need()?
@@ -192,16 +253,23 @@ fn parse_global(nodes: &[Node]) -> Result<GlobalOptions, String> {
             }
             "max_connections" => g.max_connections = n.number()?,
             "max_connections_per_ip" => g.max_connections_per_ip = n.number()?,
-            "server_header" => g.server_header = a0 != Some("off"),
+            "server_header" => g.server_header = switch()?,
             "geoip" => g.geoip = Some(Arc::new(crate::geoip::Geo::build(n)?)),
             "tracing" => g.tracing = Some(crate::otlp::Cfg::parse(n)?),
-            "fast_lane" => g.fast_lane = a0 != Some("off"),
-            "cpu_affinity" => g.cpu_affinity = a0 != Some("off"),
+            "fast_lane" => g.fast_lane = switch()?,
+            "cpu_affinity" => g.cpu_affinity = switch()?,
             "servers" => {
                 for c in n.children() {
                     match c.name.as_str() {
                         "max_connections" => g.max_connections = c.number()?,
                         "protocols" => {
+                            let known = |p: &String| ["h1", "h2", "h2c", "h3"].contains(&&**p);
+                            if c.args.is_empty() || !c.args.iter().all(known) {
+                                return Err(format!(
+                                    "{}: protocols takes h1, h2, h2c and h3",
+                                    c.loc()
+                                ));
+                            }
                             g.h2 = c.args.iter().any(|p| p == "h2");
                             g.h2c = c.args.iter().any(|p| p == "h2c");
                             g.h3 = c.args.iter().any(|p| p == "h3");
@@ -271,6 +339,8 @@ pub struct BuildCtx {
     pub global: GlobalOptions,
     pub matchers: HashMap<String, Arc<MatcherSet>>,
     pub tasks: Vec<Task>,
+    /// Inside of a `location`.
+    pub in_location: bool,
     /// The addresses of the site being built.
     pub site: String,
     /// What keeps state in this site: how many there are of a kind, and by their place in
@@ -282,6 +352,7 @@ pub struct BuildCtx {
     pub zones: HashMap<String, Arc<crate::http::handlers::cache::Store>>,
     pub saved: crate::saved::Saved,
     pub ai: Vec<Arc<crate::ai::Ai>>,
+    pub names_set: crate::http::handlers::headers::Names,
 }
 
 impl BuildCtx {
@@ -290,12 +361,14 @@ impl BuildCtx {
             global,
             matchers: HashMap::new(),
             tasks: vec![],
+            in_location: false,
             site: String::new(),
             state: HashMap::new(),
             names: Default::default(),
             zones: HashMap::new(),
             saved: Default::default(),
             ai: vec![],
+            names_set: Default::default(),
         }
     }
     /// Start with a site: who it is, and all its directives.
@@ -418,6 +491,8 @@ pub struct Site {
     pub stats: Arc<crate::metrics::SiteStats>,
     /// Set when the fast lane can serve this site without the handler chain.
     pub fast: Option<crate::fast::Plan>,
+    /// Only clients with a certificate that this accepts.
+    pub client_auth: Option<Arc<ClientAuth>>,
 }
 
 pub enum ListenerKind {
@@ -438,16 +513,18 @@ pub struct HostRouter {
     catch_all: Option<Arc<Site>>,
     /// Whether any site here can be served by the fast lane.
     pub fast: bool,
+    /// Whether any site here asks for the certificate of the client.
+    pub client_auth: bool,
 }
 
 impl HostRouter {
-    pub fn add(&mut self, site: Arc<Site>) {
+    /// `any`: one of its addresses here has no name, so it answers to all that no other
+    /// site has.
+    pub fn add(&mut self, site: Arc<Site>, any: bool) {
         self.fast |= site.fast.is_some();
-        if site.hosts.is_empty() {
-            if self.catch_all.is_none() {
-                self.catch_all = Some(site);
-            }
-            return;
+        self.client_auth |= site.client_auth.is_some();
+        if any && self.catch_all.is_none() {
+            self.catch_all = Some(site.clone());
         }
         for h in &site.hosts {
             match h {
@@ -466,6 +543,15 @@ impl HostRouter {
             return Some(s);
         }
         self.catch_all.as_ref()
+    }
+    fn has(&self, h: &HostPattern) -> bool {
+        match h {
+            HostPattern::Exact(e) => self.exact.contains_key(e),
+            HostPattern::Wildcard(w) => self
+                .wildcard
+                .iter()
+                .any(|(o, _)| matches!(o, HostPattern::Wildcard(o) if o == w)),
+        }
     }
     /// Whether every site passes all its requests on.
     pub fn only_proxies(&self) -> bool {
@@ -535,7 +621,13 @@ pub fn parse_address(a: &str) -> Result<Address, String> {
         }
         None => (None, a),
     };
-    let rest = rest.split('/').next().unwrap_or("");
+    let (rest, path) = rest.split_once('/').unwrap_or((rest, ""));
+    if !matches!(path, "" | "*") {
+        // served as if the path were not there, the site would show more than was asked for
+        return Err(format!(
+            "site address '{a}' has a path. Leave it out and put `handle /{path} {{ ... }}` into the site"
+        ));
+    }
     let (host, port) = if rest.starts_with('[') {
         match rest.find("]:") {
             Some(i) => (rest[..=i].to_string(), Some(&rest[i + 2..])),
@@ -581,6 +673,9 @@ fn is_local_name(h: &str) -> bool {
 struct SiteTls {
     mode: TlsMode,
     dns: Option<Arc<Dns>>,
+    client_auth: Option<Arc<ClientAuth>>,
+    /// It does not say where the certificate comes from.
+    open: bool,
 }
 
 fn site_tls(site: &SiteBlock) -> Result<Option<SiteTls>, String> {
@@ -592,10 +687,10 @@ fn site_tls(site: &SiteBlock) -> Result<Option<SiteTls>, String> {
         if let Some(c) = d
             .children()
             .iter()
-            .find(|c| !matches!(c.name.as_str(), "dns" | "issuer"))
+            .find(|c| !matches!(c.name.as_str(), "dns" | "issuer" | "client_auth"))
         {
             return Err(format!(
-                "{}: nginr has no tls option '{}'. It knows dns and issuer",
+                "{}: nginr has no tls option '{}'. It knows dns, issuer and client_auth",
                 c.loc(),
                 c.name
             ));
@@ -604,6 +699,11 @@ fn site_tls(site: &SiteBlock) -> Result<Option<SiteTls>, String> {
             Some(c) => Some(Arc::new(Dns::build(c)?)),
             None => None,
         };
+        let client_auth = match d.children().iter().find(|c| c.name == "client_auth") {
+            Some(c) => Some(Arc::new(ClientAuth::build(c)?)),
+            None => None,
+        };
+        let open = d.args.is_empty() && d.children().iter().all(|c| c.name == "client_auth");
         let mode = match d.args.as_slice() {
             [m] if m == "internal" => TlsMode::Internal,
             [m] if m == "off" => TlsMode::None,
@@ -629,7 +729,12 @@ fn site_tls(site: &SiteBlock) -> Result<Option<SiteTls>, String> {
                 ));
             }
         };
-        return Ok(Some(SiteTls { mode, dns }));
+        return Ok(Some(SiteTls {
+            mode,
+            dns,
+            client_auth,
+            open,
+        }));
     }
     Ok(None)
 }
@@ -716,9 +821,11 @@ pub fn build(mut doc: Document, source: String) -> Result<Runtime, String> {
         }
 
         let tls_dir = site_tls(site)?;
+        let client_auth = tls_dir.as_ref().and_then(|t| t.client_auth.clone());
         let bind_ips: Vec<IpAddr> = {
             let mut v = Vec::new();
             for d in site.directives.iter().filter(|d| d.name == "bind") {
+                d.no_block()?;
                 for a in &d.args {
                     v.push(
                         a.trim_matches(|c| c == '[' || c == ']')
@@ -739,12 +846,19 @@ pub fn build(mut doc: Document, source: String) -> Result<Runtime, String> {
         };
 
         // Group addresses into (port, tls) listeners.
-        let mut per_listener: BTreeMap<(u16, bool), Vec<HostPattern>> = BTreeMap::new();
+        let mut per_listener: BTreeMap<(u16, bool), (Vec<HostPattern>, bool)> = BTreeMap::new();
         for a in &addrs {
             let host = a.host.clone();
             let has_host = !host.is_empty() && host != "*";
-            let mode = if let Some(t) = &tls_dir {
-                t.mode.clone()
+            let mode = if a.scheme.is_none() && a.port == Some(global.http_port) && addrs.len() > 1
+            {
+                // `:80, :443 { tls cert key }`
+                TlsMode::None
+            } else if let Some(t) = &tls_dir {
+                match t.open && (is_ip(&host) || is_local_name(&host)) {
+                    true => TlsMode::Internal,
+                    false => t.mode.clone(),
+                }
             } else if a.scheme.as_deref() == Some("http")
                 || global.auto_https == AutoHttps::Off
                 || !has_host
@@ -774,6 +888,12 @@ pub fn build(mut doc: Document, source: String) -> Result<Runtime, String> {
                 mode
             };
             let tls = mode != TlsMode::None;
+            if !tls && client_auth.is_some() {
+                return Err(format!(
+                    "{}:{}: client_auth asks for a certificate, and over plain HTTP nobody has one. Give the http address a site of its own",
+                    site.file, site.line
+                ));
+            }
             let port = a.port.unwrap_or(if tls {
                 global.https_port
             } else {
@@ -819,12 +939,26 @@ pub fn build(mut doc: Document, source: String) -> Result<Runtime, String> {
                     redirect_hosts.push((host.clone(), port));
                 }
             } else if tls {
-                // TLS without a hostname: serve an internal cert for whatever SNI arrives
-                certs.internal.push("localhost".into());
+                // TLS without a hostname: its certificate, or an internal one, for whatever
+                // name arrives
+                match &mode {
+                    TlsMode::Manual { cert, key } => {
+                        let any = crate::tls::ANY.to_string();
+                        certs.manual.push((vec![any], cert.clone(), key.clone()))
+                    }
+                    _ => certs.internal.push("localhost".into()),
+                }
             }
             let e = per_listener.entry((port, tls)).or_default();
-            if has_host {
-                e.push(HostPattern::parse(&host));
+            if has_host && !HostPattern::fits(&host) {
+                return Err(format!(
+                    "{}:{}: no host is like '{host}', only its first part can be *",
+                    site.file, site.line
+                ));
+            }
+            match has_host {
+                true => e.0.push(HostPattern::parse(&host)),
+                false => e.1 = true,
             }
         }
 
@@ -835,7 +969,8 @@ pub fn build(mut doc: Document, source: String) -> Result<Runtime, String> {
             .map(|(p, _)| format!("h3=\":{p}\"; ma=86400"))
             .collect();
         let mut directives = std::borrow::Cow::Borrowed(&site.directives);
-        if global.h3 && !ports.is_empty() {
+        // a certificate of the client is only asked for over TCP
+        if global.h3 && !ports.is_empty() && client_auth.is_none() {
             // The last `header` acts first, so that one of the site can change or remove it.
             directives.to_mut().push(Node {
                 name: "header".into(),
@@ -869,9 +1004,10 @@ pub fn build(mut doc: Document, source: String) -> Result<Runtime, String> {
         // One Site object per listener so host lists match what each listener serves.
         let entries = Arc::new(entries);
         let errors = errors.map(Arc::new);
-        for ((port, tls), hosts) in per_listener {
+        for ((port, tls), (hosts, any)) in per_listener {
             let site_obj = Arc::new(Site {
-                fast: (global.fast_lane && global.tracing.is_none())
+                client_auth: client_auth.clone(),
+                fast: (global.fast_lane && global.tracing.is_none() && client_auth.is_none())
                     .then(|| crate::fast::plan(&entries, errors.is_some()))
                     .flatten(),
                 hosts: hosts.clone(),
@@ -898,7 +1034,17 @@ pub fn build(mut doc: Document, source: String) -> Result<Runtime, String> {
                     ));
                 }
                 match &mut l.kind {
-                    ListenerKind::Http(r) => r.add(site_obj.clone()),
+                    ListenerKind::Http(r) => {
+                        for h in site_obj.hosts.iter().filter(|h| r.has(h)) {
+                            tracing::warn!(
+                                "{}:{}: another site has {} on port {port} already, and that one answers",
+                                site.file,
+                                site.line,
+                                h.name()
+                            );
+                        }
+                        r.add(site_obj.clone(), any)
+                    }
                     ListenerKind::Tcp(_) => {
                         return Err(format!(
                             "{}:{}: port {port} already used by a tcp server",
@@ -928,7 +1074,7 @@ pub fn build(mut doc: Document, source: String) -> Result<Runtime, String> {
                 } else {
                     format!("https://{{host}}:{port}{{uri}}")
                 };
-                let src = format!("redir {target} permanent\n");
+                let src = format!("redir {target} 308\n");
                 let doc = super::parser::parse_str(
                     &format!("x {{\n{src}}}"),
                     "<auto-https>",
@@ -936,15 +1082,17 @@ pub fn build(mut doc: Document, source: String) -> Result<Runtime, String> {
                 )
                 .map_err(|e| e.0)?;
                 let entries = compile_block(&doc.sites[0].directives, &mut b, true)?;
-                r.add(Arc::new(Site {
+                let site = Site {
                     hosts: vec![HostPattern::parse(host)],
                     entries,
                     errors: None,
                     log: None,
                     fast: None,
+                    client_auth: None,
                     stats: crate::metrics::site(&format!("redirect {host}")),
                     label: format!("redirect {host}"),
-                }));
+                };
+                r.add(Arc::new(site), false);
             }
         }
     }
@@ -1002,6 +1150,18 @@ mod tests {
     use super::*;
 
     #[test]
+    fn an_address_has_no_path() {
+        for a in ["a.com", "https://a.com/", "a.com/*", "http://[::1]:80"] {
+            assert!(parse_address(a).is_ok(), "{a}");
+        }
+        assert!(
+            parse_address("a.com/api/*")
+                .unwrap_err()
+                .contains("handle /api/*")
+        );
+    }
+
+    #[test]
     fn addresses() {
         let a = parse_address("https://example.com:8443").unwrap();
         assert_eq!(
@@ -1036,8 +1196,8 @@ mod tests {
                 "t",
             )
         };
-        let e = site("client_auth {\n   mode require\n  }").err().unwrap();
-        assert!(e.contains("client_auth"), "{e}");
+        let e = site("ciphers x").err().unwrap();
+        assert!(e.contains("ciphers"), "{e}");
         assert!(site("dns cloudflare tok").is_ok());
         assert!(site("issuer internal").is_ok());
         assert!(site("dns cloudflare \"\"").is_err());

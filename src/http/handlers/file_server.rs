@@ -252,7 +252,7 @@ impl FileServer {
                 }
                 "index" => fs.index = c.args.clone(),
                 "browse" => fs.browse = true,
-                "hide" => fs.hide = c.args.clone(),
+                "hide" => fs.hide.extend(c.args.iter().cloned()),
                 "pass_thru" => {
                     fs.pass_thru = true;
                     fs.pass_dirs = match c.args.first().map(String::as_str) {
@@ -328,17 +328,24 @@ impl FileServer {
         !self.hide.is_empty()
             && p.ancestors()
                 .take_while(|a| *a != root)
-                .any(|a| self.hides(a))
+                .any(|a| self.hides(root, a))
     }
 
-    fn hides(&self, p: &Path) -> bool {
+    fn hides(&self, root: &Path, p: &Path) -> bool {
         let name = p
             .file_name()
             .map(|f| f.to_string_lossy().to_string())
             .unwrap_or_default();
         self.hide.iter().any(|h| {
-            if let Some(suf) = h.strip_prefix('*') {
-                name.ends_with(suf)
+            if h.contains('*') && !h.contains('/') {
+                crate::http::matcher::PathPattern::parse(h).matches(&name)
+            } else if h.contains('*') {
+                // from the root of the site, or a whole path of the file system
+                use crate::http::matcher::PathPattern;
+                let inside = p.strip_prefix(root).unwrap_or(p).to_string_lossy();
+                let h = h.trim_start_matches("./");
+                PathPattern::parse(h.trim_start_matches('/')).matches(&inside)
+                    || PathPattern::parse(h).matches(&p.to_string_lossy())
             } else if h.contains('/') {
                 p.to_string_lossy().contains(h.as_str())
             } else {
@@ -488,7 +495,9 @@ impl FileServer {
         }
         let load = |m: &Meta| hot(&file_path, m.len, m.mtime, encoding, path);
         let Some(hot) = load(&file_meta).or_else(|| load(&stat(&file_path)?)) else {
-            return Some(error_response(StatusCode::NOT_FOUND));
+            let e = std::fs::File::open(&file_path).err();
+            let status = e.map_or(StatusCode::NOT_FOUND, |e| unreadable(&e));
+            return Some(error_response(status));
         };
         let (size, mtime) = (hot.size, hot.mtime);
         let etag: &str = &hot.etag_str;
@@ -554,7 +563,12 @@ impl FileServer {
                 .and_then(|v| v.to_str().ok())
             {
                 None => true,
-                Some(v) => v == etag,
+                // a date only if it is exactly the one we give
+                Some(v) => {
+                    v == etag
+                        || httpdate::parse_http_date(v)
+                            .is_ok_and(|t| unix_secs(t) == unix_secs(mtime))
+                }
             };
             if if_range_ok {
                 match parse_range(rh, size) {
@@ -639,7 +653,7 @@ impl FileServer {
             Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => {
                 return Some(error_response(StatusCode::INTERNAL_SERVER_ERROR));
             }
-            Err(_) => return Some(error_response(StatusCode::NOT_FOUND)),
+            Err(e) => return Some(error_response(unreadable(&e))),
         };
         let mut resp = builder;
         *resp.body_mut() = StreamBody::new(rest_of(f, first, len, begin)).boxed_unsync();
@@ -670,6 +684,16 @@ impl Handler for FileServer {
     }
     fn fast(&self) -> Option<crate::http::FastKind<'_>> {
         Some(crate::http::FastKind::Files(self))
+    }
+}
+
+/// What to answer when a file can not be opened. "Not found" is kept by caches and believed
+/// by search engines, so it is only said when it is true.
+fn unreadable(e: &std::io::Error) -> StatusCode {
+    match e.raw_os_error() {
+        Some(libc::EMFILE | libc::ENFILE) => StatusCode::SERVICE_UNAVAILABLE,
+        Some(libc::EIO | libc::ENOMEM) => StatusCode::INTERNAL_SERVER_ERROR,
+        _ => StatusCode::NOT_FOUND,
     }
 }
 
@@ -815,13 +839,13 @@ pub fn content_type(path: &Path) -> HeaderValue {
     HeaderValue::from_str(&v).unwrap_or(HeaderValue::from_static("application/octet-stream"))
 }
 
-enum RangeResult {
+pub(super) enum RangeResult {
     Ok(u64, u64),
     Unsatisfiable,
     Ignore,
 }
 
-fn parse_range(h: &str, size: u64) -> RangeResult {
+pub(super) fn parse_range(h: &str, size: u64) -> RangeResult {
     let Some(spec) = h.strip_prefix("bytes=") else {
         return RangeResult::Ignore;
     };
@@ -832,7 +856,8 @@ fn parse_range(h: &str, size: u64) -> RangeResult {
         return RangeResult::Ignore;
     };
     if size == 0 {
-        return RangeResult::Unsatisfiable;
+        // there is nothing to leave out
+        return RangeResult::Ignore;
     }
     if a.is_empty() {
         // suffix: last N bytes

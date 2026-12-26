@@ -31,7 +31,6 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant, SystemTime};
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
-use tokio_util::sync::CancellationToken;
 
 /// Largest request head the fast lane reads before letting the full pipeline judge it.
 const MAX_HEAD: usize = 32 * 1024;
@@ -408,11 +407,9 @@ impl ConnState {
 pub struct Guard<'a, F> {
     pub fut: Pin<&'a mut F>,
     pub st: &'a ConnState,
-    pub token: &'a CancellationToken,
-    /// Set when shutdown starts. The token only wakes the task: asking the token itself
-    /// takes a lock every worker shares, and this is asked on every poll.
-    pub stop: &'a AtomicBool,
-    pub grace: Duration,
+    /// Knows when shutdown starts. Its token only wakes the task: asking the token itself
+    /// takes a lock every worker shares, so every poll reads a plain flag.
+    server: &'a crate::server::Server,
     sleep: Option<Pin<Box<tokio::time::Sleep>>>,
     wait: Option<Pin<Box<tokio_util::sync::WaitForCancellationFuture<'a>>>>,
     draining: bool,
@@ -432,19 +429,11 @@ impl<F> Guard<'_, F> {
 }
 
 impl<'a, F> Guard<'a, F> {
-    pub fn new(
-        fut: Pin<&'a mut F>,
-        st: &'a ConnState,
-        token: &'a CancellationToken,
-        stop: &'a AtomicBool,
-        grace: Duration,
-    ) -> Self {
+    pub fn new(fut: Pin<&'a mut F>, st: &'a ConnState, server: &'a crate::server::Server) -> Self {
         Guard {
             fut,
             st,
-            token,
-            stop,
-            grace,
+            server,
             sleep: None,
             wait: None,
             draining: false,
@@ -462,19 +451,19 @@ impl<F: Future> Future for Guard<'_, F> {
         }
         if !me.draining {
             let cancelled = match &mut me.wait {
-                Some(_) => me.stop.load(Ordering::Relaxed),
+                Some(_) => me.server.is_stopping(),
                 None => {
-                    let mut w = Box::pin(me.token.cancelled());
+                    let mut w = Box::pin(me.server.shutdown_token().cancelled());
                     let ready = w.as_mut().poll(cx).is_ready();
                     me.wait = Some(w);
-                    ready || me.stop.load(Ordering::Relaxed)
+                    ready || me.server.is_stopping()
                 }
             };
             if cancelled {
                 // finish what is in flight, then let go
                 me.draining = true;
                 me.st.closing.store(true, Ordering::Relaxed);
-                me.drain_until = Some(Instant::now() + me.grace);
+                me.drain_until = Some(Instant::now() + me.server.grace());
                 if let Poll::Ready(o) = me.fut.as_mut().poll(cx) {
                     return Poll::Ready(Some(o));
                 }
@@ -763,6 +752,8 @@ pub struct ConnCx<'a> {
     pub key: SocketAddr,
     pub remote: SocketAddr,
     pub tls: bool,
+    /// The certificate of the client, if a site asked for one.
+    pub peer: Option<Arc<crate::tls::client_auth::Peer>>,
     pub w: Wr<'a>,
     pub st: &'a ConnState,
 }
@@ -1261,6 +1252,31 @@ impl<S> Write<'_, S> {
     }
 }
 
+/// Whether a client waits for a word before it sends the body.
+fn expects(h: &http::HeaderMap) -> bool {
+    h.get(http::header::EXPECT)
+        .is_some_and(|v| v.as_bytes().eq_ignore_ascii_case(b"100-continue"))
+}
+
+/// After an answer that came before the whole request did, read on for a while. Closing with
+/// bytes unread makes the system throw away what the client has not read yet, the answer.
+const UNREAD: Duration = Duration::from_secs(30);
+/// The same for a client that sends nothing more and does not close either.
+const UNREAD_IDLE: Duration = Duration::from_secs(5);
+
+async fn read_out<S: FastIo>(io: &mut S) {
+    use tokio::time::{Instant, timeout_at};
+    let mut buf = vec![0; 16 * 1024];
+    let end = Instant::now() + UNREAD;
+    loop {
+        let until = end.min(Instant::now() + UNREAD_IDLE);
+        let r = timeout_at(until, tokio::io::AsyncReadExt::read(io, &mut buf)).await;
+        if !matches!(r, Ok(Ok(1..))) || Instant::now() >= end {
+            return;
+        }
+    }
+}
+
 /// Close the write side. A TLS close has a record to send, so it gets the same limit as
 /// any other write: a client that stopped reading cannot hold the connection here.
 pub async fn finish<S: FastIo>(io: &mut S, w: Wr<'_>) {
@@ -1463,6 +1479,7 @@ async fn burst<S: FastIo>(
                     wbuf.clear();
                 }
                 let close = job.close;
+                let with_body = job.body > 0;
                 let started = job.started;
                 let mut seen = crate::proxy::fast::Seen::default();
                 // The proxy's state machine is several times the size of everything else
@@ -1497,6 +1514,9 @@ async fn burst<S: FastIo>(
                     Ok(true) if !close => {}
                     Ok(_) => {
                         finish(io, w).await;
+                        if with_body {
+                            read_out(io).await;
+                        }
                         return Some(Outcome::Closed);
                     }
                     // the client is gone or stopped reading: nothing more to send it
@@ -1531,17 +1551,92 @@ pub struct Rewind<S> {
     server: std::sync::Arc<crate::server::Server>,
     sleep: Option<Pin<Box<tokio::time::Sleep>>>,
     waiting: bool,
+    quiet: std::sync::Arc<crate::server::quiet::Quiet>,
+    turn: Turn,
+    /// How much of `PRI ` came so far, which HTTP/2 begins with. None: something else came.
+    pri: Option<usize>,
+    /// Requests that were answered when `turn` was set.
+    seen: usize,
+    turn_sleep: Option<Pin<Box<tokio::time::Sleep>>>,
+    /// Our side is closed, and until when the rest is read, see [`UNREAD`].
+    closed: Option<tokio::time::Instant>,
+}
+
+/// What an HTTP/1.1 connection of the full pipeline waits for while no request runs. hyper
+/// has one limit for both and ends the wait for the next request with it.
+#[derive(Clone, Copy)]
+enum Turn {
+    /// The first byte of the next request.
+    Next,
+    /// The rest of a head, since then. The clock is only read if there is a wait.
+    Head(Option<Instant>),
+    /// HTTP/2 has limits of its own.
+    Free,
 }
 
 impl<S> Rewind<S> {
-    pub fn new(pre: Bytes, io: S, server: std::sync::Arc<crate::server::Server>) -> Self {
+    pub fn new(
+        pre: Bytes,
+        io: S,
+        server: std::sync::Arc<crate::server::Server>,
+        quiet: std::sync::Arc<crate::server::quiet::Quiet>,
+    ) -> Self {
         Rewind {
             pre,
             io,
             server,
             sleep: None,
             waiting: false,
+            quiet,
+            turn: Turn::Head(Some(Instant::now())),
+            pri: Some(0),
+            seen: 0,
+            turn_sleep: None,
+            closed: None,
         }
+    }
+
+    /// Something was read.
+    fn got(&mut self, b: &[u8]) {
+        if let Some(n) = self.pri {
+            let left = &b"PRI "[n..];
+            let some = left.len().min(b.len());
+            self.pri = (left[..some] == b[..some]).then_some(n + some);
+            if self.pri == Some(4) {
+                self.pri = None;
+                self.turn = Turn::Free;
+                return;
+            }
+        }
+        if let Turn::Next = self.turn {
+            self.turn = Turn::Head(None);
+        }
+    }
+
+    /// Nothing to read: whether a head has been incomplete for too long.
+    fn late(&mut self, cx: &mut Context<'_>) -> bool {
+        let Turn::Head(since) = self.turn else {
+            return false;
+        };
+        let Some(n) = self.quiet.between() else {
+            return false;
+        };
+        if n != self.seen {
+            self.seen = n;
+            self.turn = Turn::Next;
+            return false;
+        }
+        let since = since.unwrap_or_else(Instant::now);
+        self.turn = Turn::Head(Some(since));
+        let limit = self.server.current.load().global.read_header_timeout;
+        let due = tokio::time::Instant::from_std(since + limit);
+        let s = self
+            .turn_sleep
+            .get_or_insert_with(|| Box::pin(tokio::time::sleep_until(due)));
+        if s.deadline() != due {
+            s.as_mut().reset(due);
+        }
+        s.as_mut().poll(cx).is_ready()
     }
 
     /// Account for the outcome of one write step: Pending past the limit becomes an error.
@@ -1576,14 +1671,49 @@ impl<S: AsyncRead + Unpin> AsyncRead for Rewind<S> {
         if !self.pre.is_empty() {
             let n = self.pre.len().min(buf.remaining());
             buf.put_slice(&self.pre[..n]);
-            self.pre.advance(n);
+            let b = self.pre.split_to(n);
+            self.got(&b);
             return Poll::Ready(Ok(()));
         }
-        Pin::new(&mut self.io).poll_read(cx, buf)
+        let had = buf.filled().len();
+        let r = Pin::new(&mut self.io).poll_read(cx, buf);
+        match &r {
+            Poll::Ready(Ok(())) => self.got(&buf.filled()[had..]),
+            Poll::Pending if self.late(cx) => {
+                return Poll::Ready(Err(io::ErrorKind::TimedOut.into()));
+            }
+            _ => {}
+        }
+        r
     }
 }
 
-impl<S: AsyncWrite + Unpin> AsyncWrite for Rewind<S> {
+impl<S: AsyncRead + Unpin> Rewind<S> {
+    /// [`read_out`] for the full pipeline.
+    fn poll_out(&mut self, cx: &mut Context<'_>, end: tokio::time::Instant) -> Poll<()> {
+        use tokio::time::{Instant, sleep_until};
+        let mut buf = [MaybeUninit::uninit(); 8 * 1024];
+        let mut read = self.turn_sleep.is_none();
+        loop {
+            let mut b = tokio::io::ReadBuf::uninit(&mut buf);
+            match Pin::new(&mut self.io).poll_read(cx, &mut b) {
+                Poll::Ready(Ok(())) if !b.filled().is_empty() => read = true,
+                Poll::Ready(_) => return Poll::Ready(()),
+                Poll::Pending => break,
+            }
+        }
+        let due = end.min(Instant::now() + UNREAD_IDLE);
+        let s = self
+            .turn_sleep
+            .get_or_insert_with(|| Box::pin(sleep_until(due)));
+        if read {
+            s.as_mut().reset(due);
+        }
+        s.as_mut().poll(cx)
+    }
+}
+
+impl<S: AsyncRead + AsyncWrite + Unpin> AsyncWrite for Rewind<S> {
     fn poll_write(
         mut self: Pin<&mut Self>,
         cx: &mut Context<'_>,
@@ -1597,8 +1727,19 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for Rewind<S> {
         self.bound(cx, r)
     }
     fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        let r = Pin::new(&mut self.io).poll_shutdown(cx);
-        self.bound(cx, r)
+        let end = match self.closed {
+            Some(end) => end,
+            None => {
+                let r = Pin::new(&mut self.io).poll_shutdown(cx);
+                std::task::ready!(self.bound(cx, r))?;
+                if !self.quiet.had_body() {
+                    return Poll::Ready(Ok(()));
+                }
+                self.turn_sleep = None;
+                *self.closed.insert(tokio::time::Instant::now() + UNREAD)
+            }
+        };
+        self.poll_out(cx, end).map(Ok)
     }
     fn poll_write_vectored(
         mut self: Pin<&mut Self>,
@@ -1662,6 +1803,7 @@ pub async fn fuzz_conn(
         key,
         remote: SocketAddr::from(([127, 0, 0, 1], 9)),
         tls: h2,
+        peer: None,
         w: Wr::new(h2, &rt.global, &pace),
         st: &st,
     };

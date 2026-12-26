@@ -30,7 +30,7 @@ impl BasicAuth {
         if let Some(a) = names.next() {
             realm = a.clone();
         }
-        if realm.starts_with('/') || names.next().is_some() {
+        if realm.starts_with('/') || realm.contains('*') || names.next().is_some() {
             return Err(format!(
                 "{}: basic_auth takes one path and one realm. For several paths use a matcher: `@private path /a /b`",
                 n.loc()
@@ -38,6 +38,7 @@ impl BasicAuth {
         }
         let mut users = HashMap::new();
         for c in n.children() {
+            c.at_most(1)?;
             let hash = c
                 .args
                 .first()

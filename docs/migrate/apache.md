@@ -45,7 +45,7 @@ example.com, www.example.com {
 }
 ```
 
-If PHP runs inside Apache (`mod_php`), install PHP-FPM first, for example with `apt install php-fpm`. nginr has to be allowed to use its socket: add its user to the `www-data` group.
+If PHP runs inside Apache (`mod_php`), install PHP-FPM first, for example with `apt install php-fpm`. nginr has to be allowed to use its socket: add `SupplementaryGroups=www-data` to [its service](../install.md#start-with-the-machine).
 
 ## Side by side
 
@@ -64,6 +64,7 @@ If PHP runs inside Apache (`mod_php`), install PHP-FPM first, for example with `
 | `Header set X-Frame-Options DENY` | `header X-Frame-Options DENY` |
 | `AuthType Basic`, `AuthUserFile` | `basic_auth { alice <hash> }` |
 | `Require ip 10.0.0.0/8` | `allow 10.0.0.0/8` and `deny all` |
+| `SSLVerifyClient require`, `SSLCACertificateFile` | `tls { client_auth { trust_pool file ca.pem } }` |
 | `Options +Indexes` | `file_server browse` |
 | `ErrorDocument 404 /404.html` | `handle_errors 404 { rewrite * /404.html` and `file_server }` |
 | `LimitRequestBody 10485760` | `request_body { max_size 10MB }` |
@@ -103,4 +104,3 @@ example.com {
 * `mod_php`, CGI scripts, `mod_wsgi`, `mod_perl`. Run the app as its own service
 * LDAP, Kerberos and digest login. `forward_auth` with a login service can stand in
 * WebDAV, Subversion, server side includes
-* Client certificates (mTLS)

@@ -1,15 +1,20 @@
 //! TLS: SNI certificate store, local CA for internal names, and ACME automation.
 
 pub mod acme;
+pub mod client_auth;
 pub mod dns;
 pub mod internal;
 
+use crate::config::build::Runtime;
 use arc_swap::ArcSwap;
 use rustls::server::{ClientHello, ResolvesServerCert};
 use rustls::sign::CertifiedKey;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::sync::{Arc, LazyLock};
+
+/// Stands for every name that has no certificate of its own.
+pub const ANY: &str = "*";
 
 #[derive(Default, Clone)]
 struct Certs {
@@ -37,23 +42,127 @@ impl std::fmt::Debug for CertStore {
     }
 }
 
+impl Certs {
+    fn insert(&mut self, name: &str, ck: &Arc<CertifiedKey>) {
+        let n = name.to_ascii_lowercase();
+        if self.default.as_ref().is_none_or(|(d, _)| *d == n) {
+            self.default = Some((n.clone(), ck.clone()));
+        }
+        if let Some(base) = n.strip_prefix("*.") {
+            self.wildcard.insert(base.to_string(), ck.clone());
+        } else {
+            self.exact.insert(n, ck.clone());
+        }
+    }
+
+    fn remove(&mut self, name: &str) {
+        let n = name.to_ascii_lowercase();
+        if self.default.as_ref().is_some_and(|(d, _)| *d == n) {
+            self.default = None;
+        }
+        match n.strip_prefix("*.") {
+            Some(base) => self.wildcard.remove(base),
+            None => self.exact.remove(&n),
+        };
+    }
+}
+
+/// The certificates of a config that is about to be used. Whatever can go wrong with them
+/// has gone wrong before this exists, and nothing has changed until it is put to use.
+pub struct Prepared {
+    ready: Vec<(String, Arc<CertifiedKey>)>,
+    /// Names the config before it had and this one has not.
+    gone: Vec<String>,
+    internal: Vec<String>,
+    /// Those the local authority has just signed.
+    signed: HashSet<String>,
+    first: Option<String>,
+}
+
+fn names(c: &crate::config::build::CertPlan) -> impl Iterator<Item = &String> {
+    let manual = c.manual.iter().flat_map(|m| &m.0);
+    manual.chain(&c.acme).chain(&c.internal)
+}
+
+/// Load the certificates `rt` needs. `old` is the config in use so far.
+pub fn prepare(rt: &Runtime, old: Option<&Runtime>) -> Result<Prepared, String> {
+    let certs = &rt.certs;
+    let needs_internal = !certs.internal.is_empty() || !certs.acme.is_empty();
+    if needs_internal || rt.listeners.values().any(|l| l.tls) {
+        internal::init(&rt.global.storage)?;
+    }
+    let mut ready = Vec::new();
+    for (names, cert, key) in &certs.manual {
+        let ck = load_manual(cert, key)?;
+        ready.extend(names.iter().map(|n| (n.clone(), ck.clone())));
+    }
+    let acme = acme::AcmeCfg::of(rt);
+    for d in &certs.acme {
+        if let Some((ck, _)) = acme::stored(&acme, d) {
+            ready.push((d.clone(), ck));
+        }
+    }
+    let covered = |n: &String| {
+        let wild = n.split_once('.').map(|(_, base)| format!("*.{base}"));
+        ready
+            .iter()
+            .any(|(have, _)| have == n || Some(have) == wild.as_ref())
+    };
+    let mut signed = Vec::new();
+    for n in &certs.internal {
+        if !internal::is_fresh(n) && !covered(n) {
+            signed.push((n.clone(), internal::issue(std::slice::from_ref(n))?));
+        }
+    }
+    let now: HashSet<&String> = names(certs).collect();
+    let gone = old.map_or(Vec::new(), |o| {
+        let gone = names(&o.certs).filter(|n| !now.contains(n));
+        gone.cloned().collect()
+    });
+    Ok(Prepared {
+        signed: signed.iter().map(|(n, _)| n.clone()).collect(),
+        ready: ready.into_iter().chain(signed).collect(),
+        gone,
+        internal: certs.internal.clone(),
+        first: names(certs)
+            .find(|n| *n == ANY)
+            .or(names(certs).next())
+            .cloned(),
+    })
+}
+
+impl Prepared {
+    pub fn commit(self) {
+        STORE.certs.rcu(|cur| {
+            let mut c = (**cur).clone();
+            self.gone.iter().for_each(|n| c.remove(n));
+            self.ready.iter().for_each(|(n, ck)| c.insert(n, ck));
+            c
+        });
+        let others = self.ready.iter().map(|(n, _)| n).chain(&self.gone);
+        internal::signed(others, &self.signed);
+        internal::set_on_demand(&self.internal);
+        if let Some(n) = &self.first {
+            STORE.set_default(n);
+        }
+    }
+}
+
 impl CertStore {
     pub fn insert(&self, names: &[String], ck: Arc<CertifiedKey>) {
         self.certs.rcu(|cur| {
             let mut c = (**cur).clone();
-            for n in names {
-                let n = n.to_ascii_lowercase();
-                if c.default.as_ref().is_none_or(|(d, _)| *d == n) {
-                    c.default = Some((n.clone(), ck.clone()));
-                }
-                if let Some(base) = n.strip_prefix("*.") {
-                    c.wildcard.insert(base.to_string(), ck.clone());
-                } else {
-                    c.exact.insert(n, ck.clone());
-                }
-            }
+            names.iter().for_each(|n| c.insert(n, &ck));
             c
         });
+    }
+
+    fn has_exact(&self, name: &str) -> bool {
+        let c = self.certs.load();
+        match name.strip_prefix("*.") {
+            Some(base) => c.wildcard.contains_key(base),
+            None => c.exact.contains_key(name),
+        }
     }
 
     /// Make a name of the current config the default one.
@@ -102,7 +211,7 @@ impl CertStore {
 impl ResolvesServerCert for CertStore {
     fn resolve(&self, hello: ClientHello<'_>) -> Option<Arc<CertifiedKey>> {
         match hello.server_name() {
-            Some(n) => self.lookup(n).or_else(|| {
+            Some(n) => self.lookup(n).or_else(|| self.lookup(ANY)).or_else(|| {
                 // Unknown name on an internal-CA host: mint one on the fly (local dev convenience)
                 if internal::allowed_on_demand(n) {
                     internal::on_demand(n)
@@ -115,8 +224,10 @@ impl ResolvesServerCert for CertStore {
     }
 }
 
-static TLS_H2: LazyLock<Arc<rustls::ServerConfig>> = LazyLock::new(|| build_server_config(true));
-static TLS_H1: LazyLock<Arc<rustls::ServerConfig>> = LazyLock::new(|| build_server_config(false));
+static TLS_H2: LazyLock<Arc<rustls::ServerConfig>> =
+    LazyLock::new(|| build_server_config(true, None));
+static TLS_H1: LazyLock<Arc<rustls::ServerConfig>> =
+    LazyLock::new(|| build_server_config(false, None));
 
 /// Shared server config (one session cache for resumption across all connections).
 pub fn server_config(h2: bool) -> Arc<rustls::ServerConfig> {
@@ -133,7 +244,10 @@ pub fn quic_config() -> Arc<rustls::ServerConfig> {
     QUIC.clone()
 }
 
-fn build_server_config(h2: bool) -> Arc<rustls::ServerConfig> {
+fn build_server_config(
+    h2: bool,
+    clients: Option<Arc<dyn rustls::server::danger::ClientCertVerifier>>,
+) -> Arc<rustls::ServerConfig> {
     let mut provider = rustls::crypto::aws_lc_rs::default_provider();
     // Post-quantum hybrid first, then X25519 and P-256. rustls ranks secp384r1 above
     // X25519 no matter the provider order, so a client without ML-KEM would get a
@@ -144,17 +258,28 @@ fn build_server_config(h2: bool) -> Arc<rustls::ServerConfig> {
         provider.kx_groups = vec![kx::X25519MLKEM768, kx::X25519, kx::SECP256R1];
     }
     let provider = Arc::new(provider);
-    let mut cfg = rustls::ServerConfig::builder_with_provider(provider)
+    let builder = rustls::ServerConfig::builder_with_provider(provider)
         .with_safe_default_protocol_versions()
-        .expect("default TLS versions")
-        .with_no_client_auth()
-        .with_cert_resolver(STORE.clone());
+        .expect("default TLS versions");
+    let checked = clients.is_some();
+    let mut cfg = match clients {
+        Some(v) => builder.with_client_cert_verifier(v),
+        None => builder.with_no_client_auth(),
+    }
+    .with_cert_resolver(STORE.clone());
     cfg.alpn_protocols = if h2 {
         vec![b"h2".to_vec(), b"http/1.1".to_vec()]
     } else {
         vec![b"http/1.1".to_vec()]
     };
     cfg.max_early_data_size = 0;
+    if checked {
+        // Every connection shows its certificate again, so that one that has expired or
+        // whose authority is gone does not go on with an old session.
+        cfg.session_storage = Arc::new(rustls::server::NoServerSessionStorage {});
+        cfg.send_tls13_tickets = 0;
+        return Arc::new(cfg);
+    }
     cfg.session_storage = rustls::server::ServerSessionMemoryCache::new(64 * 1024);
     // Stateless resumption with rotating ticket keys: resumed handshakes skip the key
     // exchange and touch no shared cache.
@@ -183,13 +308,20 @@ pub fn certified_key_from_pem(
         .key_provider
         .load_private_key(key)
         .map_err(|e| format!("unsupported key: {e}"))?;
-    Ok(Arc::new(CertifiedKey::new(certs, signing)))
+    let ck = CertifiedKey::new(certs, signing);
+    if let Err(e @ rustls::Error::InconsistentKeys(rustls::InconsistentKeys::KeyMismatch)) =
+        ck.keys_match()
+    {
+        return Err(format!("the key does not belong to the certificate ({e})"));
+    }
+    Ok(Arc::new(ck))
 }
 
 pub fn load_manual(cert: &Path, key: &Path) -> Result<Arc<CertifiedKey>, String> {
     let c = std::fs::read(cert).map_err(|e| format!("reading {}: {e}", cert.display()))?;
     let k = std::fs::read(key).map_err(|e| format!("reading {}: {e}", key.display()))?;
     certified_key_from_pem(&c, &k)
+        .map_err(|e| format!("{} with {}: {e}", cert.display(), key.display()))
 }
 
 /// Seconds until the leaf certificate in `pem` expires (negative if expired).

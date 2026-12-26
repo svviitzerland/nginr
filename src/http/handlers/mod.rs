@@ -74,6 +74,18 @@ pub fn unknown(n: &Node) -> String {
 }
 
 pub fn build(n: &Node, b: &mut BuildCtx) -> Result<SharedHandler, String> {
+    match n.name.as_str() {
+        "abort" | "status" | "metrics" => n.at_most(0)?,
+        "root" | "rewrite" => n.at_most(1)?,
+        "redir" | "error" => n.at_most(2)?,
+        "try_files" | "uri" => n.no_block()?,
+        "cache" => Node {
+            block: None,
+            ..n.clone()
+        }
+        .at_most(0)?,
+        _ => {}
+    }
     Ok(match n.name.as_str() {
         "respond" => Arc::new(Respond::build(n)?),
         "redir" => Arc::new(Redir::build(n)?),
@@ -81,12 +93,15 @@ pub fn build(n: &Node, b: &mut BuildCtx) -> Result<SharedHandler, String> {
         "error" => Arc::new(ErrorH::build(n)?),
         "root" => Arc::new(Root::build(n)?),
         "vars" => Arc::new(Vars::build(n)?),
-        "header" => Arc::new(headers::Header::build(n, false)?),
-        "request_header" => Arc::new(headers::Header::build(n, true)?),
+        "header" => Arc::new(headers::Header::build(n, false, &b.names_set)?),
+        "request_header" => Arc::new(headers::Header::build(n, true, &b.names_set)?),
         "rewrite" => Arc::new(rewrite::Rewrite::build(n)?),
         "uri" => Arc::new(rewrite::Uri::build(n)?),
-        "try_files" => Arc::new(rewrite::TryFiles::build(n)?),
-        "allow" | "deny" => Arc::new(limits::Access::build(&[(None, n.clone())])?),
+        "try_files" => Arc::new(rewrite::TryFiles::build(n, b.in_location)?),
+        "allow" | "deny" => Arc::new(limits::Access::build(
+            &[(None, n.clone())],
+            n.name == "allow",
+        )?),
         "ban" => Arc::new(ban::Ban::build(n, b)?),
         "waf" => Arc::new(waf::Waf::build(n)?),
         "request_body" => Arc::new(limits::RequestBody::build(n)?),
@@ -108,6 +123,7 @@ pub fn build(n: &Node, b: &mut BuildCtx) -> Result<SharedHandler, String> {
         "php_fastcgi" => Arc::new(crate::proxy::fastcgi::PhpFastCgi::build(
             n,
             &b.global.trusted_proxies,
+            &b.global.storage,
         )?),
         "status" => Arc::new(StatusH),
         "metrics" => Arc::new(MetricsH),
@@ -166,6 +182,14 @@ impl Respond {
                     n.loc()
                 ));
             }
+        }
+        if status.is_informational() {
+            // the client would go on waiting for the answer itself
+            return Err(format!(
+                "{}: {} is not a whole answer",
+                n.loc(),
+                status.as_u16()
+            ));
         }
         let mut close = false;
         for c in n.children() {
@@ -229,9 +253,15 @@ impl Redir {
             .ok_or_else(|| format!("{}: redir needs a target", n.loc()))?;
         let status = match n.args.get(1).map(String::as_str) {
             None | Some("temporary") => StatusCode::FOUND,
-            Some("permanent") => StatusCode::PERMANENT_REDIRECT,
+            Some("permanent") => StatusCode::MOVED_PERMANENTLY,
             Some("html") => StatusCode::OK,
-            Some(s) => parse_status(s, n)?,
+            Some(s) => {
+                let code = parse_status(s, n)?;
+                if !code.is_redirection() {
+                    return Err(format!("{}: {s} does not send anybody anywhere", n.loc()));
+                }
+                code
+            }
         };
         Ok(Redir {
             to: Template::parse(to),
@@ -328,6 +358,13 @@ pub struct ErrorH {
 }
 impl ErrorH {
     fn build(n: &Node) -> Result<ErrorH, String> {
+        let parse_status = |s: &str, n: &Node| {
+            let code = parse_status(s, n)?;
+            match code.as_u16() {
+                400..=599 => Ok(code),
+                _ => Err(format!("{}: {s} is not an error", n.loc())),
+            }
+        };
         match n.args.as_slice() {
             [s] if s.chars().all(|c| c.is_ascii_digit()) => Ok(ErrorH {
                 status: parse_status(s, n)?,
@@ -418,6 +455,9 @@ pub struct Vars {
 impl Vars {
     fn build(n: &Node) -> Result<Vars, String> {
         let mut pairs = Vec::new();
+        if n.args.len() == 1 || n.args.is_empty() && n.children().is_empty() {
+            return Err(format!("{}: vars needs a name and a value", n.loc()));
+        }
         if n.args.len() >= 2 {
             pairs.push((n.args[0].clone(), Template::parse(&n.args[1..].join(" "))));
         }

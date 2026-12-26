@@ -109,7 +109,9 @@ impl Container {
         };
         // one that is not ready would answer with errors
         let state = v["Status"].as_str().unwrap_or("");
-        if state.contains("(unhealthy)") || state.contains("(health: starting)") {
+        // and a paused one takes connections without ever answering
+        let not = ["(unhealthy)", "(health: starting)", "(Paused)"];
+        if not.iter().any(|n| state.contains(n)) {
             return Ok(None);
         }
         let hosts = list(&hosts.to_ascii_lowercase());

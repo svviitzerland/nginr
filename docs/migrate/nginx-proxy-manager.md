@@ -1,6 +1,6 @@
 # From Nginx Proxy Manager
 
-nginr has no web interface to edit sites yet. A proxy host is three lines in a file that you can copy, back up and put in Git.
+A proxy host is three lines in a file that you can copy, back up and put in Git. If you would rather click, there is a [web interface](../ui.md) too (experimental).
 
 ## A proxy host
 
@@ -92,7 +92,7 @@ Stop the old container, start nginr on ports 80 and 443 and keep the `data` fold
 
 ## What nginr can not do (yet)
 
-* A web interface with users and an audit log
+* An audit log page. Who changed what is in the log of nginr
 * UDP streams
 * The Advanced tab. nginx directives do not work, look them up in the [nginx guide](nginx.md)
-* DNS providers other than Cloudflare. For those there is [`dns httpreq`](caddy.md#a-wildcard)
+* DNS providers other than Cloudflare, Route 53, Hetzner, netcup and DuckDNS. For those there is [`dns httpreq`](caddy.md#a-wildcard)

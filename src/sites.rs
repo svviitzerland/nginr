@@ -144,6 +144,7 @@ impl Site {
         if !self.allow.is_empty() {
             let all: Vec<&str> = self.allow.iter().map(String::as_str).collect();
             d.push(node("allow", &all, None));
+            d.push(node("deny", &["all"], None));
         }
         if self.firewall {
             d.push(node("waf", &[], None));

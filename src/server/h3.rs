@@ -58,7 +58,12 @@ pub fn bind(addr: SocketAddr, workers: usize) -> std::io::Result<Vec<std::net::U
 }
 
 fn bind_one(addr: SocketAddr) -> std::io::Result<std::net::UdpSocket> {
-    let s = Socket::new(Domain::for_address(addr), Type::DGRAM, Some(Protocol::UDP))?;
+    use crate::server::listener::without_ipv6;
+    let v4 = SocketAddr::new(std::net::Ipv4Addr::UNSPECIFIED.into(), addr.port());
+    let s = match Socket::new(Domain::for_address(addr), Type::DGRAM, Some(Protocol::UDP)) {
+        Err(e) if without_ipv6(addr, &e) => return bind_one(v4),
+        s => s?,
+    };
     // `nginr upgrade` starts the new process while the old one still has the port
     #[cfg(all(unix, not(target_os = "solaris"), not(target_os = "illumos")))]
     s.set_reuse_port(true)?;
@@ -71,17 +76,7 @@ fn bind_one(addr: SocketAddr) -> std::io::Result<std::net::UdpSocket> {
     s.set_nonblocking(true)?;
     match s.bind(&addr.into()) {
         Ok(()) => Ok(s.into()),
-        // host without IPv6
-        Err(e)
-            if addr.is_ipv6()
-                && addr.ip().is_unspecified()
-                && e.kind() == std::io::ErrorKind::AddrNotAvailable =>
-        {
-            bind_one(SocketAddr::new(
-                std::net::Ipv4Addr::UNSPECIFIED.into(),
-                addr.port(),
-            ))
-        }
+        Err(e) if without_ipv6(addr, &e) => bind_one(v4),
         Err(e) => Err(std::io::Error::new(
             e.kind(),
             format!("binding {addr} (UDP, for HTTP/3): {e}"),

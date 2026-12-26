@@ -608,3 +608,92 @@ async fn a_client_that_takes_nothing_is_not_read_ahead_for() {
     let ours = before.saturating_sub(system);
     assert!(ours < 25 << 20, "{ours} bytes for a client that reads none");
 }
+
+/// Downloads that nobody reads end after the idle limit, however often the client says that
+/// it is still there.
+#[tokio::test(flavor = "multi_thread")]
+async fn pings_do_not_keep_stalled_downloads() {
+    nginr::init_crypto();
+    let store = tempfile::tempdir().unwrap();
+    std::fs::write(store.path().join("big"), vec![b'x'; 2_000_000]).unwrap();
+    let (tls, plain) = (common::free_port(), common::free_port());
+    let dir = store.path().display();
+    let src = format!(
+        "{{\n\tadmin off\n\tstorage {dir}\n\thttp_port {plain}\n\tservers {{\n\t\tprotocols h1 h2 h2c\n\t\ttimeouts {{\n\t\t\tidle 2s\n\t\t\tread_header 2s\n\t\t}}\n\t}}\n}}\n\
+         https://localhost:{tls} {{\n\troot {dir}\n\tfile_server\n}}\n\
+         http://localhost:{plain} {{\n\troot {dir}\n\tfile_server\n}}\n"
+    );
+    let server = Server::new(nginr::config::build::load_str(&src, "test").unwrap(), None);
+    server.start().await.unwrap();
+
+    async fn lasts<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(mut s: S) -> Duration {
+        let mut out = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n".to_vec();
+        frame(&mut out, 4, 0, 0, &[0, 4, 0, 0, 0, 0]);
+        for i in 0..5 {
+            frame(&mut out, 1, 0x05, 1 + 2 * i, &request("/big", &[]));
+        }
+        s.write_all(&out).await.unwrap();
+        s.flush().await.unwrap();
+        let mut ping = Vec::new();
+        frame(&mut ping, 6, 0, 0, b"12345678");
+        let (t0, mut b) = (std::time::Instant::now(), vec![0; 65536]);
+        while t0.elapsed() < Duration::from_secs(8) {
+            if s.write_all(&ping).await.is_err() || s.flush().await.is_err() {
+                break;
+            }
+            let end = t0.elapsed() + Duration::from_millis(400);
+            while let Some(left) = end.checked_sub(t0.elapsed()) {
+                let r = tokio::time::timeout(left, s.read(&mut b)).await;
+                if let Ok(Ok(0) | Err(_)) = r {
+                    return t0.elapsed();
+                }
+            }
+        }
+        t0.elapsed()
+    }
+    let tcp = |port| TcpStream::connect(("127.0.0.1", port));
+    let name = ServerName::try_from("localhost").unwrap();
+    let t = connector().connect(name, tcp(tls).await.unwrap()).await;
+    let (a, b) = tokio::join!(lasts(t.unwrap()), lasts(tcp(plain).await.unwrap()));
+    assert!(a < Duration::from_secs(5), "over TLS: {a:?}");
+    assert!(b < Duration::from_secs(5), "h2c: {b:?}");
+}
+
+/// An app that takes its time is not a client that does not read: with an idle limit that
+/// is shorter than the answer, the answer still arrives.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_slow_app_is_waited_for() {
+    nginr::init_crypto();
+    let store = tempfile::tempdir().unwrap();
+    let app = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let to = app.local_addr().unwrap();
+    tokio::spawn(async move {
+        loop {
+            let (mut s, _) = app.accept().await.unwrap();
+            tokio::spawn(async move {
+                let _ = s.read(&mut [0; 4096]).await;
+                tokio::time::sleep(Duration::from_secs(2)).await;
+                let _ = s
+                    .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 8\r\n\r\nhalf")
+                    .await;
+                tokio::time::sleep(Duration::from_secs(2)).await;
+                let _ = s.write_all(b"done").await;
+            });
+        }
+    });
+    let port = common::free_port();
+    let src = format!(
+        "{{\n\tadmin off\n\tstorage {}\n\tservers {{\n\t\tprotocols h1 h2c\n\t\ttimeouts {{\n\t\t\tidle 1s\n\t\t\tread_header 1s\n\t\t}}\n\t}}\n}}\n\
+         http://localhost:{port} {{\n\treverse_proxy {to}\n}}\n",
+        store.path().display()
+    );
+    let server = Server::new(nginr::config::build::load_str(&src, "test").unwrap(), None);
+    server.start().await.unwrap();
+    let c = reqwest::Client::builder()
+        .http2_prior_knowledge()
+        .no_proxy()
+        .build()
+        .unwrap();
+    let r = c.get(format!("http://localhost:{port}/")).send().await;
+    assert_eq!(r.unwrap().text().await.unwrap(), "halfdone");
+}

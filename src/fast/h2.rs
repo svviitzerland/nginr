@@ -102,6 +102,8 @@ struct Stream {
     recv_max: i64,
     recv_unacked: u32,
     remote_closed: bool,
+    /// The client waits for a word before it sends the body, and has not had any.
+    expects: bool,
     shared: Option<Arc<Queue>>,
     /// A request waiting for the rest of its body before it runs.
     held: Option<Box<Held>>,
@@ -144,6 +146,7 @@ impl Stream {
             recv_max: DEFAULT_WINDOW,
             recv_unacked: 0,
             remote_closed: true,
+            expects: false,
             shared: None,
             held: None,
             hold: Vec::new(),
@@ -157,12 +160,34 @@ impl Stream {
 
 /// Messages from response tasks to their connection.
 enum Ev {
-    Head { id: u32, block: Vec<u8>, end: bool },
-    Data { id: u32, data: Bytes, end: bool },
-    Trailers { id: u32, block: Vec<u8> },
-    End { id: u32 },
-    Reset { id: u32 },
-    Consumed { id: u32, n: u32 },
+    /// A handler wants the body.
+    Continue {
+        id: u32,
+    },
+    Head {
+        id: u32,
+        block: Vec<u8>,
+        end: bool,
+    },
+    Data {
+        id: u32,
+        data: Bytes,
+        end: bool,
+    },
+    Trailers {
+        id: u32,
+        block: Vec<u8>,
+    },
+    End {
+        id: u32,
+    },
+    Reset {
+        id: u32,
+    },
+    Consumed {
+        id: u32,
+        n: u32,
+    },
 }
 
 fn frame_head(out: &mut Vec<u8>, len: usize, ty: u8, flags: u8, id: u32) {
@@ -860,8 +885,9 @@ impl<'a> Conn<'a> {
             ev: self.ev_tx.clone(),
             id,
             parts: self.parts.clone(),
+            expects: false,
         };
-        let Some(req) = r.build(http::Version::HTTP_2, body) else {
+        let Some(mut req) = r.build(http::Version::HTTP_2, body) else {
             self.rst(id, PROTOCOL_ERROR);
             return;
         };
@@ -869,12 +895,14 @@ impl<'a> Conn<'a> {
         s.body_tx = body_tx;
         s.body_left = r.length;
         s.remote_closed = end_stream;
+        s.expects = !end_stream && super::expects(req.headers());
+        req.body_mut().expects = s.expects;
         let held = Held {
             req,
             rt,
             head_only: r.head_only(),
         };
-        if !end_stream && r.length.is_some_and(|l| l <= HOLD_BODY) {
+        if !end_stream && !s.expects && r.length.is_some_and(|l| l <= HOLD_BODY) {
             s.held = Some(Box::new(held));
             s.body_at = Some(self.now);
             self.held_n += 1;
@@ -886,7 +914,7 @@ impl<'a> Conn<'a> {
     }
 
     /// Start the handler task for a bridged request.
-    fn dispatch(&mut self, id: u32, h: Held) {
+    fn dispatch(&mut self, id: u32, mut h: Held) {
         let Some(s) = self.streams.get_mut(&id) else {
             return;
         };
@@ -895,6 +923,9 @@ impl<'a> Conn<'a> {
         self.bridged += 1;
         let (key, remote, local) = (self.cx.key, self.cx.remote, self.local);
         let ev = self.ev_tx.clone();
+        if let Some(p) = &self.cx.peer {
+            h.req.extensions_mut().insert(p.clone());
+        }
         let task = tokio::spawn(async move {
             let resp = crate::server::handler::handle(h.req, h.rt, key, remote, local, true).await;
             respond(resp, id, ev, shared, h.head_only).await;
@@ -906,8 +937,18 @@ impl<'a> Conn<'a> {
 
     fn on_event(&mut self, ev: Ev) {
         match ev {
+            Ev::Continue { id } => {
+                if let Some(s) = self.streams.get_mut(&id)
+                    && std::mem::take(&mut s.expects)
+                {
+                    let mut block = Vec::new();
+                    hpack::put_status(&mut block, 100);
+                    self.write_headers(id, &block, false);
+                }
+            }
             Ev::Head { id, block, end } => {
-                if self.streams.contains_key(&id) {
+                if let Some(s) = self.streams.get_mut(&id) {
+                    s.expects = false;
                     self.write_headers(id, &block, end);
                     if end {
                         self.finish(id);
@@ -1068,6 +1109,7 @@ struct ChanBody {
     ev: mpsc::UnboundedSender<Ev>,
     id: u32,
     parts: Arc<AtomicUsize>,
+    expects: bool,
 }
 
 impl Drop for ChanBody {
@@ -1113,7 +1155,12 @@ impl http_body::Body for ChanBody {
                 self.rx = None;
                 Poll::Ready(Some(Err("request stream was reset".into())))
             }
-            Poll::Pending => Poll::Pending,
+            Poll::Pending => {
+                if std::mem::take(&mut self.expects) {
+                    let _ = self.ev.send(Ev::Continue { id: self.id });
+                }
+                Poll::Pending
+            }
         }
     }
     fn is_end_stream(&self) -> bool {
@@ -1234,9 +1281,14 @@ async fn respond(
     if !has_date {
         hpack::put_named(&mut block, hpack::DATE, &super::date_bytes());
     }
-    let end = head_only
-        || matches!(parts.status.as_u16(), 204 | 304)
-        || http_body::Body::is_end_stream(&body);
+    let bodiless = head_only || matches!(parts.status.as_u16(), 204 | 304);
+    if !bodiless
+        && !parts.headers.contains_key(http::header::CONTENT_LENGTH)
+        && let Some(n) = http_body::Body::size_hint(&body).exact()
+    {
+        hpack::put_field(&mut block, "content-length", n.to_string().as_bytes());
+    }
+    let end = bodiless || http_body::Body::is_end_stream(&body);
     if ev.send(Ev::Head { id, block, end }).is_err() || end {
         return;
     }
@@ -1338,7 +1390,9 @@ pub async fn serve<S: FastIo>(io: &mut S, cx: ConnCx<'_>, local: SocketAddr) {
     let mut preface = true;
     // when a response blocked on the client's flow control window gives up
     let mut stall: Option<Instant> = None;
-    // wakes the connection when a held request's body is overdue
+    // the last request at that time
+    let mut stall_id = 0;
+    // wakes the connection when a held request's body is overdue, or an answer stalled
     let mut body_timer: Option<Pin<Box<tokio::time::Sleep>>> = None;
     // the deadline of a write that was interrupted to reset an overdue request
     let mut write_until: Option<tokio::time::Instant> = None;
@@ -1407,6 +1461,24 @@ pub async fn serve<S: FastIo>(io: &mut S, cx: ConnCx<'_>, local: SocketAddr) {
             (Some(due), None) => body_timer = Some(Box::pin(tokio::time::sleep_until(due.into()))),
             _ => {}
         }
+        // Answers that the client gave no room for in all that time, a video that was paused
+        // for example. Other requests on the connection may be fine and go on.
+        if stall.is_some_and(|s| s <= c.now) {
+            stall = None;
+            let stuck = c
+                .streams
+                .iter()
+                .filter(|(_, s)| !s.ready && !s.out.is_empty());
+            let stuck: Vec<u32> = stuck.map(|(id, _)| *id).collect();
+            for id in stuck {
+                c.rst_ours(id, CANCEL);
+                c.drop_stream(id);
+            }
+            // whoever asked for something else meanwhile is still there
+            if c.streams.is_empty() && c.last_id == stall_id {
+                c.goaway(NO_ERROR);
+            }
+        }
         let before = c.wbuf.len();
         c.pump();
         let progressed = c.wbuf.len() > before;
@@ -1457,25 +1529,32 @@ pub async fn serve<S: FastIo>(io: &mut S, cx: ConnCx<'_>, local: SocketAddr) {
         }
         // Idle connections and stalled downloads time out. A request running on the full
         // pipeline may legitimately take long, so it holds the deadline off.
-        if c.bridged == 0 {
+        if c.streams.values().any(|s| !s.out.is_empty()) {
+            // a response is waiting for the client to open its window: that wait is the
+            // client's, and it is bounded. Pings do not make it longer.
+            if progressed || stall.is_none() {
+                stall = Some(Instant::now() + rt.global.idle_timeout);
+                stall_id = c.last_id;
+            }
+            cx.st.park();
+        } else if c.bridged == 0 {
             stall = None;
             // the clock was read while answering, unless a write had to wait since
             if w.pace.take_waited() {
                 c.now = Instant::now();
             }
             cx.st.set(c.now + rt.global.idle_timeout);
-        } else if c.streams.values().any(|s| !s.out.is_empty()) {
-            // a bridged response is waiting for the client to open its window: that
-            // wait is the client's, and it is bounded
-            if progressed || stall.is_none() {
-                stall = Some(Instant::now() + rt.global.idle_timeout);
-            }
-            cx.st.set(stall.unwrap());
         } else {
             stall = None;
             cx.st.park();
         }
         drop(rt);
+        let due = [body_due, stall].into_iter().flatten().min();
+        match (due, &mut body_timer) {
+            (Some(due), Some(t)) => t.as_mut().reset(due.into()),
+            (Some(due), None) => body_timer = Some(Box::pin(tokio::time::sleep_until(due.into()))),
+            _ => {}
+        }
         // more to do without new input: output still queued, or frames still buffered
         let busy = !c.ready.is_empty()
             || (!preface && rbuf.len() >= 9 && {
@@ -1490,7 +1569,7 @@ pub async fn serve<S: FastIo>(io: &mut S, cx: ConnCx<'_>, local: SocketAddr) {
             if let Poll::Ready(Some(ev)) = ev_rx.poll_recv(pcx) {
                 return Poll::Ready(Woke::Ev(ev));
             }
-            if body_due.is_some()
+            if due.is_some()
                 && let Some(t) = &mut body_timer
                 && t.as_mut().poll(pcx).is_ready()
             {

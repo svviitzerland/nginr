@@ -17,6 +17,34 @@ struct Ca {
     key_pem: String,
 }
 
+impl Ca {
+    fn issuer(&self) -> Result<Issuer<'static, KeyPair>, String> {
+        let key = KeyPair::from_pem(&self.key_pem).map_err(|e| e.to_string())?;
+        Issuer::from_ca_cert_pem(&self.cert_pem, key).map_err(|e| e.to_string())
+    }
+}
+
+/// What is in the file, None if there is none. A file that can not be read is an error, so
+/// that nobody takes it for a missing one and puts another in its place.
+fn existing(file: &Path) -> Result<Option<Vec<u8>>, String> {
+    match std::fs::read(file) {
+        Ok(b) => Ok(Some(b)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(format!("reading {}: {e}", file.display())),
+    }
+}
+
+fn expired(pem: &[u8]) -> bool {
+    use rustls::pki_types::{CertificateDer, pem::PemObject};
+    let Ok(der) = CertificateDer::from_pem_slice(pem) else {
+        return false;
+    };
+    let now = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH);
+    let now = now.map_or(0, |d| d.as_secs() as i64);
+    x509_parser::parse_x509_certificate(&der)
+        .is_ok_and(|(_, c)| c.validity().not_after.timestamp() < now)
+}
+
 static CA: LazyLock<Mutex<Option<Ca>>> = LazyLock::new(|| Mutex::new(None));
 static ON_DEMAND: LazyLock<Mutex<Vec<String>>> = LazyLock::new(|| Mutex::new(Vec::new()));
 
@@ -30,12 +58,28 @@ pub fn init(storage: &Path) -> Result<PathBuf, String> {
     let crt = dir.join("root.crt");
     let key = dir.join("root.key");
     let mut ca = CA.lock();
-    if let (Ok(c), Ok(k)) = (std::fs::read_to_string(&crt), std::fs::read_to_string(&key)) {
-        *ca = Some(Ca {
-            cert_pem: c,
-            key_pem: k,
+    if let (Some(c), Some(k)) = (existing(&crt)?, existing(&key)?) {
+        let old = Ca {
+            cert_pem: String::from_utf8_lossy(&c).into_owned(),
+            key_pem: String::from_utf8_lossy(&k).into_owned(),
+        };
+        let usable = old.issuer().map(|_| ()).and_then(|()| match expired(&c) {
+            true => Err("it has expired".into()),
+            false => Ok(()),
         });
-        return Ok(crt);
+        let Err(e) = usable else {
+            *ca = Some(old);
+            return Ok(crt);
+        };
+        for p in [&crt, &key] {
+            std::fs::rename(p, p.with_added_extension("broken"))
+                .map_err(|e| format!("{}: {e}", p.display()))?;
+        }
+        tracing::error!(
+            "the local certificate authority in {} can not be used ({e}). It is kept as \
+             *.broken and a new one takes its place, which `nginr trust` has to be run for",
+            dir.display()
+        );
     }
     std::fs::create_dir_all(&dir).map_err(|e| format!("creating {}: {e}", dir.display()))?;
     let kp = KeyPair::generate().map_err(|e| e.to_string())?;
@@ -54,7 +98,7 @@ pub fn init(storage: &Path) -> Result<PathBuf, String> {
     params.not_after = days_from_now(3650);
     let cert = params.self_signed(&kp).map_err(|e| e.to_string())?;
     let (c, k) = (cert.pem(), kp.serialize_pem());
-    std::fs::write(&crt, &c).map_err(|e| e.to_string())?;
+    write_atomic(&crt, &c, 0o644)?;
     write_private(&key, &k)?;
     *ca = Some(Ca {
         cert_pem: c,
@@ -66,13 +110,14 @@ pub fn init(storage: &Path) -> Result<PathBuf, String> {
 
 /// The random secret in `file`, made at the first use. Also tells whether it could be kept.
 pub(crate) fn secret(file: &Path) -> (String, Result<(), String>) {
-    let old = std::fs::read_to_string(file).unwrap_or_default();
+    let old = match existing(file) {
+        Ok(b) => String::from_utf8_lossy(&b.unwrap_or_default()).into_owned(),
+        Err(e) => return (random(), Err(e)),
+    };
     if old.trim().len() == 64 {
         return (old.trim().to_string(), Ok(()));
     }
-    let mut b = [0u8; 32];
-    aws_lc_rs::rand::fill(&mut b).expect("system random numbers");
-    let s: String = b.iter().map(|b| format!("{b:02x}")).collect();
+    let s = random();
     if let Some(d) = file.parent() {
         let _ = std::fs::create_dir_all(d);
     }
@@ -84,6 +129,12 @@ pub(crate) fn secret(file: &Path) -> (String, Result<(), String>) {
 /// it is atomic: a crash leaves the old file or the new one.
 pub(crate) fn write_private(p: &Path, s: &str) -> Result<(), String> {
     write_atomic(p, s, 0o600)
+}
+
+fn random() -> String {
+    let mut b = [0u8; 32];
+    aws_lc_rs::rand::fill(&mut b).expect("system random numbers");
+    b.iter().map(|b| format!("{b:02x}")).collect()
 }
 
 pub(crate) fn write_atomic(p: &Path, s: impl AsRef<[u8]>, mode: u32) -> Result<(), String> {
@@ -174,6 +225,26 @@ pub fn on_demand(name: &str) -> Option<Arc<CertifiedKey>> {
     Some(ck)
 }
 
+/// Whether the name has a certificate of ours that is not about to end.
+pub(super) fn is_fresh(name: &str) -> bool {
+    let at = CONFIGURED.lock().get(name).copied();
+    at.is_some_and(|at| !old(at, SystemTime::now())) && super::STORE.has_exact(name)
+}
+
+/// Take note of which of these names have a certificate of ours from now on.
+pub(super) fn signed<'a>(
+    names: impl Iterator<Item = &'a String>,
+    ours: &std::collections::HashSet<String>,
+) {
+    let mut c = CONFIGURED.lock();
+    for n in names {
+        match ours.contains(n) {
+            true => c.insert(n.clone(), SystemTime::now()),
+            false => c.remove(n),
+        };
+    }
+}
+
 /// Make sure the names of the config have a certificate that is not about to end.
 pub fn ensure(names: &[String]) -> Result<(), String> {
     ensure_at(names, SystemTime::now())
@@ -199,8 +270,7 @@ fn ensure_at(names: &[String], now: SystemTime) -> Result<(), String> {
 pub fn issue(names: &[String]) -> Result<Arc<CertifiedKey>, String> {
     let guard = CA.lock();
     let ca = guard.as_ref().ok_or("local CA not initialised")?;
-    let ca_key = KeyPair::from_pem(&ca.key_pem).map_err(|e| e.to_string())?;
-    let issuer = Issuer::from_ca_cert_pem(&ca.cert_pem, ca_key).map_err(|e| e.to_string())?;
+    let issuer = ca.issuer()?;
     let kp = KeyPair::generate().map_err(|e| e.to_string())?;
     let mut params = CertificateParams::new(Vec::<String>::new()).map_err(|e| e.to_string())?;
     for n in names {
@@ -284,6 +354,48 @@ fn days_from_now(days: i64) -> time::OffsetDateTime {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Made while the clock of the machine stood at the year 2000.
+    #[test]
+    fn an_expired_authority_is_replaced() {
+        crate::init_crypto();
+        let d = tempfile::tempdir().unwrap();
+        let crt = init(d.path()).unwrap();
+        assert!(!expired(&std::fs::read(&crt).unwrap()));
+        let key = std::fs::read_to_string(crt.with_file_name("root.key")).unwrap();
+        let mut p = CertificateParams::new(Vec::<String>::new()).unwrap();
+        p.is_ca = IsCa::Ca(BasicConstraints::Constrained(0));
+        p.not_before = rcgen::date_time_ymd(2000, 1, 1);
+        p.not_after = rcgen::date_time_ymd(2009, 12, 29);
+        let old = p.self_signed(&KeyPair::from_pem(&key).unwrap()).unwrap();
+        std::fs::write(&crt, old.pem()).unwrap();
+        init(d.path()).unwrap();
+        assert!(!expired(&std::fs::read(&crt).unwrap()));
+        let kept = std::fs::read(crt.with_file_name("root.crt.broken")).unwrap();
+        assert_eq!(kept, old.pem().into_bytes());
+    }
+
+    #[test]
+    fn an_authority_is_replaced_only_if_it_is_broken() {
+        crate::init_crypto();
+        let d = tempfile::tempdir().unwrap();
+        let crt = init(d.path()).unwrap();
+        let key = crt.with_file_name("root.key");
+        let first = std::fs::read(&crt).unwrap();
+        init(d.path()).unwrap();
+        assert_eq!(std::fs::read(&crt).unwrap(), first);
+        std::fs::write(&key, "half").unwrap();
+        init(d.path()).unwrap();
+        assert_ne!(std::fs::read(&crt).unwrap(), first);
+        let kept = crt.with_file_name("root.crt.broken");
+        assert_eq!(std::fs::read(kept).unwrap(), first);
+        // can not be read, which says nothing about what is in it
+        std::fs::remove_file(&key).unwrap();
+        std::fs::create_dir(&key).unwrap();
+        let now = std::fs::read(&crt).unwrap();
+        assert!(init(d.path()).is_err());
+        assert_eq!(std::fs::read(&crt).unwrap(), now);
+    }
 
     #[test]
     fn certificates_are_renewed_and_bounded() {

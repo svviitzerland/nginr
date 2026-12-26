@@ -41,6 +41,9 @@ pub fn now() -> u64 {
 struct State {
     window: u64,
     used: u64,
+    /// The window before, and what was used in it. A clock that is set wrong and right again
+    /// must not hand out a second budget.
+    past: (u64, u64),
     /// Set aside for requests that are not answered yet.
     open: u64,
 }
@@ -55,7 +58,13 @@ impl Count {
         let mut s = self.state.lock();
         let w = now() / self.secs;
         if s.window != w {
-            (s.window, s.used) = (w, 0);
+            let used = match s.past {
+                (p, used) if p == w => used,
+                _ if w < s.window => s.used,
+                _ => 0,
+            };
+            s.past = (s.window, s.used);
+            (s.window, s.used) = (w, used);
         }
         f(&mut s)
     }
@@ -66,6 +75,9 @@ static COUNTS: LazyLock<Mutex<HashMap<String, Arc<Count>>>> = LazyLock::new(Defa
 static FILE: OnceLock<PathBuf> = OnceLock::new();
 
 type Saved = HashMap<String, (u64, u64)>;
+
+/// Before the id of a count from later than now, next to the one of today.
+const LATER: &str = "later ";
 
 fn read(file: &Path) -> Saved {
     let b = std::fs::read(file).unwrap_or_default();
@@ -80,13 +92,22 @@ pub fn restore(storage: &Path) {
     }
 }
 
+fn seconds(id: &str) -> Option<u64> {
+    let s = id.rsplit(' ').next()?.parse().ok()?;
+    (s > 0).then_some(s)
+}
+
+fn this_window(id: &str) -> Option<u64> {
+    seconds(id).map(|s| now() / s)
+}
+
 fn merge(saved: &Saved) {
     for (id, (window, used)) in saved {
-        let secs = id.rsplit(' ').next().and_then(|s| s.parse().ok());
-        let Some(secs) = secs.filter(|s| *s > 0) else {
+        let id = id.strip_prefix(LATER).unwrap_or(id);
+        let Some(secs) = seconds(id) else {
             continue;
         };
-        count(id.clone(), secs).with(|s| {
+        count(id.to_string(), secs).with(|s| {
             if s.window == *window {
                 s.used = s.used.max(*used);
             }
@@ -115,11 +136,20 @@ pub fn save() {
         .iter()
         .map(|(k, c)| (k.clone(), c.clone()))
         .collect();
-    let new: Saved = all
+    let mut new: Saved = all
         .into_iter()
         .map(|(k, c)| (k, c.with(|s| (s.window, s.used))))
         .filter(|(_, (_, used))| *used > 0)
         .collect();
+    // counts from later than now are from before the clock went wrong
+    for (id, (window, used)) in &old {
+        let id = id.strip_prefix(LATER).unwrap_or(id);
+        let now = new.get(id).map_or_else(|| this_window(id), |n| Some(n.0));
+        if now.is_some_and(|w| w < *window) {
+            let l = new.entry(format!("{LATER}{id}")).or_default();
+            *l = (*l).max((*window, *used));
+        }
+    }
     if new == old {
         return;
     }
@@ -218,8 +248,10 @@ impl Key {
     /// Those that run at the same time count with what they may need.
     pub fn enter(&self, tokens: u64) -> Result<(), Duration> {
         for (i, l) in self.limits.iter().enumerate() {
+            let mut spent = true;
             let ok = l.count.with(|s| {
                 if s.used + s.open >= l.max {
+                    spent = s.used >= l.max;
                     return false;
                 }
                 match l.requests {
@@ -236,6 +268,8 @@ impl Key {
                     });
                 }
                 let left = l.count.secs - now() % l.count.secs;
+                // those that run now have it, and may give most of it back
+                let left = if spent { left } else { left.min(RUNNING) };
                 return Err(Duration::from_secs(left));
             }
         }
@@ -252,6 +286,9 @@ impl Key {
         }
     }
 }
+
+/// When to ask again if only requests that still run are in the way, in seconds.
+const RUNNING: u64 = 5;
 
 /// Of a key, a provider or a model.
 pub fn good_name(name: &str) -> Result<(), String> {
@@ -376,6 +413,38 @@ fn unhex(s: &str) -> Option<[u8; 32]> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The clock jumps a day ahead and back again.
+    #[test]
+    fn a_wrong_clock_gives_no_second_budget() {
+        let c = Count {
+            secs: 86400,
+            state: Default::default(),
+        };
+        let today = now() / 86400;
+        c.with(|s| s.used = 900);
+        // as if it had been tomorrow in between
+        *c.state.lock() = State {
+            window: today + 1,
+            used: 5,
+            past: (today, 900),
+            open: 0,
+        };
+        assert_eq!(c.with(|s| (s.window, s.used)), (today, 900));
+        // a day that has not been seen before starts with what was used last
+        *c.state.lock() = State {
+            window: today + 1,
+            used: 5,
+            ..State::default()
+        };
+        assert_eq!(c.with(|s| s.used), 5);
+        *c.state.lock() = State {
+            window: today - 1,
+            used: 5,
+            ..State::default()
+        };
+        assert_eq!(c.with(|s| s.used), 0);
+    }
 
     fn keys(src: &str) -> Result<Keys, String> {
         let doc =

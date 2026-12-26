@@ -153,6 +153,8 @@ labels:
 | `Retry` | `lb_retries 2` in `reverse_proxy` |
 | `InFlightReq` | `max_conns` per upstream |
 | `Errors` | `handle_errors` |
+| `sticky.cookie` of a service | `lb_policy sticky` in `reverse_proxy` |
+| `tls.options` with `clientAuth` | `tls { client_auth { trust_pool file ca.pem } }` |
 
 ## Services outside Docker
 
@@ -188,6 +190,4 @@ Response caching, the firewall and automatic bans are part of nginr as well: `ca
 * Kubernetes, Swarm services, Nomad, Consul, ECS and key value stores as a source of routes
 * UDP
 * TCP routing by host name (SNI)
-* Sticky sessions with a cookie that nginr sets. `lb_policy cookie <name>` follows a cookie your app sets
 * Circuit breaker, mirroring, plugins
-* Client certificates (mTLS)

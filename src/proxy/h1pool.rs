@@ -115,11 +115,11 @@ pub fn put_idle(hostport: &str, s: Sender, mark: Mark, max_idle: usize, keep: Du
 async fn connect(hostport: &str, dial_timeout: Duration) -> Result<(Sender, Mark), PoolError> {
     let dial = async {
         if let Some(path) = hostport.strip_prefix(UNIX) {
-            let s = tokio::net::UnixStream::connect(path).await?;
+            let s = tokio::net::UnixStream::connect(path).await;
+            let s = s.inspect_err(super::dial::note)?;
             return Ok(Sock::Unix(TokioIo::new(s)));
         }
-        let s = tokio::net::TcpStream::connect(hostport).await?;
-        let _ = s.set_nodelay(true);
+        let s = super::dial::tcp(hostport, dial_timeout).await?;
         Ok::<_, std::io::Error>(Sock::Tcp(TokioIo::new(s)))
     };
     let stream = match tokio::time::timeout(dial_timeout, dial).await {

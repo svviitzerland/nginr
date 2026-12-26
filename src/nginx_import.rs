@@ -6,6 +6,7 @@
 //! `# TODO nginx:` comment plus a warning, so nothing is silently lost.
 
 use std::collections::{BTreeSet, HashMap};
+use std::path::Path;
 
 pub struct Converted {
     pub nginrfile: String,
@@ -21,6 +22,8 @@ const INHERITED: &[&str] = &[
     "client_max_body_size",
     "ssl_certificate",
     "ssl_certificate_key",
+    "ssl_client_certificate",
+    "ssl_verify_client",
     "root",
     "index",
     "autoindex",
@@ -291,12 +294,47 @@ struct Ctx {
     zones: HashMap<String, String>,
     matchers: usize,
     servers_seen: usize,
+    http_seen: usize,
+    ports: HashMap<String, Port>,
     /// `location @name` blocks of the server at hand.
     named: HashMap<String, Vec<Dir>>,
     /// What the server at hand hands down to its locations.
     server: Inh,
     /// A plain listener speaks HTTP/2.
     h2c: bool,
+}
+
+/// Who answers on a port when no name fits. Servers go by their number.
+#[derive(Default)]
+struct Port {
+    first: usize,
+    /// The one with `default_server`.
+    default: Option<usize>,
+    /// A server without a name answers to all of them already.
+    nameless: bool,
+}
+
+/// Note the ports of server number `n`.
+fn collect_ports(ports: &mut HashMap<String, Port>, n: usize, own: &[Dir]) {
+    let named = own
+        .iter()
+        .filter(|d| d.name == "server_name")
+        .flat_map(|d| &d.args)
+        .any(|a| a != "_" && !a.is_empty());
+    for d in own.iter().filter(|d| d.name == "listen") {
+        // warnings come when the server is converted
+        let Some(l) = parse_listen(&mut Ctx::default(), d) else {
+            continue;
+        };
+        let p = ports.entry(l.port).or_insert_with(|| Port {
+            first: n,
+            ..Port::default()
+        });
+        p.nameless |= !named;
+        if d.args.iter().any(|a| a == "default_server") {
+            p.default = Some(n);
+        }
+    }
 }
 
 impl Ctx {
@@ -323,19 +361,23 @@ struct Inh {
     autoindex: bool,
     headers: Vec<(String, String)>,
     hide: Vec<String>,
+    /// client_max_body_size, where the block around had to take a higher one.
+    body: Option<String>,
     connect: Option<String>, // proxy_connect_timeout
     read: Option<String>,    // proxy_read_timeout
+    /// The server runs PHP, so its scripts must never be sent as text.
+    scripts: bool,
 }
 
 struct Loc {
     path: String,
     regex: bool,
+    exact: bool,
 }
 
 /// How regex captures (`$1`) are rendered.
 enum Caps {
     Vars,
-    Keep,
     Re(String),
 }
 
@@ -430,6 +472,8 @@ fn var(ctx: &mut Ctx, name: &str) -> String {
         "remote_addr" | "binary_remote_addr" => "{remote_host}".into(),
         "scheme" => "{scheme}".into(),
         "request_method" => "{method}".into(),
+        "ssl_client_s_dn" => "{tls_client_subject}".into(),
+        "ssl_client_i_dn" => "{tls_client_issuer}".into(),
         n if n.starts_with("http_") => format!("{{header.{}}}", title(&n[5..])),
         n if n.starts_with("arg_") => format!("{{query.{}}}", &n[4..]),
         n if n.starts_with("cookie_") => format!("{{cookie.{}}}", &n[7..]),
@@ -440,6 +484,42 @@ fn var(ctx: &mut Ctx, name: &str) -> String {
             format!("${n}")
         }
     }
+}
+
+/// `ssl_verify_client` with its authority, as the block of `tls`.
+fn client_auth(dirs: &[Dir]) -> (String, Option<String>) {
+    let of = |n: &str| dirs.iter().find(|d| d.name == n);
+    let first = |d: &Dir| d.args.first().cloned().unwrap_or_default();
+    let Some(d) = of("ssl_verify_client") else {
+        return (String::new(), None);
+    };
+    let ca = of("ssl_client_certificate").map(first);
+    let mode = match first(d).as_str() {
+        "off" => return (String::new(), None),
+        "optional" => "verify_if_given",
+        // also what nginr has no word for: better too strict than open
+        _ => "require_and_verify",
+    };
+    let problem = (first(d) == "optional_no_ca").then(|| {
+        format!(
+            "line {}: ssl_verify_client optional_no_ca lets any certificate in, nginr only those of the authority",
+            d.line
+        )
+    });
+    let problem = problem.or_else(|| {
+        ca.is_none().then(|| {
+            format!(
+                "line {}: ssl_verify_client without ssl_client_certificate, write the file of the authority into trust_pool",
+                d.line
+            )
+        })
+    });
+    let ca = ca.unwrap_or_default();
+    let block = format!(
+        " {{\n\t\tclient_auth {{\n\t\t\tmode {mode}\n\t\t\ttrust_pool file {}\n\t\t}}\n\t}}",
+        q(&ca)
+    );
+    (block, problem)
 }
 
 /// Replace nginx `$variables` with nginr placeholders.
@@ -475,7 +555,6 @@ fn map_vars(ctx: &mut Ctx, s: &str, caps: &Caps) -> String {
         }
         out.push_str(&match caps {
             _ if !name.bytes().all(|c| c.is_ascii_digit()) => var(ctx, name),
-            Caps::Keep => format!("${name}"),
             Caps::Vars => format!("{{vars.{name}}}"),
             Caps::Re(m) => format!("{{re.{m}.{name}}}"),
         });
@@ -513,6 +592,8 @@ fn secs(s: &str) -> Option<u64> {
         'h' => 3600,
         'm' => 60,
         's' => 1,
+        'M' => 30 * 86400,
+        'y' => 365 * 86400,
         _ => 0,
     };
     let num = if mul == 0 { s } else { &s[..s.len() - 1] };
@@ -692,7 +773,9 @@ fn addresses(listens: &[Listen], names: &[String]) -> Vec<String> {
     let any_ssl = listens.iter().any(|l| l.ssl);
     for l in listens {
         if names.is_empty() {
-            push_unique(&mut out, format!(":{}", l.port));
+            let plain = any_ssl && !l.ssl && l.port != "80";
+            let scheme = if plain { "http://" } else { "" };
+            push_unique(&mut out, format!("{scheme}:{}", l.port));
             continue;
         }
         for n in names {
@@ -760,15 +843,22 @@ fn nested(d: &Dir, f: &dyn Fn(&Dir) -> bool) -> Option<usize> {
 
 fn http_server(ctx: &mut Ctx, own: &[Dir], inherited: &[Dir]) -> Option<String> {
     // nginx drops the outer list where an inner one begins, nginr applies both
-    let rules = |d: &Dir| matches!(d.name.as_str(), "allow" | "deny");
-    if own.iter().chain(inherited).any(rules)
-        && let Some(l) = own.iter().find_map(|d| nested(d, &rules))
-    {
-        ctx.warn(format!(
-            "line {l}: this location has its own allow and deny list. nginx uses it instead of the outer list, nginr applies both"
-        ));
+    for (names, what) in [
+        (&["allow", "deny"][..], "allow and deny list"),
+        (&["limit_req"][..], "limit_req"),
+    ] {
+        let rules = |d: &Dir| names.contains(&d.name.as_str());
+        if own.iter().chain(inherited).any(rules)
+            && let Some(l) = own.iter().find_map(|d| nested(d, &rules))
+        {
+            ctx.warn(format!(
+                "line {l}: this location has its own {what}. nginx uses it instead of the outer one, nginr applies both"
+            ));
+        }
     }
     ctx.servers_seen += 1;
+    let me = ctx.http_seen;
+    ctx.http_seen += 1;
     let mut dirs: Vec<Dir> = inherited
         .iter()
         .filter(|i| !own.iter().any(|d| d.name == i.name))
@@ -794,16 +884,18 @@ fn http_server(ctx: &mut Ctx, own: &[Dir], inherited: &[Dir]) -> Option<String> 
     let h2_on = |d: &Dir| d.name == "http2" && d.args.first().is_some_and(|a| a == "on");
     ctx.h2c |= dirs.iter().any(h2_on) && listens.iter().all(|l| !l.ssl);
     let mut names = Vec::new();
+    let mut patterns = None;
     for d in dirs.iter().filter(|d| d.name == "server_name") {
         for n in &d.args {
             if n == "_" || n.is_empty() {
                 continue;
             }
-            if n.starts_with('~') || n.contains('$') {
+            if n.starts_with('~') || n.contains('$') || n.ends_with(".*") {
                 ctx.warn(format!(
-                    "line {}: regex/variable server_name {n} not supported; skipped",
+                    "line {}: server_name {n} with a pattern or a variable is not supported; skipped",
                     d.line
                 ));
+                patterns = Some(d.line);
                 continue;
             }
             match n.strip_prefix('.') {
@@ -815,6 +907,25 @@ fn http_server(ctx: &mut Ctx, own: &[Dir], inherited: &[Dir]) -> Option<String> 
                     push_unique(&mut names, n.clone())
                 }
                 None => ctx.warn(format!("server_name {n:?} is not a host name, left out")),
+            }
+        }
+    }
+    let first = |l: &Listen| {
+        let p = ctx.ports.get(&l.port);
+        p.is_none_or(|p| p.default.unwrap_or(p.first) == me)
+    };
+    // without its names it would answer to every other name too
+    if let Some(line) = patterns.filter(|_| names.is_empty() && !listens.iter().any(first)) {
+        ctx.warn(format!(
+            "line {line}: this server has only names that can not be converted, so it is left out"
+        ));
+        return None;
+    }
+    let mut all_names: Vec<String> = Vec::new();
+    if !names.is_empty() && !listens.iter().any(|l| l.ssl) {
+        for l in &listens {
+            if (ctx.ports.get(&l.port)).is_some_and(|p| p.default == Some(me) && !p.nameless) {
+                push_unique(&mut all_names, format!("http://:{}", l.port));
             }
         }
     }
@@ -862,9 +973,33 @@ fn http_server(ctx: &mut Ctx, own: &[Dir], inherited: &[Dir]) -> Option<String> 
             names.first().map_or("(default)", String::as_str)
         ));
     }
-    let dirs = php_site(&dirs).unwrap_or_else(|| dirs.to_vec());
-    emit_block(ctx, &dirs, &Inh::default(), None, 1, &mut body);
-    Some(site(&addresses(&listens, &names).join(", "), &body))
+    let simple = php_site(&dirs);
+    let inh = Inh {
+        scripts: simple.as_deref().map_or(runs_scripts(&dirs), |d| {
+            runs_scripts(d)
+                && d.iter()
+                    .any(|d| d.name == "location" && runs_scripts(std::slice::from_ref(d)))
+        }),
+        ..Inh::default()
+    };
+    let dirs = simple.unwrap_or_else(|| dirs.to_vec());
+    if inh.scripts {
+        // nginx looks for a location again once it has found the index of a folder
+        let index = dirs.iter().find(|d| d.name == "index");
+        let all = script_indexes(index.map(|d| &d.args[..]));
+        if !all.is_empty() {
+            let all: Vec<_> = all.iter().map(|i| q(&format!("{{path}}{i}"))).collect();
+            body.push(ind(1, "@folder path */"));
+            body.push(ind(
+                1,
+                &format!("try_files @folder {} {{path}}", all.join(" ")),
+            ));
+        }
+    }
+    emit_block(ctx, &dirs, &inh, None, 1, &mut body);
+    let mut all = addresses(&listens, &names);
+    all.extend(all_names);
+    Some(site(&all.join(", "), &body))
 }
 
 /// The usual PHP setup, `location /` with a `try_files` that ends in index.php and
@@ -881,7 +1016,7 @@ fn php_site(dirs: &[Dir]) -> Option<Vec<Dir>> {
     let front =
         |d: &Dir| d.name == "try_files" && d.args.last().is_some_and(|a| a.contains("/index.php"));
     let php = dirs.iter().position(|d| {
-        d.name == "location" && d.args.last().is_some_and(|a| a.contains("\\.php")) && plain(d, &[])
+        d.name == "location" && d.args.last().is_some_and(|a| all_scripts(a)) && plain(d, &[])
     })?;
     let pass = dirs[php]
         .block
@@ -906,6 +1041,29 @@ fn php_site(dirs: &[Dir]) -> Option<Vec<Dir>> {
     Some(out)
 }
 
+/// Whether the pattern of a location takes every `.php` file, wherever it is.
+fn all_scripts(re: &str) -> bool {
+    let re = re.trim_start_matches(['^', '(']);
+    let any = ["[^/]", ".+?", ".+", ".*?", ".*"];
+    let rest = any.iter().find_map(|a| re.strip_prefix(a)).unwrap_or(re);
+    rest.starts_with("\\.php")
+}
+
+/// The names to look for in a folder, if a script may be among them.
+fn script_indexes(index: Option<&[String]>) -> Vec<String> {
+    let all = index.unwrap_or(&[]).iter();
+    let all: Vec<_> = all.take_while(|i| !i.starts_with('/')).cloned().collect();
+    match all.iter().rposition(|i| i.ends_with(".php")) {
+        Some(last) => all[..=last].to_vec(),
+        None => vec![],
+    }
+}
+
+fn runs_scripts(dirs: &[Dir]) -> bool {
+    dirs.iter()
+        .any(|d| d.name == "fastcgi_pass" || runs_scripts(d.block.as_deref().unwrap_or(&[])))
+}
+
 fn site(addr: &str, body: &[String]) -> String {
     if body.is_empty() {
         format!("{addr} {{\n}}")
@@ -920,20 +1078,23 @@ fn file_server_lines(inh: &Inh, n: usize) -> Vec<String> {
     } else {
         "file_server"
     };
-    match &inh.index {
-        Some(ix) if !(ix == &["index.html"] || ix == &["index.html", "index.htm"]) => vec![
-            ind(n, &format!("{fs} {{")),
-            ind(
-                n + 1,
-                &format!(
-                    "index {}",
-                    ix.iter().map(|s| q(s)).collect::<Vec<_>>().join(" ")
-                ),
-            ),
-            ind(n, "}"),
-        ],
-        _ => vec![ind(n, fs)],
+    let mut inner = Vec::new();
+    if let Some(ix) = &inh.index
+        && !(ix == &["index.html"] || ix == &["index.html", "index.htm"])
+    {
+        let ix: Vec<_> = ix.iter().map(|s| q(s)).collect();
+        inner.push(ind(n + 1, &format!("index {}", ix.join(" "))));
     }
+    if inh.scripts {
+        inner.push(ind(n + 1, "hide *.php"));
+    }
+    if inner.is_empty() {
+        return vec![ind(n, fs)];
+    }
+    let mut out = vec![ind(n, &format!("{fs} {{"))];
+    out.extend(inner);
+    out.push(ind(n, "}"));
+    out
 }
 
 /// Emit the directives of a server or location block at indent `n`.
@@ -969,10 +1130,48 @@ fn emit_block(
     if !hide.is_empty() {
         inh.hide = hide;
     }
+    // The limit of the outer block is checked first, so it can not be below the inner ones.
+    // Those without one of their own get the limit it had.
+    let own = dirs.iter().find(|d| d.name == "client_max_body_size");
+    let limit = match own {
+        Some(d) => Some(size(d.args.first().map_or("", String::as_str))),
+        None => inh.body.take().map(Some),
+    };
+    let mut most = None;
+    if let Some(limit) = limit {
+        most = limit.clone();
+        for v in body_sizes(dirs) {
+            let bytes = |s: &str| crate::util::parse_size(s).unwrap_or(0);
+            most = match (most, size(&v)) {
+                (Some(a), Some(b)) => Some(if bytes(&b) > bytes(&a) { b } else { a }),
+                _ => None,
+            };
+        }
+        inh.body = limit.filter(|l| most.as_ref() != Some(l));
+        if own.is_none()
+            && let Some(s) = &most
+        {
+            out.push(ind(n, &format!("request_body {s}")));
+        }
+    } else {
+        inh.body = None;
+    }
     if loc.is_none() {
         ctx.server = inh.clone();
     }
+    // nginx goes on with the next `rewrite` unless there is a flag
+    let plain = |d: &&Dir| d.name == "rewrite" && d.args.len() == 2;
+    let chain = dirs.iter().filter(plain).count() > 1
+        && dirs.iter().filter(|d| d.name == "rewrite").all(|d| {
+            plain(&d)
+                || matches!(
+                    d.args.get(2).map(String::as_str),
+                    Some("redirect" | "permanent")
+                )
+        });
     let (mut strong, mut tried, mut errs) = (false, false, false);
+    // something that kept people out could not be converted
+    let mut close = false;
     for d in dirs {
         let a = &d.args;
         let a0 = a.first().map(String::as_str).unwrap_or("");
@@ -983,11 +1182,20 @@ fn emit_block(
             | "index"
             | "autoindex"
             | "ssl_certificate_key"
+            | "ssl_client_certificate"
             | "proxy_set_header"
             | "proxy_hide_header"
             | "proxy_connect_timeout"
             | "proxy_read_timeout" => {}
             "root" => out.push(ind(n, &format!("root * {}", q(a0)))),
+            // one file, or one for each match of the pattern
+            "alias" if loc.is_some_and(|l| l.exact || l.regex) => {
+                let to = map_vars(ctx, a0, &Caps::Vars);
+                let cut = to.find('{').unwrap_or(to.len());
+                let cut = to[..cut].rfind('/').unwrap_or(0);
+                out.push(ind(n, &format!("root * {}", q(&to[..cut.max(1)]))));
+                out.push(ind(n, &format!("rewrite * {}", q(&to[cut..]))));
+            }
             "alias" => {
                 if let Some(l) = loc.filter(|l| !l.regex) {
                     let pre = l.path.trim_end_matches('/');
@@ -1039,6 +1247,7 @@ fn emit_block(
                 let at = Loc {
                     path: "/".into(),
                     regex: true,
+                    exact: false,
                 };
                 // it hangs below the server, not below the location that names it
                 let server = ctx.server.clone();
@@ -1057,21 +1266,52 @@ fn emit_block(
                             d.line
                         ));
                     }
+                    if x == "$uri/" && inh.scripts {
+                        let all = script_indexes(inh.index.as_deref());
+                        args.extend(all.iter().map(|i| q(&format!("{{path}}/{i}"))));
+                    }
                     args.push(q(&map_vars(ctx, x, &Caps::Vars)));
                 }
                 out.push(ind(n, &format!("try_files {}", args.join(" "))));
                 tried = true;
             }
-            "rewrite" => emit_rewrite(ctx, d, n, out),
+            "rewrite" => emit_rewrite(ctx, d, loc.is_some() || chain, n, out),
             "add_header" if a.len() >= 2 => {
                 let v = map_vars(ctx, &a[1], &Caps::Vars);
-                out.push(ind(n, &format!("header {} {}", q(&a[0]), q(&v))));
+                // the same field again is one more, as for `Link`
+                let same = |x: &&Dir| {
+                    x.name == d.name && x.args.first().is_some_and(|b| b.eq_ignore_ascii_case(a0))
+                };
+                let expires =
+                    |x: &Dir| x.name == "expires" && x.args.first().is_none_or(|a| a != "off");
+                let twice = a0.eq_ignore_ascii_case("cache-control") && dirs.iter().any(expires);
+                let more = match dirs.iter().filter(same).count() {
+                    1 if !twice => "",
+                    _ => "+",
+                };
+                let field = format!("{more}{}", a[0]);
+                out.push(ind(n, &format!("header {} {}", q(&field), q(&v))));
             }
             "expires" if a0 == "off" => {}
-            "expires" => match secs(a0) {
-                Some(s) => out.push(ind(n, &format!("header Cache-Control \"max-age={s}\""))),
-                None => out.push(ind(n, &ctx.unsupported(d))),
-            },
+            "expires" => {
+                let age = match a0 {
+                    "max" => Some(315360000),
+                    _ => secs(a0),
+                };
+                // nginx sends both, `expires` and an `add_header Cache-Control`
+                let more = dirs.iter().any(|x| {
+                    let field = x.args.first().map_or("", String::as_str);
+                    x.name == "add_header" && field.eq_ignore_ascii_case("cache-control")
+                });
+                let more = if more { "+" } else { "" };
+                match age {
+                    Some(s) => out.push(ind(
+                        n,
+                        &format!("header {more}Cache-Control \"max-age={s}\""),
+                    )),
+                    None => out.push(ind(n, &ctx.unsupported(d))),
+                }
+            }
             "gzip" => {
                 if a0 == "on" {
                     out.push(ind(n, "encode gzip zstd"));
@@ -1109,9 +1349,10 @@ fn emit_block(
                 ));
                 out.push(ind(n, "# \tusername $2a$14$<bcrypt-hash>"));
                 out.push(ind(n, "# }"));
+                close = true;
             }
             "client_max_body_size" => {
-                if let Some(s) = size(a0) {
+                if let Some(s) = &most {
                     out.push(ind(n, &format!("request_body {s}")));
                 }
             }
@@ -1145,12 +1386,20 @@ fn emit_block(
                     ctx.warn(format!("line {}: access_log format `{f}` not converted (nginr default format used)", d.line));
                 }
             }
+            // a part of `tls`, see `client_auth`
+            "ssl_verify_client" if dirs.iter().any(|x| x.name == "ssl_certificate") => {}
             "ssl_certificate" => match dirs
                 .iter()
                 .find(|x| x.name == "ssl_certificate_key")
                 .and_then(|x| x.args.first())
             {
-                Some(k) => out.push(ind(n, &format!("tls {} {}", q(a0), q(k)))),
+                Some(k) => {
+                    let (auth, problem) = client_auth(dirs);
+                    if let Some(p) = problem {
+                        ctx.warn(p);
+                    }
+                    out.push(ind(n, &format!("tls {} {}{auth}", q(a0), q(k))));
+                }
                 None => ctx.warn(format!(
                     "line {}: ssl_certificate without ssl_certificate_key ignored",
                     d.line
@@ -1210,12 +1459,28 @@ fn emit_block(
                 out.push(ind(n, &todo(d)));
                 strong = true;
             }
+            // the way to a script is `try_files`, from another location
+            "internal" if dirs.iter().any(|x| x.name == "fastcgi_pass") => {}
+            "internal" => close = true,
+            "auth_request" if a0 == "off" => {}
+            "auth_request" => {
+                out.push(ind(n, &ctx.unsupported(d)));
+                close = true;
+            }
             "include" => include_warn(ctx, d),
             other if IGNORED.contains(&other) => {
                 ctx.ignored.insert(other.to_string());
             }
             _ => out.push(ind(n, &ctx.unsupported(d))),
         }
+    }
+    if close {
+        ctx.warn(format!(
+            "line {}: nobody gets in here for now, see `deny all`",
+            dirs.first().map_or(0, |d| d.line)
+        ));
+        out.push(ind(n, "# remove this once the rule above works in nginr"));
+        out.push(ind(n, "deny all"));
     }
     let has_files = inh.root.is_some() || inh.autoindex;
     let handled = match loc {
@@ -1232,6 +1497,29 @@ fn emit_block(
     if has_files && !handled {
         out.extend(file_server_lines(&inh, n));
     }
+}
+
+/// Whether not everybody gets what is in there.
+fn keeps_out(d: &Dir) -> bool {
+    let a = d.args.first().map_or("", String::as_str);
+    match d.name.as_str() {
+        "deny" | "internal" | "auth_basic_user_file" | "auth_jwt" | "secure_link" => true,
+        "auth_basic" | "auth_request" => a != "off",
+        "return" => a.starts_with('4'),
+        _ => d.block.iter().flatten().any(keeps_out),
+    }
+}
+
+/// What the locations in `dirs` say about the size of a body.
+fn body_sizes(dirs: &[Dir]) -> Vec<String> {
+    let mut out = Vec::new();
+    for d in dirs.iter().filter(|d| d.name == "location") {
+        let inner = d.block.as_deref().unwrap_or(&[]);
+        let own = inner.iter().filter(|x| x.name == "client_max_body_size");
+        out.extend(own.filter_map(|x| x.args.first().cloned()));
+        out.extend(body_sizes(inner));
+    }
+    out
 }
 
 /// `try_files $uri $uri/ @app`
@@ -1278,6 +1566,29 @@ fn emit_location(
         out.push(ind(n, &ctx.unsupported(d)));
         return;
     }
+    if modi.starts_with('~')
+        && let Err(e) = regex::Regex::new(path)
+    {
+        let dots = path.trim_start_matches('^').starts_with("/\\.");
+        if !dots && keeps_out(d) {
+            // without it everybody could read what is in there
+            ctx.warn(format!(
+                "line {}: location {path} keeps people out and can not be converted. nginr does not start until you have changed the expression, or removed it",
+                d.line
+            ));
+            out.push(ind(n, &format!("location {modi} {} {{", q(path))));
+            out.push(ind(n + 1, "respond 403"));
+            out.push(ind(n, "}"));
+            return;
+        }
+        ctx.warn(format!(
+            "line {}: location {path} can not be converted ({}), left out. Files and folders that start with a dot are never sent by nginr",
+            d.line,
+            e.to_string().lines().last().unwrap_or("").trim_start_matches("error: ")
+        ));
+        out.push(ind(n, &todo(d)));
+        return;
+    }
     let head = if modi.is_empty() {
         format!("location {} {{", q(path))
     } else {
@@ -1287,6 +1598,7 @@ fn emit_location(
     let loc = Loc {
         path: path.to_string(),
         regex: modi.starts_with('~'),
+        exact: modi == "=",
     };
     emit_block(
         ctx,
@@ -1364,16 +1676,12 @@ fn emit_proxy(
                 ));
             }
             _ => {
-                let pre = loc.map(|l| l.path.trim_end_matches('/')).unwrap_or("");
-                let tgt = uri.trim_end_matches('/');
-                if pre != tgt {
-                    if !pre.is_empty() {
-                        out.push(ind(n, &format!("uri strip_prefix {}", q(pre))));
-                    }
-                    if !tgt.is_empty() {
-                        out.push(ind(n, &format!("rewrite {}", q(&format!("{tgt}{{path}}")))));
-                    }
-                    ctx.warn(format!("line {}: proxy_pass URI {uri} converted to strip_prefix/rewrite (best effort, verify)", d.line));
+                // what the location matched is replaced by the path of the target
+                let pre = loc.map_or("/", |l| l.path.as_str());
+                if pre != uri {
+                    let re = format!("^{}", regex::escape(pre));
+                    let to = uri.replace('$', "$$");
+                    out.push(ind(n, &format!("uri path_regexp {} {}", q(&re), q(&to))));
                 }
             }
         }
@@ -1398,6 +1706,22 @@ fn emit_proxy(
                 q(&map_vars(ctx, v, &Caps::Vars))
             ));
         }
+    }
+    // nginx sends the name of the app unless told otherwise. That matters to one that is
+    // somewhere else and has several sites.
+    let name = crate::http::strip_port(host);
+    let far = socket.is_none()
+        && name.contains('.')
+        && name.parse::<std::net::IpAddr>().is_err()
+        && !ctx.http_ups.contains_key(host);
+    if far
+        && scheme.is_empty()
+        && !inh
+            .headers
+            .iter()
+            .any(|(k, _)| k.eq_ignore_ascii_case("host"))
+    {
+        sub.push(format!("header_up Host {}", q(host)));
     }
     sub.extend(
         inh.hide
@@ -1449,9 +1773,9 @@ fn return_line(ctx: &mut Ctx, d: &Dir) -> String {
     }
 }
 
-fn emit_rewrite(ctx: &mut Ctx, d: &Dir, n: usize, out: &mut Vec<String>) {
+fn emit_rewrite(ctx: &mut Ctx, d: &Dir, in_location: bool, n: usize, out: &mut Vec<String>) {
     let a = &d.args;
-    if a.len() < 2 {
+    if a.len() < 2 || regex::Regex::new(&a[0]).is_err() {
         out.push(ind(n, &ctx.unsupported(d)));
         return;
     }
@@ -1469,14 +1793,20 @@ fn emit_rewrite(ctx: &mut Ctx, d: &Dir, n: usize, out: &mut Vec<String>) {
         out.push(ind(n, &format!("@{name} path_regexp {}", q(re))));
         out.push(ind(n, &format!("redir @{name} {} {code}", q(&target))));
     } else {
-        if rep.contains('?') {
-            ctx.warn(format!(
-                "line {}: rewrite replacement with query string {rep} may need review",
-                d.line
-            ));
+        // all of the path is replaced, not only the part that fits
+        ctx.matchers += 1;
+        let name = format!("rewrite{}", ctx.matchers);
+        let mut target = map_vars(ctx, rep, &Caps::Re(name.clone()));
+        if rep.contains('?') && !a[1].ends_with('?') {
+            target.push_str("&{query}");
         }
-        let target = map_vars(ctx, rep, &Caps::Keep);
-        out.push(ind(n, &format!("uri path_regexp {} {}", q(re), q(&target))));
+        // then nginx looks for a location again, and `try_files` with one file does the same
+        let how = match in_location && flag != "break" {
+            true => "try_files",
+            false => "rewrite",
+        };
+        out.push(ind(n, &format!("@{name} path_regexp {}", q(re))));
+        out.push(ind(n, &format!("{how} @{name} {}", q(&target))));
     }
 }
 
@@ -1633,8 +1963,49 @@ fn other_directive(ctx: &mut Ctx, d: &Dir, scope: &str) {
 }
 
 pub fn convert(src: &str) -> Result<Converted, String> {
+    convert_in(src, None)
+}
+
+/// How deep files may include each other.
+const DEEP: usize = 10;
+
+/// Put the files that `include` names in its place. What can not be read stays an `include`
+/// and gets a warning.
+fn follow(dirs: Vec<Dir>, base: &Path, depth: usize) -> Result<Vec<Dir>, String> {
+    let mut out = Vec::new();
+    for mut d in dirs {
+        if let Some(b) = d.block.take() {
+            d.block = Some(follow(b, base, depth)?);
+        }
+        let name = d.args.first().map(String::as_str).unwrap_or("");
+        let skip = name.ends_with("mime.types") || name.contains("fastcgi");
+        if d.name != "include" || d.block.is_some() || skip || depth == DEEP {
+            out.push(d);
+            continue;
+        }
+        let files = crate::config::parser::glob_paths(&base.join(name));
+        if files.is_empty() && !name.contains('*') {
+            out.push(d);
+            continue;
+        }
+        for f in files {
+            let at = |e: String| format!("{}: {e}", f.display());
+            let src = std::fs::read_to_string(&f).map_err(|e| at(e.to_string()))?;
+            let inner = tokenize(&src).and_then(|t| parse(&t, &mut 0, false));
+            out.extend(follow(inner.map_err(at)?, base, depth + 1)?);
+        }
+    }
+    Ok(out)
+}
+
+/// Convert a configuration. Files it includes are looked for in `base`, the folder of the main
+/// file.
+pub fn convert_in(src: &str, base: Option<&Path>) -> Result<Converted, String> {
     let toks = tokenize(src)?;
-    let dirs = parse(&toks, &mut 0, false)?;
+    let mut dirs = parse(&toks, &mut 0, false)?;
+    if let Some(base) = base {
+        dirs = follow(dirs, base, 0)?;
+    }
     let mut ctx = Ctx::default();
     // Pass 1: upstreams and rate-limit zones (may be declared after their use).
     for d in &dirs {
@@ -1655,6 +2026,20 @@ pub fn convert(src: &str) -> Result<Converted, String> {
                 .filter(|x| x.name == "upstream")
                 .for_each(|x| collect_upstream(&mut ctx, x, true)),
             _ => {}
+        }
+    }
+    let mut n = 0;
+    for d in &dirs {
+        let all: Vec<&Dir> = match d.name.as_str() {
+            "server" => vec![d],
+            "http" => (d.block.iter().flatten())
+                .filter(|x| x.name == "server")
+                .collect(),
+            _ => vec![],
+        };
+        for s in all {
+            collect_ports(&mut ctx.ports, n, s.block.as_deref().unwrap_or(&[]));
+            n += 1;
         }
     }
     // Pass 2: sites, in source order.
@@ -1923,6 +2308,66 @@ mod tests {
     }
 
     #[test]
+    fn who_answers_to_other_names() {
+        let c = conv(
+            r"server { listen 81; server_name a.test; return 200 a; }
+              server { listen 81 default_server; server_name b.test; return 200 b; }
+              server { listen 81; server_name ~^r\d+$; return 200 r; }
+              server { listen 82; server_name ~^r\d+$; return 200 only; }",
+        );
+        let o = &c.nginrfile;
+        assert!(o.contains("http://b.test:81, http://:81 {"), "{o}");
+        assert!(o.contains("http://a.test:81 {"), "{o}");
+        assert!(!o.contains("\"r\""), "{o}");
+        assert!(o.contains(":82 {"), "{o}");
+    }
+
+    #[test]
+    fn expires_next_to_cache_control() {
+        let c = conv("server { listen 81; expires 1y; add_header Cache-Control public; }");
+        let o = &c.nginrfile;
+        assert!(
+            o.contains("header +Cache-Control \"max-age=31536000\""),
+            "{o}"
+        );
+        assert!(o.contains("header +Cache-Control public"), "{o}");
+    }
+
+    #[test]
+    fn what_a_review_found() {
+        // each rewrite sees what the one before it made
+        let c = conv("server { listen 80; rewrite ^/a$ /b; rewrite ^/b$ /c; }");
+        assert!(
+            c.nginrfile.contains("try_files @rewrite1 /b"),
+            "{}",
+            c.nginrfile
+        );
+        assert!(
+            c.nginrfile.contains("try_files @rewrite2 /c"),
+            "{}",
+            c.nginrfile
+        );
+        // rules that keep people out are not lost on the way
+        let src = "server { listen 80; root /srv; location ~ ^/private/(?!public) { deny all; } }";
+        let c = conv(src);
+        assert!(c.nginrfile.contains("(?!public)"), "{}", c.nginrfile);
+        assert!(crate::config::build::load_str(&c.nginrfile, "t").is_err());
+        let c =
+            conv(r"server { listen 80; root /srv; location ~ /\.(?!well-known) { deny all; } }");
+        assert!(!c.nginrfile.contains("\tlocation ~"), "{}", c.nginrfile);
+        // only the location that asks for more gets more
+        let c = conv(
+            "server { listen 80; client_max_body_size 1m;
+             location /upload { client_max_body_size 50m; proxy_pass http://127.0.0.1:1; }
+             location /api { proxy_pass http://127.0.0.1:1; } }",
+        );
+        let o = &c.nginrfile;
+        assert_eq!(o.matches("request_body 50MB").count(), 2, "{o}");
+        let api = o.split("location /api {").nth(1).unwrap();
+        assert!(api.trim_start().starts_with("request_body 1MB"), "{o}");
+    }
+
+    #[test]
     fn rewrites() {
         let c = conv("server { listen 80; rewrite ^/old/(.*)$ /new/$1 permanent;
                        rewrite ^/a/(.*)$ /b/$1 last; rewrite ^/x$ https://other.example/ redirect; }");
@@ -1933,9 +2378,14 @@ mod tests {
             ),
             "{o}"
         );
-        assert!(o.contains("\turi path_regexp ^/a/(.*)$ /b/$1\n"), "{o}");
         assert!(
-            o.contains("\tredir @rewrite2 https://other.example/ 302"),
+            o.contains(
+                "\t@rewrite2 path_regexp ^/a/(.*)$\n\trewrite @rewrite2 /b/{re.rewrite2.1}\n"
+            ),
+            "{o}"
+        );
+        assert!(
+            o.contains("\tredir @rewrite3 https://other.example/ 302"),
             "{o}"
         );
     }
@@ -1991,6 +2441,35 @@ mod tests {
         let c =
             conv("server { root /app; location ~ \\.php$ { deny 1.2.3.4; fastcgi_pass p:9000; } }");
         assert!(c.nginrfile.contains("\t\tdeny 1.2.3.4"), "{}", c.nginrfile);
+    }
+
+    #[test]
+    fn files_that_are_included() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir(dir.path().join("sites")).unwrap();
+        let a = "server { listen 80; server_name a.test; include snip; }";
+        std::fs::write(dir.path().join("sites/a.conf"), a).unwrap();
+        std::fs::write(dir.path().join("snip"), "return 204;").unwrap();
+        let main = "http { include mime.types; include sites/*.conf; include none; }";
+        let c = convert_in(main, Some(dir.path())).unwrap();
+        assert!(c.nginrfile.contains("http://a.test {\n\trespond 204\n}"));
+        assert!(c.warnings.iter().any(|w| w.contains("include none")));
+    }
+
+    /// What can not be converted must not leave a door open that nginx kept shut.
+    #[test]
+    fn nothing_is_open_that_was_closed() {
+        let c = conv(
+            "server { root /a; location /a { internal; } location /b { auth_request /x; }
+               location /c { auth_basic x; auth_basic_user_file f; }
+               location ~ /(?!x) { proxy_pass http://a; } client_max_body_size 1m;
+               location /up { client_max_body_size 50m; } }",
+        );
+        let o = &c.nginrfile;
+        assert_eq!(o.matches("\t\tdeny all\n").count(), 3, "{o}");
+        assert!(o.contains("# TODO nginx: location ~"), "{o}");
+        assert!(!o.contains("\n\trequest_body 1MB"), "{o}");
+        crate::config::build::load_str(o, "t").unwrap();
     }
 
     #[test]
@@ -2082,7 +2561,7 @@ mod tests {
         for want in [
             "http://a.b {\n\tbind 127.0.0.1 ::1\n",
             "reverse_proxy unix:/run/a.sock weight=2",
-            "\t\trewrite /y{path}\n\t\treverse_proxy unix:/run/x.sock\n",
+            "\t\turi path_regexp ^/x/ /y/\n\t\treverse_proxy unix:/run/x.sock\n",
             ":81 {\n\tbind 10.0.0.1\n\treverse_proxy \"`\"\n",
         ] {
             assert!(o.contains(want), "missing {want} in {o}");
@@ -2107,7 +2586,7 @@ mod tests {
             "header_up X-Q {query.page}",
             "header_up X-C {cookie.sid}",
             "header_up -Accept-Encoding",
-            "\t\turi strip_prefix /x\n\t\trewrite /api{path}\n\t\treverse_proxy b",
+            "\t\turi path_regexp ^/x/ /api/\n\t\treverse_proxy b",
             "\t\tabort",
             "# basic_auth {   # realm Admin; users from /etc/nginx/.htpasswd",
             "\trate_limit 10r/s burst 20",
@@ -2123,6 +2602,11 @@ mod tests {
         let c =
             conv("server { listen 80; deny all; location /a { location /a/b { allow all; } } }");
         assert!(c.warnings.iter().any(|w| w.contains("applies both")));
+        let c = conv(
+            "limit_req_zone $binary_remote_addr zone=a:1m rate=1r/s;
+            server { listen 80; limit_req zone=a; location /b { limit_req zone=a burst=9; } }",
+        );
+        assert!(c.warnings.iter().any(|w| w.contains("own limit_req")));
     }
 
     #[test]

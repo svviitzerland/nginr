@@ -133,10 +133,11 @@ impl Handler for Uri {
 pub struct TryFiles {
     files: Vec<Template>,
     fallback_status: Option<StatusCode>,
+    in_location: bool,
 }
 
 impl TryFiles {
-    pub fn build(n: &Node) -> Result<TryFiles, String> {
+    pub fn build(n: &Node, in_location: bool) -> Result<TryFiles, String> {
         if n.args.is_empty() {
             return Err(format!("{}: try_files needs at least one file", n.loc()));
         }
@@ -161,6 +162,7 @@ impl TryFiles {
         Ok(TryFiles {
             files,
             fallback_status,
+            in_location,
         })
     }
 }
@@ -177,6 +179,11 @@ impl Handler for TryFiles {
             let n = self.files.len();
             for (i, t) in self.files.iter().enumerate() {
                 let cand = t.render(&req, ctx);
+                // `{path}/index.php` with the path `/`
+                let cand = match cand.split_once('?') {
+                    None => cand.replace("//", "/"),
+                    Some((p, q)) => format!("{}?{q}", p.replace("//", "/")),
+                };
                 let (cpath, _) = cand.split_once('?').unwrap_or((&cand, ""));
                 let is_last = i == n - 1;
                 let Some(fs_path) = safe_join(&root, cpath) else {
@@ -196,6 +203,17 @@ impl Handler for TryFiles {
                 // unless an explicit =status follows.
                 if exists || (is_last && self.fallback_status.is_none()) {
                     apply_rewrite(&mut req, &cand);
+                    // The file may be for another `location`: a script is run there, and
+                    // would be sent as text from here.
+                    if self.in_location
+                        && let Some((all, here)) = ctx.location.clone()
+                    {
+                        let path = crate::http::canonical_path(req.uri().path()).into_owned();
+                        if all.select(&path, ctx) != Some(here) {
+                            ctx.moved = Some(Box::new(req));
+                            return Ok(error_response(StatusCode::INTERNAL_SERVER_ERROR));
+                        }
+                    }
                     return next.run(req, ctx).await;
                 }
             }

@@ -19,6 +19,11 @@ pub enum PathPattern {
 
 impl PathPattern {
     pub fn parse(p: &str) -> PathPattern {
+        // requests are compared decoded, so `/a%20b` has to be too
+        let p = match p.starts_with('/') && p.contains('%') {
+            true => &*super::canonical_path(p),
+            false => p,
+        };
         if p == "*" || p == "/*" {
             return PathPattern::Any;
         }
@@ -78,6 +83,19 @@ pub enum HostPattern {
 }
 
 impl HostPattern {
+    /// As it is written in a config.
+    pub fn name(&self) -> String {
+        match self {
+            HostPattern::Exact(e) => e.clone(),
+            HostPattern::Wildcard(w) => format!("*{w}"),
+        }
+    }
+    /// Whether there can be a host like that.
+    pub fn fits(h: &str) -> bool {
+        let rest = h.strip_prefix("*.").unwrap_or(h);
+        let port = !h.contains('[') && h.matches(':').count() == 1;
+        h == "*" || !port && !rest.contains(['*', '/', ' '])
+    }
     pub fn parse(h: &str) -> HostPattern {
         let h = h.to_ascii_lowercase();
         match h.strip_prefix('*') {
@@ -100,12 +118,13 @@ impl HostPattern {
 #[derive(Debug, Clone)]
 pub enum Cond {
     Path(Vec<PathPattern>),
-    PathRegexp(Option<String>, Regex),
+    /// The names its captures go by, as in `{re.name.1}`.
+    PathRegexp(Vec<String>, Regex),
     Host(Vec<HostPattern>),
     Method(Vec<Method>),
     /// header must be present (value None) or equal one of values (`*` globs allowed)
     Header(HeaderName, Vec<String>),
-    HeaderRegexp(HeaderName, Regex),
+    HeaderRegexp(Vec<String>, HeaderName, Regex),
     Query(Vec<(String, String)>),
     /// The peer of the connection.
     RemoteIp(Vec<Cidr>),
@@ -113,7 +132,7 @@ pub enum Cond {
     ClientIp(Vec<Cidr>),
     /// Where the client is.
     Country(crate::geoip::Countries),
-    Protocol(String),
+    Protocol(Protocol),
     Not(Box<MatcherSet>),
 }
 
@@ -143,15 +162,48 @@ impl MatcherSet {
             .sum()
     }
 
+    /// Several lines of one kind are alternatives, lines of different kinds all have to fit.
+    fn add(&mut self, c: Cond) {
+        for old in &mut self.conds {
+            match (old, &c) {
+                (Cond::Path(a), Cond::Path(b)) => return a.extend(b.iter().cloned()),
+                (Cond::Host(a), Cond::Host(b)) => return a.extend(b.iter().cloned()),
+                (Cond::Method(a), Cond::Method(b)) => return a.extend(b.iter().cloned()),
+                (Cond::Query(a), Cond::Query(b)) => return a.extend(b.iter().cloned()),
+                (Cond::RemoteIp(a), Cond::RemoteIp(b)) | (Cond::ClientIp(a), Cond::ClientIp(b)) => {
+                    return a.extend(b.iter().cloned());
+                }
+                (Cond::Header(n, a), Cond::Header(m, b))
+                    if n == m && !a.is_empty() && !b.is_empty() =>
+                {
+                    return a.extend(b.iter().cloned());
+                }
+                _ => {}
+            }
+        }
+        self.conds.push(c);
+    }
+
     /// Parse matcher conditions from `@name` definition lines.
     /// Either `@name <cond> <args...>` or `@name { <cond> <args> ... }`.
     pub fn from_def(n: &Node) -> Result<MatcherSet, String> {
         let mut set = MatcherSet::default();
         if !n.args.is_empty() {
-            set.conds.push(parse_cond(&n.args[0], &n.args[1..], n)?);
+            set.add(parse_cond(&n.args[0], &n.args[1..], n)?);
         }
-        for c in n.children() {
-            set.conds.push(parse_cond(&c.name, &c.args, c)?);
+        // the block of `@name not { ... }` is the one of `not`
+        if n.args.first().is_none_or(|a| a != "not") {
+            for c in n.children() {
+                set.add(parse_cond(&c.name, &c.args, c)?);
+            }
+        }
+        // without a name of its own a pattern goes by the one of the matcher
+        for c in &mut set.conds {
+            if let Cond::PathRegexp(names, _) | Cond::HeaderRegexp(names, _, _) = c
+                && names[0] == "0"
+            {
+                names.push(n.name.trim_start_matches('@').into());
+            }
         }
         if set.conds.is_empty() {
             return Err(format!("{}: matcher {} has no conditions", n.loc(), n.name));
@@ -176,14 +228,20 @@ fn parse_cond(name: &str, args: &[String], n: &Node) -> Result<Cond, String> {
     Ok(match name {
         "path" => {
             need(1)?;
+            if let Some(a) = args.iter().find(|a| !a.starts_with(['/', '*'])) {
+                return Err(format!(
+                    "{}: no path is like '{a}', they all start with /",
+                    n.loc()
+                ));
+            }
             Cond::Path(args.iter().map(|a| PathPattern::parse(a)).collect())
         }
         "path_regexp" => {
             need(1)?;
             let (cap, re) = if args.len() >= 2 {
-                (Some(args[0].clone()), &args[1])
+                (vec![args[0].clone()], &args[1])
             } else {
-                (None, &args[0])
+                (vec!["0".into()], &args[0])
             };
             Cond::PathRegexp(
                 cap,
@@ -192,6 +250,12 @@ fn parse_cond(name: &str, args: &[String], n: &Node) -> Result<Cond, String> {
         }
         "host" => {
             need(1)?;
+            if let Some(a) = args.iter().find(|a| !HostPattern::fits(a)) {
+                return Err(format!(
+                    "{}: no host is like '{a}'. It is a name without port and path, and only its first part can be *",
+                    n.loc()
+                ));
+            }
             Cond::Host(args.iter().map(|a| HostPattern::parse(a)).collect())
         }
         "method" => {
@@ -207,20 +271,27 @@ fn parse_cond(name: &str, args: &[String], n: &Node) -> Result<Cond, String> {
         }
         "header" => {
             need(1)?;
-            let h = HeaderName::from_bytes(args[0].as_bytes())
+            let absent = args[0].strip_prefix('!');
+            let h = HeaderName::from_bytes(absent.unwrap_or(&args[0]).as_bytes())
                 .map_err(|_| format!("{}: bad header name", n.loc()))?;
-            Cond::Header(h, args[1..].to_vec())
+            match absent {
+                Some(_) => Cond::Not(Box::new(MatcherSet {
+                    conds: vec![Cond::Header(h, vec![])],
+                })),
+                None => Cond::Header(h, args[1..].to_vec()),
+            }
         }
         "header_regexp" => {
             need(2)?;
-            let (h, re) = if args.len() >= 3 {
-                (&args[1], &args[2])
+            let (cap, h, re) = if args.len() >= 3 {
+                (args[0].as_str(), &args[1], &args[2])
             } else {
-                (&args[0], &args[1])
+                ("0", &args[0], &args[1])
             };
             let h = HeaderName::from_bytes(h.as_bytes())
                 .map_err(|_| format!("{}: bad header name", n.loc()))?;
             Cond::HeaderRegexp(
+                vec![cap.into()],
                 h,
                 Regex::new(re).map_err(|e| format!("{}: bad regex: {e}", n.loc()))?,
             )
@@ -251,15 +322,20 @@ fn parse_cond(name: &str, args: &[String], n: &Node) -> Result<Cond, String> {
         "country" => Cond::Country(crate::geoip::Countries::parse(args, n)?),
         "protocol" => {
             need(1)?;
-            Cond::Protocol(args[0].to_ascii_lowercase())
+            Cond::Protocol(Protocol::parse(&args[0]).ok_or_else(|| {
+                format!(
+                    "{}: unknown protocol '{}'. Use http, https, grpc, http/1.0, http/1.1, http/2 or http/3, or http/2+ for that and later ones",
+                    n.loc(), args[0]
+                )
+            })?)
         }
         "not" => {
             let mut inner = MatcherSet::default();
             if !args.is_empty() {
-                inner.conds.push(parse_cond(&args[0], &args[1..], n)?);
+                inner.add(parse_cond(&args[0], &args[1..], n)?);
             }
             for c in n.children() {
-                inner.conds.push(parse_cond(&c.name, &c.args, c)?);
+                inner.add(parse_cond(&c.name, &c.args, c)?);
             }
             match inner.conds.as_slice() {
                 [Cond::Country(c)] => Cond::Country(c.clone().others()),
@@ -268,6 +344,39 @@ fn parse_cond(name: &str, args: &[String], n: &Node) -> Result<Cond, String> {
         }
         other => return Err(format!("{}: unknown matcher '{other}'", n.loc())),
     })
+}
+
+/// What `protocol` asks for.
+#[derive(Debug, Clone)]
+pub enum Protocol {
+    Tls(bool),
+    Exactly(http::Version),
+    Since(http::Version),
+    Grpc,
+}
+
+impl Protocol {
+    fn parse(s: &str) -> Option<Protocol> {
+        let s = s.to_ascii_lowercase();
+        let (name, later) = match s.strip_suffix('+') {
+            Some(n) => (n, true),
+            None => (&*s, false),
+        };
+        let v = match name {
+            "https" if !later => return Some(Protocol::Tls(true)),
+            "http" if !later => return Some(Protocol::Tls(false)),
+            "grpc" if !later => return Some(Protocol::Grpc),
+            "http/1.0" => http::Version::HTTP_10,
+            "http/1.1" => http::Version::HTTP_11,
+            "http/2" | "h2" => http::Version::HTTP_2,
+            "http/3" | "h3" => http::Version::HTTP_3,
+            _ => return None,
+        };
+        Some(match later {
+            true => Protocol::Since(v),
+            false => Protocol::Exactly(v),
+        })
+    }
 }
 
 fn glob_eq(pat: &str, v: &str) -> bool {
@@ -281,6 +390,31 @@ fn glob_eq(pat: &str, v: &str) -> bool {
             v.contains(&pat[1..pat.len() - 1])
         }
         _ => pat == v,
+    }
+}
+
+/// Remember what the groups of `re` caught, for `{re.name.1}`.
+fn keep(
+    ctx: &mut Ctx,
+    names: &[String],
+    re: &Regex,
+    caps: &regex::Captures,
+    text: impl Fn(&str) -> String,
+) {
+    for n in names {
+        for (i, m) in caps.iter().enumerate() {
+            if let Some(m) = m {
+                let v = text(m.as_str());
+                // `{re.1}` is short for the last expression that fitted
+                ctx.vars.insert(format!("re.{i}"), v.clone());
+                ctx.vars.insert(format!("re.{n}.{i}"), v);
+            }
+        }
+        for group in re.capture_names().flatten() {
+            if let Some(m) = caps.name(group) {
+                ctx.vars.insert(format!("re.{n}.{group}"), text(m.as_str()));
+            }
+        }
     }
 }
 
@@ -310,22 +444,8 @@ fn cond_matches(c: &Cond, req: &Req, ctx: &mut Ctx) -> bool {
                     .replace('+', "%2B")
                     .replace('=', "%3D")
             };
-            {
-                let prefix = cap.as_deref().unwrap_or("0");
-                for (i, m) in caps.iter().enumerate() {
-                    if let Some(m) = m {
-                        ctx.vars
-                            .insert(format!("re.{prefix}.{i}"), text(m.as_str()));
-                    }
-                }
-                for name in re.capture_names().flatten() {
-                    if let Some(m) = caps.name(name) {
-                        ctx.vars
-                            .insert(format!("re.{prefix}.{name}"), text(m.as_str()));
-                    }
-                }
-                true
-            }
+            keep(ctx, cap, re, &caps, text);
+            true
         }
         Cond::Host(hs) => {
             let host = super::request_host(req);
@@ -352,19 +472,25 @@ fn cond_matches(c: &Cond, req: &Req, ctx: &mut Ctx) -> bool {
             ctx.private |= hit;
             hit
         }
-        Cond::HeaderRegexp(h, re) => {
-            let hit = req
-                .headers()
-                .get_all(h)
-                .iter()
-                .any(|v| re.is_match(&String::from_utf8_lossy(v.as_bytes())));
-            ctx.private |= hit;
-            hit
+        Cond::HeaderRegexp(names, h, re) => {
+            for v in req.headers().get_all(h) {
+                let v = String::from_utf8_lossy(v.as_bytes());
+                if let Some(caps) = re.captures(&v) {
+                    keep(ctx, names, re, &caps, str::to_string);
+                    ctx.private = true;
+                    return true;
+                }
+            }
+            false
         }
         Cond::Query(kvs) => {
             let q = req.uri().query().unwrap_or("");
+            let has = |k: &str, v: &str| {
+                super::placeholder::query_params(q, k).any(|val| glob_eq(v, &val))
+            };
+            // each name has to be there, with one of the values given for it
             kvs.iter()
-                .any(|(k, v)| super::placeholder::query_params(q, k).any(|val| glob_eq(v, &val)))
+                .all(|(k, _)| kvs.iter().any(|(n, v)| n == k && has(n, v)))
         }
         Cond::RemoteIp(cs) => {
             let hit = cs.iter().any(|c| c.contains(ctx.remote.ip()));
@@ -381,18 +507,15 @@ fn cond_matches(c: &Cond, req: &Req, ctx: &mut Ctx) -> bool {
             ctx.private = true;
             c.contain(ctx.place())
         }
-        Cond::Protocol(p) => match p.as_str() {
-            "https" => ctx.tls,
-            "http" => !ctx.tls,
-            "http/3" | "h3" => req.version() == http::Version::HTTP_3,
-            "http/2" | "h2" => req.version() == http::Version::HTTP_2,
-            "http/1.1" => req.version() == http::Version::HTTP_11,
-            "grpc" => req
+        Cond::Protocol(p) => match p {
+            Protocol::Tls(tls) => ctx.tls == *tls,
+            Protocol::Exactly(v) => req.version() == *v,
+            Protocol::Since(v) => req.version() >= *v,
+            Protocol::Grpc => req
                 .headers()
                 .get(http::header::CONTENT_TYPE)
                 .and_then(|v| v.to_str().ok())
                 .is_some_and(|v| v.starts_with("application/grpc")),
-            _ => false,
         },
         Cond::Not(inner) => {
             let country = |c: &Cond| matches!(c, Cond::Country(_));

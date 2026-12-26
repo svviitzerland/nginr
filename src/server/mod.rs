@@ -13,10 +13,12 @@ pub mod listener;
 mod padding;
 pub mod proxy_protocol;
 pub mod quic;
+pub mod quiet;
 pub mod workers;
 
 use crate::config::build::{ListenerKind, Runtime};
 use crate::metrics;
+use crate::tls::client_auth::Peer;
 use arc_swap::ArcSwap;
 use hyper_util::rt::{TokioExecutor, TokioIo, TokioTimer};
 use hyper_util::server::conn::auto;
@@ -64,7 +66,9 @@ impl ConnSlot {
     ) -> Option<SocketAddr> {
         let read = proxy_protocol::read(stream);
         let client = match tokio::time::timeout(Duration::from_secs(5), read).await {
-            Ok(Ok(c)) => c?,
+            Ok(Ok(Some(c))) => c,
+            // the balancer speaks for itself, to see whether we are alive
+            Ok(Ok(None)) => return Some(peer),
             Ok(Err(e)) => {
                 tracing::debug!(%peer, "refused: {e}");
                 return None;
@@ -109,6 +113,10 @@ pub struct Server {
     /// True once shutdown has started. Connections ask this on every poll, so it is a
     /// plain flag: asking the token takes a lock that every worker would share.
     stopping: std::sync::atomic::AtomicBool,
+    /// A new process has been started to take over.
+    handing_over: std::sync::atomic::AtomicBool,
+    /// Whoever is still connected after an upgrade gets the ordinary grace period now.
+    hurry: CancellationToken,
     generation: Mutex<CancellationToken>,
     conns: TaskTracker,
     active: AtomicUsize,
@@ -127,6 +135,8 @@ impl Server {
             config_path,
             shutdown: CancellationToken::new(),
             stopping: std::sync::atomic::AtomicBool::new(false),
+            handing_over: std::sync::atomic::AtomicBool::new(false),
+            hurry: CancellationToken::new(),
             generation: Mutex::new(CancellationToken::new()),
             conns: TaskTracker::new(),
             active: AtomicUsize::new(0),
@@ -158,7 +168,7 @@ impl Server {
     /// Bind listeners and start everything for the initial configuration.
     pub async fn start(self: &Arc<Self>) -> Result<(), String> {
         let rt = self.current.load_full();
-        prepare_tls(&rt)?;
+        crate::tls::prepare(&rt, None)?.commit();
         crate::http::handlers::ban::restore(&rt.global.storage);
         crate::ai::keys::restore(&rt.global.storage);
         crate::admin::serve_status(self);
@@ -166,7 +176,10 @@ impl Server {
         #[cfg(unix)]
         listener::close_unused();
         self.start_tasks(&rt);
-        crate::admin::start(self.clone(), &rt).await;
+        match crate::admin::prepare(&rt, None).await {
+            Ok(a) => a.commit(self.clone()),
+            Err(e) => tracing::warn!("{e}"),
+        }
         tokio::spawn(async {
             loop {
                 tokio::time::sleep(Duration::from_secs(10)).await;
@@ -253,7 +266,9 @@ impl Server {
             let names = rt.certs.internal.clone();
             let tok = token.clone();
             tokio::spawn(async move {
-                let mut tick = tokio::time::interval(Duration::from_secs(6 * 3600));
+                // often, and by the clock on the wall: it may be wrong at the start of a
+                // machine, and then so are the certificates
+                let mut tick = tokio::time::interval(Duration::from_secs(60));
                 loop {
                     tokio::select! {
                         _ = tok.cancelled() => return,
@@ -286,14 +301,12 @@ impl Server {
         let n = workers::count();
         for (addr, l) in &rt.listeners {
             if !ls.contains_key(addr) {
-                let same = |a: &&SocketAddr| a.port() == addr.port();
-                let shared = rt.listeners.keys().filter(same).count() > 1;
                 // Steering saves CPU time, but while a burst of packets comes in, the worker
                 // on the same CPU waits. For a file it pays off. A proxied request is spread
                 // over several CPUs anyway, and is answered sooner without. A reload that
                 // turns one into the other keeps what the socket was opened with.
                 let steer = !matches!(&l.kind, ListenerKind::Http(r) if r.only_proxies());
-                match listener::bind_group(*addr, n, shared, steer) {
+                match listener::bind_group(*addr, n, steer) {
                     Ok(l) => fresh.push((*addr, l, steer)),
                     Err(e) => return Err(e.to_string()),
                 }
@@ -372,6 +385,7 @@ impl Server {
         steer: bool,
         cancel: CancellationToken,
     ) {
+        listener::keep_alive(&l);
         let mut steered = cfg!(target_os = "linux") && steer && workers::pinned();
         // registered once: doing it per connection would take the tokens' shared locks
         // on every accept
@@ -418,6 +432,7 @@ impl Server {
                         continue;
                     }
                     let _ = stream.set_nodelay(true);
+                    listener::accepted(&stream);
                     let local = stream
                         .local_addr()
                         .map(|l| SocketAddr::new(l.ip().to_canonical(), l.port()))
@@ -482,8 +497,7 @@ impl Server {
                 let fast = router.fast;
                 if lcfg.tls {
                     let server = me.clone();
-                    Box::pin(server.tls_connection(stream, key, remote, local, rt, slot, fast))
-                        .await;
+                    Box::pin(server.tls_connection(stream, key, remote, local, rt, slot)).await;
                     return;
                 }
                 let pre = if fast {
@@ -495,7 +509,8 @@ impl Server {
                     bytes::Bytes::new()
                 };
                 let server = me.clone();
-                Box::pin(server.pipeline(stream, pre, key, remote, local, rt, slot, false)).await;
+                Box::pin(server.pipeline(stream, pre, key, remote, local, rt, slot, false, None))
+                    .await;
             }
         }
     }
@@ -509,24 +524,51 @@ impl Server {
         local: SocketAddr,
         rt: LocalRt,
         slot: ConnSlot,
-        fast: bool,
     ) {
-        let acceptor = tokio_rustls::TlsAcceptor::from(crate::tls::server_config(rt.global.h2));
-        let mut s =
-            match tokio::time::timeout(Duration::from_secs(10), acceptor.accept(stream)).await {
-                Ok(Ok(s)) => s,
-                Ok(Err(e)) => {
-                    metrics::TLS_HANDSHAKE_ERRORS.inc();
-                    tracing::debug!(%remote, "TLS handshake failed: {e}");
-                    return;
-                }
-                Err(_) => {
-                    metrics::TLS_HANDSHAKE_ERRORS.inc();
-                    return;
-                }
+        let Some(ListenerKind::Http(router)) = rt.listeners.get(&key).map(|l| &l.kind) else {
+            return;
+        };
+        let accept = async {
+            let h2 = rt.global.h2;
+            if !router.client_auth {
+                let a = tokio_rustls::TlsAcceptor::from(crate::tls::server_config(h2));
+                return Ok((a.accept(stream).await?, None));
+            }
+            // the name decides whether the client is asked for a certificate
+            let hello = tokio_rustls::LazyConfigAcceptor::new(Default::default(), stream).await?;
+            let site = match hello.client_hello().server_name() {
+                Some(n) => crate::http::host_name(n).and_then(|n| router.route(&n)),
+                // a client sends none for an address
+                None => router.route(&match local.ip().to_canonical() {
+                    std::net::IpAddr::V6(a) => format!("[{a}]"),
+                    a => a.to_string(),
+                }),
             };
+            let Some(auth) = site.and_then(|s| s.client_auth.as_ref()) else {
+                let s = hello.into_stream(crate::tls::server_config(h2)).await?;
+                return Ok((s, None));
+            };
+            let s = hello.into_stream(auth.config(h2)).await?;
+            let peer = auth.peer(s.get_ref().1);
+            Ok::<_, std::io::Error>((s, Some(peer)))
+        };
+        let (mut s, peer) = match tokio::time::timeout(Duration::from_secs(10), accept).await {
+            Ok(Ok(r)) => r,
+            Ok(Err(e)) => {
+                metrics::TLS_HANDSHAKE_ERRORS.inc();
+                tracing::debug!(%remote, "TLS handshake failed: {e}");
+                return;
+            }
+            Err(_) => {
+                metrics::TLS_HANDSHAKE_ERRORS.inc();
+                return;
+            }
+        };
+        let fast = router.fast;
         let h2 = s.get_ref().1.alpn_protocol() == Some(b"h2");
-        if fast && h2 {
+        // This one also has all that the full pipeline needs. hyper would not tell a client
+        // that waits for `100 Continue` to go on.
+        if h2 && rt.global.fast_lane {
             let st = crate::fast::ConnState::new(rt.global.read_header_timeout);
             let pace = crate::fast::Pace::default();
             let cx = crate::fast::ConnCx {
@@ -534,13 +576,13 @@ impl Server {
                 key,
                 remote,
                 tls: true,
+                peer,
                 w: crate::fast::Wr::new(true, &rt.global, &pace),
                 st: &st,
             };
-            let grace = rt.global.grace_period;
             drop(rt);
             let mut fut = Box::pin(crate::fast::h2::serve(&mut s, cx, local));
-            crate::fast::Guard::new(fut.as_mut(), &st, &self.shutdown, &self.stopping, grace).await;
+            crate::fast::Guard::new(fut.as_mut(), &st, self).await;
             return;
         }
         let pre = if fast && !h2 {
@@ -551,7 +593,7 @@ impl Server {
         } else {
             bytes::Bytes::new()
         };
-        Box::pin(self.pipeline(s, pre, key, remote, local, rt, slot, true)).await;
+        Box::pin(self.pipeline(s, pre, key, remote, local, rt, slot, true, peer)).await;
     }
 
     /// The full pipeline on hyper, for a connection the fast lane does not serve.
@@ -566,6 +608,7 @@ impl Server {
         rt: LocalRt,
         slot: ConnSlot,
         tls: bool,
+        peer: Option<Arc<Peer>>,
     ) where
         S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
     {
@@ -574,17 +617,32 @@ impl Server {
         // finish on the generation they started with.
         let me = self.clone();
         let slot = Arc::new(slot);
-        let service =
-            hyper::service::service_fn(move |mut req: hyper::Request<hyper::body::Incoming>| {
+        let quiet = quiet::Quiet::new();
+        let seen = quiet.clone();
+        let service = hyper::service::service_fn(
+            move |mut req: hyper::Request<hyper::body::Incoming>| {
                 let rt = me.local_runtime();
                 if req.headers().contains_key(hyper::header::UPGRADE) {
                     // a tunnel outlives this function: it keeps the slot
                     req.extensions_mut().insert(slot.clone());
                 }
+                if let Some(p) = &peer {
+                    req.extensions_mut().insert(p.clone());
+                }
                 let me = me.clone();
+                let h1 = req.version() < hyper::Version::HTTP_2;
+                let bare = h1 && hyper::body::Body::is_end_stream(req.body());
+                if h1 {
+                    seen.is_h1(!bare);
+                }
+                let open = seen.open();
                 async move {
-                    let h1 = req.version() < hyper::Version::HTTP_2;
                     let mut r = handler::handle(req, rt, key, remote, local, tls).await;
+                    if h1
+                        && matches!(&r, Ok(r) if r.status() == hyper::StatusCode::SWITCHING_PROTOCOLS)
+                    {
+                        open.is_tunnel();
+                    }
                     if h1
                         && me.stopping.load(Ordering::Relaxed)
                         && let Ok(r) = &mut r
@@ -595,12 +653,28 @@ impl Server {
                             hyper::header::HeaderValue::from_static("close"),
                         );
                     }
-                    r
+                    if bare {
+                        // whatever comes from the client now is its next request
+                        return r;
+                    }
+                    r.map(|r| open.watch(r))
                 }
-            });
-        let io = TokioIo::new(crate::fast::Rewind::new(pre, stream, self.clone()));
+            },
+        );
+        let io = crate::fast::Rewind::new(pre, stream, self.clone(), quiet.clone());
+        let io = TokioIo::new(io);
         if tls || rt.global.h2c {
-            self.serve_http(&http_builder(&rt), io, service).await;
+            let builder = http_builder(&rt);
+            drop(rt);
+            let http = self.serve_http(&builder, io, service);
+            let limit = || {
+                let g = &self.current.load().global;
+                g.idle_timeout.max(g.read_header_timeout)
+            };
+            tokio::select! {
+                _ = http => {}
+                _ = quiet.wait(limit) => {}
+            }
             return;
         }
         // plain HTTP/1.x: no protocol sniffing
@@ -617,7 +691,7 @@ impl Server {
         })
         .await
         {
-            let grace = self.current.load().global.grace_period;
+            let grace = self.grace();
             // a request on its way is still answered, with `Connection: close`
             let linger = grace.min(crate::fast::LINGER);
             if tokio::time::timeout(linger, conn.as_mut()).await.is_err() {
@@ -644,18 +718,14 @@ impl Server {
             key,
             remote,
             tls,
+            // sites that ask for one do not use this lane
+            peer: None,
             w: crate::fast::Wr::new(tls, &rt.global, &pace),
             st: &st,
         };
         let fut = crate::fast::serve(io, &cx);
         tokio::pin!(fut);
-        let guard = crate::fast::Guard::new(
-            fut.as_mut(),
-            &st,
-            &self.shutdown,
-            &self.stopping,
-            rt.global.grace_period,
-        );
+        let guard = crate::fast::Guard::new(fut.as_mut(), &st, self);
         match guard.await {
             Some(crate::fast::Outcome::Handoff(pre)) => Some(pre),
             _ => None,
@@ -686,7 +756,7 @@ impl Server {
             return;
         }
         // graceful: finish in-flight requests, refuse new ones on this connection
-        let grace = self.current.load().global.grace_period;
+        let grace = self.grace();
         let linger = grace.min(crate::fast::LINGER);
         if tokio::time::timeout(linger, conn.as_mut()).await.is_err() {
             conn.as_mut().graceful_shutdown();
@@ -696,12 +766,34 @@ impl Server {
 
     async fn shutdown_deadline(&self) {
         self.shutdown.cancelled().await;
-        tokio::time::sleep(self.current.load().global.grace_period).await;
+        tokio::time::sleep(self.grace()).await;
+    }
+
+    /// How long a connection may go on once this process stops. After an upgrade nobody
+    /// waits for its end, so a download or a WebSocket gets more time.
+    pub fn grace(&self) -> Duration {
+        let g = &self.current.load().global;
+        match self.handing_over.load(Ordering::Acquire) {
+            true => g.upgrade_grace_period.max(g.grace_period),
+            false => g.grace_period,
+        }
+    }
+
+    pub fn shutdown_token(&self) -> &CancellationToken {
+        &self.shutdown
+    }
+
+    pub fn is_stopping(&self) -> bool {
+        self.stopping.load(Ordering::Relaxed)
     }
 
     /// Validate and apply a new configuration without dropping connections.
     pub async fn apply(self: &Arc<Self>, rt: Runtime) -> Result<(), String> {
         let _g = self.reload_lock.lock().await;
+        self.go_on_with(rt).await
+    }
+
+    async fn go_on_with(self: &Arc<Self>, rt: Runtime) -> Result<(), String> {
         // containers came or went since this was built
         let rt = match rt.global.docker.is_some() && rt.containers != crate::docker::version() {
             true => crate::docker::again(&rt)?,
@@ -720,25 +812,16 @@ impl Server {
     }
 
     async fn switch(self: &Arc<Self>, rt: Runtime) -> Result<(), String> {
-        prepare_tls(&rt)?;
+        let certs = crate::tls::prepare(&rt, Some(&self.current.load()))?;
+        let admin = crate::admin::prepare(&rt, Some(&self.current.load_full())).await?;
         let rt = Arc::new(rt);
         self.sync_listeners(&rt, || {
             self.current.store(rt.clone());
             self.cfg_gen.fetch_add(1, Ordering::Release);
+            certs.commit();
         })?;
         self.start_tasks(&rt);
-        let certs = &rt.certs;
-        if let Some(n) = certs
-            .manual
-            .iter()
-            .flat_map(|m| m.0.first())
-            .chain(&certs.acme)
-            .chain(&certs.internal)
-            .next()
-        {
-            crate::tls::STORE.set_default(n);
-        }
-        crate::admin::start(self.clone(), &rt).await;
+        admin.commit(self.clone());
         crate::docker::start(self, rt.global.docker.as_ref());
         metrics::CONFIG_RELOADS.inc();
         tracing::info!("configuration reloaded");
@@ -750,8 +833,33 @@ impl Server {
             .config_path
             .clone()
             .ok_or("no config file to reload (started without --config)")?;
-        let rt = crate::config::build::load_file(&path)?;
-        self.apply(rt).await
+        let src = std::fs::read_to_string(&path)
+            .map_err(|e| format!("reading {}: {e}", path.display()))?;
+        self.load(&src, &path.display().to_string()).await
+    }
+
+    /// Go on with this config. `name` is what errors call it.
+    pub async fn load(self: &Arc<Self>, src: &str, name: &str) -> Result<(), String> {
+        // first: what is saved must not change between reading it and using it
+        let _g = self.reload_lock.lock().await;
+        // an editor empties a file before it writes it
+        if src.trim().is_empty() && !self.current.load().doc.sites.is_empty() {
+            return Err(format!("{name} is empty, the config before it stays"));
+        }
+        self.go_on_with(crate::config::build::load_str(src, name)?)
+            .await
+    }
+
+    /// The first time the connections get their time. If that is long, because of an
+    /// upgrade, asking again makes it the ordinary grace period.
+    #[cfg(unix)]
+    fn asked_to_stop(&self, signal: &str) {
+        if self.is_stopping() {
+            tracing::info!("{signal}: not waiting much longer");
+            return self.hurry.cancel();
+        }
+        tracing::info!("{signal}: graceful shutdown");
+        self.trigger_shutdown();
     }
 
     pub fn trigger_shutdown(&self) {
@@ -766,15 +874,22 @@ impl Server {
         self.generation.lock().cancel();
         crate::admin::stop();
         self.conns.close();
-        let grace = self.current.load().global.grace_period;
+        let grace = self.grace();
         let n = self.active.load(Ordering::Relaxed);
         if n > 0 {
             tracing::info!("draining {n} connection(s), up to {grace:?}");
         }
-        if tokio::time::timeout(grace + Duration::from_millis(500), self.conns.wait())
-            .await
-            .is_err()
-        {
+        let half = Duration::from_millis(500);
+        let short = async {
+            self.hurry.cancelled().await;
+            tokio::time::sleep(self.current.load().global.grace_period + half).await;
+        };
+        let late = tokio::select! {
+            _ = self.conns.wait() => false,
+            _ = tokio::time::sleep(grace + half) => true,
+            _ = short => true,
+        };
+        if late {
             tracing::warn!("grace period elapsed; closing remaining connections");
         }
         crate::http::handlers::ban::save();
@@ -787,7 +902,99 @@ impl Server {
     /// Zero-downtime binary upgrade: spawn the (possibly new) executable with our listening
     /// sockets; it signals us to drain once it is serving.
     #[cfg(unix)]
-    pub fn upgrade(&self) -> Result<u32, String> {
+    pub fn upgrade(self: &Arc<Self>) -> Result<u32, String> {
+        if self.is_stopping() {
+            return Err("this server is stopping".into());
+        }
+        // systemd stops everything once the process it started has ended, unless it is told
+        // which one comes next
+        let own = std::process::id().to_string();
+        if std::env::var("SYSTEMD_EXEC_PID").is_ok_and(|p| p == own)
+            && std::env::var_os("NOTIFY_SOCKET").is_none()
+        {
+            return Err(
+                "systemd would stop the new process together with this one. Add \
+                        `NotifyAccess=all` to the [Service] part of the unit, or use \
+                        `systemctl restart nginr`"
+                    .into(),
+            );
+        }
+        if self.handing_over.swap(true, Ordering::AcqRel) {
+            return Err("an upgrade is already under way".into());
+        }
+        // the new process reads the bans and keeps the file from then on
+        crate::http::handlers::ban::hand_over(true);
+        let mut child = match self.successor() {
+            Ok(c) => c,
+            Err(e) => {
+                self.keep();
+                return Err(e);
+            }
+        };
+        let pid = child.id();
+        tracing::info!(
+            pid,
+            "started new process for upgrade; waiting for it to take over"
+        );
+        let me = self.clone();
+        std::thread::spawn(move || {
+            let Ok(st) = child.wait() else { return };
+            if me.is_stopping() {
+                // it did take over. If it was stopped so should we be, but not if another
+                // upgrade came after it
+                if st.code() != Some(HANDED_ON) {
+                    me.hurry.cancel();
+                }
+            } else {
+                me.keep();
+                tracing::error!(pid, "the new process ended ({st}), this one keeps serving");
+            }
+        });
+        Ok(pid)
+    }
+
+    /// Whether the new process has taken over, once that is known. None if it takes long.
+    #[cfg(unix)]
+    pub async fn upgraded(&self) -> Option<bool> {
+        // this process may have nothing else to wait for, and the answer has to get out
+        let stay = self.conns.token();
+        for _ in 0..500 {
+            if self.is_stopping() {
+                tokio::spawn(async move {
+                    tokio::time::sleep(Duration::from_millis(200)).await;
+                    drop(stay);
+                });
+                return Some(true);
+            }
+            if !self.handing_over.load(Ordering::Acquire) {
+                return Some(false);
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        None
+    }
+
+    /// What this process ends with. A successor that has a successor of its own tells the
+    /// process before it, which may still have connections. Nobody else waits for it.
+    #[cfg(unix)]
+    pub fn exit_code(&self) -> i32 {
+        let second = std::env::var_os(listener::PARENT_ENV).is_some();
+        match second && self.handing_over.load(Ordering::Acquire) {
+            true => HANDED_ON,
+            false => 0,
+        }
+    }
+
+    /// The upgrade came to nothing.
+    #[cfg(unix)]
+    fn keep(&self) {
+        crate::http::handlers::ban::hand_over(false);
+        self.handing_over.store(false, Ordering::Release);
+    }
+
+    #[cfg(unix)]
+    fn successor(&self) -> Result<std::process::Child, String> {
+        let exe = installed(std::env::current_exe().map_err(|e| e.to_string())?);
         let ls = self.listeners.lock();
         let mut spec = String::new();
         for (addr, h) in ls.iter() {
@@ -797,38 +1004,35 @@ impl Server {
             }
             spec.push_str(&format!("{addr}={};", fds.join(",")));
         }
-        // the new process reads the bans and keeps the file from then on
-        crate::http::handlers::ban::hand_over(true);
-        let exe = std::env::current_exe().map_err(|e| e.to_string())?;
-        let args: Vec<String> = std::env::args().skip(1).collect();
-        let mut child = std::process::Command::new(exe)
-            .args(&args)
+        let child = std::process::Command::new(&exe)
+            .args(std::env::args_os().skip(1))
             .env(listener::INHERIT_ENV, spec)
             .env(listener::PARENT_ENV, std::process::id().to_string())
-            .spawn()
-            .map_err(|e| format!("spawning new process: {e}"))?;
+            .spawn();
         for h in ls.values() {
             for fd in &h.fds {
                 listener::set_cloexec(*fd, true);
             }
         }
-        tracing::info!(
-            pid = child.id(),
-            "started new process for upgrade; waiting for it to take over"
-        );
-        let pid = child.id();
-        // Collect it if it ends while we are still here, which means it did not take over.
-        std::thread::spawn(move || {
-            if let Ok(st) = child.wait() {
-                crate::http::handlers::ban::hand_over(false);
-                tracing::error!(pid, "the new process ended ({st}), this one keeps serving");
-            }
-        });
-        Ok(pid)
+        child.map_err(|e| format!("starting {}: {e}", exe.display()))
     }
 
     pub fn active_connections(&self) -> usize {
         self.active.load(Ordering::Relaxed)
+    }
+}
+
+/// Ends a process that took over from one and has handed over to another.
+#[cfg(unix)]
+const HANDED_ON: i32 = 3;
+
+/// Where the program is. Linux adds a note to the path once the file has been replaced,
+/// and that is what an upgrade is for.
+#[cfg(unix)]
+fn installed(exe: PathBuf) -> PathBuf {
+    match exe.to_str().and_then(|p| p.strip_suffix(" (deleted)")) {
+        Some(p) if !exe.exists() => p.into(),
+        _ => exe,
     }
 }
 
@@ -877,10 +1081,16 @@ impl<E: std::fmt::Display> ResultLike for Result<(), E> {
     }
 }
 
+/// For hyper the wait for a request and for its head are one. [`crate::fast::Rewind`] knows
+/// them apart and ends the second one earlier.
+fn waits(rt: &Runtime) -> Duration {
+    rt.global.idle_timeout.max(rt.global.read_header_timeout)
+}
+
 fn h1_builder(rt: &Runtime) -> hyper::server::conn::http1::Builder {
     let mut b = hyper::server::conn::http1::Builder::new();
     b.timer(TokioTimer::new())
-        .header_read_timeout(rt.global.read_header_timeout)
+        .header_read_timeout(waits(rt))
         .keep_alive(true)
         // as the fast lane, nginx and Caddy write them
         .title_case_headers(true)
@@ -893,7 +1103,7 @@ fn http_builder(rt: &Runtime) -> auto::Builder<TokioExecutor> {
     let mut b = auto::Builder::new(TokioExecutor::new());
     b.http1()
         .timer(TokioTimer::new())
-        .header_read_timeout(rt.global.read_header_timeout)
+        .header_read_timeout(waits(rt))
         .keep_alive(true)
         // as the fast lane, nginx and Caddy write them
         .title_case_headers(true)
@@ -912,52 +1122,61 @@ fn http_builder(rt: &Runtime) -> auto::Builder<TokioExecutor> {
     b
 }
 
-/// Make sure every certificate the config needs is available (or being obtained).
-pub fn prepare_tls(rt: &Runtime) -> Result<(), String> {
-    let needs_internal = !rt.certs.internal.is_empty() || !rt.certs.acme.is_empty();
-    if needs_internal || rt.listeners.values().any(|l| l.tls) {
-        crate::tls::internal::init(&rt.global.storage)?;
-    }
-    crate::tls::internal::set_on_demand(&rt.certs.internal);
-    crate::tls::internal::ensure(&rt.certs.internal)?;
-    for (names, cert, key) in &rt.certs.manual {
-        let ck = crate::tls::load_manual(cert, key)?;
-        crate::tls::STORE.insert(names, ck);
-    }
-    let acme = crate::tls::acme::AcmeCfg::of(rt);
-    for d in &rt.certs.acme {
-        crate::tls::acme::load_cached(&acme, d);
-    }
-    Ok(())
-}
-
 /// Process signals: HUP reload, USR2 upgrade, TERM/INT/QUIT graceful stop.
 #[cfg(unix)]
 pub async fn signals(server: Arc<Server>) {
     use tokio::signal::unix::{SignalKind, signal};
     let mut hup = signal(SignalKind::hangup()).expect("SIGHUP handler");
     let mut usr2 = signal(SignalKind::user_defined2()).expect("SIGUSR2 handler");
+    let mut usr1 = signal(SignalKind::user_defined1()).expect("SIGUSR1 handler");
     let mut term = signal(SignalKind::terminate()).expect("SIGTERM handler");
     let mut int = signal(SignalKind::interrupt()).expect("SIGINT handler");
     let mut quit = signal(SignalKind::quit()).expect("SIGQUIT handler");
     loop {
         tokio::select! {
-            _ = hup.recv() => {
+            // another process has the sockets now, only the end is left to wait for
+            _ = hup.recv(), if !server.is_stopping() => {
                 tracing::info!("SIGHUP: reloading configuration");
                 if let Err(e) = server.reload_from_file().await {
                     tracing::error!("reload failed, keeping current config: {e}");
                 }
             }
-            _ = usr2.recv() => {
+            _ = usr2.recv(), if !server.is_stopping() => {
                 tracing::info!("SIGUSR2: starting binary upgrade");
                 if let Err(e) = server.upgrade() {
                     tracing::error!("upgrade failed: {e}");
                 }
             }
-            _ = term.recv() => { tracing::info!("SIGTERM: graceful shutdown"); server.trigger_shutdown(); return; }
-            _ = int.recv() => { tracing::info!("SIGINT: graceful shutdown"); server.trigger_shutdown(); return; }
-            _ = quit.recv() => { tracing::info!("SIGQUIT: graceful shutdown"); server.trigger_shutdown(); return; }
+            // other servers open their logs again, and scripts for those end up here
+            _ = usr1.recv() => {
+                tracing::info!("SIGUSR1: nothing to do, a log that was moved is noticed without it");
+            }
+            _ = term.recv() => server.asked_to_stop("SIGTERM"),
+            _ = int.recv() => server.asked_to_stop("SIGINT"),
+            _ = quit.recv() => server.asked_to_stop("SIGQUIT"),
         }
+    }
+}
+
+/// Say that the service is this process from now on. Before the parent ends: it is what
+/// systemd has watched so far.
+#[cfg(target_os = "linux")]
+fn tell_systemd() {
+    use std::os::linux::net::SocketAddrExt;
+    use std::os::unix::net::{SocketAddr, UnixDatagram};
+    let Some(to) = std::env::var_os("NOTIFY_SOCKET") else {
+        return;
+    };
+    let sent = || {
+        let to = match to.to_str().and_then(|t| t.strip_prefix('@')) {
+            Some(name) => SocketAddr::from_abstract_name(name)?,
+            None => SocketAddr::from_pathname(&to)?,
+        };
+        let text = format!("MAINPID={}\nREADY=1", std::process::id());
+        UnixDatagram::unbound()?.send_to_addr(text.as_bytes(), &to)
+    };
+    if let Err(e) = sent() {
+        tracing::error!("telling systemd about the new process: {e}");
     }
 }
 
@@ -967,6 +1186,8 @@ pub fn notify_parent() {
     if let Ok(pid) = std::env::var(listener::PARENT_ENV)
         && let Ok(pid) = pid.parse::<i32>()
     {
+        #[cfg(target_os = "linux")]
+        tell_systemd();
         // SAFETY: sending a signal has no memory-safety implications.
         unsafe {
             libc::kill(pid, libc::SIGTERM);

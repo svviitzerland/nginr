@@ -10,8 +10,9 @@ use instant_acme::{
     Identifier, NewAccount, NewOrder, Order, OrderStatus, RetryPolicy,
 };
 use parking_lot::{Mutex, RwLock};
+use rustls::sign::CertifiedKey;
 use std::collections::{HashMap, HashSet};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, LazyLock};
 use std::time::{Duration, SystemTime};
 
@@ -95,7 +96,14 @@ fn cert_paths(cfg: &AcmeCfg, domain: &str) -> (PathBuf, PathBuf) {
 }
 
 /// Put a stored certificate to use, unless it has run out.
-pub fn load_cached(cfg: &AcmeCfg, domain: &str) -> Option<Stored> {
+fn load_cached(cfg: &AcmeCfg, domain: &str) -> Option<Stored> {
+    let (ck, s) = stored(cfg, domain)?;
+    STORE.insert(&[domain.to_string()], ck);
+    Some(s)
+}
+
+/// A stored certificate that can be used.
+pub fn stored(cfg: &AcmeCfg, domain: &str) -> Option<(Arc<CertifiedKey>, Stored)> {
     use rustls::pki_types::pem::PemObject;
     let (c, k) = cert_paths(cfg, domain);
     let (cp, kp) = (std::fs::read(&c).ok()?, std::fs::read(&k).ok()?);
@@ -110,12 +118,16 @@ pub fn load_cached(cfg: &AcmeCfg, domain: &str) -> Option<Stored> {
     if validity.not_after <= now() {
         return None;
     }
-    let ck = super::certified_key_from_pem(&cp, &kp).ok()?;
-    STORE.insert(&[domain.to_string()], ck);
-    Some(Stored { der, validity })
+    let ck = super::certified_key_from_pem(&cp, &kp)
+        .inspect_err(|e| tracing::warn!(%domain, "{}: {e}", c.display()))
+        .ok()?;
+    Some((ck, Stored { der, validity }))
 }
 
 async fn account(cfg: &AcmeCfg) -> Result<Account, String> {
+    // orders that begin together must not each make an account
+    static ONE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+    let _one = ONE.lock().await;
     let path = ca_dir(cfg).join("account.json");
     if let Ok(s) = std::fs::read_to_string(&path)
         && let Ok(creds) = serde_json::from_str::<AccountCredentials>(&s)
@@ -144,6 +156,17 @@ async fn account(cfg: &AcmeCfg) -> Result<Account, String> {
     Ok(acct)
 }
 
+/// Whether there is room for a certificate at `path`.
+fn writable(path: &Path) -> Result<(), String> {
+    if let Some(d) = path.parent() {
+        std::fs::create_dir_all(d).map_err(|e| format!("creating {}: {e}", d.display()))?;
+    }
+    let test = path.with_extension("test");
+    super::internal::write_atomic(&test, [0; 32 * 1024], 0o600)?;
+    let _ = std::fs::remove_file(&test);
+    Ok(())
+}
+
 /// The ACME client waits forever for an answer. One CA that takes a request and says
 /// nothing would keep every other certificate from being renewed.
 async fn within<T>(
@@ -166,17 +189,31 @@ pub async fn obtain(
     replaces: Option<CertificateIdentifier<'_>>,
 ) -> Result<(), String> {
     tracing::info!(%domain, ca = %cfg.ca, "obtaining certificate");
-    let acct = within(ANSWER, "account", account(cfg)).await?;
+    let (cp, kp) = cert_paths(cfg, domain);
+    // before the CA counts another certificate that would be lost with the next restart
+    writable(&cp)?;
     let ids = [Identifier::Dns(domain.to_string())];
     let mut order = NewOrder::new(&ids);
     if let Some(r) = replaces {
         order = order.replaces(r);
     }
     let new = async {
-        let o = acct.new_order(&order).await;
-        o.map_err(|e| format!("new order: {e}"))
+        let acct = account(cfg).await?;
+        match acct.new_order(&order).await {
+            Err(instant_acme::Error::Api(p))
+                if p.r#type
+                    .as_ref()
+                    .is_some_and(|t| t.ends_with(":accountDoesNotExist")) =>
+            {
+                tracing::warn!(ca = %cfg.ca, "the CA does not know our account, making a new one");
+                let _ = std::fs::remove_file(ca_dir(cfg).join("account.json"));
+                account(cfg).await?.new_order(&order).await
+            }
+            r => r,
+        }
+        .map_err(|e| format!("new order: {e}"))
     };
-    let mut order = within(ANSWER, "new order", new).await?;
+    let mut order = within(2 * ANSWER, "new order", new).await?;
     let dns = cfg.dns.get(domain).cloned();
     let mut tokens = Vec::new();
     let mut records = Vec::new();
@@ -203,10 +240,8 @@ pub async fn obtain(
     }
     let (chain, key_pem) = result?;
     let ck = super::certified_key_from_pem(chain.as_bytes(), key_pem.as_bytes())?;
-    let (cp, kp) = cert_paths(cfg, domain);
-    if let Some(d) = cp.parent() {
-        std::fs::create_dir_all(d).map_err(|e| e.to_string())?;
-    }
+    // it works, whether it can be saved or not
+    STORE.insert(&[domain.to_string()], ck);
     let old_key = std::fs::read_to_string(&kp).ok();
     super::internal::write_private(&kp, &key_pem)?;
     if let Err(e) = super::internal::write_atomic(&cp, &chain, 0o644) {
@@ -216,7 +251,6 @@ pub async fn obtain(
         }
         return Err(e);
     }
-    STORE.insert(&[domain.to_string()], ck);
     tracing::info!(%domain, "certificate obtained");
     Ok(())
 }
@@ -271,7 +305,8 @@ async fn issue(
         let ready = async { ch.set_ready().await.map_err(|e| format!("set_ready: {e}")) };
         within(ANSWER, "challenge", ready).await?;
     }
-    let policy = RetryPolicy::default();
+    // a CA that is busy may take minutes
+    let policy = RetryPolicy::new().backoff(1.2).timeout(ORDER);
     let ready = async { order.poll_ready(&policy).await.map_err(|e| e.to_string()) };
     let status = within(ORDER, "order", ready).await?;
     if status != OrderStatus::Ready {
@@ -415,10 +450,31 @@ async fn order(
     }
 }
 
+/// How many certificates are ordered at once. A name that leads nowhere can take minutes, and
+/// the others should not have to wait for it.
+const AT_ONCE: usize = 8;
+
+/// Sleep until `next` by the clock on the wall. It can be wrong when a machine starts and
+/// jump by years once it is set, which a plain sleep does not notice.
+async fn sleep_until(next: i64) {
+    loop {
+        let left = next - now();
+        if !(1..=6 * 3600).contains(&left) {
+            return;
+        }
+        tokio::time::sleep(Duration::from_secs(left.min(60) as u64)).await;
+    }
+}
+
 /// Keep `domains` covered: obtain missing certs, renew those near expiry. Runs until cancelled.
 pub async fn manage(cfg: AcmeCfg, domains: Vec<String>) {
     let cfg = Arc::new(cfg);
+    // names under one TXT record would undo each other's answer
+    let turns = if cfg.dns.is_empty() { AT_ONCE } else { 1 };
+    let turns = Arc::new(tokio::sync::Semaphore::new(turns));
+    let _closes = Closes(turns.clone());
     loop {
+        let mut orders = Vec::new();
         let mut next = now() + 6 * 3600;
         for d in &domains {
             let stored = load_cached(&cfg, d);
@@ -452,14 +508,28 @@ pub async fn manage(cfg: AcmeCfg, domains: Vec<String>) {
             }
             let id = stored.as_ref().filter(|_| known).and_then(|c| c.id().ok());
             let (cfg, d) = (cfg.clone(), d.clone());
-            let _ = tokio::spawn(async move {
+            let turns = turns.clone();
+            orders.push(tokio::spawn(async move {
                 let _done = Done(d.clone());
+                let Ok(_turn) = turns.acquire().await else {
+                    return;
+                };
                 order(cfg, d, id).await;
-            })
-            .await;
+            }));
         }
-        let wait = (next - now()).clamp(5, 6 * 3600) as u64;
-        tokio::time::sleep(Duration::from_secs(wait)).await;
+        for o in orders {
+            let _ = o.await;
+        }
+        tokio::time::sleep(Duration::from_secs(5)).await;
+        sleep_until(next).await;
+    }
+}
+
+/// A new config starts over, so orders that have not begun are not made with the old one.
+struct Closes(Arc<tokio::sync::Semaphore>);
+impl Drop for Closes {
+    fn drop(&mut self) {
+        self.0.close();
     }
 }
 

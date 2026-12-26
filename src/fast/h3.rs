@@ -250,6 +250,9 @@ struct Stream {
     frames: Frames,
     /// The request headers are complete.
     seen: bool,
+    /// It had an unknown frame. Clients are told to send some (RFC 9114 section 7.2.8), so
+    /// one with each request is not held against them.
+    greased: bool,
     trailers: Option<HeaderMap>,
     /// The request is complete.
     fin: bool,
@@ -257,6 +260,8 @@ struct Stream {
     body_tx: Option<mpsc::UnboundedSender<Part>>,
     /// Cost of the pieces that the handler has not taken yet.
     waiting: usize,
+    /// The client waits for a word before it sends the body, and has not had any.
+    expects: bool,
     /// A request waiting for its body, or for what tells that it has none.
     held: Option<Box<Held>>,
     hold: Vec<u8>,
@@ -273,11 +278,13 @@ impl Stream {
         Stream {
             frames: Frames::new(),
             seen: false,
+            greased: false,
             trailers: None,
             fin: false,
             left: None,
             body_tx: None,
             waiting: 0,
+            expects: false,
             held: None,
             hold: Vec::new(),
             since: now,
@@ -319,6 +326,8 @@ pub struct Msg {
 }
 
 enum Act {
+    /// A handler wants the body.
+    Continue,
     Write(Bytes),
     /// The last piece, which is often the whole response.
     Last(Bytes),
@@ -613,7 +622,11 @@ impl Conn {
                     }
                 }
                 Item::Piece(p) => self.body(now, id, s, p)?,
-                Item::Unknown => self.control(now)?,
+                Item::Unknown => {
+                    if std::mem::replace(&mut s.greased, true) {
+                        self.control(now)?;
+                    }
+                }
                 Item::Frame(..) | Item::Data => return Err(Fatal(FRAME_UNEXPECTED)),
             }
         }
@@ -731,10 +744,13 @@ impl Conn {
             rx: (!end).then_some(rx),
             wire: self.wire(id),
             left: if end { Some(0) } else { r.length },
+            expects: false,
         };
-        let req = r
+        let mut req = r
             .build(http::Version::HTTP_3, body)
             .ok_or(Bad(MESSAGE_ERROR))?;
+        s.expects = !end && super::expects(req.headers());
+        req.body_mut().expects = s.expects;
         s.body_tx = (!end).then_some(tx);
         s.fin = end;
         s.left = r.length;
@@ -745,8 +761,14 @@ impl Conn {
             head_only: r.head_only(),
         }));
         // The end of the stream can come on its own, right after the headers. Until then a
-        // request without a length may still have a body.
-        let wait = !end && r.length.is_none_or(|l| l <= HOLD_BODY);
+        // GET without a length may still have a body. A POST without one may be a call that
+        // goes both ways, where the client waits for us.
+        let wait = !end
+            && !s.expects
+            && match r.length {
+                Some(l) => l <= HOLD_BODY,
+                None => matches!(r.method, b"GET" | b"HEAD"),
+            };
         if !wait {
             self.dispatch(id, s);
         }
@@ -787,7 +809,24 @@ impl Conn {
         let Some(s) = self.streams.get_mut(&id) else {
             return;
         };
+        if matches!(m.act, Act::Continue) {
+            if std::mem::take(&mut s.expects) {
+                let mut b = Back::begin();
+                qpack::put_status(&mut b, 100);
+                let b: Bytes = framed(b).into();
+                if let Some(sh) = &s.shared {
+                    sh.add(b.len());
+                }
+                s.out.push_back(b);
+                self.pump(q, now, id);
+            }
+            return;
+        }
+        if !matches!(m.act, Act::Consumed(_)) {
+            s.expects = false;
+        }
         match m.act {
+            Act::Continue => {}
             Act::Write(b) | Act::Last(b) => {
                 s.out_end = last;
                 if s.out.is_empty() {
@@ -986,7 +1025,7 @@ impl Conn {
         {
             let own = self.control.is_some() as usize;
             let done = self.streams.is_empty() && q.streams().send_streams() <= own;
-            let grace = || self.env.server.local_runtime().global.grace_period;
+            let grace = || self.env.server.grace();
             if done || !self.connected || now.duration_since(at) > grace() {
                 self.close(q, now, NO_ERROR);
             }
@@ -1026,7 +1065,17 @@ impl Conn {
             self.fault(q, now, id, Bad(REQUEST_INCOMPLETE));
         }
         if stuck && now.duration_since(self.moved) > g.write_timeout {
-            return self.close(q, now, NO_ERROR);
+            // a video that was paused, maybe. Other requests may be fine and go on.
+            self.moved = now;
+            let ids = self.streams.iter().filter(|(_, s)| !s.out.is_empty());
+            for id in ids.map(|(id, _)| *id).collect::<Vec<_>>() {
+                self.streams.remove(&id);
+                let _ = q.recv_stream(id).stop(REQUEST_CANCELLED.into());
+                let _ = q.send_stream(id).reset(REQUEST_CANCELLED.into());
+            }
+            if self.streams.is_empty() {
+                return self.close(q, now, NO_ERROR);
+            }
         }
         // a handler may take longer than the client is allowed to be silent
         if works && now.duration_since(self.pinged) > self.env.idle / 3 {
@@ -1171,6 +1220,7 @@ struct ChanBody {
     rx: Option<mpsc::UnboundedReceiver<Part>>,
     wire: Wire,
     left: Option<u64>,
+    expects: bool,
 }
 
 impl Body for ChanBody {
@@ -1183,7 +1233,12 @@ impl Body for ChanBody {
         let Some(rx) = &mut self.rx else {
             return Poll::Ready(None);
         };
-        let part = std::task::ready!(rx.poll_recv(cx));
+        let Poll::Ready(part) = rx.poll_recv(cx) else {
+            if std::mem::take(&mut self.expects) {
+                self.wire.send(Act::Continue);
+            }
+            return Poll::Pending;
+        };
         if let Some(Part::Data(b)) = part {
             self.wire.send(Act::Consumed(b.len() + PIECE_COST));
             if let Some(l) = &mut self.left {

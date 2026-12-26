@@ -10,7 +10,7 @@ curl -fsSL https://raw.githubusercontent.com/svviitzerland/nginr/main/install.sh
 
 It picks the right binary, checks its SHA-256 checksum and installs it to `/usr/local/bin`. On Linux it also lets nginr bind ports 80 and 443 without root.
 
-Set `NGINR_VERSION=v0.5.0` for a certain version, or `NGINR_INSTALL_DIR=$HOME/.local/bin` for another folder.
+Set `NGINR_VERSION=v0.6.0` for a certain version, or `NGINR_INSTALL_DIR=$HOME/.local/bin` for another folder.
 
 ## Docker
 
@@ -39,14 +39,23 @@ sudo systemctl enable --now nginr
 
 `sudo systemctl reload nginr` loads a changed config and `journalctl -u nginr` shows the log.
 
+The service runs as a user of its own with few rights. To let it use the socket of PHP-FPM, or read certificates that only a group may read, run `sudo systemctl edit nginr` and name the group.
+
+```ini
+[Service]
+SupplementaryGroups=www-data
+```
+
+Then `sudo systemctl restart nginr`.
+
 ## By hand
 
 Download a binary from [Releases](https://github.com/svviitzerland/nginr/releases), check where it was built and put it on your `PATH`.
 
 ```sh
-gh attestation verify nginr-v0.5.0-x86_64-unknown-linux-gnu.tar.gz --repo svviitzerland/nginr
-tar xzf nginr-v0.5.0-x86_64-unknown-linux-gnu.tar.gz
-sudo install -m 755 nginr-v0.5.0-x86_64-unknown-linux-gnu/nginr /usr/local/bin/
+gh attestation verify nginr-v0.6.0-x86_64-unknown-linux-gnu.tar.gz --repo svviitzerland/nginr
+tar xzf nginr-v0.6.0-x86_64-unknown-linux-gnu.tar.gz
+sudo install -m 755 nginr-v0.6.0-x86_64-unknown-linux-gnu/nginr /usr/local/bin/
 sudo setcap cap_net_bind_service=+ep /usr/local/bin/nginr
 ```
 

@@ -769,6 +769,7 @@ async fn a_client_that_leaves_early_is_counted_and_logged() {
         let port = free_port();
         let dir = tempfile::tempdir().unwrap();
         let log = dir.path().join("access.log");
+        nginr::http::handlers::ban::lift(None);
         let site = format!(
             "\tban 2 in 1m for 1h\n\tlog {{\n\t\toutput file {}\n\t}}\n\treverse_proxy 127.0.0.1:{app}",
             log.display()
@@ -803,5 +804,116 @@ async fn a_client_that_leaves_early_is_counted_and_logged() {
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
         assert!(text.matches("401").count() >= 2, "HTTP/3: {h3}\n{text}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_matcher_finds_the_host() {
+    let port = free_port();
+    let body = "\t@h header Host localhost:*\n\trespond @h seen\n\trespond \"not seen\"";
+    let _s = start(port, body).await;
+    let (mut c, _ep) = connect(port).await;
+    let (_, b) = ask(
+        &mut c,
+        "GET",
+        format!("https://localhost:{port}/"),
+        &[],
+        &[],
+    )
+    .await
+    .unwrap();
+    assert_eq!(b, b"seen");
+}
+
+/// Calls that go both ways, as in gRPC: the client says nothing until it has heard something.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_client_that_waits_for_the_answer_before_it_sends() {
+    let port = free_port();
+    let _s = start(port, "\trespond early").await;
+    let (mut c, _ep) = connect(port).await;
+    let r = http::Request::post(format!("https://localhost:{port}/"))
+        .body(())
+        .unwrap();
+    let talk = async {
+        let mut s = c.send_request(r).await.unwrap();
+        s.recv_response().await.unwrap().status()
+    };
+    let status = tokio::time::timeout(Duration::from_secs(5), talk).await;
+    assert_eq!(status.expect("an answer in time"), 200);
+}
+
+/// Clients that ask before they send a body hear that they may.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_upload_that_asks_first() {
+    let up = echo().await;
+    let port = free_port();
+    let _s = start(port, &format!("\treverse_proxy 127.0.0.1:{up}")).await;
+    let (mut c, _ep) = connect(port).await;
+    let r = http::Request::post(format!("https://localhost:{port}/"))
+        .header("expect", "100-continue")
+        .header("content-length", "5")
+        .body(())
+        .unwrap();
+    let talk = async {
+        let mut s = c.send_request(r).await.unwrap();
+        assert_eq!(s.recv_response().await.unwrap().status(), 100);
+        s.send_data(Bytes::from_static(b"hello")).await.unwrap();
+        s.finish().await.unwrap();
+        let r = s.recv_response().await.unwrap().status();
+        // all of it, and nothing waits for room that is there
+        while s.recv_data().await.unwrap().is_some() {}
+        r
+    };
+    let status = tokio::time::timeout(Duration::from_secs(5), talk).await;
+    assert_eq!(status.expect("an answer in time"), 200);
+}
+
+/// Nobody shows a certificate over QUIC, so a site that wants one does not answer there.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_site_for_certain_clients_stays_closed() {
+    let dir = tempfile::tempdir().unwrap();
+    let key = rcgen::KeyPair::generate().unwrap();
+    let mut p = rcgen::CertificateParams::new(vec![]).unwrap();
+    p.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
+    let ca = dir.path().join("ca.pem");
+    std::fs::write(&ca, p.self_signed(&key).unwrap().pem()).unwrap();
+    for mode in ["require_and_verify", "verify_if_given"] {
+        let port = free_port();
+        let _s = start(
+            port,
+            &format!(
+                "tls internal {{\nclient_auth {{\nmode {mode}\ntrust_pool file {}\n}}\n}}\nrespond secret",
+                ca.display()
+            ),
+        )
+        .await;
+        let (mut c, _ep) = connect(port).await;
+        let url = format!("https://localhost:{port}/");
+        let (r, b) = ask(&mut c, "GET", url, &[], &[]).await.unwrap();
+        assert_eq!(r.status(), 421);
+        assert!(!b.windows(6).any(|w| w == b"secret"));
+    }
+}
+
+/// Clients send frames that mean nothing, so that servers stay used to them. Many requests
+/// with one each are not an attack.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_busy_client_may_send_unknown_frames() {
+    let port = free_port();
+    let _s = start(port, "tls internal\nrespond ok").await;
+    let (c, _ep) = connect(port).await;
+    let all = (0..16).map(|_| {
+        let c = c.clone();
+        tokio::spawn(async move {
+            for _ in 0..150 {
+                // each clone sends one with its first request
+                let url = format!("https://localhost:{port}/");
+                let r = ask(&mut c.clone(), "GET", url, &[], &[]).await;
+                assert_eq!(r.unwrap().1, b"ok");
+            }
+        })
+    });
+    for t in all.collect::<Vec<_>>() {
+        t.await.unwrap();
     }
 }

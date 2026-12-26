@@ -4,6 +4,7 @@ use socket2::{Domain, Protocol, Socket, Type};
 use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::sync::LazyLock;
+use std::time::Duration;
 
 /// Socket option numbers differ on a few rare architectures, so steering stays off there.
 #[cfg(target_os = "linux")]
@@ -49,13 +50,12 @@ pub fn close_unused() {
 
 /// One listening socket per worker. On Linux each is its own SO_REUSEPORT socket so the
 /// kernel balances connections across workers (nginx `listen ... reuseport`). Elsewhere the
-/// workers share one socket. `shared`: the config listens on this port on another address
-/// too, which Linux allows only if both sockets say so. `steer`: give a connection to the
-/// worker on the CPU its packets arrive on.
+/// workers share one socket. One worker does the same, because a later config may listen on
+/// this port on another address too, which Linux allows only if both sockets say so. `steer`:
+/// give a connection to the worker on the CPU its packets arrive on.
 pub fn bind_group(
     addr: SocketAddr,
     n: usize,
-    shared: bool,
     steer: bool,
 ) -> std::io::Result<Vec<std::net::TcpListener>> {
     let mut out = Vec::with_capacity(n);
@@ -72,7 +72,7 @@ pub fn bind_group(
         }
         tracing::info!(%addr, count = out.len(), "inherited listener(s) from parent process");
     }
-    let reuseport = cfg!(target_os = "linux") && (n > 1 || shared);
+    let reuseport = cfg!(target_os = "linux");
     if out.is_empty() {
         out.push(bind_one(addr, reuseport)?);
     }
@@ -173,8 +173,21 @@ fn steer_by_cpu(first: &std::net::TcpListener, n: usize) {
     }
 }
 
+/// Whether `addr` is every address and the machine has only the old ones. The kernel says so
+/// when the socket is made, with `ipv6.disable=1`, or when it is bound.
+pub fn without_ipv6(addr: SocketAddr, e: &std::io::Error) -> bool {
+    addr.is_ipv6()
+        && addr.ip().is_unspecified()
+        && (e.kind() == std::io::ErrorKind::AddrNotAvailable
+            || e.raw_os_error() == Some(libc::EAFNOSUPPORT))
+}
+
 fn bind_one(addr: SocketAddr, reuseport: bool) -> std::io::Result<std::net::TcpListener> {
-    let sock = Socket::new(Domain::for_address(addr), Type::STREAM, Some(Protocol::TCP))?;
+    let v4 = SocketAddr::new(std::net::Ipv4Addr::UNSPECIFIED.into(), addr.port());
+    let sock = match Socket::new(Domain::for_address(addr), Type::STREAM, Some(Protocol::TCP)) {
+        Err(e) if without_ipv6(addr, &e) => return bind_one(v4, reuseport),
+        s => s?,
+    };
     sock.set_reuse_address(true)?;
     #[cfg(all(unix, not(target_os = "solaris"), not(target_os = "illumos")))]
     if reuseport {
@@ -188,17 +201,7 @@ fn bind_one(addr: SocketAddr, reuseport: bool) -> std::io::Result<std::net::TcpL
     sock.set_nonblocking(true)?;
     match sock.bind(&addr.into()) {
         Ok(()) => {}
-        Err(e)
-            if addr.is_ipv6()
-                && addr.ip().is_unspecified()
-                && e.kind() == std::io::ErrorKind::AddrNotAvailable =>
-        {
-            // host without IPv6: fall back to 0.0.0.0
-            return bind_one(
-                SocketAddr::new(std::net::Ipv4Addr::UNSPECIFIED.into(), addr.port()),
-                reuseport,
-            );
-        }
+        Err(e) if without_ipv6(addr, &e) => return bind_one(v4, reuseport),
         Err(e) => {
             let hint = if e.kind() == std::io::ErrorKind::PermissionDenied && addr.port() < 1024 {
                 " (ports below 1024 need root or CAP_NET_BIND_SERVICE; on Linux: sudo setcap cap_net_bind_service=+ep $(which nginr))"
@@ -230,5 +233,49 @@ pub fn set_cloexec(fd: i32, on: bool) {
             };
             libc::fcntl(fd, libc::F_SETFD, nf);
         }
+    }
+}
+
+/// A connection that says nothing for this long is asked whether it is still there.
+pub const PROBE_AFTER: Duration = Duration::from_secs(60);
+pub const PROBE_EVERY: Duration = Duration::from_secs(15);
+/// How many times without an answer. So a client that lost its network without a word is
+/// gone after two minutes. For one that is there it also keeps routers from forgetting a
+/// quiet WebSocket.
+pub const PROBES: u32 = 4;
+
+pub fn keep_alive<S: std::os::fd::AsFd>(s: &S) {
+    let k = socket2::TcpKeepalive::new()
+        .with_time(PROBE_AFTER)
+        .with_interval(PROBE_EVERY)
+        .with_retries(PROBES);
+    let _ = socket2::SockRef::from(s).set_tcp_keepalive(&k);
+}
+
+/// Linux hands all of it on from the listener, so there is nothing to do for a connection.
+/// Others, macOS for one, hand on only that it is wanted, and not when.
+pub fn accepted<S: std::os::fd::AsFd>(_s: &S) {
+    #[cfg(not(target_os = "linux"))]
+    keep_alive(_s);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn accepted_connections_notice_a_client_that_vanished() {
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        keep_alive(&l);
+        let _c = tokio::net::TcpStream::connect(l.local_addr().unwrap())
+            .await
+            .unwrap();
+        let (s, _) = l.accept().await.unwrap();
+        accepted(&s);
+        let s = socket2::SockRef::from(&s);
+        assert!(s.keepalive().unwrap());
+        assert_eq!(s.tcp_keepalive_time().unwrap(), PROBE_AFTER);
+        assert_eq!(s.tcp_keepalive_interval().unwrap(), PROBE_EVERY);
+        assert_eq!(s.tcp_keepalive_retries().unwrap(), PROBES);
     }
 }

@@ -966,6 +966,40 @@ async fn a_file_that_changed_is_not_sent_for_the_old_one() {
 }
 
 /// PHP is silent until it has the whole body, and how long that takes is up to the client.
+/// As curl and sync clients send what they do not know the size of. PHP wants to know it.
+#[tokio::test(flavor = "multi_thread")]
+async fn php_gets_a_long_upload_without_a_length() {
+    const PART: usize = 1 << 20;
+    let php = fpm(|p, b| {
+        let right = b.chunks(PART).enumerate();
+        let right = right.filter(|(i, c)| c.len() == PART && c.iter().all(|x| *x == *i as u8));
+        let told = p.contains(&format!("CONTENT_LENGTH={}\n", b.len()));
+        format!("X-A: b\r\n\r\nright {} {told}", right.count()).into_bytes()
+    })
+    .await;
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("index.php"), "x").unwrap();
+    let port = free_port();
+    let site = format!(
+        ":{port} {{\n\troot * {}\n\tphp_fastcgi 127.0.0.1:{php}\n}}\n",
+        dir.path().display()
+    );
+    let _s = start("", &site).await;
+    for parts in [3u8, 16, 40] {
+        let mut ask = b"POST / HTTP/1.1\r\nHost: a\r\nConnection: close\r\n\
+            Transfer-Encoding: chunked\r\n\r\n"
+            .to_vec();
+        for i in 0..parts {
+            ask.extend(format!("{PART:x}\r\n").as_bytes());
+            ask.extend(vec![i; PART]);
+            ask.extend(b"\r\n");
+        }
+        ask.extend(b"0\r\n\r\n");
+        let r = raw(port, &ask).await;
+        assert!(r.contains(&format!("right {parts} true")), "{parts}: {r}");
+    }
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn php_waits_for_a_slow_upload() {
     let php = fpm(|_, b| format!("X-A: b\r\n\r\ngot {}", b.len()).into_bytes()).await;
@@ -1282,5 +1316,380 @@ async fn directories_can_be_left_to_the_app() {
     assert!(ask(port, "GET", "/f.txt", "").await.ends_with("file"));
     for path in ["/assets", "/assets/", "/"] {
         assert!(ask(port, "GET", path, "").await.ends_with("app"), "{path}");
+    }
+}
+
+/// Browsers name the host in the address over HTTP/2 and HTTP/3, not in a field.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_host_of_http2_reaches_php_and_matchers() {
+    let php = fpm(|p, _| format!("X-A: b\r\n\r\n{p}").into_bytes()).await;
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("index.php"), "x").unwrap();
+    let (plain, tls) = (free_port(), free_port());
+    let site = format!(
+        "\t@h header Host localhost:*\n\theader @h X-Seen yes\n\troot * {}\n\tphp_fastcgi 127.0.0.1:{php}\n",
+        dir.path().display()
+    );
+    start(
+        &format!("\thttp_port {}\n\thttps_port {tls}\n\tservers {{\n\t\tprotocols h1 h2 h2c\n\t}}\n", free_port()),
+        &format!("http://localhost:{plain} {{\n{site}}}\nhttps://localhost:{tls} {{\n\ttls internal\n{site}}}\n"),
+    )
+    .await;
+    let mut cfg =
+        nginr::proxy::transport::tls_client_config(&nginr::proxy::transport::TransportCfg {
+            insecure: true,
+            ..Default::default()
+        })
+        .unwrap();
+    cfg.alpn_protocols = vec![b"h2".to_vec()];
+    let tcp = TcpStream::connect(("127.0.0.1", tls)).await.unwrap();
+    let name = rustls::pki_types::ServerName::try_from("localhost").unwrap();
+    let tcp = tokio_rustls::TlsConnector::from(Arc::new(cfg))
+        .connect(name, tcp)
+        .await
+        .unwrap();
+    php_host(tcp, format!("https://localhost:{tls}")).await;
+    let tcp = TcpStream::connect(("127.0.0.1", plain)).await.unwrap();
+    php_host(tcp, format!("http://localhost:{plain}")).await;
+}
+
+async fn php_host<S>(io: S, base: String)
+where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
+{
+    let (mut c, conn) = h2::client::handshake(io).await.unwrap();
+    tokio::spawn(conn);
+    let r = http::Request::get(format!("{base}/a?")).body(()).unwrap();
+    let r = c.send_request(r, true).unwrap().0.await.unwrap();
+    assert!(r.headers().contains_key("x-seen"), "{base}");
+    let mut body = r.into_body();
+    let mut all = Vec::new();
+    while let Some(b) = body.data().await {
+        all.extend(b.unwrap());
+    }
+    let all = String::from_utf8(all).unwrap();
+    let host = base.split_once("//").unwrap().1;
+    assert!(
+        all.contains(&format!("HTTP_HOST={host}\n")),
+        "{base}: {all}"
+    );
+    assert_eq!(all.matches("HTTP_HOST=").count(), 1);
+}
+
+/// A converted nginx config runs the same scripts as before, and never sends one as text.
+#[tokio::test(flavor = "multi_thread")]
+async fn php_from_an_nginx_config() {
+    let php = fpm(|p, _| {
+        let name = p.lines().find(|l| l.starts_with("SCRIPT_NAME="));
+        format!("X-A: b\r\n\r\nran {}", name.unwrap_or("?")).into_bytes()
+    })
+    .await;
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::create_dir(dir.path().join("sub")).unwrap();
+    for f in ["index.php", "other.php", "sub/index.php", "a.css"] {
+        std::fs::write(dir.path().join(f), "source").unwrap();
+    }
+    let any = "location / { try_files $uri $uri/ /index.php?$args; }
+               location ~ \\.php$ { add_header X-A 1; fastcgi_pass PHP; }";
+    let one = "location / { try_files $uri /index.php$is_args$args; }
+               location ~ ^/index\\.php(/|$) { fastcgi_pass PHP; internal; }";
+    let last = "location / { rewrite ^/(.+)$ /index.php last; }
+                location ~ \\.php$ { client_max_body_size 5m; fastcgi_pass PHP; }";
+    for (site, asks) in [
+        (
+            any,
+            vec![
+                ("/", "ran SCRIPT_NAME=/index.php"),
+                ("/none?a=b", "ran SCRIPT_NAME=/index.php"),
+                ("/other.php", "ran SCRIPT_NAME=/other.php"),
+                ("/sub/", "ran SCRIPT_NAME=/sub/index.php"),
+                ("/sub", "ran SCRIPT_NAME=/sub/index.php"),
+                ("/a.css", "source"),
+            ],
+        ),
+        (
+            one,
+            vec![
+                ("/", "ran SCRIPT_NAME=/index.php"),
+                ("/none", "ran SCRIPT_NAME=/index.php"),
+                ("/other.php", ""),
+                ("/a.css", "source"),
+            ],
+        ),
+        (last, vec![("/some/page", "ran SCRIPT_NAME=/index.php")]),
+    ] {
+        let port = free_port();
+        let conf = format!(
+            "server {{ listen {port}; root {}; index index.php index.html; {} }}",
+            dir.path().display(),
+            site.replace("PHP", &format!("127.0.0.1:{php}"))
+        );
+        let c = nginr::nginx_import::convert(&conf).unwrap();
+        start("", &c.nginrfile).await;
+        for (path, want) in asks {
+            let r = reqwest::get(format!("http://127.0.0.1:{port}{path}"))
+                .await
+                .unwrap();
+            let body = r.text().await.unwrap();
+            assert_eq!(body.trim(), want, "{path}\n{}", c.nginrfile);
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn addresses_from_an_nginx_config() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("a.txt"), "a").unwrap();
+    let root = dir.path().display();
+    let port = free_port();
+    let conf = format!(
+        "server {{ listen {port}; root {root}; add_header X-F outer;
+           rewrite ^/old/(.*)$ /new/$1 permanent; rewrite ^/in/(.*)$ /now/$1 last;
+           location /now/ {{ return 200 $uri; }}
+           location = /robots.txt {{ alias {root}/a.txt; }}
+           location ~ ^/f/(.*)$ {{ alias {root}/$1; add_header X-F inner; }}
+           location /app {{ try_files /a.txt =404; }}
+           add_header Link one; add_header Link two; }}"
+    );
+    let c = nginr::nginx_import::convert(&conf).unwrap();
+    start("", &c.nginrfile).await;
+    let ask = |p: &'static str| get(port, p, "");
+    let r = ask("/old/x/y").await.to_lowercase();
+    assert!(
+        r.contains(" 301 ") && r.contains("location: /new/x/y"),
+        "{r}\n{}",
+        c.nginrfile
+    );
+    assert!(ask("/in/x").await.ends_with("/now/x"));
+    assert!(ask("/robots.txt").await.ends_with("\r\n\r\na"));
+    let r = ask("/f/a.txt").await.to_lowercase();
+    assert!(r.contains("x-f: inner") && !r.contains("outer"), "{r}");
+    let r = ask("/app/x").await.to_lowercase();
+    assert!(r.contains("x-f: outer") && r.ends_with("\r\n\r\na"), "{r}");
+    assert!(r.contains("link: one") && r.contains("link: two"), "{r}");
+}
+
+/// What a Caddyfile says has to mean the same here.
+#[tokio::test(flavor = "multi_thread")]
+async fn rules_from_a_caddyfile() {
+    let port = free_port();
+    start(
+        "",
+        &format!(
+            ":{port} {{
+	@adm {{
+		path /adm/*
+		path /root/*
+		method GET
+		method POST
+	}}
+	@out not {{
+		path /out /adm/* /root/* /q /none /h
+	}}
+	@q query a=1 b=2
+	@h {{
+		path /h
+		header !X-Key
+	}}
+	respond ok 200
+	respond @adm adm 403
+	respond @out out 403
+	respond @q q
+	respond @h h
+}}
+"
+        ),
+    )
+    .await;
+    for (path, want) in [
+        ("/adm/x", "adm"),
+        ("/root/x", "adm"),
+        ("/else", "out"),
+        ("/out", "ok"),
+        ("/q?a=1&b=2", "q"),
+        ("/q?a=1", "ok"),
+        ("/h", "h"),
+    ] {
+        let r = reqwest::get(format!("http://127.0.0.1:{port}{path}"));
+        assert_eq!(r.await.unwrap().text().await.unwrap(), want, "{path}");
+    }
+    let port = free_port();
+    start(
+        "",
+        &format!(":{port} {{\n\tallow 10.0.0.0/8\n\trespond in\n}}\n"),
+    )
+    .await;
+    let r = reqwest::get(format!("http://127.0.0.1:{port}/"));
+    assert_eq!(r.await.unwrap().status(), 403);
+}
+
+/// The order of a Caddyfile, and the ways to write one that people use.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_caddyfile_means_the_same() {
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path();
+    for (f, text) in [
+        ("site/f.txt", "site"),
+        ("site/dl/f.txt", "wrong"),
+        ("site/sub/x.txt", "hidden"),
+        ("dl/dl/f.txt", "dl"),
+        ("inc/a/x.conf", "header X-A a"),
+        ("inc/b/x.conf", "header X-B b"),
+        ("inc/b/.x.conf.swp", "nonsense {"),
+    ] {
+        std::fs::create_dir_all(d.join(f).parent().unwrap()).unwrap();
+        std::fs::write(d.join(f), text).unwrap();
+    }
+    let up = echo().await;
+    let (p, q, with) = (free_port(), free_port(), free_port());
+    let d = d.display();
+    let src = format!(
+        r#"(sn) {{
+	header X-S {{args[1]}}
+	@{{args[0]}} path {{args[2:]}}
+	{{block}}
+}}
+http://other.test:{p},
+http://site.test:{p} {{
+	import {d}/inc/*/?.conf
+	import sn some 1 /s1 /s2 {{
+		respond @some block
+	}}
+	{{$NGINR_T_LINES:header X-E e}}
+	{{$NGINR_T_NOTHING}}
+	root * {d}/site
+	root /dl/* {d}/dl
+	vars v general
+	vars /v* v longer
+	rewrite /r1 /r2
+	rewrite /r2 /r3
+	@one path /two/*
+	@both path /two/b/* /zzz/*
+	handle @one {{
+		respond one
+	}}
+	handle @both {{
+		respond both
+	}}
+	respond /r* {{path}}
+	respond /v* {{vars.v}}
+	respond /a%20b spaced
+	respond /text <<END
+		  <p>
+		END 203
+	@num path_regexp ^/num/(\d+)$
+	respond @num "{{re.1}} {{re.num.1}}"
+	respond /x/* "{{file.base}} {{file.ext}} {{path.1}}"
+	redir /old /new permanent
+	error /err boom 403
+	handle_errors {{
+		respond "{{err.status_code}} {{err.status_text}} {{err.message}}"
+	}}
+	file_server {{
+		hide sub/*
+	}}
+}}
+http://site.test:{q} {{
+	php_fastcgi 127.0.0.1:1
+	reverse_proxy /app/* 127.0.0.1:{up}
+}}
+:{with} {{
+	@near remote_ip {{$NGINR_T_NETS:10.0.0.0/8 127.0.0.1/32}}
+	respond @near near
+}}
+"#
+    );
+    start("", &src).await;
+    let r = get(p, "/f.txt", "").await.to_lowercase();
+    for h in ["x-a: a", "x-b: b", "x-s: 1", "x-e: e"] {
+        assert!(r.contains(h), "{h}\n{r}");
+    }
+    for (path, want) in [
+        ("/f.txt", "\r\nsite"),
+        ("/dl/f.txt", "\r\ndl"),
+        ("/s2", "\r\nblock"),
+        ("/r1", "\r\n/r2"),
+        ("/two/b/c", "\r\none"),
+        ("/v", "\r\nlonger"),
+        ("/a%20b", "\r\nspaced"),
+        ("/text", "\r\n  <p>"),
+        ("/num/42", "\r\n42 42"),
+        ("/x/y/a.tar.gz", "\r\na.tar .gz y"),
+        ("/err", "\r\n403 Forbidden boom"),
+    ] {
+        let r = get(p, path, "").await;
+        assert!(r.ends_with(want), "{path}\n{r}");
+    }
+    assert!(get(p, "/text", "").await.contains(" 203 "));
+    assert!(get(p, "/old", "").await.contains(" 301 "));
+    assert!(!get(p, "/sub/x.txt", "").await.contains("hidden"));
+    assert!(get(with, "/", "").await.ends_with("near"));
+    assert!(get(q, "/app/x", "").await.contains(" 200 "));
+}
+
+/// `example.com, :80` answers to every name, and what is sent to HTTPS keeps its method.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_name_and_all_others() {
+    let (p, http, https) = (free_port(), free_port(), free_port());
+    start(
+        &format!("http_port {http}\nhttps_port {https}\n"),
+        &format!(
+            "http://one.test:{p}, http://:{p} {{\n\trespond one\n}}
+http://two.test:{p} {{\n\trespond two\n}}
+site.test {{\n\ttls internal\n\trespond ok\n}}\n"
+        ),
+    )
+    .await;
+    let ask = async |host: &str| {
+        let r = format!("GET / HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n\r\n");
+        raw(p, r.as_bytes()).await
+    };
+    assert!(ask("one.test").await.ends_with("one"));
+    assert!(ask("two.test").await.ends_with("two"));
+    assert!(ask("other.test").await.ends_with("one"));
+    let r = get(http, "/x", "").await;
+    assert!(
+        r.contains(" 308 ") && r.contains(&format!("https://site.test:{https}/x")),
+        "{r}"
+    );
+}
+
+/// `systemctl reload` works without the admin API, and finds one that listens elsewhere.
+#[tokio::test(flavor = "multi_thread")]
+async fn reload_from_the_command_line() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("Nginrfile");
+    let (port, admin) = (free_port(), free_port());
+    for how in ["off".to_string(), format!("127.0.0.1:{admin}")] {
+        let write = |text: &str| {
+            let head = format!(
+                "{{\n\tadmin {how}\n\tstorage {}\n}}\n",
+                dir.path().display()
+            );
+            std::fs::write(&file, format!("{head}:{port} {{\n\t{text}\n}}\n")).unwrap();
+        };
+        write("respond old");
+        let mut proc = spawn(&file);
+        up(port).await;
+        let pid = proc.id().unwrap().to_string();
+        let reload = || {
+            let mut c = std::process::Command::new(env!("CARGO_BIN_EXE_nginr"));
+            c.args(["reload", "--config"]).arg(&file);
+            if how == "off" {
+                c.env("MAINPID", &pid);
+            }
+            c.output().unwrap()
+        };
+        write("respond new");
+        let o = reload();
+        assert!(o.status.success(), "{how} {o:?}");
+        until("the new config", async || {
+            get(port, "/", "").await.ends_with("new")
+        })
+        .await;
+        write("nonsense");
+        assert!(!reload().status.success(), "{how}");
+        assert!(get(port, "/", "").await.ends_with("new"));
+        proc.kill().await.unwrap();
     }
 }

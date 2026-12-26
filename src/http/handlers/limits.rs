@@ -28,12 +28,14 @@ struct Rule {
 /// admits only 10/8, `deny 10.0.0.5` + `allow 10.0.0.0/8` + `deny all` admits the rest of
 /// it. A nested block adds its own rules to those around it, it never lifts them.
 pub struct Access {
+    /// There is no `deny`, so the rules are meant for those they let in.
+    only: bool,
     rules: Vec<Rule>,
     by_country: bool,
 }
 
 impl Access {
-    pub fn build(nodes: &[(Option<Arc<MatcherSet>>, Node)]) -> Result<Access, String> {
+    pub fn build(nodes: &[(Option<Arc<MatcherSet>>, Node)], only: bool) -> Result<Access, String> {
         let mut rules = Vec::new();
         for (matcher, n) in nodes {
             let usage = || {
@@ -75,7 +77,11 @@ impl Access {
             });
         }
         let by_country = rules.iter().any(|r| r.countries.asks());
-        Ok(Access { rules, by_country })
+        Ok(Access {
+            rules,
+            only,
+            by_country,
+        })
     }
 
     /// Whether the rules let `ip` in. `asked` says if a rule's matcher fits.
@@ -85,6 +91,7 @@ impl Access {
         geo: Option<&Geo>,
         mut asked: impl FnMut(&MatcherSet) -> bool,
     ) -> bool {
+        let mut meant = false;
         // looked up once, and only if a rule needs it
         let mut place = None;
         for r in &self.rules {
@@ -94,11 +101,14 @@ impl Access {
                     let at = || geo.map_or(Place::Nowhere, |g| g.place(ip));
                     r.countries.contain(*place.get_or_insert_with(at))
                 };
-            if hit && r.matcher.as_deref().is_none_or(&mut asked) {
-                return r.allow;
+            if (hit || self.only) && r.matcher.as_deref().is_none_or(&mut asked) {
+                if hit {
+                    return r.allow;
+                }
+                meant = true;
             }
         }
-        true
+        !meant
     }
 }
 
@@ -144,12 +154,16 @@ pub struct RequestBody {
 impl RequestBody {
     pub fn build(n: &Node) -> Result<RequestBody, String> {
         let mut max = None;
-        if let Some(a) = n.args.first() {
-            max = crate::util::parse_size(a);
+        if !n.args.is_empty() {
+            let own = Node {
+                block: None,
+                ..n.clone()
+            };
+            max = Some(own.size()?);
         }
         for c in n.children() {
             if c.name == "max_size" {
-                max = c.args.first().and_then(|v| crate::util::parse_size(v));
+                max = Some(c.size()?);
             } else {
                 return Err(format!(
                     "{}: unknown request_body option '{}'",
@@ -187,13 +201,16 @@ impl Handler for RequestBody {
 }
 
 /// `rate_limit [<matcher>] <N>r/<s|m|h> [burst <B>] { key <template> }`
-/// Sliding-window per key (default key: client IP). Responds 429 with Retry-After.
+/// Per key (default key: client IP). `N + B` requests may come at once, and the room for them
+/// comes back at the rate. Responds 429 with Retry-After.
 pub struct RateLimit {
     rate: Arc<Rate>,
-    limit: f64,
+    /// How long until there is room for one more.
+    pace: Duration,
+    /// How many may come at once.
+    size: f64,
     /// None: the client address, IPv6 by /64.
     key: Option<Template>,
-    window: Duration,
 }
 
 /// What one client is counted by. An IPv6 customer owns a whole /64 and can change
@@ -208,6 +225,9 @@ pub fn client_key(ip: IpAddr) -> u128 {
 pub fn parse_rate(s: &str) -> Option<(f64, Duration)> {
     let (n, per) = s.split_once('/')?;
     let n: f64 = n.trim_end_matches('r').parse().ok()?;
+    if !n.is_finite() || n <= 0.0 {
+        return None;
+    }
     let window = match per {
         "s" | "sec" | "second" => Duration::from_secs(1),
         "m" | "min" | "minute" => Duration::from_secs(60),
@@ -258,9 +278,10 @@ impl RateLimit {
         })?;
         Ok(RateLimit {
             rate: Rate::shared(b.name(n), window),
-            limit: limit + burst,
+            pace: Duration::try_from_secs_f64(window.as_secs_f64() / limit)
+                .unwrap_or(Duration::MAX),
+            size: limit + burst,
             key,
-            window,
         })
     }
 }
@@ -272,14 +293,14 @@ impl Handler for RateLimit {
         ctx: &'a mut Ctx,
         next: Next<'a>,
     ) -> BoxFut<'a, HandlerResult> {
-        let est = match &self.key {
-            Some(k) => self.rate.observe(&k.render(&req, ctx), 1),
-            None => self.rate.observe(&client_key(ctx.client), 1),
+        let r = match &self.key {
+            Some(k) => (self.rate).take(&k.render(&req, ctx), self.pace, self.size),
+            None => (self.rate).take(&client_key(ctx.client), self.pace, self.size),
         };
-        if est > self.limit {
+        if let Err(wait) = r {
             crate::metrics::RATE_LIMITED.inc();
             let mut r = error_response(StatusCode::TOO_MANY_REQUESTS);
-            let secs = self.window.as_secs().max(1);
+            let secs = wait.as_secs() + 1;
             if let Ok(v) = HeaderValue::from_str(&secs.to_string()) {
                 r.headers_mut().insert(header::RETRY_AFTER, v);
             }

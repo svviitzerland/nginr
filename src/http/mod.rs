@@ -85,9 +85,17 @@ pub struct Ctx {
     pub upstream: Option<std::sync::Arc<str>>,
     pub cache_status: Option<&'static str>,
     pub user: Option<String>,
+    /// The certificate of the client, if the site asks for one.
+    pub peer: Option<std::sync::Arc<crate::tls::client_auth::Peer>>,
     /// The answer depends on who asks: a `cache` around the handler that said so must not
     /// keep it.
     pub private: bool,
+    /// The `location` the request is in.
+    pub location: Option<(std::sync::Arc<route::Selector>, usize)>,
+    /// The request, on its way to another `location`.
+    pub moved: Option<Box<Req>>,
+    /// What the answer has from `header` directives already, see [`handlers::headers::Names`].
+    pub decided: u64,
     /// Where to look up countries.
     pub geo: Option<std::sync::Arc<crate::geoip::Geo>>,
 }
@@ -108,7 +116,11 @@ impl Ctx {
             upstream: None,
             cache_status: None,
             user: None,
+            peer: None,
             private: false,
+            location: None,
+            moved: None,
+            decided: 0,
             geo: None,
         }
     }
@@ -316,9 +328,18 @@ pub fn request_host(req: &Req) -> String {
     let raw = req.headers().get(http::header::HOST);
     let raw = raw.and_then(|h| h.to_str().ok());
     let raw = raw.or_else(|| req.uri().authority().map(|a| a.as_str()));
-    let host = strip_port(raw.unwrap_or_default());
-    // `example.com.` is the same name written in full
+    whole_name(strip_port(raw.unwrap_or_default()))
+}
+
+/// `example.com.` is the same name written in full.
+fn whole_name(host: &str) -> String {
     host.strip_suffix('.').unwrap_or(host).to_ascii_lowercase()
+}
+
+/// The name in a `Host` field, if it is a valid one.
+pub fn host_name(field: &str) -> Option<String> {
+    let host = strip_port(field);
+    valid_host(host.as_bytes()).then(|| whole_name(host))
 }
 
 /// Whether a host name (without port) is one a client may send. It ends up in file paths,
@@ -345,17 +366,13 @@ pub fn valid_host(host: &[u8]) -> bool {
     true
 }
 
-/// The same for a request: at most one Host field, and a valid one.
-pub fn host_ok<B>(req: &http::Request<B>) -> bool {
-    let mut fields = req.headers().get_all(http::header::HOST).iter();
-    let raw = match fields.next() {
-        Some(h) => match h.to_str() {
-            Ok(h) => h,
-            Err(_) => return false,
-        },
-        None => req.uri().authority().map_or("", |a| a.as_str()),
-    };
-    fields.next().is_none() && valid_host(strip_port(raw).as_bytes())
+/// Whether two addresses name the same host. The port says nothing about which site is meant,
+/// and proxies in front may leave it out of one of them.
+pub fn same_host(a: &[u8], b: &[u8]) -> bool {
+    fn bare(h: &[u8]) -> &[u8] {
+        std::str::from_utf8(h).map_or(h, |h| strip_port(h).as_bytes())
+    }
+    bare(a).eq_ignore_ascii_case(bare(b))
 }
 
 /// Whether one line of `If-Match` or, with `weak`, of `If-None-Match` names this entity
@@ -465,13 +482,14 @@ pub fn encode_path(path: &str) -> String {
 
 /// Replace the path (keeping the query) of a request URI.
 pub fn set_path(req: &mut Req, new_path: &str, new_query: Option<&str>) {
-    let q = match new_query {
-        Some(q) => Some(q.to_string()),
-        None => req.uri().query().map(|q| q.to_string()),
-    };
-    let pq = match q {
-        Some(q) if !q.is_empty() => format!("{new_path}?{q}"),
-        _ => new_path.to_string(),
+    let pq = match new_query {
+        Some("") => new_path.to_string(),
+        Some(q) => format!("{new_path}?{q}"),
+        // as it came, also a `?` with nothing after it
+        None => match req.uri().query() {
+            Some(q) => format!("{new_path}?{q}"),
+            None => new_path.to_string(),
+        },
     };
     let mut parts = req.uri().clone().into_parts();
     let p = pq.parse().or_else(|_| {

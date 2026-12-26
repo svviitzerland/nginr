@@ -68,6 +68,14 @@ fn wall() -> u64 {
         .map_or(0, |d| d.as_secs())
 }
 
+/// When the file was written. The clock may be wrong for a moment after a start, but it is at
+/// least this late, or a ban of an hour would become one of years.
+fn written(file: &Path) -> u64 {
+    let t = std::fs::metadata(file).and_then(|m| m.modified());
+    let t = t.ok().and_then(|t| t.duration_since(UNIX_EPOCH).ok());
+    t.map_or(0, |d| d.as_secs())
+}
+
 /// Read the bans an earlier process left behind.
 pub fn restore(storage: &Path) {
     let file = storage.join("bans.json");
@@ -82,7 +90,7 @@ pub fn restore(storage: &Path) {
             return;
         }
     };
-    let (now, wall) = (now_ms(), wall());
+    let (now, wall) = (now_ms(), wall().max(written(&file)));
     let mut n = 0;
     for (ip, until) in old.into_iter().filter(|(_, u)| *u > wall) {
         let key = client_key(ip);

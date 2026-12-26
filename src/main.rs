@@ -1,5 +1,6 @@
 use clap::{Parser, Subcommand};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 mod cli;
@@ -52,8 +53,9 @@ enum Cmd {
     Reload {
         #[arg(short, long, env = "NGINR_CONFIG")]
         config: Option<PathBuf>,
-        #[arg(long, default_value = "localhost:2019")]
-        address: String,
+        /// Where the admin API is, if not where the config says
+        #[arg(long)]
+        address: Option<String>,
     },
     /// Gracefully stop a running server via the admin API
     Stop {
@@ -191,6 +193,31 @@ fn init_logging(debug: bool, json: bool) {
     }
 }
 
+/// A shell often allows 1024 open files, and each connection is one. The limit up to which a
+/// process may help itself is usually much higher.
+#[cfg(unix)]
+fn raise_file_limit() {
+    const ENOUGH: libc::rlim_t = 1 << 20;
+    let mut l = libc::rlimit {
+        rlim_cur: 0,
+        rlim_max: 0,
+    };
+    // SAFETY: the kernel reads and fills the struct, which lives on this stack frame.
+    unsafe {
+        if libc::getrlimit(libc::RLIMIT_NOFILE, &mut l) != 0 {
+            return;
+        }
+        let had = l.rlim_cur;
+        // macOS says "no limit" and then refuses more than `kern.maxfilesperproc`
+        for want in [ENOUGH, 65_536, 10_240] {
+            l.rlim_cur = want.min(l.rlim_max);
+            if l.rlim_cur <= had || libc::setrlimit(libc::RLIMIT_NOFILE, &l) == 0 {
+                return;
+            }
+        }
+    }
+}
+
 fn main() {
     nginr::init_crypto();
     let cli = Cli::parse();
@@ -207,7 +234,13 @@ fn main() {
                 );
                 std::process::exit(2);
             };
-            match nginr::config::build::load_file(&path) {
+            #[cfg(unix)]
+            raise_file_limit();
+            let starting = &nginr::saved::STARTING;
+            starting.store(true, Ordering::Relaxed);
+            let rt = nginr::config::build::load_file(&path);
+            starting.store(false, Ordering::Relaxed);
+            match rt {
                 Ok(rt) => run(rt, Some(path), watch, log_format == "json"),
                 Err(e) => {
                     eprintln!("config error: {e}");
@@ -220,6 +253,7 @@ fn main() {
                 eprintln!("no config file found");
                 std::process::exit(2);
             };
+            nginr::logging::CHECKING.store(true, Ordering::Relaxed);
             match nginr::config::build::load_file(&path) {
                 Ok(rt) => {
                     let sites: usize = rt.doc.sites.len();
@@ -291,7 +325,7 @@ fn main() {
                 std::process::exit(2);
             };
             match std::fs::read_to_string(&path) {
-                Ok(src) => admin_call(&address, "POST", "/load", Some(src)),
+                Ok(src) => reload(&path, address.as_deref(), src),
                 Err(e) => {
                     eprintln!("reading {}: {e}", path.display());
                     1
@@ -353,6 +387,10 @@ fn main() {
                     s.trim_end_matches(['\n', '\r']).to_string()
                 }
             };
+            if pw.is_empty() {
+                eprintln!("the password is empty");
+                std::process::exit(1);
+            }
             match bcrypt::hash(pw, cost) {
                 Ok(h) => {
                     println!("{h}");
@@ -436,7 +474,8 @@ fn adapt(nginx: &Path, out: Option<&Path>) -> i32 {
             return 1;
         }
     };
-    match nginr::nginx_import::convert(&src) {
+    let base = nginx.parent().filter(|d| !d.as_os_str().is_empty());
+    match nginr::nginx_import::convert_in(&src, Some(base.unwrap_or(Path::new(".")))) {
         Ok(c) => {
             for w in &c.warnings {
                 eprintln!("warning: {w}");
@@ -519,6 +558,9 @@ fn run(
         // access log lines still in memory reach their files before the process ends
         nginr::logging::drain(Duration::from_secs(5));
         tracing::info!("stopped");
+        #[cfg(unix)]
+        return server.exit_code();
+        #[cfg(not(unix))]
         0
     })
 }
@@ -535,6 +577,67 @@ async fn watch_file(server: std::sync::Arc<nginr::server::Server>, path: PathBuf
             if let Err(e) = server.reload_from_file().await {
                 tracing::error!("reload failed, keeping current config: {e}");
             }
+        }
+    }
+}
+
+/// Hand the config to the running server. Where that listens is in the config itself. If its
+/// admin API is off, systemd has said which process it is, and a signal does it too.
+fn reload(path: &std::path::Path, address: Option<&str>, src: String) -> i32 {
+    const USUAL: &str = "localhost:2019";
+    let mut ask = vec![address.unwrap_or(USUAL).to_string()];
+    let mut off = false;
+    if address.is_none()
+        && let Ok(doc) = nginr::config::parser::parse_file(path)
+        && let Some(n) = doc.global.iter().find(|n| n.name == "admin")
+        && let Some(a) = n.args.first()
+    {
+        off = a == "off";
+        if !off && *a != USUAL {
+            ask.insert(0, a.clone());
+        }
+    }
+    let main: Option<i32> = std::env::var("MAINPID").ok().and_then(|p| p.parse().ok());
+    let main = main.filter(|p| *p > 1);
+    if !(off && main.is_some()) {
+        let mut last = String::new();
+        for a in &ask {
+            match cli::admin(a, "POST", "/load", &src) {
+                Err(e) if e.starts_with(cli::UNREACHABLE) => last = e,
+                Err(e) => {
+                    eprintln!("{e}");
+                    return 1;
+                }
+                Ok(text) => {
+                    println!("{text}");
+                    return 0;
+                }
+            }
+        }
+        if main.is_none() {
+            eprintln!("{last}");
+            if off {
+                eprintln!("The config turns the admin API off. Send SIGHUP to the server instead");
+            }
+            return 1;
+        }
+    }
+    // the server only logs what is wrong with it, so look first
+    nginr::logging::CHECKING.store(true, Ordering::Relaxed);
+    if let Err(e) = nginr::config::build::load_file(path) {
+        eprintln!("{e}");
+        return 1;
+    }
+    let pid = main.unwrap_or_default();
+    // SAFETY: a plain signal to the process systemd named.
+    match unsafe { libc::kill(pid, libc::SIGHUP) } {
+        0 => {
+            println!("asked process {pid} to reload");
+            0
+        }
+        _ => {
+            eprintln!("process {pid}: {}", std::io::Error::last_os_error());
+            1
         }
     }
 }

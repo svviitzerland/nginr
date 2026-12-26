@@ -63,9 +63,23 @@ impl Inner {
     }
 }
 
+/// The configuration is only looked at. A log made now would belong to whoever looks, root for
+/// example, and the server could not write to it later.
+pub static CHECKING: AtomicBool = AtomicBool::new(false);
+
+fn could_open(p: &Path) -> std::io::Result<()> {
+    match std::fs::OpenOptions::new().append(true).open(p) {
+        // it and its folder are made at the start
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        r => r.map(|_| ()),
+    }
+}
+
 pub struct AccessLog {
     inner: Arc<Inner>,
     format: Format,
+    /// Lines with a lower status are left out, see `level`.
+    from: u16,
 }
 
 /// Writer threads that have not finished, and the logs they serve. A writer outlives its
@@ -186,12 +200,16 @@ impl Roll {
 struct LogFile {
     path: PathBuf,
     file: std::fs::File,
+    /// The mode of the folder it is in.
+    folder: Option<u32>,
     size: u64,
     looked: Instant,
     /// When old files were last looked for.
     swept: Option<Instant>,
     /// The path leads elsewhere and could not be opened again: what is there is not ours.
     lost: bool,
+    /// The last lines could not be written.
+    failing: bool,
 }
 
 static FILES: Mutex<Vec<(PathBuf, std::sync::Weak<Mutex<LogFile>>)>> = Mutex::new(Vec::new());
@@ -208,6 +226,7 @@ impl LogFile {
     /// configuration that is turned down in the end must not have changed it, and the file
     /// may be locked by a write that waits for a slow reader.
     fn shared(path: &Path, roll: Option<Roll>) -> std::io::Result<FileSink> {
+        use std::os::unix::fs::MetadataExt;
         if let Some(parent) = path.parent() {
             let _ = std::fs::create_dir_all(parent);
         }
@@ -227,11 +246,13 @@ impl LogFile {
         }
         let f = Arc::new(Mutex::new(LogFile {
             size: file.metadata()?.len(),
+            folder: path.parent().and_then(|d| Some(d.metadata().ok()?.mode())),
             path: path.clone(),
             file,
             looked: Instant::now(),
             swept: None,
             lost: false,
+            failing: false,
         }));
         files.push((path, Arc::downgrade(&f)));
         Ok(FileSink { file: f, roll })
@@ -269,9 +290,18 @@ impl LogFile {
     /// Open the path again. A file that is not there gets the owner and the mode of the one
     /// before it: who could not read that one can not read this one.
     fn again(&self) -> std::io::Result<std::fs::File> {
-        use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt, fchown};
+        use std::os::unix::fs::{
+            DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt, fchown,
+        };
         let old = self.file.metadata()?;
         let mode = old.mode() & 0o777;
+        if let Some(d) = self.path.parent().filter(|d| !d.exists()) {
+            let mut new = std::fs::DirBuilder::new();
+            if let Some(m) = self.folder {
+                new.mode(m & 0o777);
+            }
+            let _ = new.recursive(true).create(d);
+        }
         let made = std::fs::OpenOptions::new()
             .create_new(true)
             .append(true)
@@ -340,6 +370,7 @@ impl LogFile {
         }
         if let Some(roll) = roll
             && !self.lost
+            && !self.failing
             && self.size > 0
             && self.size + lines.len() as u64 > roll.size
             && let Err(e) = self.turn_over(roll)
@@ -348,8 +379,20 @@ impl LogFile {
             // not again for every batch
             self.size = 0;
         }
-        self.size += lines.len() as u64;
-        self.file.write_all(lines)
+        let r = self.file.write_all(lines);
+        match &r {
+            Ok(()) => {
+                self.size += lines.len() as u64;
+                if std::mem::take(&mut self.failing) {
+                    tracing::info!("{} takes lines again", self.path.display());
+                }
+            }
+            Err(e) if !std::mem::replace(&mut self.failing, true) => {
+                tracing::error!("lines for {} are lost: {e}", self.path.display());
+            }
+            Err(_) => {}
+        }
+        r
     }
 }
 
@@ -383,6 +426,7 @@ impl AccessLog {
         let mut path = None;
         let mut format = Format::Json;
         let mut roll = None;
+        let mut from = 0;
         for c in n.children() {
             match c.name.as_str() {
                 "output" => {
@@ -405,7 +449,20 @@ impl AccessLog {
                         Some(o) => return Err(format!("{}: unknown log format '{o}'", c.loc())),
                     }
                 }
-                "level" => {}
+                "level" => {
+                    let l = c.args.first().map(|l| l.to_ascii_lowercase());
+                    from = match l.as_deref() {
+                        Some("debug" | "info") => 0,
+                        // as in Caddy: a failure of the server is an error, all else is not
+                        Some("warn" | "error") => 500,
+                        _ => {
+                            return Err(format!(
+                                "{}: level is debug, info, warn or error",
+                                c.loc()
+                            ));
+                        }
+                    }
+                }
                 o => return Err(format!("{}: unknown log option '{o}'", c.loc())),
             }
         }
@@ -413,6 +470,10 @@ impl AccessLog {
             ("stdout", _) => Box::new(std::io::stdout()),
             ("stderr", _) => Box::new(std::io::stderr()),
             ("discard", _) => Box::new(std::io::sink()),
+            ("file", Some(p)) if CHECKING.load(Ordering::Relaxed) => {
+                could_open(Path::new(p)).map_err(|e| format!("{}: log {p}: {e}", n.loc()))?;
+                Box::new(std::io::sink())
+            }
             ("file", Some(p)) => {
                 let f = LogFile::shared(Path::new(p), roll)
                     .map_err(|e| format!("{}: opening log {p}: {e}", n.loc()))?;
@@ -495,7 +556,11 @@ impl AccessLog {
         let mut logs = LOGS.lock();
         logs.retain(|l| l.strong_count() > 0);
         logs.push(Arc::downgrade(&inner));
-        Ok(AccessLog { inner, format })
+        Ok(AccessLog {
+            inner,
+            format,
+            from,
+        })
     }
 
     /// Queue one finished line. Never blocks on the disk.
@@ -516,6 +581,9 @@ impl AccessLog {
     }
 
     pub fn write(&self, r: &Record) {
+        if r.status < self.from {
+            return;
+        }
         LINE.with(|l| {
             let mut line = l.borrow_mut();
             line.clear();
@@ -531,7 +599,15 @@ impl AccessLog {
                 out.push(b'\n');
             }
             Format::Common => {
+                // `25/Dec/2026:16:50:00 +0000`, what readers of these logs expect
                 let t = httpdate::fmt_http_date(std::time::SystemTime::now());
+                let t = format!(
+                    "{}/{}/{}:{} +0000",
+                    &t[5..7],
+                    &t[8..11],
+                    &t[12..16],
+                    &t[17..25]
+                );
                 let _ = write!(
                     out,
                     "{} - {} [{}] \"{} {} {}\" {} ",
@@ -608,6 +684,32 @@ mod tests {
             .unwrap()
             .global
             .remove(0)
+    }
+
+    /// A disk without room must not cost the lines that are already there.
+    #[test]
+    fn lines_that_can_not_be_written_roll_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("a.log");
+        let roll = Roll {
+            size: 10,
+            keep: 2,
+            keep_for: None,
+        };
+        let mut a = LogFile::shared(&p, Some(roll)).unwrap();
+        a.write_all(b"one 111\n").unwrap();
+        // a handle that only reads refuses every line, as a full disk does
+        let good = std::mem::replace(&mut a.file.lock().file, std::fs::File::open(&p).unwrap());
+        a.file.lock().failing = true;
+        for _ in 0..5 {
+            assert!(a.write_all(b"two 222\n").is_err());
+        }
+        assert!(!dir.path().join("a.log.1").exists());
+        assert_eq!(a.file.lock().size, 8);
+        a.file.lock().file = good;
+        a.write_all(b"3\n").unwrap();
+        assert!(!a.file.lock().failing);
+        assert_eq!(std::fs::read_to_string(&p).unwrap(), "one 111\n3\n");
     }
 
     #[test]

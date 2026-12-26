@@ -22,7 +22,7 @@ use tokio::net::TcpStream;
 pub(crate) mod relay;
 
 const MAX_RESP_HEAD: usize = 64 * 1024;
-const MAX_RESP_HEADERS: usize = 100;
+const MAX_RESP_HEADERS: usize = 256;
 const RELAY_CHUNK: usize = 64 * 1024;
 
 /// The request being proxied, reduced to what the relay needs.
@@ -269,7 +269,7 @@ fn eq(a: &str, b: &str) -> bool {
 fn hop(name: &str) -> bool {
     match name.len() {
         2 => eq(name, "te"),
-        7 => eq(name, "upgrade") || eq(name, "trailer"),
+        7 => eq(name, "upgrade"),
         10 => eq(name, "connection") || eq(name, "keep-alive"),
         16 => eq(name, "proxy-connection"),
         17 => eq(name, "transfer-encoding"),
@@ -337,6 +337,30 @@ async fn upstream_read<S: FastIo>(
                     return Err(std::io::Error::other(ClientGone));
                 }
             }
+        }
+    }
+}
+
+/// Write some of a request body, unless the upstream answers first: None.
+async fn push(conn: &mut UpConn, data: &[u8]) -> std::io::Result<Option<usize>> {
+    use std::io::ErrorKind::{UnexpectedEof, WouldBlock, WriteZero};
+    loop {
+        match conn.stream.try_write(data) {
+            Ok(0) => return Err(WriteZero.into()),
+            Ok(n) => return Ok(Some(n)),
+            Err(e) if e.kind() == WouldBlock => {}
+            Err(e) => return Err(e),
+        }
+        let either = tokio::io::Interest::READABLE | tokio::io::Interest::WRITABLE;
+        if !conn.stream.ready(either).await?.is_readable() {
+            continue;
+        }
+        match conn.stream.try_read_buf(&mut conn.buf) {
+            Ok(0) => return Err(UnexpectedEof.into()),
+            Ok(_) if only_interim(&conn.buf) => {}
+            Ok(_) => return Ok(None),
+            Err(e) if e.kind() == WouldBlock => {}
+            Err(e) => return Err(e),
         }
     }
 }
@@ -434,7 +458,7 @@ fn response_head<F: Form>(
     let (Some(status), Some(version)) = (resp.code, resp.version) else {
         return RespParse::Bad;
     };
-    if !(100..=599).contains(&status) || status == 101 {
+    if !(100..=999).contains(&status) || status == 101 {
         return RespParse::Bad;
     }
     // Fields the response's Connection header names are hop-by-hop too.
@@ -985,20 +1009,16 @@ impl ReverseProxy {
     }
 
     async fn dial(&self, up: &Upstream) -> Result<UpConn, Fail> {
-        let connect = TcpStream::connect(&*up.hostport);
-        match tokio::time::timeout(self.tcfg.dial_timeout, connect).await {
-            Ok(Ok(stream)) => {
-                let _ = stream.set_nodelay(true);
-                Ok(UpConn {
-                    stream,
-                    buf: BytesMut::with_capacity(8 * 1024),
-                    since: Instant::now(),
-                    keep_for: Duration::ZERO,
-                    pace: Pace::default(),
-                    #[cfg(target_os = "linux")]
-                    placed: false,
-                })
-            }
+        match super::dial::tcp(&up.hostport, self.tcfg.dial_timeout).await {
+            Ok(stream) => Ok(UpConn {
+                stream,
+                buf: BytesMut::with_capacity(8 * 1024),
+                since: Instant::now(),
+                keep_for: Duration::ZERO,
+                pace: Pace::default(),
+                #[cfg(target_os = "linux")]
+                placed: false,
+            }),
             _ => Err(Fail::Upstream {
                 connect: true,
                 status: 502,
@@ -1120,24 +1140,23 @@ impl ReverseProxy {
                     }
                 }
                 let take = (left.min(rbuf.len() as u64)) as usize;
-                let relay = async {
-                    let mut done = 0;
-                    while done < take {
-                        let step = conn.stream.write(&rbuf[done..take]);
-                        match w.pace.run(self.read_idle, step).await? {
-                            0 => return Err(std::io::ErrorKind::WriteZero.into()),
-                            n => done += n,
+                let mut done = 0;
+                while done < take {
+                    // `read_idle` bounds every step of it
+                    let step = push(&mut conn, &rbuf[done..take]);
+                    match w.pace.run(self.read_idle, step).await {
+                        Ok(Some(n)) => done += n,
+                        Err(e) if e.kind() == std::io::ErrorKind::TimedOut => {
+                            return Err(TIMED_OUT);
+                        }
+                        // Answered already, or it takes no more. An upstream that says no
+                        // to an upload and closes has its answer on the way: `read_head`
+                        // finds it, or that there is none.
+                        Ok(None) | Err(_) => {
+                            early = true;
+                            break 'body;
                         }
                     }
-                    Ok::<(), std::io::Error>(())
-                };
-                // `read_idle` bounds every step of it
-                match relay.await {
-                    Ok(()) => {}
-                    Err(e) if e.kind() == std::io::ErrorKind::TimedOut => {
-                        return Err(TIMED_OUT);
-                    }
-                    Err(_) => return Err(upstream_err()),
                 }
                 rbuf.advance(take);
                 left -= take as u64;
@@ -1303,6 +1322,7 @@ impl ReverseProxy {
         let mut interim = 0;
         loop {
             if !conn.buf.is_empty() {
+                let start = wbuf.len();
                 match response_head::<H1>(
                     &conn.buf,
                     wbuf,
@@ -1313,9 +1333,9 @@ impl ReverseProxy {
                 ) {
                     RespParse::Head(h) if h.status < 200 => {
                         interim += 1;
+                        // an app that works on something for long may send `102` all the time
                         if interim > MAX_INTERIM {
-                            wbuf.clear();
-                            return Err(upstream_err());
+                            wbuf.truncate(start);
                         }
                         conn.buf.advance(h.len);
                         continue;

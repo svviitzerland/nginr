@@ -2,12 +2,15 @@
 //!
 //! Unlike nginx's `add_header` (where a child block silently discards the parent's headers),
 //! header directives here compose: every matching `header` along the chain applies, and
-//! response header edits run after the response is produced, so the config always wins.
+//! response header edits run after the response is produced, so the config always wins. Where
+//! two of them set the same field, the inner one counts, and in one block the later one.
 
 use crate::config::parser::Node;
 use crate::http::placeholder::Template;
 use crate::http::{BoxFut, Ctx, Handler, HandlerResult, Next, Req};
 use http::{HeaderMap, HeaderName, HeaderValue};
+use parking_lot::Mutex;
+use std::sync::Arc;
 
 #[derive(Debug, Clone)]
 pub enum Op {
@@ -100,18 +103,60 @@ pub fn apply(ops: &[Op], h: &mut HeaderMap, req: &Req, ctx: &Ctx) {
     }
 }
 
+/// The names that `header` directives set, each with a bit of its own. So a request can
+/// carry along at no cost which of them its answer has already. Those after the 64th have
+/// none, and there the outer directive counts.
+#[derive(Default, Clone)]
+pub struct Names(Arc<Mutex<Vec<HeaderName>>>);
+
+impl Names {
+    fn bit(&self, k: &HeaderName) -> u64 {
+        let mut all = self.0.lock();
+        let at = all.iter().position(|n| n == k).unwrap_or_else(|| {
+            all.push(k.clone());
+            all.len() - 1
+        });
+        1u64.checked_shl(at as u32).unwrap_or(0)
+    }
+
+    /// The names behind the bits, for an answer that is kept longer than this config.
+    pub fn of(&self, bits: u64) -> Vec<HeaderName> {
+        if bits == 0 {
+            return Vec::new();
+        }
+        let all = self.0.lock();
+        let set = all.iter().take(64).enumerate();
+        set.filter(|(i, _)| bits >> i & 1 == 1)
+            .map(|(_, n)| n.clone())
+            .collect()
+    }
+
+    pub fn bits(&self, names: &[HeaderName]) -> u64 {
+        if names.is_empty() {
+            return 0;
+        }
+        let all = self.0.lock();
+        let set = all.iter().take(64).enumerate();
+        set.filter(|(_, n)| names.contains(n))
+            .fold(0, |b, (i, _)| b | 1 << i)
+    }
+}
+
 /// Response extension: the config removed the Server header on purpose.
 #[derive(Clone, Copy)]
 pub struct NoServerHeader;
 
 pub struct Header {
     ops: Vec<Op>,
+    /// The bit of each operation that sets a field, and all of them together.
+    bits: Vec<u64>,
+    sets: u64,
     request: bool,
     dynamic: bool,
 }
 
 impl Header {
-    pub fn build(n: &Node, request: bool) -> Result<Header, String> {
+    pub fn build(n: &Node, request: bool, names: &Names) -> Result<Header, String> {
         let mut ops = Vec::new();
         if let Some(field) = n.args.first() {
             ops.push(parse_op(field, &n.args[1..], n)?);
@@ -126,7 +171,15 @@ impl Header {
             Op::Set(_, t) | Op::Add(_, t) | Op::Default(_, t) => !t.is_static(),
             _ => false,
         });
+        let mut set = |o: &Op| match o {
+            // our own `Alt-Svc` is the innermost, and there to be changed
+            Op::Set(k, _) if k != http::header::ALT_SVC => names.bit(k),
+            _ => 0,
+        };
+        let bits: Vec<u64> = ops.iter().map(&mut set).collect();
         Ok(Header {
+            sets: bits.iter().fold(0, |a, b| a | b),
+            bits,
             ops,
             request,
             dynamic,
@@ -198,7 +251,15 @@ impl Handler for Header {
                 http::Request::new(crate::http::empty_body())
             };
             let mut resp = next.run(req, ctx).await?;
-            apply(&self.ops, resp.headers_mut(), &snapshot, ctx);
+            if self.sets & ctx.decided == 0 {
+                apply(&self.ops, resp.headers_mut(), &snapshot, ctx);
+            } else {
+                let all = self.ops.iter().zip(&self.bits);
+                let open = all.filter(|(_, b)| *b & ctx.decided == 0);
+                let ops: Vec<Op> = open.map(|(o, _)| o.clone()).collect();
+                apply(&ops, resp.headers_mut(), &snapshot, ctx);
+            }
+            ctx.decided |= self.sets;
             if self
                 .ops
                 .iter()

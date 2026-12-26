@@ -535,7 +535,7 @@ async fn redirects() {
         .send()
         .await
         .unwrap();
-    assert_eq!(r.status(), 308);
+    assert_eq!(r.status(), 301);
     assert_eq!(r.headers()["location"], "/new");
     let r = c
         .get(format!("http://127.0.0.1:{p}/tmp?a=1"))

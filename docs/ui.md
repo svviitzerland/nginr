@@ -55,6 +55,7 @@ Then open `http://localhost:8080`. With a public address you can still say who m
 ```
 admin.example.com {
 	allow 203.0.113.7
+	deny all
 	ui
 }
 ```

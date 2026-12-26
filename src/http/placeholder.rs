@@ -38,6 +38,13 @@ enum Var {
     TimeUnix,
     TimeRfc3339,
     User,
+    /// Of the certificate the client has shown.
+    Client(crate::tls::client_auth::Field),
+    ErrText,
+    FileBase,
+    FileExt,
+    /// Known when the config is read.
+    Fixed(String),
 }
 
 #[derive(Debug, Clone)]
@@ -153,6 +160,8 @@ fn parse_var(name: &str) -> Option<Var> {
         "path" | "uri.path" => Var::Path,
         "dir" | "uri.path.dir" => Var::Dir,
         "file" | "uri.path.file" => Var::File,
+        "file.base" | "uri.path.file.base" => Var::FileBase,
+        "file.ext" | "uri.path.file.ext" => Var::FileExt,
         "query" | "uri.query" => Var::Query,
         "uri" => Var::Uri,
         "orig_uri" | "http.request.orig_uri" | "request_uri" => Var::OrigUri,
@@ -168,10 +177,20 @@ fn parse_var(name: &str) -> Option<Var> {
         "request_id" | "uuid" => Var::RequestId,
         "upstream_hostport" | "http.reverse_proxy.upstream.hostport" => Var::UpstreamHostPort,
         "err.status_code" | "http.error.status_code" | "status" => Var::ErrStatus,
+        "err.status_text" | "http.error.status_text" => Var::ErrText,
+        "err.message" | "http.error.message" => Var::Named("err.message".into()),
+        "local.port" => Var::Port,
+        "system.hostname" => Var::Fixed(hostname()),
         "time.now.unix" => Var::TimeUnix,
         "time.now" | "time.now.rfc3339" => Var::TimeRfc3339,
         "user" | "http.auth.user.id" => Var::User,
         _ => {
+            if let Some(f) = n
+                .strip_prefix("tls_client_")
+                .or_else(|| n.strip_prefix("tls.client."))
+            {
+                return crate::tls::client_auth::Field::parse(f).map(Var::Client);
+            }
             if let Some(h) = n.strip_prefix("header.").or_else(|| n.strip_prefix(">")) {
                 return HeaderName::from_bytes(h.as_bytes()).ok().map(Var::Header);
             }
@@ -191,10 +210,13 @@ fn parse_var(name: &str) -> Option<Var> {
             {
                 return l.parse().ok().map(Var::Label);
             }
-            if let Some(l) = n.strip_prefix("uri.path.") {
+            if let Some(l) = n.strip_prefix("uri.path.").or(n.strip_prefix("path.")) {
                 return l.parse().ok().map(Var::PathSeg);
             }
-            if let Some(l) = n.strip_prefix("vars.") {
+            if let Some(e) = n.strip_prefix("env.") {
+                return Some(Var::Fixed(std::env::var(e).unwrap_or_default()));
+            }
+            if let Some(l) = n.strip_prefix("vars.").or(n.strip_prefix("http.vars.")) {
                 return Some(Var::Named(l.to_string()));
             }
             if n.starts_with("re.") || n.starts_with("http.regexp.") {
@@ -204,6 +226,14 @@ fn parse_var(name: &str) -> Option<Var> {
             return None;
         }
     })
+}
+
+fn hostname() -> String {
+    let mut b = [0u8; 256];
+    // SAFETY: the buffer is as long as we say, and its last byte stays zero.
+    unsafe { libc::gethostname(b.as_mut_ptr().cast(), b.len() - 1) };
+    let end = b.iter().position(|c| *c == 0).unwrap_or(0);
+    String::from_utf8_lossy(&b[..end]).into_owned()
 }
 
 fn render_var(v: &Var, req: &Req, ctx: &Ctx, out: &mut String) {
@@ -231,6 +261,16 @@ fn render_var(v: &Var, req: &Req, ctx: &Ctx, out: &mut String) {
         Var::File => {
             let p = req.uri().path();
             out.push_str(&p[p.rfind('/').map(|i| i + 1).unwrap_or(0)..]);
+        }
+        Var::FileBase | Var::FileExt => {
+            let p = req.uri().path();
+            let file = &p[p.rfind('/').map_or(0, |i| i + 1)..];
+            let (base, ext) = file.split_at(file.rfind('.').unwrap_or(file.len()));
+            out.push_str(if matches!(v, Var::FileBase) {
+                base
+            } else {
+                ext
+            });
         }
         Var::Query => out.push_str(req.uri().query().unwrap_or("")),
         Var::Uri => out.push_str(
@@ -317,14 +357,36 @@ fn render_var(v: &Var, req: &Req, ctx: &Ctx, out: &mut String) {
                 let _ = write!(out, "{}", s.as_u16());
             }
         }
+        Var::ErrText => {
+            let text = ctx.error_status.and_then(|s| s.canonical_reason());
+            out.push_str(text.unwrap_or(""));
+        }
+        Var::Fixed(s) => out.push_str(s),
         Var::TimeUnix => {
             let t = std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .unwrap_or_default();
             let _ = write!(out, "{}", t.as_secs());
         }
-        Var::TimeRfc3339 => out.push_str(&httpdate::fmt_http_date(std::time::SystemTime::now())),
+        Var::TimeRfc3339 => {
+            // `Sun, 06 Nov 1994 08:49:37 GMT`
+            let t = httpdate::fmt_http_date(std::time::SystemTime::now());
+            const MONTHS: &str = "JanFebMarAprMayJunJulAugSepOctNovDec";
+            let month = MONTHS.find(&t[8..11]).unwrap_or(0) / 3 + 1;
+            let _ = write!(
+                out,
+                "{}-{month:02}-{}T{}Z",
+                &t[12..16],
+                &t[5..7],
+                &t[17..25]
+            );
+        }
         Var::User => out.push_str(ctx.user.as_deref().unwrap_or("")),
+        Var::Client(f) => {
+            if let Some(p) = &ctx.peer {
+                out.push_str(&p.field(*f));
+            }
+        }
     }
 }
 

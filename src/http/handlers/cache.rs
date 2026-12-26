@@ -12,6 +12,7 @@
 //! cache [<matcher>] { ttl 5m; stale 1m; max_size 512MB; max_item_size 8MB; zone api; key {host}{uri} }
 //! ```
 
+use super::file_server::{RangeResult, parse_range};
 use crate::config::build::BuildCtx;
 use crate::config::parser::Node;
 use crate::http::placeholder::Template;
@@ -32,6 +33,8 @@ use tokio::sync::RwLock;
 pub struct Entry {
     status: StatusCode,
     headers: HeaderMap,
+    /// The fields that `header` further in has set. One further out leaves them alone.
+    decided: Vec<header::HeaderName>,
     body: Bytes,
     stored: Instant,
     stored_wall: SystemTime,
@@ -56,6 +59,8 @@ struct Policy {
 struct Have {
     etags: Vec<HeaderValue>,
     since: Option<SystemTime>,
+    range: Option<HeaderValue>,
+    if_range: Option<HeaderValue>,
 }
 
 impl Have {
@@ -64,11 +69,31 @@ impl Have {
         Have {
             etags: h.get_all(header::IF_NONE_MATCH).iter().cloned().collect(),
             since: field(header::IF_MODIFIED_SINCE).and_then(|v| httpdate::parse_http_date(v).ok()),
+            range: h.get(header::RANGE).cloned(),
+            if_range: h.get(header::IF_RANGE).cloned(),
         }
     }
 
     fn any(&self) -> bool {
         !self.etags.is_empty() || self.since.is_some()
+    }
+
+    /// The part of a stored page that the client asks for.
+    fn part(&self, e: &Entry) -> RangeResult {
+        let Some(r) = self.range.as_ref().and_then(|v| v.to_str().ok()) else {
+            return RangeResult::Ignore;
+        };
+        // the rest of an older page would not fit. A weak tag says too little for this.
+        let same = |v: &HeaderValue| {
+            !v.as_bytes().starts_with(b"W/")
+                && [header::ETAG, header::LAST_MODIFIED]
+                    .iter()
+                    .any(|n| e.headers.get(n) == Some(v))
+        };
+        match self.if_range.as_ref().is_none_or(same) {
+            true => parse_range(r, e.body.len() as u64),
+            false => RangeResult::Ignore,
+        }
     }
 
     /// Whether the client's copy is this one.
@@ -148,11 +173,15 @@ fn for_cdn(text: &str) -> Option<Vec<(String, Option<String>)>> {
 pub struct Store {
     data: Moka<String, Arc<Entry>>,
     locks: Mutex<HashMap<String, Slot>>,
+    /// Pages whose last answer was not for the cache. Nobody waits for the next one.
+    pass: Moka<String, ()>,
 }
+
+const PASS: Duration = Duration::from_secs(60);
 
 /// A key that is being filled.
 struct Slot {
-    lock: Arc<RwLock<()>>,
+    lock: Arc<RwLock<bool>>,
     /// Since when its body is on the way to the client that asked first.
     passing: Option<Instant>,
 }
@@ -168,6 +197,10 @@ impl Store {
                 .time_to_live(max_age)
                 .build(),
             locks: Mutex::new(HashMap::new()),
+            pass: Moka::builder()
+                .max_capacity(10_000)
+                .time_to_live(PASS)
+                .build(),
         }
     }
     pub fn clear(&self) {
@@ -213,7 +246,8 @@ pub fn purge_all() -> usize {
 struct Fill {
     store: Arc<Store>,
     key: String,
-    lock: tokio::sync::OwnedRwLockWriteGuard<()>,
+    /// Holds whether an answer came.
+    lock: tokio::sync::OwnedRwLockWriteGuard<bool>,
 }
 
 impl Drop for Fill {
@@ -253,6 +287,7 @@ impl Fill {
         let locks = self.store.locks.lock();
         if self.current(&locks) {
             self.store.data.insert(self.key.clone(), e);
+            self.store.pass.invalidate(&self.key);
         }
     }
 }
@@ -265,6 +300,9 @@ pub struct Cache {
     stale: Duration,
     max_item: usize,
     key: Template,
+    /// The key is not from the config.
+    ours: bool,
+    names: super::headers::Names,
     lock_timeout: Duration,
 }
 
@@ -279,6 +317,8 @@ const KEPT: [http::HeaderName; 5] = [
     header::CONNECTION,
 ];
 
+const KEY: &str = "{method}|{scheme}|{hostport}|{uri}";
+
 impl Cache {
     pub fn build(n: &Node, b: &mut BuildCtx) -> Result<Cache, String> {
         let mut ttl = None;
@@ -287,7 +327,7 @@ impl Cache {
         let mut max_size = 256 * 1024 * 1024u64;
         let mut max_item = 8 * 1024 * 1024usize;
         let mut zone = b.name(n);
-        let mut key = "{method}|{scheme}|{hostport}|{uri}".to_string();
+        let mut key = None;
         let mut lock_timeout = Duration::from_secs(5);
         for c in n.children() {
             match c.name.as_str() {
@@ -303,7 +343,7 @@ impl Cache {
                         .cloned()
                         .ok_or_else(|| format!("{}: zone needs a name", c.loc()))?
                 }
-                "key" => key = c.args.join(" "),
+                "key" => key = Some(c.args.join(" ")),
                 "lock_timeout" => lock_timeout = c.duration()?,
                 other => return Err(format!("{}: unknown cache option '{other}'", c.loc())),
             }
@@ -315,13 +355,26 @@ impl Cache {
             max_ttl,
             stale,
             max_item,
-            key: Template::parse(&key),
+            ours: key.is_none(),
+            names: b.names_set.clone(),
+            key: Template::parse(key.as_deref().unwrap_or(KEY)),
             lock_timeout,
         })
     }
 
     /// The key without what the client accepts.
     fn base_key(&self, req: &Req, ctx: &Ctx) -> String {
+        let mut k = self.named(req, ctx);
+        // `handle_path /a/*` and `handle_path /b/*` lead to different apps, and what is left
+        // of the path is the same
+        if self.ours && ctx.original_uri.path() != req.uri().path() {
+            k.push('|');
+            k.push_str(ctx.original_uri.path());
+        }
+        k
+    }
+
+    fn named(&self, req: &Req, ctx: &Ctx) -> String {
         if req.method() == Method::GET {
             return self.key.render(req, ctx);
         }
@@ -502,6 +555,36 @@ impl Cache {
             entry.label(&mut r, status_label);
             return r;
         }
+        let part = match entry.status == StatusCode::OK && !head {
+            true => have.part(entry),
+            false => RangeResult::Ignore,
+        };
+        let size = entry.body.len();
+        let (status, body, range) = match part {
+            RangeResult::Ok(a, b) => (
+                StatusCode::PARTIAL_CONTENT,
+                entry.body.slice(a as usize..=b as usize),
+                format!("bytes {a}-{b}/{size}"),
+            ),
+            RangeResult::Unsatisfiable => (
+                StatusCode::RANGE_NOT_SATISFIABLE,
+                Bytes::new(),
+                format!("bytes */{size}"),
+            ),
+            RangeResult::Ignore => (entry.status, entry.body.clone(), String::new()),
+        };
+        if let Ok(v) = HeaderValue::from_str(&range)
+            && !range.is_empty()
+        {
+            let len = body.len();
+            let mut r = Response::new(crate::http::full_body(body));
+            *r.status_mut() = status;
+            *r.headers_mut() = entry.headers.clone();
+            r.headers_mut().insert(header::CONTENT_RANGE, v);
+            r.headers_mut().insert(header::CONTENT_LENGTH, len.into());
+            entry.label(&mut r, status_label);
+            return r;
+        }
         let mut r = Response::new(if head {
             crate::http::empty_body()
         } else {
@@ -545,7 +628,7 @@ impl Cache {
                     }
                 }
                 Some(Err(_)) => {
-                    return Read::Pass(crate::http::error_response(StatusCode::BAD_GATEWAY));
+                    return Read::Broken;
                 }
             }
         }
@@ -587,6 +670,8 @@ enum Read {
     Part(http::response::Parts, BytesMut, Body),
     /// Not for the cache.
     Pass(Resp),
+    /// The app broke off.
+    Broken,
 }
 
 /// A body on its way to the client, and the copy that goes into the cache if it ends well.
@@ -600,6 +685,7 @@ struct Saved {
     fill: Fill,
     status: StatusCode,
     headers: HeaderMap,
+    decided: Vec<header::HeaderName>,
     policy: Policy,
     /// When the response came. How long the client takes to read it does not make it newer.
     came: (Instant, SystemTime),
@@ -614,6 +700,7 @@ impl Saved {
         self.fill.store(Arc::new(Entry {
             stored,
             stored_wall,
+            decided: self.decided,
             ..e
         }));
     }
@@ -670,6 +757,8 @@ impl Handler for Cache {
             let m = req.method().clone();
             if (m != Method::GET && m != Method::HEAD)
                 || req.headers().contains_key(header::AUTHORIZATION)
+                // a WebSocket can have the address of a page
+                || req.headers().contains_key(header::UPGRADE)
                 || (ctx.user.is_some() && !self.key.uses_user())
             {
                 ctx.cache_status = Some("BYPASS");
@@ -695,12 +784,14 @@ impl Handler for Cache {
 
             // Lookup, waiting on an in-flight fill for the same key (cache lock).
             let mut waited = false;
-            let guard = loop {
+            let start = Instant::now();
+            let mut guard = loop {
                 if let Some(e) = self.store.data.get(&key) {
                     let age = e.stored.elapsed();
                     if age < e.fresh_for {
                         ctx.cache_status = Some("HIT");
                         crate::metrics::CACHE_HITS.inc();
+                        ctx.decided |= self.names.bits(&e.decided);
                         return Ok(Self::respond(&e, "HIT", head, &have));
                     }
                     old = Some(e);
@@ -713,7 +804,7 @@ impl Handler for Cache {
                     match locks.get(&key) {
                         Some(s) => (s.lock.clone(), None, s.passing),
                         None => {
-                            let l = Arc::new(RwLock::new(()));
+                            let l = Arc::new(RwLock::new(false));
                             // taken before anyone else can see it
                             let g = l.clone().try_write_owned().ok();
                             let slot = Slot {
@@ -732,7 +823,7 @@ impl Handler for Cache {
                         lock: g,
                     });
                 }
-                if waited {
+                if waited || self.store.pass.contains_key(&key) {
                     break None; // writer gave up or response uncacheable: go to origin ourselves
                 }
                 // A stale copy can be served right away while someone else refreshes.
@@ -740,14 +831,15 @@ impl Handler for Cache {
                     && s.stored.elapsed() < s.fresh_for + s.stale_busy
                 {
                     ctx.cache_status = Some("STALE");
+                    ctx.decided |= self.names.bits(&s.decided);
                     return Ok(Self::respond(s, "STALE", head, &have));
                 }
-                let gone = passing.map_or(Duration::ZERO, |t| t.elapsed());
-                let left = self.lock_timeout.saturating_sub(gone);
-                if !left.is_zero() {
-                    let _ = tokio::time::timeout(left, lock.read()).await;
-                }
-                waited = true;
+                let since = passing.map_or(start, |t| t.min(start));
+                let left = self.lock_timeout.saturating_sub(since.elapsed());
+                // The client that asked for all may have left before there was an answer.
+                // Then one of those that wait takes its place, and the others wait on.
+                waited = left.is_zero()
+                    || !matches!(tokio::time::timeout(left, lock.read()).await, Ok(a) if !*a);
             };
 
             crate::metrics::CACHE_MISSES.inc();
@@ -771,7 +863,12 @@ impl Handler for Cache {
             // An access rule further in is not asked on a hit, so what it let through stays
             // out of the cache.
             let outer = std::mem::replace(&mut ctx.private, false);
-            let resp = next.run(req, ctx).await?;
+            let before = ctx.decided;
+            let resp = next.run(req, ctx).await;
+            if let Some(g) = &mut guard {
+                *g.lock = true;
+            }
+            let resp = resp?;
             let private = std::mem::replace(&mut ctx.private, outer) || ctx.private;
             ctx.private |= private;
             // an error page is made for each request, by `handle_errors`
@@ -785,6 +882,7 @@ impl Handler for Cache {
                     && s.stored.elapsed() < s.fresh_for + s.stale_error
                 {
                     ctx.cache_status = Some("STALE");
+                    ctx.decided = before | self.names.bits(&s.decided);
                     return Ok(Self::respond(&s, "STALE", head, &have));
                 }
                 return Ok(resp);
@@ -808,12 +906,10 @@ impl Handler for Cache {
                     headers.remove(header::AGE);
                 }
                 let policy = self.policy(e.status, &headers).filter(|_| keep);
-                let entry = Arc::new(Entry::new(
-                    e.status,
-                    headers,
-                    e.body.clone(),
-                    policy.as_ref(),
-                ));
+                ctx.decided |= self.names.bits(&e.decided);
+                let mut entry = Entry::new(e.status, headers, e.body.clone(), policy.as_ref());
+                entry.decided = self.names.of(ctx.decided);
+                let entry = Arc::new(entry);
                 if let Some(g) = &guard {
                     match policy {
                         Some(_) => g.store(entry.clone()),
@@ -829,8 +925,11 @@ impl Handler for Cache {
             } else {
                 None
             }) else {
-                if guard.is_some() && old.is_some() && resp.status().is_success() {
-                    self.store.data.invalidate(&key);
+                if guard.is_some() {
+                    if old.is_some() && resp.status().is_success() {
+                        self.store.data.invalidate(&key);
+                    }
+                    self.store.pass.insert(key, ());
                 }
                 ctx.cache_status = Some("MISS");
                 let mut resp = resp;
@@ -841,7 +940,8 @@ impl Handler for Cache {
             let came = (Instant::now(), SystemTime::now());
             let out = match self.buffer(resp).await {
                 Read::Whole(parts, body) => {
-                    let entry = Entry::whole(parts.status, parts.headers, body, &policy);
+                    let mut entry = Entry::whole(parts.status, parts.headers, body, &policy);
+                    entry.decided = self.names.of(ctx.decided);
                     let entry = Arc::new(entry);
                     if let Some(g) = &guard {
                         g.store(entry.clone());
@@ -863,6 +963,7 @@ impl Handler for Cache {
                             fill,
                             status: parts.status,
                             headers: parts.headers.clone(),
+                            decided: self.names.of(ctx.decided),
                             policy,
                             came,
                             body,
@@ -877,7 +978,18 @@ impl Handler for Cache {
                     };
                     Response::from_parts(parts, tee.boxed_unsync())
                 }
-                Read::Pass(r) => r,
+                Read::Pass(r) => {
+                    self.store.pass.insert(key, ());
+                    r
+                }
+                Read::Broken => match old {
+                    Some(s) if s.stored.elapsed() < s.fresh_for + s.stale_error => {
+                        ctx.cache_status = Some("STALE");
+                        ctx.decided = before | self.names.bits(&s.decided);
+                        return Ok(Self::respond(&s, "STALE", head, &have));
+                    }
+                    _ => crate::http::error_response(StatusCode::BAD_GATEWAY),
+                },
             };
             ctx.cache_status = Some("MISS");
             Ok(out)
@@ -890,6 +1002,7 @@ impl Entry {
         Entry {
             status,
             headers,
+            decided: Vec::new(),
             body,
             stored: Instant::now(),
             stored_wall: SystemTime::now(),

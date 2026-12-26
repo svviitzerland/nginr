@@ -3,15 +3,29 @@
 #
 #   docker build -t nginr .
 
+# What a busy server uses, for a build that puts it close together. Releases have it, see
+# `.github/scripts/build.sh`. Without it all works the same, only slower.
+FROM scratch AS profile
+
 FROM rust:1-alpine AS build
 ARG TARGETARCH
 RUN apk add --no-cache musl-dev gcc g++ make cmake perl linux-headers
 WORKDIR /src
 COPY Cargo.toml Cargo.lock build.rs ./
 COPY src src
+# makes a build that counts what is used
+ARG COUNT
 RUN --mount=type=cache,target=/usr/local/cargo/registry \
     --mount=type=cache,target=/src/target \
-    cargo build --release --locked \
+    --mount=type=bind,from=profile,target=/profile \
+    if [ -f /profile/nginr.profdata ]; then \
+        export RUSTFLAGS=-Cprofile-use=/profile/nginr.profdata; \
+    elif [ -n "$COUNT" ]; then \
+        export RUSTFLAGS=-Cprofile-generate=/tmp/counts; \
+    fi \
+    && export CARGO_TERM_VERBOSE=${RUSTFLAGS:+true} \
+    && if [ -z "$CARGO_TERM_VERBOSE" ]; then unset CARGO_TERM_VERBOSE; fi \
+    && cargo build --release --locked \
     && install -Dm755 target/release/nginr /out/$TARGETARCH/nginr
 
 # Only the binary, by architecture. The release workflow puts prebuilt ones in its place.

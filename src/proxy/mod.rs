@@ -2,12 +2,15 @@
 //! active + passive health checks and retries. Plain HTTP/1.1 backends use nginr's own
 //! per-worker connection pool (see h1pool), the rest go through hyper's client.
 
+pub mod dial;
 pub mod fast;
 pub mod fastcgi;
 pub mod h1pool;
+mod h2pool;
 pub mod ketama;
 pub mod stream;
 pub mod transport;
+pub mod tunnel;
 pub mod upstream;
 pub mod watch;
 
@@ -36,7 +39,8 @@ pub struct HealthCfg {
     pub uri: Option<String>,
     pub interval: Duration,
     pub timeout: Duration,
-    pub status: Option<String>,
+    /// Any of these is fine. Empty: every 2xx.
+    pub status: Vec<String>,
     pub port: Option<u16>,
     pub body_contains: Option<String>,
 }
@@ -46,6 +50,7 @@ pub struct ReverseProxy {
     policy: Policy,
     retries: usize,
     try_duration: Duration,
+    try_interval: Duration,
     max_fails: u32,
     fail_duration: Duration,
     unhealthy_status: Vec<String>,
@@ -61,12 +66,11 @@ pub struct ReverseProxy {
 }
 
 /// hop-by-hop headers (RFC 9110 §7.6.1)
-const HOP: [&str; 10] = [
+const HOP: [&str; 9] = [
     "connection",
     "proxy-authenticate",
     "proxy-authorization",
     "te",
-    "trailer",
     "transfer-encoding",
     "upgrade",
     "keep-alive",
@@ -159,12 +163,39 @@ pub(crate) fn binds_connection(authorization: &[u8]) -> bool {
         .any(|s| scheme.eq_ignore_ascii_case(s))
 }
 
+/// What `status_matches` understands. A typo would match nothing, and every check would fail.
+fn status_pattern(c: &Node) -> Result<Vec<String>, String> {
+    let fine = |p: &String| {
+        let b = p.as_bytes();
+        b.len() == 3
+            && (b'1'..=b'5').contains(&b[0])
+            && (p.ends_with("xx") || b.iter().all(u8::is_ascii_digit))
+    };
+    match !c.args.is_empty() && c.args.iter().all(fine) {
+        true => Ok(c.args.clone()),
+        false => Err(format!(
+            "{}: {} takes codes such as 200 or 5xx",
+            c.loc(),
+            c.name
+        )),
+    }
+}
+
 fn status_matches(pat: &str, s: StatusCode) -> bool {
     let code = s.as_u16().to_string();
     if pat.len() == 3 && pat.ends_with("xx") {
         return code.starts_with(&pat[..1]);
     }
     pat == code
+}
+
+/// The upstreams in one argument. The path of a socket may have spaces in it.
+fn several(s: &str) -> Vec<&str> {
+    let more = |w: &str| w.starts_with("unix/") || w.contains([':', '=']);
+    if s.starts_with("unix/") && !s.split_whitespace().skip(1).any(more) {
+        return vec![s];
+    }
+    s.split_whitespace().collect()
 }
 
 impl ReverseProxy {
@@ -175,6 +206,8 @@ impl ReverseProxy {
         let mut policy_args: Vec<String> = vec![];
         let mut retries: Option<usize> = None;
         let mut try_duration = Duration::ZERO;
+        let mut upstream_tls = transport::UpstreamTls::default();
+        let mut try_interval = Duration::from_millis(250);
         let mut max_fails = 1u32;
         let mut fail_duration = Duration::from_secs(10);
         let mut unhealthy_status = vec![];
@@ -185,7 +218,7 @@ impl ReverseProxy {
             uri: None,
             interval: Duration::from_secs(10),
             timeout: Duration::from_secs(5),
-            status: None,
+            status: vec![],
             port: None,
             body_contains: None,
         };
@@ -199,8 +232,19 @@ impl ReverseProxy {
                 "lb_policy" => policy_args = c.args.clone(),
                 "lb_retries" => retries = Some(c.number()?),
                 "lb_try_duration" => try_duration = c.duration()?,
-                "lb_try_interval" => {}
-                "health_uri" | "health_path" => health.uri = c.args.first().cloned(),
+                "lb_try_interval" => {
+                    // never without a break
+                    try_interval = c.duration()?.max(Duration::from_millis(10))
+                }
+                "health_uri" | "health_path" => {
+                    let bad = || format!("{}: {} needs a path, as /health", c.loc(), c.name);
+                    let mut uri = c.args.first().cloned().ok_or_else(bad)?;
+                    if !uri.starts_with('/') {
+                        uri.insert(0, '/');
+                    }
+                    uri.parse::<http::uri::PathAndQuery>().map_err(|_| bad())?;
+                    health.uri = Some(uri);
+                }
                 "health_interval" => {
                     health.interval = c.duration()?;
                     if health.interval.is_zero() {
@@ -208,12 +252,22 @@ impl ReverseProxy {
                     }
                 }
                 "health_timeout" => health.timeout = c.duration()?,
-                "health_status" => health.status = c.args.first().cloned(),
+                "health_status" => health.status = status_pattern(c)?,
                 "health_port" => health.port = Some(c.number()?),
-                "health_body" => health.body_contains = c.args.first().cloned(),
+                "health_body" => {
+                    health.body_contains = match c.args.as_slice() {
+                        [text] => Some(text.clone()),
+                        _ => {
+                            return Err(format!(
+                                "{}: health_body needs one text, in quotes if it has spaces",
+                                c.loc()
+                            ));
+                        }
+                    }
+                }
                 "max_fails" => max_fails = c.number()?,
                 "fail_duration" | "fail_timeout" => fail_duration = c.duration()?,
-                "unhealthy_status" => unhealthy_status = c.args.clone(),
+                "unhealthy_status" => unhealthy_status = status_pattern(c)?,
                 "header_up" => header_up.push(parse_op(
                     c.args
                         .first()
@@ -262,7 +316,25 @@ impl ReverseProxy {
                                 tls_upstream = true;
                                 tcfg.insecure = true;
                             }
-                            "versions" => tcfg.h2c = t.args.iter().any(|v| v == "h2c"),
+                            "tls_client_auth"
+                            | "tls_server_name"
+                            | "tls_trust_pool"
+                            | "tls_trusted_ca_certs" => {
+                                tls_upstream = true;
+                                upstream_tls.option(t)?;
+                            }
+                            "versions" => {
+                                let known = |v: &String| ["1.1", "2", "h2c"].contains(&&**v);
+                                if t.args.is_empty() || !t.args.iter().all(known) {
+                                    return Err(format!(
+                                        "{}: versions takes 1.1, 2 and h2c",
+                                        t.loc()
+                                    ));
+                                }
+                                let has = |n: &str| t.args.iter().any(|v| v == n);
+                                tcfg.h2c = has("h2c");
+                                tcfg.h1_only = !has("2") && !has("h2c");
+                            }
                             other => {
                                 return Err(format!(
                                     "{}: unknown transport option '{other}'",
@@ -282,7 +354,8 @@ impl ReverseProxy {
         }
         // Upstream list; `weight=N` / `max_conns=N` modify the preceding upstream (nginx style).
         let mut ups: Vec<Upstream> = Vec::new();
-        for s in &specs {
+        // an environment variable may hold several
+        for s in specs.iter().flat_map(|s| several(s)) {
             if let Some((k, v)) = s.split_once('=') {
                 let last = ups
                     .last_mut()
@@ -303,12 +376,18 @@ impl ReverseProxy {
         }
         let h2c = tcfg.h2c || ups.iter().any(|u| u.scheme == Scheme::H2c);
         tcfg.h2c = h2c;
+        tcfg.tls = upstream_tls.done();
+        transport::tls_client_config(&tcfg).map_err(|m| e(m.to_string()))?;
         let policy = Policy::parse(&policy_args, &ups).map_err(e)?;
-        let client = transport::client(&tcfg);
         let ups = Arc::new(ups);
         if health.uri.is_some() {
             let ups2 = ups.clone();
-            let client2 = client.clone();
+            // a connection of its own for each check: a pooled one may be closed by the app at
+            // the very moment it is used, and that says nothing about the app
+            let client2 = transport::client(&TransportCfg {
+                max_idle_per_host: 0,
+                ..tcfg.clone()
+            });
             b.spawn(async move { active_health(ups2, client2, health).await });
         } else {
             // a verdict of a check that an earlier config had would never be lifted
@@ -322,13 +401,14 @@ impl ReverseProxy {
         // Retry on connect failure by default when there is somewhere else to go.
         let retries = retries.unwrap_or(if ups.len() > 1 { 1 } else { 0 });
         let needs_request =
-            matches!(policy, Policy::Hash(..)) || !header_up.is_empty() || !header_down.is_empty();
+            policy.needs_request() || !header_up.is_empty() || !header_down.is_empty();
         Ok(ReverseProxy {
             needs_request,
             ups,
             policy,
             retries,
             try_duration,
+            try_interval,
             max_fails,
             fail_duration,
             unhealthy_status,
@@ -345,7 +425,7 @@ impl ReverseProxy {
     /// How long to wait before the next round of tries. What `lb_try_duration` allows does
     /// not go on after it.
     fn pause(&self, attempt: usize, started: Instant) -> Duration {
-        let p = Duration::from_millis(250);
+        let p = self.try_interval;
         if attempt <= self.retries {
             return p;
         }
@@ -381,7 +461,12 @@ impl ReverseProxy {
                 .path_and_query()
                 .map(|x| x.as_str())
                 .unwrap_or("/");
-            format!("{}://{}{}", up.scheme.as_str(), up.authority, pq)
+            let to = match up.scheme {
+                // as a browser would write it
+                Scheme::Https => up.authority.strip_suffix(":443").unwrap_or(&up.authority),
+                _ => &up.authority,
+            };
+            format!("{}://{}{}", up.scheme.as_str(), to, pq)
                 .parse()
                 .map_err(|_| StatusCode::BAD_REQUEST)?
         };
@@ -405,7 +490,7 @@ impl ReverseProxy {
         let incoming_xfh = parts.headers.get(&XFH).filter(|_| trusted).cloned();
         let p = parts;
         p.uri = new_uri;
-        p.version = if self.h2c {
+        p.version = if self.h2c && !upgrade {
             Version::HTTP_2
         } else {
             Version::HTTP_11
@@ -521,21 +606,28 @@ impl Handler for ReverseProxy {
                     | http::Method::DELETE
                     | http::Method::TRACE
             );
-            let may_retry = !upgrade && (self.retries > 0 || !self.try_duration.is_zero());
+            let may_retry = self.retries > 0 || !self.try_duration.is_zero();
             let (parts, body) = req.into_parts();
             let mut parts = Some(parts);
             let mut body = Some(body);
             let started = Instant::now();
             let mut tried: Vec<usize> = Vec::new();
             let mut attempt = 0usize;
+            // sent once more to the same upstream, over a new connection
+            let mut again: Option<usize> = None;
             loop {
-                let Some(idx) = self.policy.select(&self.ups, &snapshot, ctx, &tried) else {
+                let next = match again {
+                    Some(i) if !tried.contains(&i) => Some(i),
+                    _ => self.policy.select(&self.ups, &snapshot, ctx, &tried),
+                };
+                let Some(idx) = next else {
                     ctx.error_status = Some(StatusCode::SERVICE_UNAVAILABLE);
                     return Ok(error_response(StatusCode::SERVICE_UNAVAILABLE));
                 };
                 let up = &self.ups[idx];
                 ctx.upstream = Some(up.hostport.clone());
-                let this_parts = if may_retry {
+                let pooled = up.scheme == Scheme::Http && !self.h2c && !upgrade;
+                let this_parts = if may_retry || (!pooled && again.is_none()) {
                     parts.as_ref().map(|p| p.clone_without_extensions())
                 } else {
                     parts.take()
@@ -543,7 +635,6 @@ impl Handler for ReverseProxy {
                 let Some(this_parts) = this_parts else {
                     return Ok(error_response(StatusCode::BAD_GATEWAY));
                 };
-                let pooled = up.scheme == Scheme::Http && !self.h2c && !upgrade;
                 let p = match self.prepare(this_parts, up, ctx, upgrade, &snapshot, pooled) {
                     Ok(p) => p,
                     Err(s) => return Ok(error_response(s)),
@@ -623,47 +714,82 @@ impl Handler for ReverseProxy {
                         resp
                     })
                 } else {
-                    // the client picks the connection, and reports it here once it has one
-                    let picked =
-                        hyper_util::client::legacy::connect::capture_connection(&mut out_req);
-                    let h2c = self.h2c;
-                    let client = if bound {
-                        // no pool, and so no connection that others use
-                        transport::client(&TransportCfg {
-                            max_idle_per_host: 0,
+                    // On the heap: it is large, and every request would carry it along, also
+                    // the many that go through the pool above.
+                    let other = Box::pin(async {
+                        // the client picks the connection, and reports it here once it has one
+                        let picked =
+                            hyper_util::client::legacy::connect::capture_connection(&mut out_req);
+                        let h2c = self.h2c && !upgrade;
+                        // `header_up Host` asks for a name that is not the one in the address
+                        let renamed = !upgrade
+                            && up.scheme == Scheme::Https
+                            && match out_req.headers().get(header::HOST) {
+                                Some(h) if h.as_bytes() == up.host.as_bytes() => {
+                                    // the client says the same, with the port
+                                    out_req.headers_mut().remove(header::HOST);
+                                    false
+                                }
+                                h => h.is_some(),
+                            };
+                        let grpc = out_req
+                            .headers()
+                            .get(header::CONTENT_TYPE)
+                            .and_then(|v| v.as_bytes().strip_prefix(b"application/grpc"))
+                            // `application/grpc-web` runs over HTTP/1.1 too
+                            .is_some_and(|more| !more.starts_with(b"-"));
+                        // calls that stay open fill a connection, and only this pool makes another
+                        let own = h2c || grpc && !upgrade && !self.tcfg.h1_only;
+                        let h1_only = upgrade || renamed && !own;
+                        let special = (bound || h1_only).then(|| TransportCfg {
+                            // no pool, and so no connection that others use
+                            max_idle_per_host: max_idle,
+                            // an upgrade does not exist in HTTP/2
+                            h1_only: h1_only || self.tcfg.h1_only,
+                            h2c,
                             ..self.tcfg.clone()
-                        })
-                    } else {
-                        transport::client(&self.tcfg)
-                    };
-                    let fut = client.request(out_req);
-                    let wait = HeadWait {
-                        hard: self.resp_header_timeout,
-                        idle: self.read_idle,
-                        dial: self.tcfg.dial_timeout,
-                        progress,
-                        sent: sent.clone(),
-                        bodyless: replayable,
-                        t0: t0_body,
-                        probe: || match &*picked.connection_metadata() {
-                            None => Probe::Dialing,
-                            // other streams share an HTTP/2 connection: its reads say
-                            // nothing about this request
-                            Some(c) if h2c || c.is_negotiated_h2() => Probe::Conn(None),
-                            Some(c) => {
-                                let mut e = http::Extensions::new();
-                                c.get_extras(&mut e);
-                                Probe::Conn(e.get::<watch::Mark>().map(|m| m.get()))
+                        });
+                        let tcfg = special.as_ref().unwrap_or(&self.tcfg);
+                        let dialed = std::sync::atomic::AtomicBool::new(false);
+                        let fut = async {
+                            if own {
+                                let r = h2pool::send(out_req, tcfg, &dialed).await;
+                                return r.map_err(UpErr::H2);
                             }
-                        },
-                    };
-                    match wait.run(fut).await {
-                        Some(r) => r.map_err(|e| Some(UpErr::Client(e))),
-                        None => Err(None),
-                    }
+                            let r = transport::client(tcfg).request(out_req).await;
+                            r.map_err(UpErr::Client)
+                        };
+                        let wait = HeadWait {
+                            hard: self.resp_header_timeout,
+                            idle: self.read_idle,
+                            dial: self.tcfg.dial_timeout,
+                            progress,
+                            sent: sent.clone(),
+                            bodyless: replayable,
+                            t0: t0_body,
+                            probe: || match &*picked.connection_metadata() {
+                                _ if own && dialed.load(Ordering::Relaxed) => Probe::Conn(None),
+                                None => Probe::Dialing,
+                                // other streams share an HTTP/2 connection: its reads say
+                                // nothing about this request
+                                Some(c) if c.is_negotiated_h2() => Probe::Conn(None),
+                                Some(c) => {
+                                    let mut e = http::Extensions::new();
+                                    c.get_extras(&mut e);
+                                    Probe::Conn(e.get::<watch::Mark>().map(|m| m.get()))
+                                }
+                            },
+                        };
+                        match wait.run(fut).await {
+                            Some(r) => r.map_err(Some),
+                            None => Err(None),
+                        }
+                    });
+                    other.await
                 };
                 match res {
                     Ok(mut resp) => {
+                        let stay = self.policy.cookie(idx, &snapshot, ctx);
                         st.last_latency_us
                             .store(t0.elapsed().as_micros() as u64, Ordering::Relaxed);
                         if self
@@ -675,18 +801,21 @@ impl Handler for ReverseProxy {
                         }
                         if upgrade && resp.status() == StatusCode::SWITCHING_PROTOCOLS {
                             let up_upgrade = hyper::upgrade::on(&mut resp);
-                            let (rparts, _) = resp.into_parts();
+                            let (mut rparts, _) = resp.into_parts();
+                            if let Some(c) = stay {
+                                rparts.headers.append(header::SET_COOKIE, c);
+                            }
                             if let Some(su) = server_upgrade {
                                 let slot = slot.clone();
+                                let stall = self.read_idle;
                                 tokio::spawn(async move {
                                     let _slot = slot;
                                     let _busy = st;
                                     match tokio::try_join!(su, up_upgrade) {
                                         Ok((a, b)) => {
-                                            let mut a = hyper_util::rt::TokioIo::new(a);
-                                            let mut b = hyper_util::rt::TokioIo::new(b);
-                                            let _ =
-                                                tokio::io::copy_bidirectional(&mut a, &mut b).await;
+                                            let a = hyper_util::rt::TokioIo::new(a);
+                                            let b = hyper_util::rt::TokioIo::new(b);
+                                            let _ = tunnel::run(a, b, 8 * 1024, Some(stall)).await;
                                         }
                                         Err(e) => tracing::debug!("upgrade failed: {e}"),
                                     }
@@ -697,12 +826,22 @@ impl Handler for ReverseProxy {
                                 crate::http::empty_body(),
                             ));
                         }
+                        if let Some(what) = misframed(&resp) {
+                            tracing::warn!(upstream = %up.hostport, "proxy error: {what}");
+                            st.record_failure(self.max_fails, self.fail_duration);
+                            crate::metrics::UPSTREAM_ERRORS.inc();
+                            ctx.error_status = Some(StatusCode::BAD_GATEWAY);
+                            return Ok(error_response(StatusCode::BAD_GATEWAY));
+                        }
                         let (mut rparts, rbody) = resp.into_parts();
                         let keep = h1pool::usable_for(
                             self.tcfg.idle_timeout,
                             announced_idle(&rparts.headers),
                         );
                         strip_hop(&mut rparts.headers, false);
+                        if let Some(c) = stay {
+                            rparts.headers.append(header::SET_COOKIE, c);
+                        }
                         if !self.header_down.is_empty() {
                             apply(&self.header_down, &mut rparts.headers, &snapshot, ctx);
                         }
@@ -711,6 +850,7 @@ impl Handler for ReverseProxy {
                             (s, mark, key, max_idle, keep, sent)
                         });
                         let guarded = GuardedBody {
+                            _place: rparts.extensions.remove(),
                             inner: rbody,
                             state: Some(st),
                             pool,
@@ -730,6 +870,23 @@ impl Handler for ReverseProxy {
                         ctx.error_status = Some(status);
                         return Ok(error_response(status));
                     }
+                    // The connection was closed just as it was used, or the upstream has not
+                    // looked at the request. `h1pool` does the same for plain HTTP/1.1.
+                    Err(Some(e))
+                        if again.is_none()
+                            && !upgrade
+                            && (replayable || sent.unread.lock().is_some())
+                            && e.source().is_some_and(|e| {
+                                transport::untouched(e)
+                                    || idempotent
+                                        && replayable
+                                        && t0.elapsed() < STALE
+                                        && transport::hung_up(e)
+                            }) =>
+                    {
+                        again = Some(idx);
+                        body = sent.unread.lock().take();
+                    }
                     Err(err) => {
                         st.record_failure(self.max_fails, self.fail_duration);
                         // the slot is free while this request waits for its next try
@@ -740,7 +897,8 @@ impl Handler for ReverseProxy {
                             Some(UpErr::Client(e)) if e.is_connect() => {
                                 (StatusCode::BAD_GATEWAY, true)
                             }
-                            Some(UpErr::Pool(h1pool::PoolError::Connect(_))) => {
+                            Some(UpErr::H2(h2pool::Error::Connect(_)))
+                            | Some(UpErr::Pool(h1pool::PoolError::Connect(_))) => {
                                 (StatusCode::BAD_GATEWAY, true)
                             }
                             Some(UpErr::Pool(h1pool::PoolError::Timeout)) => {
@@ -750,6 +908,7 @@ impl Handler for ReverseProxy {
                         };
                         let msg = match err {
                             Some(UpErr::Client(e)) => format!("{e:?}"),
+                            Some(UpErr::H2(e)) => e.to_string(),
                             Some(UpErr::Pool(e)) => e.to_string(),
                             None => "response header timeout".into(),
                         };
@@ -761,8 +920,8 @@ impl Handler for ReverseProxy {
                         let lost = replayable && idempotent && status == StatusCode::BAD_GATEWAY;
                         // a body nobody has read from yet can still go to another one
                         body = sent.unread.lock().take();
-                        let can_retry = (connect && (replayable || body.is_some()) || lost)
-                            && !upgrade
+                        let can_retry = (connect && (replayable || body.is_some())
+                            || lost && !upgrade)
                             && (attempt <= self.retries
                                 || (!self.try_duration.is_zero()
                                     && started.elapsed() < self.try_duration));
@@ -789,8 +948,20 @@ impl Handler for ReverseProxy {
 }
 
 enum UpErr {
+    H2(h2pool::Error),
     Client(hyper_util::client::legacy::Error),
     Pool(h1pool::PoolError),
+}
+
+impl UpErr {
+    /// Unless it is from `h1pool`, which tries again by itself.
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            UpErr::Client(e) => Some(e),
+            UpErr::H2(h2pool::Error::Upstream(e)) => Some(e),
+            _ => None,
+        }
+    }
 }
 
 /// A request body that notes when it last moved.
@@ -973,6 +1144,8 @@ struct GuardedBody {
     inner: hyper::body::Incoming,
     state: Option<upstream::Busy>,
     pool: Option<Lent>,
+    /// On a shared HTTP/2 connection.
+    _place: Option<h2pool::Place>,
     /// Runs while the upstream is silent in the middle of a response.
     idle: Option<Pin<Box<tokio::time::Sleep>>>,
     limit: Duration,
@@ -1050,13 +1223,34 @@ impl HttpBody for GuardedBody {
     }
 }
 
+/// What makes the end of an answer unclear, or the answer one to another question. The fast
+/// lane turns the same down.
+fn misframed<B>(r: &http::Response<B>) -> Option<&'static str> {
+    if r.status() == StatusCode::SWITCHING_PROTOCOLS {
+        return Some("it switched protocols without being asked");
+    }
+    let h = r.headers();
+    let mut te = h.get_all(header::TRANSFER_ENCODING).iter();
+    if te.any(|v| !v.as_bytes().trim_ascii().eq_ignore_ascii_case(b"chunked")) {
+        return Some("it sent a transfer coding other than chunked");
+    }
+    let mut len = h.get_all(header::CONTENT_LENGTH).iter();
+    let first = len.next()?.as_bytes();
+    let number = !first.is_empty() && first.iter().all(u8::is_ascii_digit);
+    (!number || len.next().is_some()).then_some("its Content-Length is not one number")
+}
+
+/// A pooled connection that the upstream had closed shows at once.
+const STALE: Duration = Duration::from_secs(1);
+
 async fn active_health(ups: Arc<Vec<Upstream>>, client: Client, cfg: HealthCfg) {
     let uri = cfg.uri.clone().unwrap_or_else(|| "/".into());
     let mut tick = tokio::time::interval(cfg.interval);
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     loop {
         tick.tick().await;
-        for up in ups.iter() {
+        // side by side: one that is silent must not delay the news about the others
+        let checks = ups.iter().map(|up| async {
             let hostport = match cfg.port {
                 Some(p) => format!(
                     "{}:{p}",
@@ -1069,20 +1263,24 @@ async fn active_health(ups: Arc<Vec<Upstream>>, client: Client, cfg: HealthCfg) 
                 None => up.authority.to_string(),
             };
             let target = format!("{}://{}{}", up.scheme.as_str(), hostport, uri);
-            let req = match Request::get(&target)
-                .header(header::HOST, up.host.as_str())
+            let mut req = Request::get(&target);
+            // with HTTP/2 the name is in the address
+            if up.scheme == Scheme::Http || up.is_unix() {
+                req = req.header(header::HOST, up.host.as_str());
+            }
+            let req = match req
                 .header(header::USER_AGENT, "nginr-health")
                 .body(crate::http::empty_body())
             {
                 Ok(r) => r,
-                Err(_) => continue,
+                Err(_) => return,
             };
             let res = tokio::time::timeout(cfg.timeout, async {
                 let resp = client.request(req).await.map_err(|e| e.to_string())?;
                 let status = resp.status();
                 let body = if cfg.body_contains.is_some() {
-                    let b = resp
-                        .into_body()
+                    // an answer without an end must not fill the memory
+                    let b = http_body_util::Limited::new(resp.into_body(), 16 << 20)
                         .collect()
                         .await
                         .map_err(|e| e.to_string())?
@@ -1096,9 +1294,9 @@ async fn active_health(ups: Arc<Vec<Upstream>>, client: Client, cfg: HealthCfg) 
             .await;
             let ok = match res {
                 Ok(Ok((status, body))) => {
-                    let status_ok = match &cfg.status {
-                        Some(p) => status_matches(p, status),
-                        None => status.is_success(),
+                    let status_ok = match cfg.status.as_slice() {
+                        [] => status.is_success(),
+                        all => all.iter().any(|p| status_matches(p, status)),
                     };
                     let body_ok = match (&cfg.body_contains, body) {
                         (Some(want), Some(b)) => b.contains(want.as_str()),
@@ -1116,6 +1314,7 @@ async fn active_health(ups: Arc<Vec<Upstream>>, client: Client, cfg: HealthCfg) 
                     tracing::warn!(upstream = %up.hostport, "health check failed: upstream is unhealthy");
                 }
             }
-        }
+        });
+        futures_util::future::join_all(checks).await;
     }
 }

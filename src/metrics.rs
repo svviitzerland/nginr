@@ -323,7 +323,7 @@ pub fn render() -> String {
     }
     let _ = writeln!(
         s,
-        "# HELP nginr_site_request_duration_seconds_sum Time spent answering, by site\n# TYPE nginr_site_request_duration_seconds_sum counter"
+        "# HELP nginr_site_request_duration_seconds Time spent answering, by site\n# TYPE nginr_site_request_duration_seconds summary"
     );
     for site in &sites {
         let _ = writeln!(
@@ -331,6 +331,12 @@ pub fn render() -> String {
             "nginr_site_request_duration_seconds_sum{{site=\"{}\"}} {}",
             label(&site.name),
             site.micros.get() as f64 / 1e6
+        );
+        let all: u64 = site.status.iter().map(|c| c.get()).sum();
+        let _ = writeln!(
+            s,
+            "nginr_site_request_duration_seconds_count{{site=\"{}\"}} {all}",
+            label(&site.name)
         );
     }
     let ups = crate::proxy::upstream::status_all();
