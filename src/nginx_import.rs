@@ -1098,6 +1098,57 @@ fn push_down(dirs: &mut Vec<Dir>, names: &[&str]) {
     dirs.retain(|d| !is(d));
 }
 
+/// nginx inherits `auth_basic` and `auth_basic_user_file` each on its own, and asks for a
+/// password where both are known. So a location with one of them gets the other from around it.
+fn logins(dirs: &mut Vec<Dir>) {
+    const PAIR: [&str; 2] = ["auth_basic", "auth_basic_user_file"];
+    let find = |dirs: &[Dir], n: &str| dirs.iter().find(|d| d.name == n).cloned();
+    let outer = PAIR.map(|n| find(dirs, n));
+    let whole = outer.iter().all(Option::is_some);
+    let mut used = false;
+    for d in dirs.iter_mut().filter(|d| d.name == "location") {
+        let Some(inner) = &mut d.block else { continue };
+        let own = PAIR.map(|n| find(inner, n));
+        let more = match (&own, &outer) {
+            // another list of users
+            ([None, Some(_)], [Some(realm), _]) => Some(realm),
+            // the users are named outside, where nobody is asked
+            ([Some(realm), None], [_, Some(file)])
+                if !whole && realm.args.first().is_some_and(|a| a != "off") =>
+            {
+                Some(file)
+            }
+            _ => None,
+        };
+        if let Some(m) = more {
+            inner.insert(0, m.clone());
+            used = true;
+        }
+        // for the locations in this one, which get theirs from the nearest
+        if !whole {
+            let lent: Vec<Dir> = (own.iter().zip(&outer))
+                .filter(|(own, _)| own.is_none())
+                .filter_map(|(_, o)| o.clone())
+                .filter(|_| own.iter().all(Option::is_none))
+                .collect();
+            let n = lent.len();
+            inner.splice(0..0, lent);
+            logins(inner);
+            // half a login that no location in here has used
+            let left = PAIR.iter().filter(|n| inner.iter().any(|d| d.name == **n));
+            if n == 1 && left.count() == 1 {
+                inner.retain(|d| !PAIR.contains(&d.name.as_str()));
+            }
+        } else {
+            logins(inner);
+        }
+    }
+    // alone it asks nobody
+    if used && !whole {
+        dirs.retain(|d| !PAIR.contains(&d.name.as_str()));
+    }
+}
+
 fn http_server(ctx: &mut Ctx, own: &[Dir], inherited: &[Dir]) -> Option<String> {
     ctx.servers_seen += 1;
     let me = ctx.http_seen;
@@ -1118,6 +1169,7 @@ fn http_server(ctx: &mut Ctx, own: &[Dir], inherited: &[Dir]) -> Option<String> 
         dirs.retain(|d| d.name != "location");
         ctx.warn("a server with a `return` of its own never gets to its locations, left out");
     }
+    logins(&mut dirs);
     for names in [
         &["allow", "deny"][..],
         &["auth_basic", "auth_basic_user_file"],
@@ -2551,11 +2603,16 @@ const DEEP: usize = 10;
 
 /// Put the files that `include` names in its place. What can not be read stays an `include`
 /// and gets a warning.
-fn follow(dirs: Vec<Dir>, base: &Path, depth: usize) -> Result<Vec<Dir>, String> {
+fn follow(
+    dirs: Vec<Dir>,
+    base: &Path,
+    depth: usize,
+    empty: &mut Vec<String>,
+) -> Result<Vec<Dir>, String> {
     let mut out = Vec::new();
     for mut d in dirs {
         if let Some(b) = d.block.take() {
-            d.block = Some(follow(b, base, depth)?);
+            d.block = Some(follow(b, base, depth, empty)?);
         }
         let name = d.args.first().map(String::as_str).unwrap_or("");
         let skip = name.ends_with("mime.types") || name.contains("fastcgi");
@@ -2568,11 +2625,17 @@ fn follow(dirs: Vec<Dir>, base: &Path, depth: usize) -> Result<Vec<Dir>, String>
             out.push(d);
             continue;
         }
+        if files.is_empty() {
+            empty.push(format!(
+                "line {}: no file fits `include {name}`, so nothing of it is in here",
+                d.line
+            ));
+        }
         for f in files {
             let at = |e: String| format!("{}: {e}", f.display());
             let src = std::fs::read_to_string(&f).map_err(|e| at(e.to_string()))?;
             let inner = tokenize(&src).and_then(|t| parse(&t, &mut 0, false));
-            out.extend(follow(inner.map_err(at)?, base, depth + 1)?);
+            out.extend(follow(inner.map_err(at)?, base, depth + 1, empty)?);
         }
     }
     Ok(out)
@@ -2583,10 +2646,14 @@ fn follow(dirs: Vec<Dir>, base: &Path, depth: usize) -> Result<Vec<Dir>, String>
 pub fn convert_in(src: &str, base: Option<&Path>) -> Result<Converted, String> {
     let toks = tokenize(src)?;
     let mut dirs = parse(&toks, &mut 0, false)?;
+    let mut empty = Vec::new();
     if let Some(base) = base {
-        dirs = follow(dirs, base, 0)?;
+        dirs = follow(dirs, base, 0, &mut empty)?;
     }
     let mut ctx = Ctx::default();
+    for w in empty {
+        ctx.warn(w);
+    }
     // Pass 1: upstreams and rate-limit zones (may be declared after their use).
     for d in &dirs {
         match (d.name.as_str(), &d.block) {
@@ -3380,6 +3447,73 @@ mod tests {
             "server {{ listen 81; root /a; auth_basic_user_file {f}; location /admin {{ auth_basic x; }} }}"
         ));
         assert!(!c.nginrfile.contains("\n\tbasic_auth"), "{}", c.nginrfile);
+        assert!(c.nginrfile.contains("\t\tbasic_auth"), "{}", c.nginrfile);
+        assert!(
+            c.warnings.iter().all(|w| !w.contains("auth_basic")),
+            "{:?}",
+            c.warnings
+        );
+    }
+
+    /// nginx takes each half of a login from wherever it is.
+    #[test]
+    fn a_login_in_two_halves() {
+        crate::init_crypto();
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("users");
+        std::fs::write(&file, "al:$2y$05$abc\n").unwrap();
+        let f = file.display();
+        for (server, location, logins) in [
+            (
+                "auth_basic x;".into(),
+                format!("auth_basic_user_file {f};"),
+                1,
+            ),
+            (
+                format!("auth_basic_user_file {f};"),
+                "auth_basic x;".into(),
+                1,
+            ),
+            (
+                format!("auth_basic_user_file {f};"),
+                "auth_basic off;".into(),
+                0,
+            ),
+            (
+                format!("auth_basic_user_file {f};"),
+                "location /a/b { auth_basic x; proxy_pass http://b; }".into(),
+                1,
+            ),
+            ("auth_basic x;".into(), String::new(), 0),
+        ] {
+            let c = conv(&format!(
+                "server {{ listen 81; {server} location / {{ proxy_pass http://a; }}
+                 location /a {{ {location} proxy_pass http://a; }} }}"
+            ));
+            let o = &c.nginrfile;
+            assert_eq!(
+                o.matches("basic_auth *").count(),
+                logins,
+                "{server} {location}\n{o}"
+            );
+            let first = o.split("location /a").next().unwrap();
+            assert!(!first.contains("basic_auth"), "{o}");
+        }
+    }
+
+    #[test]
+    fn an_include_of_nothing_is_said() {
+        let dir = tempfile::tempdir().unwrap();
+        let c = convert_in(
+            "http { server { listen 81; return 200; } include sites/*; }",
+            Some(dir.path()),
+        )
+        .unwrap();
+        assert!(
+            c.warnings.iter().any(|w| w.contains("include sites/*")),
+            "{:?}",
+            c.warnings
+        );
     }
 
     #[test]

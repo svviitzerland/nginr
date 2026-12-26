@@ -187,6 +187,25 @@ fn default_config() -> Option<PathBuf> {
         .find(|p| p.exists())
 }
 
+/// Load a config and print what it warns about. The log only starts once the config is known,
+/// and what is said before that would be lost.
+fn load(path: &Path) -> Result<nginr::config::build::Runtime, String> {
+    warned(false, || nginr::config::build::load_file(path))
+}
+
+fn warned<T>(json: bool, f: impl FnOnce() -> T) -> T {
+    let b = tracing_subscriber::fmt()
+        .with_max_level(tracing::Level::WARN)
+        .with_writer(std::io::stderr)
+        .with_ansi(std::io::IsTerminal::is_terminal(&std::io::stderr()))
+        .with_target(false);
+    if json {
+        tracing::subscriber::with_default(b.json().finish(), f)
+    } else {
+        tracing::subscriber::with_default(b.without_time().finish(), f)
+    }
+}
+
 fn init_logging(debug: bool, json: bool) {
     let default = if debug {
         "debug,hyper=info,h2=info,rustls=info"
@@ -252,10 +271,11 @@ fn main() {
             raise_file_limit();
             let starting = &nginr::saved::STARTING;
             starting.store(true, Ordering::Relaxed);
-            let rt = nginr::config::build::load_file(&path);
+            let json = log_format == "json";
+            let rt = warned(json, || nginr::config::build::load_file(&path));
             starting.store(false, Ordering::Relaxed);
             match rt {
-                Ok(rt) => run(rt, Some(path), watch, log_format == "json"),
+                Ok(rt) => run(rt, Some(path), watch, json),
                 Err(e) => {
                     eprintln!("config error: {e}");
                     2
@@ -268,7 +288,7 @@ fn main() {
                 std::process::exit(2);
             };
             nginr::logging::CHECKING.store(true, Ordering::Relaxed);
-            match nginr::config::build::load_file(&path) {
+            match load(&path) {
                 Ok(rt) => {
                     let sites: usize = rt.doc.sites.len();
                     println!(
@@ -472,7 +492,7 @@ fn main() {
 
 fn doctor(path: &Path) -> i32 {
     use nginr::doctor::Level;
-    let rt = match nginr::config::build::load_file(path) {
+    let rt = match load(path) {
         Ok(rt) => rt,
         Err(e) => {
             eprintln!("✗ {e}");
@@ -532,7 +552,9 @@ fn adapt(nginx: &Path, out: Option<&Path>) -> i32 {
 }
 
 fn one_liner(src: &str) -> i32 {
-    match nginr::config::build::load_str(src, "<command line>") {
+    match warned(false, || {
+        nginr::config::build::load_str(src, "<command line>")
+    }) {
         Ok(rt) => run(rt, None, false, false),
         Err(e) => {
             eprintln!("{e}");
@@ -656,7 +678,7 @@ fn reload(path: &std::path::Path, address: Option<&str>, src: String) -> i32 {
     }
     // the server only logs what is wrong with it, so look first
     nginr::logging::CHECKING.store(true, Ordering::Relaxed);
-    if let Err(e) = nginr::config::build::load_file(path) {
+    if let Err(e) = load(path) {
         eprintln!("{e}");
         return 1;
     }

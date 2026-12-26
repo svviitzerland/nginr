@@ -92,12 +92,13 @@ const RULES: &[Rule] = &[
     r(2008, "xss", 5, ANY, r"\bsrcdoc\s*=|\bdata:text/html[;,]|<[^<>]*(?:href|src|action|xlink:href|formaction)\s*=\s*['\x22]?\s*data:(?:text|image/svg)"),
     r(2101, "ssti", 5, ANY, r"(?:\{\{|\$\{|#\{|<%=|\{%)[^}\n]*(?:\d+\s*\*\s*['\x22]?\d+|constructor|__class__|__globals__|\.mro\b|self\._|lipsum|cycler|getclass\s*\(|freemarker|\bexec\s*\(|settings\.secret)|<#assign\s|\bfreemarker\.template\.|\$\{\s*@\w+\s*\("),
     r(2102, "ssi", 5, ANY, r"<!--\s*#\s*(?:exec|include|echo|config|printenv|set|fsize)\b"),
-    // command injection
-    r(3001, "rce", 5, ANY, r#"(?:[;|`]|&&|\$\(|<\(|(?:^|[^&\w])&)\s*(?:/(?:usr/)?(?:local/)?s?bin/)?(?:cat|wget|curl|nc|ncat|netcat|bash|sh|zsh|ksh|dash|python[23]?|perl|ruby|php|ping|nslookup|dig|sleep|chmod|chown|powershell|cmd(?:\.exe)?|certutil|bitsadmin|net\s+user|uname|printf|busybox|telnet|tftp|rm)\s+(?:[-/.$'"{<\d]|https?:|\w+\.\w|\w+=)"#),
-    r(3005, "rce", 5, ANY, r"(?:[;|`]|&&|\$\(|(?:^|[^&\w])&)\s*(?:/(?:usr/)?s?bin/)?(?:ls|head|tail|more|less|grep|egrep|awk|sed|find|cp|mv|tee|getent|host|xxd|od|tac|nl|strings|tar|ln|mkfifo|crontab|kill|sudo|su|env|set)\s+(?:-\w|[/~]|hosts\b|\$\{?\w)"),
+    // command injection. A new line starts a command too, but prose has many of them, so it only
+    // counts right after one word, such as the host name that a form asks for
+    r(3001, "rce", 5, ANY, r#"(?:[;|`]|&&|\$\(|<\(|(?:^|[^&\w])&|^[\w./@%-]{0,64}\n)\s*(?:/(?:usr/)?(?:local/)?s?bin/)?(?:cat|wget|curl|nc|ncat|netcat|bash|sh|zsh|ksh|dash|python[23]?|perl|ruby|php|ping|nslookup|dig|sleep|chmod|chown|powershell|cmd(?:\.exe)?|certutil|bitsadmin|net\s+user|uname|printf|busybox|telnet|tftp|rm)\s+(?:[-/.$'"{<\d]|https?:|\w+\.\w|\w+=)"#),
+    r(3005, "rce", 5, ANY, r"(?:[;|`]|&&|\$\(|(?:^|[^&\w])&|^[\w./@%-]{0,64}\n)\s*(?:/(?:usr/)?s?bin/)?(?:ls|head|tail|more|less|grep|egrep|awk|sed|find|cp|mv|tee|getent|host|xxd|od|tac|nl|strings|tar|ln|mkfifo|crontab|kill|sudo|su|env|set)\s+(?:-\w|[/~]|hosts\b|\$\{?\w)"),
     r(3007, "rce", 5, ANY, r"\b(?:ba|z|k|da)?sh\s+-c\s+['\x22]?\w|\bsh\s+-i\b|\b(?:invoke-(?:expression|webrequest|restmethod|command|mimikatz)|start-process|new-object\s+(?:system\.)?net\.|downloadstring\s*\()|/(?:[e?*]|\[\w+\])[t?*\[][^\s/]{0,8}/+[^\s/]{0,6}[?*\[\\'\x22][^\s/]{0,12}(?:wd|dow|\?)\b|\{(?:cat|wget|curl|id|ls|nc|bash|sh),"),
     r(3006, "rce", 5, ANY, r"\$\(\(\s*\d+\s*[-+*/]\s*\d+\s*\)\)|(?:[;`]|&&|\|\||\$\()\s*echo[\s$]|\bprint\s*\(\s*`|\bif \[ [^\]]{1,60}\]\s?;?\s?then\b"),
-    r(3002, "rce", 5, ANY, r"(?:[;|`]|&&|\$\(|(?:^|[^&\w])&)\s*(?:/(?:usr/)?s?bin/)?(?:id|ls|whoami|ifconfig|ipconfig|systeminfo|uname|printenv|hostname|netstat|ps|pwd|cat|dir)\s*(?:$|[;|`)&<>]|-\w)"),
+    r(3002, "rce", 5, ANY, r"(?:[;|`]|&&|\$\(|(?:^|[^&\w])&|^[\w./@%-]{0,64}\n)\s*(?:/(?:usr/)?s?bin/)?(?:id|ls|whoami|ifconfig|ipconfig|systeminfo|uname|printenv|hostname|netstat|ps|pwd|cat|dir)\s*(?:$|[;|`)&<>]|-\w)"),
     r(3003, "rce", 5, ANY, r"/(?:usr/)?bin/(?:ba|z|c|k|da)?sh\b|/dev/(?:tcp|udp)/|\$\{?ifs\b|\bcmd(?:\.exe)?\s*/[ck]\b|\bpowershell(?:\.exe)?\s+-(?:e|enc|nop|w|c|command|exec)|\bwscript\.shell\b|\bserver\.(?:createobject|scripttimeout|mappath)\b|\bexecute\s*\(\s*request"),
     r(3004, "rce", 5, ARG | HEADER | AGENT, r"^\s*\(\s*\)\s*\{"),
     // files and internal addresses
@@ -635,19 +636,32 @@ impl Handler for Waf {
             let refuse_head = !self.detect && self.score(&hits) >= self.threshold;
             let has_body = !req.body().is_end_stream() && req.method() != Method::CONNECT;
             if has_body && !refuse_head {
-                let kind = self.body_kind(req.headers(), &mut hits);
+                let mut kind = self.body_kind(req.headers(), &mut hits);
+                let refused = |e: crate::http::BoxError| {
+                    let s = if e.is::<http_body_util::LengthLimitError>() {
+                        StatusCode::PAYLOAD_TOO_LARGE
+                    } else {
+                        StatusCode::BAD_REQUEST
+                    };
+                    Ok(error_response(s))
+                };
+                if matches!(kind, Kind::Binary) && !waits(&req) {
+                    let (parts, body) = req.into_parts();
+                    let (json, body) = match json_inside(&parts.headers, body, self.max_body).await
+                    {
+                        Ok(v) => v,
+                        Err(e) => return refused(e),
+                    };
+                    if json {
+                        kind = Kind::Json;
+                    }
+                    req = http::Request::from_parts(parts, body);
+                }
                 if !matches!(kind, Kind::Binary) {
                     let (parts, body) = req.into_parts();
                     let (data, mut replay, whole) = match read(body, self.max_body).await {
                         Ok(v) => v,
-                        Err(e) => {
-                            let s = if e.is::<http_body_util::LengthLimitError>() {
-                                StatusCode::PAYLOAD_TOO_LARGE
-                            } else {
-                                StatusCode::BAD_REQUEST
-                            };
-                            return Ok(error_response(s));
-                        }
+                        Err(e) => return refused(e),
                     };
                     let encoded = parts.headers.contains_key(header::CONTENT_ENCODING);
                     let mut followed = false;
@@ -709,6 +723,70 @@ impl Handler for Waf {
     fn fast(&self) -> Option<crate::http::FastKind<'_>> {
         Some(crate::http::FastKind::Waf(self))
     }
+}
+
+/// gRPC over HTTP/2: a call may wait for an answer before it sends anything.
+fn waits(req: &Req) -> bool {
+    req.version() >= http::Version::HTTP_2
+        && req.headers().get(header::CONTENT_TYPE).is_some_and(|v| {
+            let v = v.as_bytes().to_ascii_lowercase();
+            v.starts_with(b"application/grpc")
+        })
+}
+
+/// Whether this is the start of a JSON object or list, or None if it is too early to say.
+fn starts_json(d: &[u8]) -> Option<bool> {
+    let d = d.strip_prefix(b"\xef\xbb\xbf").unwrap_or(d);
+    let (first, rest) = d.trim_ascii_start().split_first()?;
+    let next = || rest.trim_ascii_start().first();
+    Some(match first {
+        b'{' => matches!(next()?, b'"' | b'}'),
+        b'[' => matches!(
+            next()?,
+            b'"' | b'{' | b'[' | b']' | b'-' | b'0'..=b'9' | b't' | b'f' | b'n'
+        ),
+        _ => false,
+    })
+}
+
+/// Whether a body that says it is binary is JSON all the same, which many apps read without a
+/// look at the Content-Type. With it comes the body as it was. Only the start is waited for.
+async fn json_inside(
+    headers: &HeaderMap,
+    mut body: Body,
+    max: usize,
+) -> Result<(bool, Body), crate::http::BoxError> {
+    if headers.contains_key(header::CONTENT_ENCODING) {
+        let (data, replay, whole) = read(body, max).await?;
+        let plain = plain_body(headers, data, whole, max).await;
+        let json = plain.is_some_and(|(d, _)| starts_json(&d) == Some(true));
+        return Ok((json, replay.boxed_unsync()));
+    }
+    let (mut frames, mut start) = (VecDeque::new(), Vec::new());
+    let mut rest = None;
+    let json = loop {
+        if let Some(is) = starts_json(&start) {
+            rest = Some(body);
+            break is;
+        }
+        // nothing but white space for that long is there to hide what follows
+        if start.len() > max {
+            rest = Some(body);
+            break true;
+        }
+        let Some(f) = body.frame().await else {
+            break false;
+        };
+        let f = f?;
+        start.extend_from_slice(f.data_ref().map_or(&[][..], |d| d));
+        frames.push_back(f);
+    };
+    let body = Replay {
+        frames,
+        rest,
+        follow: None,
+    };
+    Ok((json, body.boxed_unsync()))
 }
 
 /// The start of a body, up to `max`, and a body that sends all of it again.
@@ -1622,6 +1700,55 @@ mod tests {
         assert!(body(&w, "multipart/form-data", evil.as_bytes()) >= 5);
         assert_eq!(body(&w, "text/plain; charset=gzip+enc", b"x"), 0);
         assert!(body(&w, "text/plain; charset=\"IBM037\"", b"x") >= 5);
+    }
+
+    #[test]
+    fn a_command_on_a_line_of_its_own() {
+        let w = waf("");
+        for q in [
+            "host=127.0.0.1%0Aid",
+            "host=%0Acat+/tmp/x",
+            "f=a.txt%0d%0als+-la",
+        ] {
+            assert!(query(&w, q) >= 5, "missed {q}");
+        }
+        for q in [
+            "t=To+install:%0Acurl+https://example.com/x",
+            "t=My+two+pets%0Acat+and+dog",
+            "t=milk%0Aeggs%0Abread",
+            "t=1%0A2%0A3",
+        ] {
+            assert!(query(&w, q) < 5, "false positive {q}");
+        }
+    }
+
+    #[tokio::test]
+    async fn json_that_says_it_is_binary() {
+        let ask = async |frames: &[&'static [u8]], max| {
+            let f: Vec<Result<_, crate::http::BoxError>> = frames
+                .iter()
+                .map(|d| Ok(http_body::Frame::data(Bytes::from_static(d))))
+                .collect();
+            let body = http_body_util::StreamBody::new(futures_util::stream::iter(f));
+            let h = HeaderMap::new();
+            let (is, body) = json_inside(&h, body.boxed_unsync(), max).await.unwrap();
+            let all = body.collect().await.unwrap().to_bytes();
+            assert_eq!(all, frames.concat(), "the body changed");
+            is
+        };
+        assert!(ask(&[b" {", b"\n", b"\"a\":1}"], 100).await);
+        assert!(ask(&[b"[1,2]"], 100).await);
+        assert!(ask(&[b"          ", b"     {\"a\":1}"], 8).await);
+        for other in [
+            &b"\x89PNG\r\n"[..],
+            b"%PDF-1.7",
+            b"{\\rtf1 x}",
+            b"PK\x03\x04",
+            b"",
+            b"{",
+        ] {
+            assert!(!ask(&[other], 100).await, "{other:?}");
+        }
     }
 
     #[test]

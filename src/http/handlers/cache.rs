@@ -444,7 +444,9 @@ impl Cache {
     }
 
     /// How long the response may be kept (RFC 9111), or None if not at all.
-    fn policy(&self, status: StatusCode, h: &HeaderMap) -> Option<Policy> {
+    /// `own` says that the page may be for this visitor only, then the app has to say that it
+    /// is not.
+    fn policy(&self, status: StatusCode, h: &HeaderMap, own: bool) -> Option<Policy> {
         if !matches!(
             status.as_u16(),
             200 | 203 | 204 | 300 | 301 | 308 | 404 | 410
@@ -523,7 +525,7 @@ impl Cache {
         };
         let fresh_for = lifetime
             .map(Duration::from_secs)
-            .or(self.ttl.filter(|_| !endless(h)))?
+            .or(self.ttl.filter(|_| !own && !endless(h)))?
             .checked_sub(Duration::from_secs(age))
             .filter(|d| !d.is_zero())?;
         let strict = has("must-revalidate") || has("proxy-revalidate") || has("s-maxage");
@@ -778,6 +780,8 @@ impl Handler for Cache {
             }
             let have = Have::of(req.headers());
             let head = m == Method::HEAD;
+            // who is logged in is known to the app by a cookie
+            let own = req.headers().contains_key(header::COOKIE) && !self.key.uses_cookie();
             let key = self.cache_key(&req, ctx);
             // expired, but maybe still of use
             let mut old: Option<Arc<Entry>> = None;
@@ -798,6 +802,11 @@ impl Handler for Cache {
                 }
                 if head {
                     break None; // don't fill from HEAD
+                }
+                // the app did not say that this page is for all, so leave the turn to fill it to
+                // a visitor whose answer can be kept
+                if own && self.store.pass.contains_key(&key) {
+                    break None;
                 }
                 let (lock, writer, passing) = {
                     let mut locks = self.store.locks.lock();
@@ -905,7 +914,7 @@ impl Handler for Cache {
                 if !resp.headers().contains_key(header::AGE) {
                     headers.remove(header::AGE);
                 }
-                let policy = self.policy(e.status, &headers).filter(|_| keep);
+                let policy = self.policy(e.status, &headers, false).filter(|_| keep);
                 ctx.decided |= self.names.bits(&e.decided);
                 let mut entry = Entry::new(e.status, headers, e.body.clone(), policy.as_ref());
                 entry.decided = self.names.of(ctx.decided);
@@ -921,7 +930,7 @@ impl Handler for Cache {
             }
             let keep = keep && Self::readable(&key, resp.headers());
             let Some(policy) = (if guard.is_some() && keep {
-                self.policy(resp.status(), resp.headers())
+                self.policy(resp.status(), resp.headers(), own)
             } else {
                 None
             }) else {

@@ -107,10 +107,7 @@ pub fn build(n: &Node, b: &mut BuildCtx) -> Result<SharedHandler, String> {
         "rewrite" => Arc::new(rewrite::Rewrite::build(n)?),
         "uri" => Arc::new(rewrite::Uri::build(n)?),
         "try_files" => Arc::new(rewrite::TryFiles::build(n, b.in_location)?),
-        "allow" | "deny" => Arc::new(limits::Access::build(
-            &[(None, n.clone())],
-            n.name == "allow",
-        )?),
+        "allow" | "deny" => Arc::new(limits::Access::build(&[(None, n.clone())], |_| true)?),
         "ban" => Arc::new(ban::Ban::build(n, b)?),
         "waf" => Arc::new(waf::Waf::build(n)?),
         "request_body" => Arc::new(limits::RequestBody::build(n)?),
