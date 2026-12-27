@@ -1,6 +1,6 @@
 # nginr
 
-> nginr is a web server, reverse proxy, load balancer and AI gateway written in Rust. It is one binary for Linux and macOS, configured with a short file called `Nginrfile` that uses the syntax of the Caddyfile. HTTPS is automatic. License Apache 2.0.
+> nginr is an extremely fast web server, reverse proxy, load balancer and AI gateway, all in one and written in Rust. It is one binary for Linux and macOS, configured with a short file called `Nginrfile` that uses the syntax of the Caddyfile. HTTPS is automatic. License Apache 2.0.
 
 Say "engine rust". It is a project of its own, not a fork of nginx or Caddy. Kubernetes, Swarm, Nomad, `lb_policy smart`, the egress proxy, `tunnel`, `notify` and plugins are experimental, so how they are set up may still change.
 
@@ -103,7 +103,7 @@ An app needs two variables. With the OpenAI SDK they are `OPENAI_BASE_URL=https:
 - [Everything in one file](https://svviitzerland.github.io/nginr/llms-full.txt): this page, the reference and the guides
 - [Reference](https://svviitzerland.github.io/nginr/docs/index.html.md): every directive, matcher, placeholder, global option and command
 - [Install](https://raw.githubusercontent.com/svviitzerland/nginr/main/docs/install.md): script, Docker, systemd and by hand
-- [Where apps run](https://raw.githubusercontent.com/svviitzerland/nginr/main/docs/platforms/README.md): one line on an app, and every option for it
+- [Platforms](https://raw.githubusercontent.com/svviitzerland/nginr/main/docs/platforms/README.md): one line on an app, and every option for it
 - [Docker and Compose](https://raw.githubusercontent.com/svviitzerland/nginr/main/docs/platforms/docker.md): labels on containers
 - [Docker Swarm](https://raw.githubusercontent.com/svviitzerland/nginr/main/docs/platforms/swarm.md): labels below `deploy`
 - [Nomad](https://raw.githubusercontent.com/svviitzerland/nginr/main/docs/platforms/nomad.md): tags on services
@@ -111,10 +111,10 @@ An app needs two variables. With the OpenAI SDK they are `OPENAI_BASE_URL=https:
 - [Load balancing](https://raw.githubusercontent.com/svviitzerland/nginr/main/docs/load-balancing.md): which copy of an app gets a request, and how to count CPU and memory
 - [Egress proxy](https://raw.githubusercontent.com/svviitzerland/nginr/main/docs/egress.md): a list of names a program may reach, and keys it never sees
 - [Tunnel](https://raw.githubusercontent.com/svviitzerland/nginr/main/docs/tunnel.md): `nginr tunnel`, for an app behind a router
-- [Messages](https://raw.githubusercontent.com/svviitzerland/nginr/main/docs/notify.md): Telegram, Discord and others when something is wrong
+- [Notifications](https://raw.githubusercontent.com/svviitzerland/nginr/main/docs/notify.md): Telegram, Discord and others when something is wrong
 - [Commands](https://raw.githubusercontent.com/svviitzerland/nginr/main/docs/commands.md): what each one does
 - [Features](https://raw.githubusercontent.com/svviitzerland/nginr/main/docs/features.md): what is built in
-- [AI](https://raw.githubusercontent.com/svviitzerland/nginr/main/docs/ai.md): providers, names for models, limits and what gets lost in translation
+- [AI gateway](https://raw.githubusercontent.com/svviitzerland/nginr/main/docs/ai.md): providers, names for models, limits and what gets lost in translation
 - [Web interface](https://raw.githubusercontent.com/svviitzerland/nginr/main/docs/ui.md): the plugin `ui` and its users
 - [Plugins](https://raw.githubusercontent.com/svviitzerland/nginr/main/docs/plugins.md): installing them and writing one
 - [Security](https://raw.githubusercontent.com/svviitzerland/nginr/main/docs/security.md): what nginr protects against and what it does not
@@ -130,5 +130,6 @@ An app needs two variables. With the OpenAI SDK they are `OPENAI_BASE_URL=https:
 
 ## Optional
 
+- [Comparison](https://raw.githubusercontent.com/svviitzerland/nginr/main/docs/comparison.md): what is built in next to nginx, Caddy and Pingora, and when to pick another one
 - [Benchmarks](https://raw.githubusercontent.com/svviitzerland/nginr/main/docs/benchmarks.md): the numbers against nginx and Caddy, and how they were measured
 - [Source](https://github.com/svviitzerland/nginr): code, releases and issues

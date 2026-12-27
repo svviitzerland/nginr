@@ -1275,8 +1275,8 @@ example.com, www.example.com {
 }</code></pre>
 </section><section id="cli" data-also="cli command line doctor fmt"><h2>Commands</h2>
 <p class="lead">Everything <code>nginr</code> can do in a terminal. <code>nginr help</code> shows the options of each.</p>
-<h3>Sites and what they need</h3>
-<p>These talk to the nginr that is running, and count at once.</p>
+<h3>Sites</h3>
+<p>These change the nginr that is running. They work at once and last after a restart.</p>
 <div class="tscroll"><table><tr><th>Command</th><th>Does</th></tr>
 <tr><td><code>nginr site add</code></td><td>Put <a href="#site-command">an app or a folder</a> online. Also <code>remove</code> and <code>list</code></td></tr>
 <tr><td><code>nginr tunnel add</code></td><td>Add <a href="#tunnel">a tunnel</a>. Also <code>remove</code>, on the server</td></tr>
@@ -1285,13 +1285,13 @@ example.com, www.example.com {
 <tr><td><code>nginr notify add</code></td><td>Add <a href="#notify">a notification</a>. Also <code>test</code>, <code>remove</code> and <code>list</code></td></tr>
 <tr><td><code>nginr ui open</code></td><td>Open the <a href="#interface">web interface</a>. Also <code>password</code>, <code>remove</code> and <code>list</code> for its users</td></tr>
 </table></div>
-<h3>Just for a moment</h3>
-<p>Without a file and without a running nginr.</p>
+<h3>Without a config</h3>
+<p>These need no file and no running nginr.</p>
 <div class="tscroll"><table><tr><th>Command</th><th>Does</th></tr>
 <tr><td><code>nginr reverse-proxy</code></td><td>Put <a href="#reverse-proxy-just-for-a-moment">an app</a> online</td></tr>
 <tr><td><code>nginr file-server</code></td><td>Show <a href="#static-files-just-for-a-moment">a folder</a></td></tr>
 </table></div>
-<h3>The server</h3>
+<h3>Server</h3>
 <div class="tscroll"><table><tr><th>Command</th><th>Does</th></tr>
 <tr><td><code>nginr run</code></td><td><a href="#quick-start">Start</a> it. <code>--config</code>, <code>--watch</code>, <code>--log-format json</code></td></tr>
 <tr><td><code>nginr reload</code></td><td>Use the <a href="#zero-downtime">new config</a>, with zero downtime</td></tr>
@@ -1301,7 +1301,7 @@ example.com, www.example.com {
 <tr><td><code>nginr agent</code></td><td>Tell nginr <a href="#load-balancing-cpu-and-memory-of-the-machines">how busy a machine is</a></td></tr>
 <tr><td><code>nginr version</code></td><td>Print the version</td></tr>
 </table></div>
-<h3>The Nginrfile</h3>
+<h3>Nginrfile</h3>
 <div class="tscroll"><table><tr><th>Command</th><th>Does</th></tr>
 <tr><td><code>nginr validate</code></td><td>Check <a href="#nginrfile">a config</a></td></tr>
 <tr><td><code>nginr doctor</code></td><td>Check a config and what it needs on this machine, such as apps, DNS, certificates and folders</td></tr>

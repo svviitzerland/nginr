@@ -35,7 +35,7 @@ COPY --from=build /out /
 FROM scratch
 ARG TARGETARCH
 LABEL org.opencontainers.image.source="https://github.com/svviitzerland/nginr" \
-      org.opencontainers.image.description="Fast as nginx. Easy as Caddy. Secure for web and AI." \
+      org.opencontainers.image.description="An extremely fast web server, reverse proxy, load balancer and AI gateway, all in one. Written in Rust." \
       org.opencontainers.image.licenses="Apache-2.0"
 COPY --from=build-output /$TARGETARCH/nginr /usr/local/bin/nginr
 COPY docker/Nginrfile /etc/nginr/Nginrfile

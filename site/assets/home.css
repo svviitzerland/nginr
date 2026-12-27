@@ -12,8 +12,9 @@ main { position: relative; }
 
 /* hero */
 .hero { padding-top: calc(var(--nav-h) + clamp(20px, 5vh, 56px)); text-align: center; }
-.hero h1 { font-size: clamp(1.6rem, min(8.7vw, 1.4rem + 3.4vw), 4.6rem); font-weight: 750; letter-spacing: -0.045em; line-height: 1.02; margin: 0 auto; }
+.hero h1 { font-size: clamp(1.6rem, min(8.7vw, 1.2rem + 2.9vw), 4rem); text-wrap: balance; font-weight: 750; letter-spacing: -0.045em; line-height: 1.02; margin: 0 auto; }
 .hero h1 span { white-space: nowrap; }
+@media (max-width: 640px) { .hero h1 span { white-space: normal; } .hero h1 b { white-space: nowrap; } }
 .hero h1 b { font-weight: inherit; }
 .lede { max-width: 35em; margin: 20px auto 0; font-size: clamp(1.05rem, 1.6vw, 1.22rem); color: var(--soft); text-wrap: balance; }
 .hero .cmd, .end .cmd { max-width: 600px; margin: 26px auto 0; text-align: left; }
