@@ -1,6 +1,9 @@
-# Nomad (experimental)
+# Nomad
 
 Put one tag on your service. You need no Consul.
+
+> [!NOTE]
+> This is experimental, so how it is set up may still change.
 
 ## Set it up
 
@@ -18,6 +21,8 @@ service {
 ```
 
 Several instances share the visitors by themselves.
+
+[All options](README.md#options) work as tags. [Popular apps](README.md#popular-apps) says what Nextcloud, Home Assistant and others need.
 
 ## nginr outside of Nomad
 
@@ -37,8 +42,8 @@ Write the address of Nomad:
 
 Nomad lists an instance as soon as it starts. nginr waits until Nomad says it is healthy, so a new version gets no visitors before it can answer. For that the token needs `read-job`.
 
-[All options](README.md#options) work here. [Popular apps](README.md#popular-apps) says what Nextcloud, Home Assistant and others need.
-
 ## Limits
 
-Run one nginr. Several do not share their certificates outside of Kubernetes (yet).
+- Run one nginr. Several share their certificates only in Kubernetes (yet)
+
+[← All guides](../README.md)

@@ -36,14 +36,28 @@ Without Compose it is the same:
 docker run -d --network apps --label nginr=app.example.com --label nginr.port=3000 my/app
 ```
 
-nginr has to share a network with the app, or the app publishes its port. Whoever can write to the Docker socket controls the machine, so in the compose file a small proxy that only allows reading stands in between. If nginr runs on the machine itself, write `docker` without an address. With several networks `nginr.network` says which one to use.
-
-A copy whose health check fails, or is not done (yet), only gets visitors if there is no healthy one. So a slow or wrong health check does not take your site away.
+[All options](README.md#options) work as labels. [Popular apps](README.md#popular-apps) says what Nextcloud, Home Assistant and others need.
 
 ## Several copies
 
 `docker compose up --scale app=3` is enough. nginr shares the visitors between all copies, and [`nginr.load-balance`](../load-balancing.md) says how. A copy that is gone gets no more visitors at once.
 
-[All options](README.md#options) work here. [Popular apps](README.md#popular-apps) says what Nextcloud, Home Assistant and others need.
+## Networks and the Docker socket
 
-You come from Traefik? Paste your labels on the [website](https://svviitzerland.github.io/nginr/platforms/#from), and see the [guide](../migrate/traefik.md).
+nginr has to share a network with the app, or the app publishes its port. With several networks `nginr.network` says which one to use.
+
+Whoever can write to the Docker socket controls the machine, so in the compose file a small proxy that only allows reading stands in between. If nginr runs on the machine itself, write `docker` without an address.
+
+## Health checks
+
+A copy whose health check fails, or is not done (yet), only gets visitors if there is no healthy one. So a slow or wrong health check does not take your site away.
+
+## Coming from Traefik
+
+Paste your labels on the [website](https://svviitzerland.github.io/nginr/platforms/#from), and see the [guide](../migrate/traefik.md).
+
+## Limits
+
+- Run one nginr. Several share their certificates only in Kubernetes (yet)
+
+[← All guides](../README.md)

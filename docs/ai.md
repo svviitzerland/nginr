@@ -1,6 +1,10 @@
-# AI
+# AI gateway
 
-One address for all your AI models. Your apps talk to nginr, and nginr talks to Claude, GPT, Gemini or the model on your own machine. If one of them is down, the next one answers.
+One address for all your AI models. Your apps talk to nginr, and nginr talks to Claude, GPT, Gemini or the model on your own machine. If one of them is down, the next one can answer.
+
+## Set it up
+
+Add `ai` to a site:
 
 ```nginr
 ai.example.com {
@@ -8,7 +12,7 @@ ai.example.com {
 }
 ```
 
-That is all the config needs. `nginr ai open ai.example.com` does the same without the file. The rest is a few commands, and each one works at once without a restart.
+Or run `nginr ai open ai.example.com`, which does the same without the file. Then add your models and make a key for your app. Each command works at once, without a restart.
 
 ```sh
 nginr ai add anthropic      # asks for your key, checks it and keeps it encrypted
@@ -19,6 +23,8 @@ nginr ai list               # what there is and whether it works
 ```
 
 In a container it is `docker exec -it nginr nginr ai add anthropic`.
+
+## Connect your app
 
 Your app needs the address, the name of a model and its key, which `nginr ai key web` shows once.
 
@@ -32,15 +38,15 @@ export ANTHROPIC_BASE_URL=https://ai.example.com
 export ANTHROPIC_API_KEY=<your AI key>
 ```
 
-Every model of a provider you added is there as `<provider>/<model>`, such as `anthropic/claude-opus-5-6` or `openrouter/openai/gpt-4o`. nginr does not guess. With a name alone the app is told which ones there are, because the same model can have another price somewhere else.
+Every model of a provider you added is there as `<provider>/<model>`, such as `anthropic/claude-opus-5-6` or `openrouter/openai/gpt-4o`. A name without the provider is refused with a list of the ones there are, because the same model can have another price somewhere else.
 
-It fits into a site you already have. `ai` takes only the paths listed [below](#what-works), the rest goes to your files or your app.
+You can add `ai` to a site you already have. It takes only [these paths](#supported-paths), the rest goes to your files or your app.
 
-## Any app with any model
+## Providers
 
-There are two languages in use, the one of OpenAI and the one of Anthropic. Everybody else speaks one of them. An app can use either with every model, nginr translates where it has to, also in streams and with tools and pictures. Where both sides speak the same, everything goes through as it is.
+An app can use the API of OpenAI or of Anthropic with every model. nginr translates where it has to, also in streams and with tools and pictures. Where both sides use the same API, everything goes through as it is.
 
-| Name | Speaks | Key |
+| Name | API | Key |
 |---|---|---|
 | `anthropic` | Anthropic | `ANTHROPIC_API_KEY` |
 | `openai` | OpenAI | `OPENAI_API_KEY` |
@@ -61,9 +67,11 @@ nginr ai add ollama http://10.0.0.7:11434    # a known one at another address
 nginr ai add openai --name openai-work       # a second account
 ```
 
-A server that speaks the language of Anthropic needs `--format anthropic`, or `--format openai,anthropic` for both.
+A server with the API of Anthropic needs `--format anthropic`, or `--format openai,anthropic` for both.
 
-## One name for several models
+## Fallback between models
+
+Give several models one name:
 
 ```sh
 nginr ai model smart anthropic/claude-opus-5-6 openrouter/openai/gpt-4o ollama/qwen3
@@ -71,13 +79,13 @@ nginr ai model smart anthropic/claude-opus-5-6 openrouter/openai/gpt-4o ollama/q
 
 Your app asks for `smart`. The targets are tried in the order you write them.
 
-- The next one is asked after no connection, no answer in time, 408, 429, any 5xx, or when the provider does not accept your key. The one that failed is left alone for 10 seconds, or as long as it says itself.
-- A mistake in the request, such as a prompt that is too long, goes back to the app. No other target is asked.
-- Once a stream has begun it stays where it is. If it breaks off, the app gets an error and not half an answer that looks whole.
+- The next one is asked after no connection, no answer in time, 408, 429, any 5xx, or when the provider does not accept your key. The one that failed is left alone for 10 seconds, or as long as it says itself
+- A mistake in the request, such as a prompt that is too long, goes back to the app. No other target is asked
+- Once a stream has begun it stays where it is. If it breaks off, the app gets an error and not half an answer that looks whole
 
 The second one can cost more than the first. The metrics and the access log show who answered.
 
-## Limits
+## Limits for each key
 
 ```sh
 nginr ai key web --limit 1M/day --models smart
@@ -90,22 +98,9 @@ A key without `--models` can use every model, also the expensive ones. `--models
 
 The counts survive a restart. They are saved every 10 seconds, so after a crash a few seconds are missing. Each server counts for itself (yet).
 
-## What keeps it safe
+## Supported paths
 
-- Without a key nobody gets in. `public` in the config turns that off, for a site that is protected in another way.
-- The keys of your providers are encrypted on disk with AES-256-GCM. They never reach an app, and they are not in the logs, not in error messages and not in the admin API.
-- Of the keys for your apps nginr keeps only a hash.
-- An app can not choose where a request goes. Only you set that, and redirects are not followed.
-- Headers and cookies of the app stay at nginr, and so do those of the provider.
-- What people ask and what they get is not logged. The access log shows which key asked and who answered.
-
-The encryption helps when a file gets out, such as in a backup. It does not help against somebody who is root on the server, because nginr has to be able to read the keys itself. The secret that opens them is in `secret.key` next to `saved.json` in the data directory. To keep it somewhere else, write one with `openssl rand -hex 32` into a file and name that file in `NGINR_SECRET_FILE`. If it is lost you have to add the keys of your providers again. The keys of your apps go on working.
-
-If the site has a [`waf`](security.md), questions about code can look like an attack to it. Leave it off for this site, the keys protect it.
-
-## What works
-
-| Path | |
+| Path | Models |
 |---|---|
 | `/v1/chat/completions` | Every model |
 | `/v1/messages` | Every model |
@@ -113,18 +108,16 @@ If the site has a [`waf`](security.md), questions about code can look like an at
 | `/v1/responses`, `/v1/embeddings` | Models of a provider that speaks OpenAI, if it has them |
 | `/v1/models` | The models this key may use |
 
-A translation loses a little.
+### What a translation loses
 
-- `temperature` and `top_p` do not reach a model that speaks only Anthropic, newer Claude models refuse them. Neither do `seed` and the penalties.
-- The thoughts of a model are left out.
-- Tools that run at the provider, such as its web search, work only without a translation. So do sound and documents.
-- Without `max_tokens` an answer from Claude has at most 8192 tokens.
+- `temperature` and `top_p` do not reach a model that speaks only Anthropic, newer Claude models refuse them. Neither do `seed` and the penalties
+- The thoughts of a model are left out
+- Tools that run at the provider, such as its web search, work only without a translation. So do sound and documents
+- Without `max_tokens` an answer from Claude has at most 8192 tokens
 
-Prices in dollars, a cache for answers and sending a conversation to the same GPU again are not there (yet).
+## In the Nginrfile
 
-## All of it in the config
-
-For servers that are set up by a script, everything can be in the Nginrfile too. What is there comes before what a command added.
+For servers that are set up by a script, everything can be in the Nginrfile too. It counts before what a command added.
 
 ```nginr
 ai.example.com {
@@ -142,7 +135,7 @@ ai.example.com {
 
 `nginr ai key web --offline` prints a key and its line for the config. The known providers take their key from the environment variable in the table, and only for their usual address.
 
-| Option of `ai` | Default | |
+| Option of `ai` | Default | Meaning |
 |---|---|---|
 | `key <name> <hash> [<limit>…]` | | A key for an app |
 | `model <name> <provider>/<model>…` | | A name for models. `claude-*` with `anthropic/claude-*` takes all that fit |
@@ -152,3 +145,22 @@ ai.example.com {
 | `max_body` | `32MB` | The largest request |
 
 [Metrics](features.md) has the requests, tokens and failures by key and model.
+
+## Security
+
+- Without a key nobody gets in. `public` in the config turns that off, for a site that is protected in another way
+- The keys of your providers are encrypted on disk with AES-256-GCM. They never reach an app, and they are not in the logs, not in error messages and not in the admin API
+- Of the keys for your apps nginr keeps only a hash
+- An app can not choose where a request goes. Only you set that, and redirects are not followed
+- Headers and cookies of the app stay at nginr, and so do those of the provider
+- What people ask and what they get is not logged. The access log shows which key asked and who answered
+
+The encryption helps when a file gets out, such as in a backup. It does not help against somebody who is root on the server, because nginr has to be able to read the keys itself. The secret that opens them is in `secret.key` next to `saved.json` in the data directory. To keep it somewhere else, write one with `openssl rand -hex 32` into a file and name that file in `NGINR_SECRET_FILE`. If it is lost you have to add the keys of your providers again. The keys of your apps go on working.
+
+If the site has a [`waf`](security.md), questions about code can look like an attack to it. Leave it off for this site, the keys protect it.
+
+## Limits
+
+Not there (yet) are prices in dollars, a cache for answers, and sending a conversation to the same GPU again.
+
+[← All guides](README.md)

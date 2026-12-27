@@ -1,6 +1,6 @@
 # From Traefik
 
-nginr reads container labels too. A container says which site it is, and nginr adds the route and the certificate. When the container stops, the site goes with it. Nothing has to be reloaded.
+nginr reads container labels too. A container says which site it is, and nginr adds the route and the certificate.
 
 ## Before and after
 
@@ -85,7 +85,9 @@ A file is in [docker/compose.labels.yaml](../../docker/compose.labels.yaml).
 
 Whoever can write to the Docker socket controls the machine, and mounting it `:ro` does not change that. That is why a small proxy that only allows reading stands in between here. If nginr runs on the host itself, `docker` without an address uses the socket directly.
 
-## Labels
+## Side by side
+
+### Labels
 
 Paste your old labels on the [website](https://svviitzerland.github.io/nginr/platforms/#from) and you get the new ones. The same labels work in Docker Swarm, and as tags in Nomad.
 
@@ -93,16 +95,14 @@ Paste your old labels on the [website](https://svviitzerland.github.io/nginr/pla
 |---|---|
 | `nginr: a.com, www.a.com` | The host names. A container without this label is ignored |
 | `nginr.port: 3000` | The port inside the container. If not set, the lowest one the image exposes. In Swarm set it, unless the service publishes a port |
-| `nginr.path: /api` | Only this path and what is below it |
-| `nginr.strip-path: true` | Remove that path before the app sees the request |
 | `nginr.import: guard, zip` | Use these snippets of the Nginrfile |
 | `nginr.network: web` | The network to reach the container on, if there are several |
 
-[All others](../platforms/README.md#options) work as well, so most middlewares are one label now. A second site of the same container has a number, such as `nginr.2` and `nginr.2.port`.
+[All other options](../platforms/README.md#options) are labels as well, so most middlewares are one line now.
 
 Containers with the same host share the load. With different paths they share the site. A container that has a health check gets requests once it is healthy, or if there is no healthy one.
 
-## Middlewares are labels or snippets
+### Middlewares
 
 For one app write a label, such as `nginr.limit-rps: 100`. For many apps write a snippet once.
 
@@ -159,21 +159,7 @@ labels:
 | `sticky.cookie` of a service | `nginr.affinity: cookie`, or `lb_policy sticky` in `reverse_proxy` |
 | `tls.options` with `clientAuth` | `tls { client_auth { trust_pool file ca.pem } }` |
 
-## Services outside Docker
-
-The file provider becomes a plain site.
-
-```nginr
-nas.example.com {
-	reverse_proxy https://192.168.1.20:5001 {
-		transport http {
-			tls_insecure_skip_verify
-		}
-	}
-}
-```
-
-## The rest
+### Everything else
 
 | Traefik | nginr |
 |---|---|
@@ -189,9 +175,25 @@ nas.example.com {
 
 Response caching, the firewall and automatic bans are part of nginr as well: `cache`, `waf` and `ban`.
 
+## Services outside Docker
+
+The file provider becomes a plain site.
+
+```nginr
+nas.example.com {
+	reverse_proxy https://192.168.1.20:5001 {
+		transport http {
+			tls_insecure_skip_verify
+		}
+	}
+}
+```
+
 ## What nginr can not do (yet)
 
-* IngressRoute and Middleware of [Kubernetes](../platforms/kubernetes.md). Ingress and the Gateway API work
-* Consul, ECS and key value stores as a source of routes. A [name or a list](../platforms/README.md#a-name-for-all-copies) covers most of them
-* Several nginr that share certificates outside of Kubernetes
-* Circuit breaker
+- IngressRoute and Middleware of [Kubernetes](../platforms/kubernetes.md). Ingress and the Gateway API work
+- Consul, ECS and key value stores as a source of routes. A [name or a list](../platforms/README.md#a-name-for-all-copies) covers most of them
+- Several nginr that share certificates outside of Kubernetes
+- Circuit breaker
+
+[← All guides](../README.md)

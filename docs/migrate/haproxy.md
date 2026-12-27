@@ -1,6 +1,6 @@
 # From HAProxy
 
-There is no converter. A frontend and its backends become one site block.
+A frontend and its backends become one site block. There is no converter.
 
 ## Before and after
 
@@ -56,7 +56,7 @@ tcp/:5432 {
 | HAProxy | nginr |
 |---|---|
 | `balance roundrobin`, `leastconn`, `source`, `uri` | `lb_policy round_robin`, `least_conn`, `ip_hash`, `uri_hash` |
-| `agent-check` | `lb_policy smart` with [`nginr agent`](../load-balancing.md#cpu-and-memory-experimental) |
+| `agent-check` | `lb_policy smart` with [`nginr agent`](../load-balancing.md#cpu-and-memory) |
 | `cookie SRV insert indirect nocache` | `lb_policy sticky SRV` |
 | `bind … ssl ca-file ca.pem verify required` | `tls { client_auth { trust_pool file ca.pem } }` |
 | `option httpchk`, `check inter 5s` | `health_uri /health`, `health_interval 5s` |
@@ -81,9 +81,11 @@ tcp/:5432 {
 
 ## What nginr can not do (yet)
 
-* Change weights or drain a server at run time. Edit the file and run `nginr reload`, connections stay open
-* ACLs over response data, maps, Lua, SPOE
-* Health checks for databases
-* Agents that say `down` or `drain`. `nginr agent` tells CPU and memory only
-* Routing QUIC by host name
-* Sharing its state between two servers
+- Change weights or drain a server at run time. Edit the file and run `nginr reload`, connections stay open
+- ACLs over response data, maps, Lua, SPOE
+- Health checks for databases
+- Agents that say `down` or `drain`. `nginr agent` tells CPU and memory only
+- Routing QUIC by host name
+- Sharing its state between two servers
+
+[← All guides](../README.md)

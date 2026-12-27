@@ -1,6 +1,8 @@
 # From Caddy
 
-nginr reads the Caddyfile syntax. Try yours as it is.
+nginr reads the Caddyfile syntax, so most files run as they are.
+
+## Check your config
 
 ```sh
 nginr validate --config /etc/caddy/Caddyfile
@@ -85,9 +87,11 @@ For another DNS provider, `dns httpreq https://my-service` calls a service of yo
 
 ## What nginr can not do (yet)
 
-* On demand TLS, ACME external account binding
-* The JSON config and its API. `POST /load` takes an Nginrfile
-* `templates`, `map`, `handle_response`, `invoke`. `intercept` is there, but is [written in its own way](https://svviitzerland.github.io/nginr/docs/)
-* `dynamic srv`. For names with many addresses there is [`resolve`](../platforms/README.md#a-name-for-all-copies)
-* Plugins that change bodies or bring a server of their own, like `replace-response` and `webdav`
-* DNS providers other than Cloudflare, Route 53, Hetzner, netcup, DuckDNS and `httpreq`
+- On demand TLS, ACME external account binding
+- The JSON config and its API. `POST /load` takes an Nginrfile
+- `templates`, `map`, `handle_response`, `invoke`. `intercept` is there, but is [written in its own way](https://svviitzerland.github.io/nginr/docs/)
+- `dynamic srv`. For names with many addresses there is [`resolve`](../platforms/README.md#a-name-for-all-copies)
+- Plugins that change bodies or bring a server of their own, like `replace-response` and `webdav`
+- DNS providers other than Cloudflare, Route 53, Hetzner, netcup, DuckDNS and `httpreq`
+
+[← All guides](../README.md)

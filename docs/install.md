@@ -2,6 +2,16 @@
 
 nginr runs on Linux and macOS, on x86_64 and ARM64.
 
+| Way | Good for |
+|---|---|
+| [Script](#script) | A server or your own computer |
+| [Docker](#docker) | Containers |
+| [Kubernetes and Nomad](#kubernetes-and-nomad) | Clusters |
+| [By hand](#by-hand) | Checking each step yourself |
+| [From source](#from-source) | Changing the code |
+
+On a server, also let it [start with the machine](#start-with-the-machine).
+
 ## Script
 
 ```sh
@@ -26,7 +36,10 @@ Keep the `/data` volume, it holds your certificates. After you change the config
 
 nginr can also find your containers by itself. One label on each is enough, see [Docker](platforms/docker.md) and [Docker Swarm](platforms/swarm.md).
 
-## Kubernetes and Nomad (experimental)
+## Kubernetes and Nomad
+
+> [!NOTE]
+> This is experimental, so how it is set up may still change.
 
 ```sh
 helm install nginr oci://ghcr.io/svviitzerland/charts/nginr -n nginr --create-namespace \
@@ -71,5 +84,11 @@ sudo setcap cap_net_bind_service=+ep /usr/local/bin/nginr
 ## From source
 
 ```sh
+git clone https://github.com/svviitzerland/nginr
+cd nginr
 cargo build --release
 ```
+
+The binary is `target/release/nginr`.
+
+[← All guides](README.md)

@@ -94,6 +94,67 @@ fn links_in_the_docs_work() {
     assert!(n >= 30, "only {n} links found");
 }
 
+/// Every guide has the format that CONTRIBUTING.md describes.
+#[test]
+fn guides_have_one_format() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let title = |l: &&str| l.starts_with("## ");
+    for (dir, back) in [
+        ("docs", "[← All guides](README.md)"),
+        ("docs/platforms", "[← All guides](../README.md)"),
+        ("docs/migrate", "[← All guides](../README.md)"),
+    ] {
+        for e in std::fs::read_dir(root.join(dir)).unwrap() {
+            let f = e.unwrap().path();
+            if f.extension().is_none_or(|e| e != "md") {
+                continue;
+            }
+            let name = f.strip_prefix(root).unwrap().display().to_string();
+            let text = std::fs::read_to_string(&f).unwrap();
+            let mut code = false;
+            let mut prose = Vec::new();
+            for l in text.lines() {
+                if let Some(lang) = l.trim_start().strip_prefix("```") {
+                    code = !code;
+                    assert!(!code || !lang.is_empty(), "{name}: a block has no language");
+                } else if !code {
+                    prose.push(l);
+                }
+            }
+            assert!(prose[0].starts_with("# "), "{name}: no title");
+            let intro = prose[2].chars().next().unwrap_or('#');
+            assert!(!"#|>-<".contains(intro), "{name}: no introduction");
+            for (i, l) in prose.iter().enumerate() {
+                assert!(!l.trim_start().starts_with("* "), "{name}: {l}");
+                let item = l.trim_start().starts_with("- ");
+                assert!(!item || !l.ends_with('.'), "{name}: {l}");
+                if l.starts_with("|---") || l.starts_with("|:--") {
+                    let empty = prose[i - 1].split('|').any(|c| c == " ");
+                    assert!(!empty, "{name}: a column has no title");
+                }
+            }
+            let heads: Vec<&str> = prose.iter().copied().filter(title).collect();
+            let at = |h: &str| heads.iter().position(|x| *x == h);
+            assert!(
+                at("## Set it up").is_none_or(|i| i == 0),
+                "{name}: set it up"
+            );
+            assert!(
+                at("## Limits").is_none_or(|i| i + 1 == heads.len()),
+                "{name}: limits"
+            );
+            if name == "docs/README.md" {
+                continue;
+            }
+            assert!(text.trim_end().ends_with(back), "{name}: no link back");
+            if dir == "docs/migrate" && !name.ends_with("README.md") {
+                assert!(at("## Side by side").is_some(), "{name}: side by side");
+                assert_eq!(heads.last(), Some(&"## What nginr can not do (yet)"));
+            }
+        }
+    }
+}
+
 /// What an AI is told to read is there, on the website or in this repository.
 #[test]
 fn links_for_ai_work() {
