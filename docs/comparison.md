@@ -11,7 +11,7 @@ What is part of each server, without extra modules.
 | Simple config file | | ✅ | | ✅ |
 | Converts your nginx.conf | | | | ✅ |
 | **Speed** | | | | |
-| Thread per core, shared nothing | ✅ | | | ✅ |
+| One worker per core, shared nothing | ✅ | | | ✅ |
 | No garbage collector pauses | ✅ | | ✅ | ✅ |
 | Response cache | ✅ | plugin | ✅ | ✅ |
 | **Safety** | | | | |
