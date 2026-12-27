@@ -1,6 +1,40 @@
 # Benchmarks
 
-Same 4 vCPU AWS Graviton3 server, same files, same backend. nginx and Caddy tuned as their own docs suggest. Requests per second unless noted, median of three runs. This is nginr 0.4.1 against nginx 1.31.11 and Caddy 2.11.9, all with HTTP/3 switched on.
+nginr next to nginx, Caddy and other AI gateways.
+
+- **On one CPU** nginr answers 193k requests per second, nginx 117k and Caddy 17k
+- **At the same traffic** of 100k requests per second nginr uses 55% of the CPU and nginx 88%
+- **As an AI gateway** nginr answers three times as many requests as the next one we tested
+
+We ran these tests ourselves. The [full method](https://svviitzerland.github.io/nginr/docs/#benchmarks) is in the reference, so you can repeat them.
+
+## At the same request rate
+
+Three identical 1 vCPU machines, one server on each. All three are sent the same number of requests per second at the same moment, and that number is raised step by step. The file has 1 KB, and no request failed on any of them.
+
+### HTTP
+
+At 100k requests per second nginr uses 55% of the CPU and nginx 88%. Caddy stops keeping up at 17k and nginx at 117k. nginr still answers 193k.
+
+![Requests answered, p99 latency, CPU and memory over HTTP](../assets/bench-static.png)
+
+### HTTPS
+
+At 70k requests per second nginr uses 55% of the CPU and nginx 86%. Caddy stops keeping up at 17k and nginx at 83k. nginr answers 129k with a p99 of 8 ms, and 131k at most.
+
+![Requests answered, p99 latency, CPU and memory over HTTPS](../assets/bench-tls.png)
+
+### HTTP/3
+
+Up to 20k requests per second nginr and nginx use about the same CPU. At 40k nginr uses 83% and nginx all of it. Caddy stops keeping up at 10k and nginx at 111k. nginr still answers 181k.
+
+![Requests answered, p99 latency, CPU and memory over HTTP/3](../assets/bench-h3.png)
+
+Once a server gets more requests than it can answer they queue up, which is why its latency climbs into seconds.
+
+## At full speed
+
+The most requests per second each server can answer, unless noted. All run on the same 4 vCPU AWS Graviton3 server with the same files and the same backend, and nginx and Caddy are tuned as their own docs suggest. Median of three runs, with nginr 0.4.1, nginx 1.31.11 and Caddy 2.11.9, all with HTTP/3 switched on.
 
 | Test | **nginr** | nginx 1.31 | Caddy 2 | vs nginx |
 |---|---:|---:|---:|---:|
@@ -19,25 +53,11 @@ Same 4 vCPU AWS Graviton3 server, same files, same backend. nginx and Caddy tune
 | Memory, 10k connections | **66 MB** | 120 MB | 507 MB | 1.8x less |
 | Memory, HTTP/3 load | **79 MB** | 190 MB | 142 MB | 2.4x less |
 
-nginr is ahead of nginx in every test above. When the network is the limit, and in the latency of a lightly loaded proxy, the two are level. Two results need context. nginr compresses a file once and reuses the result, while nginx and Caddy compress on every request, and that is the whole gzip gap. In the HTTP/2 test nginr reached the network limit of the machine with three of its four cores in use, so its real ceiling is higher. The full method is in the [docs](https://svviitzerland.github.io/nginr/docs/#benchmarks).
+What to keep in mind:
 
-## At the same request rate
-
-Three identical 1 vCPU machines, one server on each. All three are sent the same number of requests per second at the same moment, and that number is raised step by step. No request failed on any of them.
-
-Plain HTTP, 1 KB file. At 100k requests per second nginr uses 55% of the CPU and nginx 88%. Caddy stops keeping up at 17k and nginx at 117k. nginr still answers 193k.
-
-![Requests answered, p99 latency, CPU and memory over HTTP](../assets/bench-static.png)
-
-HTTPS, same file. At 70k requests per second nginr uses 55% of the CPU and nginx 86%. Caddy stops keeping up at 17k and nginx at 83k. nginr answers 129k with a p99 of 8 ms, and 131k at most.
-
-![Requests answered, p99 latency, CPU and memory over HTTPS](../assets/bench-tls.png)
-
-HTTP/3, same file. Up to 20k requests per second nginr and nginx use about the same CPU. At 40k nginr uses 83% and nginx all of it. Caddy stops keeping up at 10k and nginx at 111k. nginr still answers 181k.
-
-![Requests answered, p99 latency, CPU and memory over HTTP/3](../assets/bench-h3.png)
-
-Once a server gets more requests than it can answer they queue up, which is why its latency climbs into seconds.
+- When the network is the limit, and in the latency of a lightly loaded proxy, nginr and nginx are level
+- nginr compresses a file once and reuses the result, while nginx and Caddy compress on every request. That is the whole gzip gap
+- In the HTTP/2 test nginr reached the network limit of the machine with three of its four cores in use, so its real ceiling is higher
 
 ## AI gateway
 
@@ -62,4 +82,10 @@ In the OpenAI format nginr answers 51.0k, agentgateway 18.1k, Bifrost 5.6k, Port
 
 With prompts of 400 KB nginr and agentgateway are level at 3k requests per second, where nginr needs 0.56 ms of CPU for each and agentgateway 0.98 ms.
 
-Some results need context. LiteLLM runs one process per core, as its docs advise, and that is most of its memory. Portkey ran once, as the single process it starts by itself, checks no key of its own and could not stream in our setup. A real model needs seconds for an answer, so with little traffic nobody notices the difference. It shows in how many requests one server can take, and in what that server costs.
+What to keep in mind:
+
+- A real model needs seconds for an answer, so with little traffic nobody notices the difference. It shows in how many requests one server can take, and in what that server costs
+- LiteLLM runs one process per core, as its docs advise, and that is most of its memory
+- Portkey ran once, as the single process it starts by itself, checks no key of its own and could not stream in our setup
+
+[← All guides](README.md)

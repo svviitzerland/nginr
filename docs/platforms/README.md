@@ -1,16 +1,16 @@
-# Where your apps run
+# Platforms
 
-You put one line on your app. nginr finds it, gets the certificate, and removes the site when the app is gone. The line is the same in Docker, Docker Swarm, Nomad and Kubernetes.
+Put one line on your app. nginr finds it, gets the certificate, and removes the site when the app is gone. It works the same in Docker, Kubernetes, Docker Swarm and Nomad.
 
-| Place | How you write it | Turn it on |
+## Choose your platform
+
+| Platform | The line on your app | Turn it on |
 |---|---|---|
 | [Docker, Compose, Podman](docker.md) | `nginr: app.example.com` as a label | `docker` |
-| [Docker Swarm](swarm.md) (experimental) | The same label, below `deploy` | `docker` on a manager |
-| [Nomad](nomad.md) (experimental) | `"nginr=app.example.com"` as a tag | `nomad` |
-| [Kubernetes](kubernetes.md) (experimental) | `nginr/host: app.example.com` as an annotation | [Helm chart](kubernetes.md) |
-| Anything else (experimental) | A [list](#a-list-of-apps) or a [name](#a-name-for-all-copies) | `apps`, or `resolve` |
-
-nginr itself is the same everywhere. Only how it hears of your apps differs.
+| [Docker Swarm](swarm.md) <sup>experimental</sup> | The same label, below `deploy` | `docker` on a manager |
+| [Nomad](nomad.md) <sup>experimental</sup> | `"nginr=app.example.com"` as a tag | `nomad` |
+| [Kubernetes](kubernetes.md) <sup>experimental</sup> | `nginr/host: app.example.com` as an annotation | [Helm chart](kubernetes.md) |
+| Anything else <sup>experimental</sup> | A [list](#a-list-of-apps) or a [name](#a-name-for-all-copies) | `apps`, or `resolve` |
 
 The [page on the website](https://svviitzerland.github.io/nginr/platforms/) has recipes to copy, every option, and turns labels of Traefik into those of nginr.
 
@@ -40,7 +40,9 @@ They mean the same everywhere. With labels and tags it is `nginr.limit-rps`, in 
 
 Apps with the same host and path share the visitors. If their options differ, what keeps people out counts for all of them.
 
-An app can have more than one site. Number the others:
+### Several sites for one app
+
+Number the others:
 
 ```yaml
 labels:
@@ -49,6 +51,8 @@ labels:
   nginr.2: admin.example.com
   nginr.2.port: 9000
 ```
+
+### When something is wrong
 
 A label can not hold directives, so an app can pick from what you allow and nothing more. A host that is in the Nginrfile stays with the Nginrfile. An option that protects something and can not be done, or a snippet that does not exist, answers 503 and never opens the app. With a wrong `port`, `tls` or network the app is not served either. The log says why. A misspelled name of an option is only a line in the log, so look there after a change.
 
@@ -104,15 +108,14 @@ For a script, an autoscaling group or a control plane of your own.
 
 A change of the file counts within a second or so. With an address such as `apps https://10.0.0.1/apps.json` nginr asks every ten seconds. `every`, `token_file` and `ca_file` can be set in a block. If the list can not be read, the last good one stays in use.
 
-## Coming from Traefik
+## Coming from another server
 
-Paste your labels on the [website](https://svviitzerland.github.io/nginr/platforms/#from) and you get those for nginr. The [guide](../migrate/traefik.md) has the rest.
-
-## Coming from ingress-nginx
-
-nginr reads its annotations, so your Ingresses can stay as they are. [This is how](kubernetes.md#coming-from-ingress-nginx).
+- **Traefik.** Paste your labels on the [website](https://svviitzerland.github.io/nginr/platforms/#from) and you get those for nginr. The [guide](../migrate/traefik.md) has the rest
+- **ingress-nginx.** nginr reads its annotations, so [your Ingresses can stay](kubernetes.md#coming-from-ingress-nginx)
 
 ## Limits
 
-* Limits for each visitor, bans and the cache are counted in each nginr
-* Several nginr share their certificates only in Kubernetes (yet)
+- Limits for each visitor, bans and the cache are counted in each nginr
+- Several nginr share their certificates only in Kubernetes (yet)
+
+[← All guides](../README.md)

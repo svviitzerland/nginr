@@ -1,14 +1,19 @@
-# Plugins (experimental)
+# Plugins
 
-> The commands and the interface below may still change, and a plugin may have to be installed again after an update of nginr. [Tell us](https://github.com/svviitzerland/nginr/issues) how it works for you.
+Most things are built into nginr. What only some people need, like a login with Google or the API of a DNS provider, comes as a plugin.
 
-nginr has most things built in. What only some people need, like a login with Google or the API of a DNS provider, comes as a plugin.
+> [!NOTE]
+> This is experimental, so how it is set up may still change.
+
+## Set it up
 
 ```sh
 sudo nginr add oidc         # install or update
 nginr plugins               # what there is and what you have
 sudo nginr remove oidc
 ```
+
+After an update of nginr you may have to install a plugin again.
 
 With `sudo` a plugin is there for the whole machine, in `/usr/local/lib/nginr/plugins`, where the server itself can not change it. Without, it is there for your user only. In a container it goes into the data volume.
 
@@ -18,9 +23,11 @@ docker run --rm -v nginr_data:/data ghcr.io/svviitzerland/nginr add oidc
 
 The plugins and the list of them are in [nginr-plugins](https://github.com/svviitzerland/nginr-plugins).
 
-## Login with Google, Keycloak, Authentik and others
+## Login
 
-```
+With Google, Keycloak, Authentik and others that support OpenID Connect.
+
+```nginr part
 app.example.com {
 	plugin oidc https://accounts.google.com {$ID} {$SECRET} {
 		allow *@example.com me@gmail.com
@@ -35,11 +42,11 @@ The app gets the address in the header `X-Auth-Email`. What a client sends under
 
 `plugin /admin/* oidc …` protects a part of a site. Do not trust `X-Auth-Email` in the other parts, there a client can send it. Put the plugin into the site and not into a `handle` for some paths, or the way back from the login is missing.
 
-## Certificates and names through DNS
+## DNS providers
 
 A certificate for `*.example.com` needs a DNS record as proof. Cloudflare is built in, others are plugins.
 
-```
+```nginr part
 *.example.com {
 	tls {
 		dns hetzner {$HETZNER_TOKEN}
@@ -50,7 +57,7 @@ A certificate for `*.example.com` needs a DNS record as proof. Cloudflare is bui
 
 For a server at home whose address changes, `dynamic_dns` in the global options points names at it. It works with Cloudflare and the same plugins.
 
-```
+```nginr part
 {
 	dynamic_dns duckdns {$DUCKDNS_TOKEN} {
 		domains me.duckdns.org
@@ -60,11 +67,11 @@ For a server at home whose address changes, `dynamic_dns` in the global options 
 
 nginr looks every five minutes, `every 10m` changes that. It asks icanhazip.com, or ipify.org if that is down, and `ask https://…` names another service. `ipv6` sets the IPv6 address as well.
 
-## Lists of addresses
+## Address lists
 
 The name of a list goes where an address can be, in `trusted_proxies`, `allow`, `deny` and others.
 
-```
+```nginr part
 {
 	trusted_proxies cloudflare-ips
 }
@@ -81,9 +88,13 @@ nginr fetches a list twice a day and keeps the last one if that fails. On the ve
 
 `ui` is a plugin that has only pages for a browser. nginr runs nothing of it. See [web interface](ui.md).
 
-## What a plugin can do
+## Write your own
 
-It can compute, and ask nginr for HTTPS requests to the hosts it names. `nginr add` shows them. It has no files, no environment, no clock and no other network. A call gets 32 MB of memory, 40 requests and two minutes.
+With Rust it takes one or two functions, see [nginr-plugins](https://github.com/svviitzerland/nginr-plugins#write-your-own). [The interface](https://github.com/svviitzerland/nginr-plugins/blob/main/INTERFACE.md) is there too, for other languages.
+
+## Security
+
+A plugin can compute, and ask nginr for HTTPS requests to the hosts it names. `nginr add` shows them. It has no files, no environment, no clock and no other network. A call gets 32 MB of memory, 40 requests and two minutes.
 
 It does get what you write after its name in the config, so it can do what that API token can do. One that looks at requests also sees their headers, with the cookies, but not the body.
 
@@ -91,6 +102,4 @@ If a plugin that looks at requests fails, nobody gets through and the client get
 
 A plugin that looks at requests takes part of a millisecond for each. Sites without one are as fast as before.
 
-## Write one
-
-With Rust it takes one or two functions, see [nginr-plugins](https://github.com/svviitzerland/nginr-plugins#write-your-own). [The interface](https://github.com/svviitzerland/nginr-plugins/blob/main/INTERFACE.md) is there too, for other languages.
+[← All guides](README.md)

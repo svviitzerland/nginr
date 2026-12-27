@@ -1,16 +1,30 @@
-# Kubernetes (experimental)
+# Kubernetes
 
-Install nginr once, then one line puts an app online.
+Install nginr once, then one line puts an app online. You need no Ingress and no cert-manager.
+
+> [!NOTE]
+> This is experimental, so how it is set up may still change.
+
+## Set it up
 
 ```sh
 helm install nginr oci://ghcr.io/svviitzerland/charts/nginr -n nginr --create-namespace \
   --set-string config.global="email you@example.com"
+```
+
+## Put an app online
+
+```sh
 kubectl annotate service my-app nginr/host=app.example.com
 ```
 
-You need no Ingress and no cert-manager. `nginr/tls-secret` uses a certificate from a Secret. Do you not want that everybody who can change a Service can put it online? Set `serviceAnnotations: false`.
+[All options](README.md#options) work as annotations, such as `nginr/limit-rps`. `host`, `port`, `path` and `tls` are for a Service. An Ingress or a route says these itself. `nginr/tls-secret` uses a certificate from a Secret.
 
-`host`, `port`, `path` and `tls` are for a Service. An Ingress or a route says these itself.
+With this, everybody who can change a Service can put it online. Set `serviceAnnotations: false` if you do not want that.
+
+## Ingress
+
+New Ingresses use `ingressClassName: nginr`. A host under `tls` with a `secretName` uses that Secret. Without one nginr gets the certificate itself. An Ingress with `force-ssl-redirect` and no `tls` gets a certificate that nginr signs itself, and browsers warn about it. Add `tls` for a real one.
 
 ## Gateway API
 
@@ -30,9 +44,11 @@ listeners:
 
 Ports of listeners open by themselves on the Service of nginr and close again when the Gateway is gone. Set `gatewayApi.openPorts: false` if you want to do that yourself. TLSRoute and HTTPS can share port 443, as long as their names differ.
 
-nginr is run against the official conformance tests of the Gateway API. What is left are the points below and names that two Gateways serve at once.
-
 All Gateways share the address of nginr, so you pay for one load balancer. The oldest Gateway that serves a host name keeps it. A route of another namespace can not take it over.
+
+### What is supported
+
+nginr is run against the official conformance tests of the Gateway API. What is left are the points below and names that two Gateways serve at once.
 
 A CORS filter that allows every origin with `*` never allows credentials, whatever `allowCredentials` says.
 
@@ -65,8 +81,6 @@ helm install nginr-b oci://ghcr.io/svviitzerland/charts/nginr -n nginr-b --creat
 
 Every nginr serves a Service with `nginr/host`, so only one of them should have `serviceAnnotations`.
 
-[All options](README.md#options) work as annotations, such as `nginr/limit-rps`.
-
 ## Coming from ingress-nginx
 
 ingress-nginx is retired. nginr reads its annotations, so your Ingresses can stay as they are.
@@ -81,9 +95,9 @@ Nearly all annotations work, and `configuration-snippet` as long as it only sets
 
 Settings for buffers, ciphers and kept connections do nothing in nginr, since there is nothing to choose. The log says so once.
 
-New Ingresses use `ingressClassName: nginr`. A host under `tls` with a `secretName` uses that Secret. Without one nginr gets the certificate itself. An Ingress with `force-ssl-redirect` and no `tls` gets a certificate that nginr signs itself, and browsers warn about it. Add `tls` for a real one.
-
 ## Limits
 
-* Limits for each visitor, bans and the cache are counted in each nginr
-* IngressRoute and Middleware of Traefik are not read
+- Limits for each visitor, bans and the cache are counted in each nginr
+- IngressRoute and Middleware of Traefik are not read
+
+[← All guides](../README.md)

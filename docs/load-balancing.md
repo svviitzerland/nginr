@@ -2,7 +2,9 @@
 
 Write all copies of your app, and nginr shares the requests between them.
 
-```
+## Set it up
+
+```nginr
 example.com {
 	reverse_proxy 10.0.0.5:3000 10.0.0.6:3000 {
 		lb_policy smart
@@ -11,24 +13,24 @@ example.com {
 }
 ```
 
-## Which one to take
+## Choose a policy
 
 | `lb_policy` | Who gets the next request |
 |---|---|
-| `smart` (experimental) | The copy that will answer soonest |
+| `smart` <sup>experimental</sup> | The copy that will answer soonest |
 | `round_robin` | Each in turn, the default. `10.0.0.5:3000 weight=3` gets three times as much |
 | `least_conn` | The one with the fewest open requests |
 | `sticky` | The same copy as before, by a cookie |
 | `ip_hash` | The same copy for the same address |
 
-Take `smart` if you do not know. Take `sticky` if your app keeps logins or files in its own memory. Without `lb_policy` you get `round_robin`. `tcp/` and `udp/` sites have the same ones, except `sticky`.
+Not sure? Take `smart`. Take `sticky` if your app keeps logins or files in its own memory. Without `lb_policy` you get `round_robin`. `tcp/` and `udp/` sites have the same ones, except `sticky`.
 
-## What smart looks at
+## How smart decides
 
-* How long a copy usually takes to answer, and how many requests are open there
-* Failures. A copy that fails at once looks fast to `least_conn` and gets the most. Here it gets nearly nothing
-* Whether it is new or was down. Then it starts slowly for 30 seconds
-* CPU and memory of its machine, if you want
+- How long a copy usually takes to answer, and how many requests are open there
+- Failures. A copy that fails at once looks fast to `least_conn` and gets the most. Here it gets nearly nothing
+- Whether it is new or was down. Then it starts slowly for 30 seconds
+- CPU and memory of its machine, if you want
 
 What it knows gets old in seconds, so a slow copy is tried again and gets its part back when it is well. If all copies are slow, all get their part. Answers with 5xx and 429 count as failures.
 
@@ -43,7 +45,10 @@ We sent the same requests to four copies, one of which was slow or broken. The s
 
 A visitor gave up after 3 seconds, and there were no health checks. Run it yourself with `cargo test --release --test balance -- --ignored --nocapture`.
 
-## CPU and memory (experimental)
+## CPU and memory
+
+> [!NOTE]
+> This is experimental, so how it is set up may still change.
 
 nginr can also ask your app servers how busy they are. Then nginr is installed on both sides, with a different job on each:
 
@@ -63,7 +68,7 @@ Without this only the nginr server needs nginr, and `smart` works as well.
 
 3. **On the nginr server** write the key into the Nginrfile and run `nginr reload`:
 
-   ```
+   ```nginr part
    reverse_proxy 10.0.0.11:3000 10.0.0.12:3000 {
    	lb_policy smart {
    		agent <your agent key>
@@ -94,12 +99,14 @@ From 70% CPU or 90% memory on, a machine gets less. If the agent does not answer
 
 The port is 7401, or what you set with `--listen` and `agent <key> <port>`.
 
-* It tells two numbers and can do nothing else. There is no command it takes
-* Questions and answers are encrypted with the key. Without it there is no answer at all, so a scan finds nothing
-* An answer fits only its question, so an old one can not be sent again
+- It tells two numbers and can do nothing else. There is no command it takes
+- Questions and answers are encrypted with the key. Without it there is no answer at all, so a scan finds nothing
+- An answer fits only its question, so an old one can not be sent again
 
 In a container with limits it tells how close it is to those. It needs Linux. On a Mac it only knows the load.
 
-## See how they do
+## Watch your copies
 
 `nginr_upstream_*` in the [metrics](https://svviitzerland.github.io/nginr/docs/), `curl localhost:2019/upstreams`, or Overview in the [web interface](ui.md).
+
+[← All guides](README.md)

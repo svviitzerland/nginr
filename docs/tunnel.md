@@ -2,7 +2,8 @@
 
 Put an app online that is behind a router, through a server of yours. No port is opened, and it works without a public address of your own.
 
-This is experimental, so how it is set up may still change.
+> [!NOTE]
+> This is experimental, so how it is set up may still change.
 
 ## Set it up
 
@@ -58,9 +59,9 @@ DynamicUser=yes
 WantedBy=multi-user.target
 ```
 
-## SSH, databases and games
+## TCP and UDP
 
-What is not a website gets a port of the server, with TCP or UDP. Add it to the tunnel on the server:
+SSH, a database or a game gets a port of the server, with TCP or UDP. Add it to the tunnel on the server:
 
 ```sh
 nginr tunnel add tcp/:2222 udp/:51820 --name cloud
@@ -96,7 +97,10 @@ udp/:51820 {
 
 Here it is `--to ssh=localhost:22 --udp vpn=localhost:51820`.
 
-Such a port is open to everybody on the internet, so give a database a password or an `allow` as above. The app sees `nginr tunnel` as its client. With `proxy_protocol v2` inside `proxy` it learns who it was, if it can read that.
+> [!WARNING]
+> Such a port is open to everybody on the internet. Give a database a password or an `allow` as above.
+
+The app sees `nginr tunnel` as its client. With `proxy_protocol v2` inside `proxy` it learns who it was, if it can read that.
 
 ## Several apps
 
@@ -110,19 +114,24 @@ That is `--to blog=localhost:3000`, and `reverse_proxy tunnel/cloud/blog` in an 
 
 All that `reverse_proxy` can do works here as well, such as limits, a login, `health_uri` or a second app to fall back to:
 
-```
+```nginr part
 reverse_proxy tunnel/one tunnel/two {
 	lb_policy first
 }
 ```
 
-## Good to know
+## Security
 
-* Visitors only see the address of the server. The app finds the address of the visitor in `X-Forwarded-For`
-* The way between both machines is encrypted. The server opens HTTPS to pass a request on, so it can read what goes through, like any reverse proxy. Use a server that you trust
-* Whoever has the key can answer for the app, so treat it like a password. A key that you change or take out ends its connections, with the next reload if it is in the Nginrfile
-* The server can only reach what `--to` and `--udp` name
-* The tunnel uses the HTTPS port of the server, so there is no other port to open
-* If the connection is lost, it connects again by itself. Until then visitors get an error, after a few seconds or up to 25 if the line went silent, and [`notify`](notify.md) can tell you
-* A CDN in front of the server does not let the tunnel through. Use a name that leads straight to the server, such as `direct.example.com` with a site of its own
-* UDP travels inside a TCP connection. If the line loses packets, a game or a call notices that more than without a tunnel. All visitors go through your server, never straight to the app
+- Visitors only see the address of the server. The app finds the address of the visitor in `X-Forwarded-For`
+- The way between both machines is encrypted. The server opens HTTPS to pass a request on, so it can read what goes through, like any reverse proxy. Use a server that you trust
+- Whoever has the key can answer for the app, so treat it like a password. A key that you change or take out ends its connections, with the next reload if it is in the Nginrfile
+- The server can only reach what `--to` and `--udp` name
+
+## Limits
+
+- The tunnel uses the HTTPS port of the server, so there is no other port to open
+- If the connection is lost, it connects again by itself. Until then visitors get an error, after a few seconds or up to 25 if the line went silent, and [`notify`](notify.md) can tell you
+- A CDN in front of the server does not let the tunnel through. Use a name that leads straight to the server, such as `direct.example.com` with a site of its own
+- UDP travels inside a TCP connection. If the line loses packets, a game or a call notices that more than without a tunnel. All visitors go through your server, never straight to the app
+
+[← All guides](README.md)

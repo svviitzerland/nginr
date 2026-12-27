@@ -1,6 +1,8 @@
 # From Apache
 
-There is no converter. Virtual hosts are quick to rewrite. The question is how much your sites rely on `.htaccess`, because nginr does not read those files.
+A virtual host becomes one short site block. There is no converter, and nginr does not read `.htaccess`, so look first how much your sites rely on it.
+
+## Look for .htaccess
 
 ```sh
 # what is there to move?
@@ -100,7 +102,9 @@ example.com {
 
 ## What nginr can not do (yet)
 
-* Read `.htaccess`. For shared hosting where customers bring their own, Apache fits better today
-* `mod_php`, CGI scripts, `mod_wsgi`, `mod_perl`. Run the app as its own service
-* LDAP, Kerberos and digest login. `forward_auth` with a login service can stand in
-* WebDAV, Subversion, server side includes
+- Read `.htaccess`. For shared hosting where customers bring their own, Apache fits better today
+- `mod_php`, CGI scripts, `mod_wsgi`, `mod_perl`. Run the app as its own service
+- LDAP, Kerberos and digest login. `forward_auth` with a login service can stand in
+- WebDAV, Subversion, server side includes
+
+[← All guides](../README.md)
