@@ -18,7 +18,7 @@ fn load(src: &str) -> Result<nginr::config::build::Runtime, String> {
 }
 
 async fn start(src: &str) -> Arc<Server> {
-    let s = Server::new(load(src).unwrap_or_else(|e| panic!("{e}\n{src}")), None);
+    let s = Server::new(load(src).unwrap_or_else(|e| panic!("{e}")), None);
     s.start().await.unwrap();
     s
 }
