@@ -7,7 +7,7 @@
       "content": "Copy config examples from docs/, docker/ and site/docs/index.html as they are. Do not write new ones and do not shorten them. A directive exists only if the code reads it."
     },
     {
-      "content": "Say that these are experimental, on every page that describes them: Kubernetes, Docker Swarm, Nomad, the `apps` list and `resolve`, `lb_policy smart` and `nginr agent`, the egress proxy, `nginr tunnel`, `notify`, and plugins. The AI gateway, the web interface and Docker labels are not experimental."
+      "content": "Say that these are experimental, on every page that describes them: Kubernetes, Docker Swarm, Nomad, the `apps` list and `resolve`, `lb_policy smart` and `nginr agent`, the egress proxy, `nginr tunnel`, `mail/` sites, `notify`, and plugins. The AI gateway, the web interface and Docker labels are not experimental."
     },
     {
       "content": "Do not say that something is certified, compliant, guaranteed or fully compatible. Take numbers about speed and memory only from docs/benchmarks.md and say where they come from."
@@ -125,6 +125,19 @@
         },
         {
           "content": "Keys are always placeholders such as `<your tunnel key>`. Do not make up an example key."
+        }
+      ]
+    },
+    {
+      "title": "Mail Proxy",
+      "purpose": "`mail/` sites pass IMAP, POP3 and SMTP on to mail servers after a login. Source is docs/mail.md and src/proxy/mail.rs.",
+      "parent": "Proxying & Load Balancing",
+      "page_notes": [
+        {
+          "content": "nginr checks a login by logging in at the mail server with the same name and password. `auth` asks an HTTP service instead, with the headers of nginx `auth_http`."
+        },
+        {
+          "content": "It is for people who log in, not for mail that other mail servers deliver on port 25. nginr is no mail server and stores no mail."
         }
       ]
     },

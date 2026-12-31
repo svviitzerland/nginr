@@ -2577,6 +2577,134 @@ fn stream_site(ctx: &mut Ctx, dirs: &[Dir], addrs: &[String], udp: bool) -> Opti
     Some(site(&addrs.join(", "), &body))
 }
 
+// ───────────────────────────── mail servers ─────────────────────────────
+
+/// All servers of `mail { ... }`. Those with the same name and login service are one site.
+fn mail_servers(ctx: &mut Ctx, block: &[Dir]) -> Vec<String> {
+    let mut all: Vec<(String, Vec<String>, Vec<String>)> = Vec::new();
+    let servers = block.iter().filter(|d| d.name == "server");
+    for s in servers {
+        ctx.servers_seen += 1;
+        let own = s.block.as_deref().unwrap_or(&[]);
+        let find = |n: &str| {
+            let d = own.iter().find(|d| d.name == n);
+            d.or_else(|| block.iter().find(|d| d.name == n))
+        };
+        let first = |n: &str| find(n).and_then(|d| d.args.first().cloned());
+        let Some(auth) = first("auth_http") else {
+            ctx.warn(format!(
+                "line {}: mail server without auth_http skipped",
+                s.line
+            ));
+            continue;
+        };
+        let name = first("server_name").unwrap_or_else(|| {
+            ctx.warn(format!(
+                "line {}: this mail server has no server_name. Put the name people use in place of mail.example.com",
+                s.line
+            ));
+            "mail.example.com".into()
+        });
+        let mut listens = Vec::new();
+        for d in own.iter().filter(|d| d.name == "listen") {
+            let Some(l) = parse_listen(ctx, d) else {
+                continue;
+            };
+            if l.ip.is_some() {
+                ctx.warn(format!(
+                    "line {}: a mail site listens on all addresses, `bind` can change that",
+                    d.line
+                ));
+            }
+            let proto = first("protocol").unwrap_or_else(|| {
+                match l.port.as_str() {
+                    "143" | "993" => "imap",
+                    "110" | "995" => "pop3",
+                    _ => "smtp",
+                }
+                .into()
+            });
+            if l.port == "25" {
+                ctx.warn(format!(
+                    "line {}: port 25 is left out. nginr passes on people who log in, and other mail servers do not. Use tcp/:25 with proxy_protocol for them",
+                    d.line
+                ));
+                continue;
+            }
+            let tls = l.ssl || first("ssl").as_deref() == Some("on");
+            if !tls && !matches!(first("starttls").as_deref(), Some("on" | "only")) {
+                ctx.warn(format!(
+                    "line {}: nginr takes no password without encryption, so clients on port {} have to use STARTTLS",
+                    d.line, l.port
+                ));
+            }
+            let s = if tls { "s" } else { "" };
+            listens.push(format!("{proto}{s}:{}", l.port));
+        }
+        if listens.is_empty() {
+            continue;
+        }
+        let url = match auth.contains("://") {
+            true => auth,
+            false => format!("http://{auth}"),
+        };
+        let heads = |b: &[Dir]| -> Vec<String> {
+            let h = b.iter().filter(|d| d.name == "auth_http_header");
+            h.map(|d| ind(2, &format!("header {}", quoted(&d.args))))
+                .collect()
+        };
+        let mut headers = heads(own);
+        if headers.is_empty() {
+            headers = heads(block);
+        }
+        let mut body = match headers.is_empty() {
+            true => vec![ind(1, &format!("auth {}", q(&url)))],
+            false => {
+                let mut v = vec![ind(1, &format!("auth {} {{", q(&url)))];
+                v.append(&mut headers);
+                v.push(ind(1, "}"));
+                v
+            }
+        };
+        if let (Some(c), Some(k)) = (first("ssl_certificate"), first("ssl_certificate_key")) {
+            body.push(ind(1, &format!("tls {} {}", q(&c), q(&k))));
+        }
+        for d in own.iter().chain(block) {
+            match d.name.as_str() {
+                "server" | "listen" | "protocol" | "server_name" | "auth_http"
+                | "auth_http_header" | "ssl" | "starttls" | "ssl_certificate"
+                | "ssl_certificate_key" => {}
+                "proxy_protocol" if d.args.first().is_some_and(|a| a == "on") => ctx.warn(format!(
+                    "line {}: proxy_protocol belongs below `imap`, `pop3` and `smtp`, not to servers that auth names",
+                    d.line
+                )),
+                n if n.starts_with("ssl_")
+                    || n.starts_with("imap_")
+                    || n.starts_with("pop3_")
+                    || n.starts_with("smtp_")
+                    || n.starts_with("proxy_")
+                    || n.starts_with("auth_http")
+                    || matches!(n, "xclient" | "timeout" | "resolver" | "resolver_timeout" | "max_errors")
+                    || IGNORED.contains(&n) =>
+                {
+                    ctx.ignored.insert(n.to_string());
+                }
+                _ => other_directive(ctx, d, "mail"),
+            }
+        }
+        match all.iter_mut().find(|(n, _, b)| *n == name && *b == body) {
+            Some((_, l, _)) => listens.into_iter().for_each(|x| push_unique(l, x)),
+            None => all.push((name, listens, body)),
+        }
+    }
+    all.into_iter()
+        .map(|(name, listens, mut body)| {
+            body.push(ind(1, &format!("listen {}", listens.join(" "))));
+            site(&format!("mail/{name}"), &body)
+        })
+        .collect()
+}
+
 // ───────────────────────────── driver ─────────────────────────────
 
 fn other_directive(ctx: &mut Ctx, d: &Dir, scope: &str) {
@@ -2749,6 +2877,7 @@ pub fn convert_in(src: &str, base: Option<&Path>) -> Result<Converted, String> {
                     }
                 }
             }
+            "mail" => sites.extend(mail_servers(&mut ctx, block)),
             "upstream" | "limit_req_zone" => {}
             "set_real_ip_from" => ctx.trust(d.args.first().map_or("", String::as_str)),
             _ => other_directive(&mut ctx, d, "main"),
@@ -2988,6 +3117,22 @@ mod tests {
         let o = &c.nginrfile;
         assert!(o.contains("tcp/:5432 {\n\tproxy 10.0.0.1:5432 10.0.0.2:5432 {\n\t\tlb_policy least_conn\n\t}\n}"), "{o}");
         assert!(o.contains("udp/:53 {\n\tproxy 8.8.8.8:53 {"), "{o}");
+    }
+
+    #[test]
+    fn mail_servers_become_one_site() {
+        let c = conv(
+            "mail { server_name mail.a.com; auth_http localhost:9000/auth; auth_http_header X-Key k; imap_capabilities IDLE;
+               ssl_certificate /c.pem; ssl_certificate_key /k.pem;
+               server { listen 993 ssl; protocol imap; }
+               server { listen 143; protocol imap; starttls on; }
+               server { listen 465 ssl; xclient off; }
+               server { listen 25; protocol smtp; smtp_auth none; } }",
+        );
+        let want = "mail/mail.a.com {\n\tauth http://localhost:9000/auth {\n\t\theader X-Key k\n\t}\n\ttls /c.pem /k.pem\n\tlisten imaps:993 imap:143 smtps:465\n}";
+        assert!(c.nginrfile.contains(want), "{}", c.nginrfile);
+        assert_eq!(c.nginrfile.matches("mail/").count(), 1);
+        assert!(c.warnings.iter().any(|w| w.contains("port 25 is left out")));
     }
 
     #[test]

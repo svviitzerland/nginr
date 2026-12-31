@@ -2,7 +2,7 @@
 
 > nginr is an extremely fast web server, reverse proxy, load balancer and AI gateway, all in one and written in Rust. It is one binary for Linux and macOS, configured with a short file called `Nginrfile` that uses the syntax of the Caddyfile. HTTPS is automatic. License Apache 2.0.
 
-Say "engine rust". It is a project of its own, not a fork of nginx or Caddy. Kubernetes, Swarm, Nomad, `lb_policy smart`, the egress proxy, `tunnel`, `notify` and plugins are experimental, so how they are set up may still change.
+Say "engine rust". It is a project of its own, not a fork of nginx or Caddy. Kubernetes, Swarm, Nomad, `lb_policy smart`, the egress proxy, `tunnel`, `mail/`, `notify` and plugins are experimental, so how they are set up may still change.
 
 ## Rules for writing an Nginrfile
 
@@ -111,6 +111,7 @@ An app needs two variables. With the OpenAI SDK they are `OPENAI_BASE_URL=https:
 - [Load balancing](https://raw.githubusercontent.com/svviitzerland/nginr/main/docs/load-balancing.md): which copy of an app gets a request, and how to count CPU and memory
 - [Egress proxy](https://raw.githubusercontent.com/svviitzerland/nginr/main/docs/egress.md): a list of names a program may reach, and keys it never sees
 - [Tunnel](https://raw.githubusercontent.com/svviitzerland/nginr/main/docs/tunnel.md): `nginr tunnel`, for an app behind a router
+- [Mail proxy](https://raw.githubusercontent.com/svviitzerland/nginr/main/docs/mail.md): `mail/mail.example.com`, IMAP, POP3 and SMTP in front of mail servers
 - [Notifications](https://raw.githubusercontent.com/svviitzerland/nginr/main/docs/notify.md): Telegram, Discord and others when something is wrong
 - [Commands](https://raw.githubusercontent.com/svviitzerland/nginr/main/docs/commands.md): what each one does
 - [Features](https://raw.githubusercontent.com/svviitzerland/nginr/main/docs/features.md): what is built in

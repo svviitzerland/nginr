@@ -44,6 +44,28 @@
   // the last word of each says on which machine it is done
   const [FRONT, APPS, SERVER, HOME, BOTH] = ['nginr server', 'each app server', 'your server', 'your machine', 'both'];
 
+  // `cmd` makes the key and the line for home, `block` is the same in the file
+  const tunnel = (names, cmd, to, block, own, at) => {
+    const home = (title, to) => [title, [['Terminal', `export NGINR_TUNNEL_KEY=<your tunnel key>\nnginr tunnel ${at} ${to}`, ['nginr tunnel']]], null, HOME];
+    return {
+      Command: [
+        [...INSTALL, null, BOTH],
+        [...dns(...names), null, SERVER],
+        [...RUN, null, SERVER],
+        [...add('Add the tunnel', cmd), null, SERVER],
+        home('Run it where the app is', to),
+      ],
+      Nginrfile: [
+        [...INSTALL, null, BOTH],
+        [...dns(...names), null, SERVER],
+        ['Make a key', [['Terminal', 'openssl rand -hex 32']], null, SERVER],
+        ['Write the Nginrfile', [['Nginrfile', `{\n\ttunnel app <your tunnel key>\n}\n\n${block}`, ['tunnel', 'reverse_proxy', 'proxy']]], null, SERVER],
+        [...RUN, null, SERVER],
+        home('Connect your app', own),
+      ],
+    };
+  };
+
   // `pick` says which one gets the next visitor, `v` is who asks
   const least = all => all.reduce((a, b) => ((b.open + 1) * b.ms < (a.open + 1) * a.ms ? b : a));
   const USES = {
@@ -129,27 +151,50 @@
         pick: (up, v, me) => up[(me.turn += 1) % up.length],
         how: either(['example.com'], 'Add your apps', 'nginr site add example.com localhost:3000 \\\n  --path /api localhost:4000 \\\n  --path /docs localhost:5000', 'example.com {\n\thandle_path /api/* {\n\t\treverse_proxy localhost:4000\n\t}\n\thandle_path /docs/* {\n\t\treverse_proxy localhost:5000\n\t}\n\thandle {\n\t\treverse_proxy localhost:3000\n\t}\n}', 'reverse_proxy'),
       },
-      tunnel: {
+    },
+    tunnel: {
+      site: {
         lede: 'For an app behind a router. Visitors reach it through your server, and you open no port.',
         names: [], deeds: ['knock', 'cut'], home: true, docs: 'tunnel',
         says: 'Your machine connects to the server. Visitors come in through that line.',
-        how: {
-          Command: [
-            [...INSTALL, null, BOTH],
-            [...dns('app.example.com'), null, SERVER],
-            [...RUN, null, SERVER],
-            [...add('Add the tunnel', 'nginr tunnel add app.example.com'), null, SERVER],
-            ['Run what it shows you', [['Terminal', 'export NGINR_TUNNEL_KEY=<your tunnel key>\nnginr tunnel app.example.com --to localhost:3000', ['nginr tunnel']]], null, HOME],
-          ],
-          Nginrfile: [
-            [...INSTALL, null, BOTH],
-            [...dns('app.example.com'), null, SERVER],
-            ['Make a key', [['Terminal', 'openssl rand -hex 32']], null, SERVER],
-            ['Write the Nginrfile', [['Nginrfile', '{\n\ttunnel app <your tunnel key>\n}\n\napp.example.com {\n\treverse_proxy tunnel/app\n}', ['tunnel', 'reverse_proxy']]], null, SERVER],
-            [...RUN, null, SERVER],
-            ['Connect your app', [['Terminal', 'export NGINR_TUNNEL_KEY=<your tunnel key>\nnginr tunnel app.example.com --to localhost:3000', ['nginr tunnel']]], null, HOME],
-          ],
-        },
+        how: tunnel(['app.example.com'], 'nginr tunnel add app.example.com', '--to localhost:3000', 'app.example.com {\n\treverse_proxy tunnel/app\n}', '--to localhost:3000', 'app.example.com'),
+      },
+      ports: {
+        lede: 'For SSH, databases and games. They get a port of your server, and the app stays where it is.',
+        names: [], deeds: ['knock', 'cut'], home: true, docs: 'tunnel', app: 'ssh',
+        says: 'Whoever connects to port 2222 of the server reaches SSH on your machine.',
+        how: tunnel(['cloud.example.com'], 'nginr tunnel add cloud.example.com tcp/:2222', '--to localhost:8080 \\\n  --to 2222=localhost:22',
+          'cloud.example.com {\n\treverse_proxy tunnel/app\n}\n\ntcp/:2222 {\n\tproxy tunnel/app/ssh\n}', '--to localhost:8080 \\\n  --to ssh=localhost:22', 'cloud.example.com'),
+      },
+      many: {
+        lede: 'One line is enough for all apps of a machine. Each has its own name and its own certificate.',
+        names: [], deeds: ['knock', 'cut'], home: true, docs: 'tunnel', app: 'apps',
+        says: 'All of them share one line. The name in the address says which app it is.',
+        how: tunnel(['cloud.example.com', 'blog.example.com'], 'nginr tunnel add cloud.example.com\nnginr tunnel add blog.example.com --name cloud', '--to localhost:8080 \\\n  --to blog=localhost:3000',
+          'cloud.example.com {\n\treverse_proxy tunnel/app\n}\n\nblog.example.com {\n\treverse_proxy tunnel/app/blog\n}', '--to localhost:8080 \\\n  --to blog=localhost:3000', 'cloud.example.com'),
+      },
+    },
+    'mail-proxy': {
+      one: {
+        lede: 'One address for reading and sending mail. nginr gets the certificate and passes on who may log in.',
+        names: [null, 'mail', null], deeds: ['early', 'guess'], docs: 'mail',
+        says: 'The mail server decides if a password is right. There are no users to set up in nginr.',
+        pick: up => up[0],
+        how: either(['mail.example.com'], 'Add your mail server', 'nginr site add mail/mail.example.com 10.0.0.5', 'mail/mail.example.com {\n\tproxy 10.0.0.5\n}', 'proxy'),
+      },
+      more: {
+        lede: 'Everybody uses the same address. The name they log in with decides which server has their mail.',
+        names: ['shop', 'team', 'club'], deeds: ['early', 'guess'], docs: 'mail', paint: true, own: true,
+        says: 'me@shop.example goes to the first server, me@team.example to the second.',
+        pick: (up, v) => up[v % up.length],
+        how: { Nginrfile: [INSTALL, dns('mail.example.com'), site('mail/mail.example.com {\n\tuser *@shop.example {\n\t\tproxy 10.0.0.6\n\t}\n\tuser *@team.example {\n\t\tproxy 10.0.0.7\n\t}\n\tproxy 10.0.0.5\n}', 'user'), RUN] },
+      },
+      auth: {
+        lede: 'A service of yours says who gets in and where their mail is. One made for nginx works as it is.',
+        names: ['mail 1', 'login', 'mail 2'], deeds: ['early', 'guess'], docs: 'mail', service: true,
+        says: 'nginr asks your service first, and then goes to the server it names.',
+        pick: (up, v, me) => up[(me.turn += 1) % 2 ? 2 : 0],
+        how: { Nginrfile: [INSTALL, dns('mail.example.com'), site('mail/mail.example.com {\n\tauth http://127.0.0.1:9000/auth\n}', 'auth'), RUN] },
       },
     },
     'ai-gateway': {
@@ -287,7 +332,7 @@
     s.path([[6.4, mid, 0], [8.2, mid, 0]], 'wire');
     const app = s.group('pod');
     s.block(8.1, mid - 0.95, 0, 1.9, 1.9, 1.6, 'warm', app);
-    s.paint(app, 8.1, mid, 0.7, 0.56, 'app').firstChild.setAttribute('text-anchor', 'middle');
+    s.paint(app, 8.1, mid, 0.7, 0.56, use.app || 'app').firstChild.setAttribute('text-anchor', 'middle');
     const cubes = stack(s, app, 8.25, mid, 1.6);
     me.inside = s.group();
     const desk = s.group('desk');
@@ -431,6 +476,10 @@
       const who = (v += 1) % 3;
       const tone = `${ice ? 'ice ' : ''}${use.own ? `c${who}` : ''}`;
       await s.run(me.come(who), { v: 8, tone, under: me.front });
+      if (use.service && now === me) {
+        await s.run(me.all[1].to, { v: 12, tone, under: me.mid });
+        await go(me, [...me.all[1].to].reverse(), { v: 12, tone, under: me.mid });
+      }
       const up = me.all.filter(c => c.up);
       if (now !== me || !up.length) return;
       const c = use.pick(up, who, me);
@@ -471,6 +520,24 @@
   const go = (me, pts, at) => (now === me ? me.s.run(pts, at) : null);
   // each ends early if somebody has moved on to another picture
   const DEEDS = {
+    early: ['Log in unencrypted', async (me, say) => {
+      say('A mail program wants to log in without encryption.');
+      const to = me.come(1);
+      await go(me, to, { v: 7, tone: 'evil', under: me.front });
+      if (now !== me) return;
+      say('nginr says no before the password is sent. It wants encryption first.');
+      await go(me, [...to].reverse(), { v: 7, tone: 'evil', under: me.front });
+      await wait(1600);
+    }],
+    guess: ['Guess a password', async (me, say) => {
+      say('Somebody tries one password after the other.');
+      const to = me.come(2);
+      for (let k = 0; k < 4 && now === me; k++) await go(me, to, { v: 13, tone: 'evil', under: me.front });
+      if (now !== me) return;
+      me.s.burst([-0.8, Y(1), 1], 'evil');
+      say('After 20 wrong ones nginr shuts the address out for ten minutes.');
+      await wait(2800);
+    }],
     knock: ['Try the router', async (me, say) => {
       say('Somebody tries to get in past your server.');
       me.held = true;
@@ -596,7 +663,7 @@
       try { localStorage.setItem('nginr how', n); } catch { /* storage is off */ }
       cards(steps, use.how[n], true, n);
     });
-    row.replaceChildren(title, pill);
+    row.replaceChildren(title, ...(names.length > 1 ? [pill] : []));
     const now = window.chosen(names);
     pill.set(now);
     cards(steps, use.how[now], false, now);
@@ -622,6 +689,8 @@
   if ($('[data-folder]')) cards($('[data-folder]'), FOLDER);
   ways.forEach(b => b.addEventListener('click', () => move(b.dataset.way, true)));
   const asked = new URLSearchParams(location.search).get('with');
+  // the tunnel has a page of its own now, and old links lead here
+  if (asked === 'tunnel' && page.dataset.use === 'reverse-proxy') location.replace('../tunnel/');
   move(Object.hasOwn(all, asked || '') ? asked : Object.keys(all)[0]);
   let seen = false;
   new IntersectionObserver(e => { seen = e[e.length - 1].isIntersecting; }).observe(svg);

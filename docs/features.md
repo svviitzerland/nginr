@@ -19,6 +19,7 @@ Everything that is built in. How to configure each part is in the [reference](ht
 - Response cache with a cache lock, so a burst of misses hits your app once
 - TCP proxy with `tcp/` site addresses, also by the name a TLS client asks for (`sni`)
 - UDP proxy with `udp/` site addresses
+- [Mail proxy](mail.md) <sup>experimental</sup> for IMAP, POP3 and SMTP, with one address in front of several mail servers
 - PROXY protocol, in both directions
 - Names that lead to many copies, looked up again and again with `resolve`
 - Copies of requests to a second app, shares between versions, and second tries by status

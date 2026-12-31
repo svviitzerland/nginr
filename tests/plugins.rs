@@ -359,6 +359,68 @@ fn it_looks_at_requests() {
     }
 }
 
+/// A plugin whose `after` sends what it was told to its own host.
+fn telling(name: &str) -> Vec<u8> {
+    let quote = |s: &str| s.replace('\\', "\\\\").replace('"', "\\\"");
+    let about =
+        format!(r#"{{"api":1,"name":"{name}","version":"1.0.0","hosts":["api.example.com"]}}"#);
+    // the input is an object, so it goes on as the headers and the rest of the request
+    let head = r#"{"method":"POST","url":"https://api.example.com/e","headers":{"user-agent":"mine"},"body":"seen"}"#;
+    let text = format!(
+        r#"(module
+            (import "nginr" "fetch" (func $fetch (param i32 i32) (result i64)))
+            (memory (export "memory") 4)
+            (func (export "alloc") (param i32) (result i32) (i32.const 65536))
+            (func (export "after") (param i32 i32) (result i64)
+                (drop (call $fetch (i32.const 0) (i32.const {})))
+                (i64.const {}))
+            (data (i32.const 0) "{}")
+            (data (i32.const 1024) "{{\"ok\":null}}")
+            (@custom "nginr" "{}"))"#,
+        head.len(),
+        (1024i64 << 32) | 11,
+        quote(head),
+        quote(&about)
+    );
+    wat::parse_str(text).unwrap()
+}
+
+#[test]
+fn it_hears_of_answers() {
+    let dir = tempfile::tempdir().unwrap();
+    install(dir.path(), "tells", &telling("tells"));
+    let no = fixed("fails", "", "after", &json!({"err": "no"}));
+    install(dir.path(), "fails", &no);
+    let (api, seen) = server(b"{}".to_vec());
+    // takes the connection and never answers
+    let hangs = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let hang = hangs.local_addr().unwrap().port();
+    let port = common::free_port();
+    let conf = format!(
+        "{{\n\tadmin off\n}}\nhttp://:{port} {{\n\thandle /a {{\n\t\tplugin tells {{\n\t\t\tapi http://127.0.0.1:{api}\n\t\t}}\n\t\trespond hi\n\t}}\n\thandle /b {{\n\t\tplugin fails\n\t\trespond hi\n\t}}\n\thandle /c {{\n\t\tplugin tells {{\n\t\t\tapi http://127.0.0.1:{hang}\n\t\t}}\n\t\trespond hi\n\t}}\n}}\n"
+    );
+    let _n = serve(dir, port, &conf);
+    assert!(ask(port, "/a", "user-agent: browser\r\n").ends_with("hi"));
+    wait("the report", || !seen.lock().unwrap().is_empty());
+    let got = seen.lock().unwrap()[0].to_ascii_lowercase();
+    assert!(
+        got.starts_with("post /e ") && got.ends_with("seen"),
+        "{got}"
+    );
+    // its own name, and not the one of nginr as well
+    let names: Vec<_> = (got.lines())
+        .filter(|l| l.starts_with("user-agent:"))
+        .collect();
+    assert_eq!(names, ["user-agent: mine"]);
+    // whatever becomes of it, the client has its answer at once
+    let start = std::time::Instant::now();
+    for _ in 0..60 {
+        assert!(ask(port, "/b", "").ends_with("hi"));
+        assert!(ask(port, "/c", "").ends_with("hi"));
+    }
+    assert!(start.elapsed().as_secs() < 10);
+}
+
 #[test]
 fn it_lists_addresses() {
     let dir = tempfile::tempdir().unwrap();

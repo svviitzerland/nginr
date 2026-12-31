@@ -22,6 +22,7 @@ What is part of each server, without extra modules.
 | **Operation** | | | | |
 | Active health checks | paid | ✅ | ✅ | ✅ |
 | TCP proxy | ✅ | plugin | ✅ | ✅ |
+| Mail proxy | ✅ | | | ✅ |
 | Zero downtime binary upgrade | ✅ | | ✅ | ✅ |
 | Reload without restarting workers | | ✅ | | ✅ |
 

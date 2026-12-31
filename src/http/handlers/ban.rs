@@ -180,6 +180,27 @@ pub struct Ban {
 
 impl Ban {
     pub fn build(n: &Node, b: &BuildCtx) -> Result<Ban, String> {
+        Ban::of(n, &b.global.trusted_proxies)
+    }
+
+    /// For wrong logins outside of HTTP: 20 in ten minutes, for ten minutes. Behind one
+    /// address can be a whole office where somebody has a new password.
+    pub fn logins(spare: &[crate::util::Cidr]) -> Ban {
+        Ban {
+            after: 20,
+            window: 600_000,
+            length: 600_000,
+            status: vec![401],
+            spare: IpSet::new(spare),
+        }
+    }
+
+    pub fn only(mut self, status: &[u16]) -> Ban {
+        self.status = status.to_vec();
+        self
+    }
+
+    pub fn of(n: &Node, spare: &[crate::util::Cidr]) -> Result<Ban, String> {
         let usage = || format!("{}: usage: ban <count> in <time> for <time>", n.loc());
         let ms = |s: &str| {
             parse_duration(s)
@@ -211,7 +232,7 @@ impl Ban {
             window: ms(window)?,
             length: ms(length)?,
             status,
-            spare: IpSet::new(&b.global.trusted_proxies),
+            spare: IpSet::new(spare),
         })
     }
 

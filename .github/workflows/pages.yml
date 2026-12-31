@@ -27,6 +27,8 @@ jobs:
           persist-credentials: false
       - name: The docs for AI, in one file
         run: python3 .github/scripts/llms.py
+      - name: No dead links
+        run: python3 .github/scripts/links.py
       - uses: actions/configure-pages@983d7736d9b0ae728b81ab479565c72886d7745b # v5
       - uses: actions/upload-pages-artifact@56afc609e74202658d3ffba0e8f6dda462b719fa # v3
         with:

@@ -621,13 +621,14 @@ pub fn site(c: Site) -> i32 {
             address,
         } => {
             let folder = match to.as_slice() {
-                [f] if !redirect && !port(&site) => folder(f),
+                [f] if !redirect && !port(&site) && !mail(&site) => folder(f),
                 _ => None,
             };
             let (kind, to) = match folder {
                 Some(f) => ("files", vec![f]),
                 None if redirect => ("redirect", to),
                 None if port(&site) => ("stream", to),
+                None if mail(&site) => ("mail", to),
                 None => ("proxy", to),
             };
             let php = match php.map(|p| p.map_or_else(find_php, Ok)).transpose() {
@@ -724,6 +725,11 @@ fn find_php() -> Result<String, String> {
 /// Whether this is a port for TCP or UDP, and not a site.
 fn port(site: &str) -> bool {
     site.starts_with("tcp/") || site.starts_with("udp/")
+}
+
+/// Whether this is a mail server.
+fn mail(site: &str) -> bool {
+    site.starts_with("mail/")
 }
 
 pub fn tunnel(c: Tunnel) -> i32 {

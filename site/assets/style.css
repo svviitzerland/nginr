@@ -372,7 +372,12 @@ footer { position: relative; padding: 40px 0 0; overflow: hidden; }
   .usedrop > button span { display: none; }
   .usedrop > button span + span { display: inline; }
   .usedrop > button { min-height: 40px; padding: 8px 14px 8px 18px; }
-  .usemenu { left: auto; right: -2px; width: min(290px, calc(100vw - 24px)); margin: 0; }
+  /* it hangs from the bar and not from the button, which is somewhere in the middle */
+  .bar { position: relative; }
+  .nav nav, .usedrop { position: static; }
+  .nav nav i { display: none; }
+  .usedrop > button { background: #4a3d34; color: var(--ink); }
+  .usemenu { top: calc(100% + 8px); left: auto; right: 0; width: min(290px, 100%); max-height: calc(100vh - 84px); max-height: calc(100dvh - 84px); margin: 0; overflow-y: auto; overscroll-behavior: contain; }
   .nav .usemenu .small { display: block; }
 }
 @media (max-width: 640px) { .prose :not(pre) > code { overflow-wrap: anywhere; white-space: normal; } .prose #cli td:first-child code { white-space: nowrap; } .prose #cli :is(th, td) { padding-inline: 12px; } }

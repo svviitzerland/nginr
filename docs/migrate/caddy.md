@@ -32,6 +32,7 @@ In a folder without a `Nginrfile`, `nginr run` picks up the `Caddyfile`.
 | plugin `caddy-dns/cloudflare` | `tls { dns cloudflare {$CF_TOKEN} }`, built in |
 | plugins `caddy-dns/route53`, `hetzner`, `netcup`, `duckdns` | `sudo nginr add route53`, then `tls { dns route53 {$AWS_ID} {$AWS_SECRET} }` |
 | plugin `caddy-security`, for login with OpenID Connect | `sudo nginr add oidc`, then `plugin oidc <issuer> <client id> <secret> { allow *@example.com }` |
+| plugin `caddy-plausible-analytics` | `sudo nginr add plausible`, then `plugin plausible https://plausible.io example.com` |
 | plugin `caddy-dynamicdns` | `dynamic_dns cloudflare {$CF_TOKEN} { domains home.example.com }` in the global options |
 | plugin `caddy-cloudflare-ip` | `sudo nginr add cloudflare-ips`, then `trusted_proxies cloudflare-ips` |
 | plugin `caddy-crowdsec-bouncer` | `crowdsec` in the global options, built in |

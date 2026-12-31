@@ -11,7 +11,7 @@ nginr validate --config Nginrfile
 
 The converter follows `include`, prints a warning for everything that needs a look and keeps what it can not convert as a `# TODO nginx:` comment.
 
-`proxy_cache`, `internal`, `set_real_ip_from` and a `set` with one fixed value are converted, and `$request_uri` becomes `{orig_uri}`. The configs that Nextcloud, GitLab, Mastodon, Chatwoot, Overleaf, Sentry and wallabag ship leave no `# TODO`. Read the warnings even so, since a `map` is left out. Nextcloud in a subfolder leaves one `rewrite` to you.
+`proxy_cache`, `internal`, `set_real_ip_from`, `mail` with `auth_http` and a `set` with one fixed value are converted, and `$request_uri` becomes `{orig_uri}`. The configs that Nextcloud, GitLab, Mastodon, Chatwoot, Overleaf, Sentry and wallabag ship leave no `# TODO`. Read the warnings even so, since a `map` is left out. Nextcloud in a subfolder leaves one `rewrite` to you.
 
 These work in nginr, but the converter leaves them to you (yet): `auth_request`, `error_page` with a named location or inside a location, `limit_conn`, `mirror`, `split_clients`, `geoip2`, `sticky`, `proxy_next_upstream`, `proxy_intercept_errors`, `stub_status` and `grpc_pass`. A location with `auth_request` is closed with `deny all` until you have written the login.
 
@@ -145,7 +145,6 @@ This covers WordPress, Laravel and most others. A `.php` file runs only if it ex
 - X-Accel-Redirect. A location with `internal` answers 404 to everybody, and the converter does not warn about files that an app sends this way
 - Lua, njs, Perl and dynamic modules
 - `sub_filter`, server side includes, image filter, secure links, WebDAV
-- Mail proxy
 - uWSGI and SCGI. Run the app with an HTTP port instead
 
 [← All guides](../README.md)

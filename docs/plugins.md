@@ -42,6 +42,19 @@ The app gets the address in the header `X-Auth-Email`. What a client sends under
 
 `plugin /admin/* oidc …` protects a part of a site. Do not trust `X-Auth-Email` in the other parts, there a client can send it. Put the plugin into the site and not into a `handle` for some paths, or the way back from the login is missing.
 
+## Statistics
+
+Counts visitors with [Plausible](https://plausible.io), in their cloud or on your own server, without a script in your pages.
+
+```nginr part
+example.com {
+	plugin plausible https://plausible.io example.com
+	reverse_proxy localhost:3000
+}
+```
+
+Visitors do not wait for it, and if Plausible is down the site goes on. Their address and browser go to Plausible, which needs them to count.
+
 ## DNS providers
 
 A certificate for `*.example.com` needs a DNS record as proof. Cloudflare is built in, others are plugins.
@@ -99,6 +112,8 @@ A plugin can compute, and ask nginr for HTTPS requests to the hosts it names. `n
 It does get what you write after its name in the config, so it can do what that API token can do. One that looks at requests also sees their headers, with the cookies, but not the body.
 
 If a plugin that looks at requests fails, nobody gets through and the client gets a 502. If another one fails, nginr tries again later and everything else goes on.
+
+One that only hears of requests after the answer, such as `plausible`, runs in the background. If it fails or is slow the client notices nothing, and what does not fit is left out.
 
 A plugin that looks at requests takes part of a millisecond for each. Sites without one are as fast as before.
 

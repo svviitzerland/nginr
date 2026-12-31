@@ -285,6 +285,26 @@ pub fn plain_config(cert: Option<Arc<CertifiedKey>>) -> Arc<rustls::ServerConfig
     Arc::new(c)
 }
 
+/// Gives the certificate of one name to everybody who asks for none that is here. Mail
+/// programs often say no name at all.
+#[derive(Debug)]
+struct Named(String);
+
+impl ResolvesServerCert for Named {
+    fn resolve(&self, hello: ClientHello<'_>) -> Option<Arc<CertifiedKey>> {
+        let asked = hello.server_name().and_then(|n| STORE.lookup(n));
+        asked.or_else(|| STORE.lookup(&self.0))
+    }
+}
+
+/// TLS for what is not HTTP, on a port that belongs to `name`.
+pub fn named_config(name: &str) -> Arc<rustls::ServerConfig> {
+    let mut c = rustls::ServerConfig::clone(&TLS_H1);
+    c.alpn_protocols = Vec::new();
+    c.cert_resolver = Arc::new(Named(name.to_string()));
+    Arc::new(c)
+}
+
 /// TLS for QUIC: TLS 1.3 only, and without early data, which could be replayed.
 pub fn quic_config() -> Arc<rustls::ServerConfig> {
     static QUIC: LazyLock<Arc<rustls::ServerConfig>> = LazyLock::new(|| {

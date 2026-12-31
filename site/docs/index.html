@@ -35,7 +35,9 @@
         <div class="usemenu" id="uses">
           <a href="../web-server/"><b>Web server</b><span>Show files, an app or PHP</span></a>
           <a href="../reverse-proxy/"><b>Reverse proxy</b><span>Put an app online</span></a>
+          <a href="../tunnel/"><b>Tunnel</b><span>Reach an app behind a router</span></a>
           <a href="../load-balancer/"><b>Load balancer</b><span>Share the visitors</span></a>
+          <a href="../mail-proxy/"><b>Mail proxy</b><span>One address for your mail</span></a>
           <a href="../ai-gateway/"><b>AI gateway</b><span>One address for all models</span></a>
           <a class="small" href="../architecture/"><b>Architecture</b></a>
           <a class="small" href="../platforms/"><b>Platforms</b></a>
@@ -57,7 +59,7 @@
 <main id="main" class="wrap">
   <button class="btn plain doc-menu" type="button" aria-expanded="false">Sections</button>
   <div class="docs">
-    <aside class="side" aria-label="Docs"><a class="first" href="#introduction">All topics</a><h2>Start</h2><a href="#install">Install</a><a href="#quick-start">Your first site</a><a href="#service">Run it as a service</a><a href="#with-an-ai">Let an AI write it</a><a href="#migrate">Move to nginr</a><h2>Sites and apps</h2><a href="#reverse-proxy">Reverse proxy</a><a href="#tunnel">Tunnel</a><a href="#static-files">Static files</a><a href="#matchers">Paths</a><a href="#redirects">Redirects</a><a href="#load-balancing">Load balancing</a><a href="#health-checks">Health checks</a><a href="#php">PHP</a><a href="#headers">Headers</a><a href="#compression">Compression</a><a href="#cache">Cache</a><a href="#tcp">TCP and UDP</a><h2>Platforms</h2><a href="#kubernetes">Kubernetes</a><a href="#containers">Compose, Swarm and Nomad</a><a href="#options">Options for apps</a><a href="#elsewhere">Other platforms</a><h2>Safety</h2><a href="#https">HTTPS</a><a href="#access">Limits and passwords</a><a href="#login">Login</a><a href="#countries">Countries</a><a href="#waf">Firewall</a><a href="#bans">Bans and bots</a><a href="#mtls">Client certificates</a><a href="#security">Security</a><h2>AI</h2><a href="#ai">AI gateway</a><a href="#ai-names">Limits and backup models</a><a href="#egress">Egress proxy</a><h2>Day to day</h2><a href="#zero-downtime">Reload and upgrade</a><a href="#logging">Logs</a><a href="#admin">Metrics</a><a href="#notify">Notifications</a><a href="#interface">Web interface</a><a href="#site-command">Sites by command</a><a href="#plugins">Plugins</a><h2>Look up</h2><a href="#nginrfile">The Nginrfile</a><a href="#addresses">Site addresses</a><a href="#placeholders">Placeholders</a><a href="#global-options">Global options</a><a href="#cli">Commands</a><a href="#benchmarks">Benchmarks</a></aside>
+    <aside class="side" aria-label="Docs"><a class="first" href="#introduction">All topics</a><h2>Start</h2><a href="#install">Install</a><a href="#quick-start">Your first site</a><a href="#service">Run it as a service</a><a href="#with-an-ai">Let an AI write it</a><a href="#migrate">Move to nginr</a><h2>Sites and apps</h2><a href="#reverse-proxy">Reverse proxy</a><a href="#tunnel">Tunnel</a><a href="#static-files">Static files</a><a href="#matchers">Paths</a><a href="#redirects">Redirects</a><a href="#load-balancing">Load balancing</a><a href="#health-checks">Health checks</a><a href="#php">PHP</a><a href="#headers">Headers</a><a href="#compression">Compression</a><a href="#cache">Cache</a><a href="#tcp">TCP and UDP</a><a href="#mail">Mail proxy</a><h2>Platforms</h2><a href="#kubernetes">Kubernetes</a><a href="#containers">Compose, Swarm and Nomad</a><a href="#options">Options for apps</a><a href="#elsewhere">Other platforms</a><h2>Safety</h2><a href="#https">HTTPS</a><a href="#access">Limits and passwords</a><a href="#login">Login</a><a href="#countries">Countries</a><a href="#waf">Firewall</a><a href="#bans">Bans and bots</a><a href="#mtls">Client certificates</a><a href="#security">Security</a><h2>AI</h2><a href="#ai">AI gateway</a><a href="#ai-names">Limits and backup models</a><a href="#egress">Egress proxy</a><h2>Day to day</h2><a href="#zero-downtime">Reload and upgrade</a><a href="#logging">Logs</a><a href="#admin">Metrics</a><a href="#notify">Notifications</a><a href="#interface">Web interface</a><a href="#site-command">Sites by command</a><a href="#plugins">Plugins</a><h2>Look up</h2><a href="#nginrfile">The Nginrfile</a><a href="#addresses">Site addresses</a><a href="#placeholders">Placeholders</a><a href="#global-options">Global options</a><a href="#cli">Commands</a><a href="#benchmarks">Benchmarks</a></aside>
     <article class="prose"><section id="introduction"><h1>What do you want to do?</h1>
 <p class="lead">Pick one, or search for a word.</p>
 <ul class="tasks">
@@ -327,7 +329,7 @@ udp/:51820 {
 <p>The server reaches only what <code>--to</code> and <code>--udp</code> name. A key made by command is only shown once. If you lost it, take the name out with <code>nginr tunnel remove</code> and add it again.</p>
 <p>UDP travels inside a TCP connection, so on a bad line a game notices lost packets more than without a tunnel.</p>
 </details>
-<p><a href="../reverse-proxy/?with=tunnel">See how it works</a> or read the <a href="https://github.com/svviitzerland/nginr/blob/main/docs/tunnel.md">full guide</a></p>
+<p><a href="../tunnel/">See how it works</a> or read the <a href="https://github.com/svviitzerland/nginr/blob/main/docs/tunnel.md">full guide</a></p>
 </section><section id="static-files" data-also="static html folder spa single page browse error page"><h2>Static files</h2>
 <p class="lead">Name the folder. Caching in the browser and resumed downloads work by themselves.</p>
 <div class="either"><div data-how="Command"><p class="by"><b>By command</b></p>
@@ -643,6 +645,44 @@ udp/:53 {
 }</code></pre>
 <p>A client keeps its place until nothing has come for <code>idle_timeout</code>, 60 seconds by default. The sender of a UDP packet can be forged, so a site keeps at most 10,000 clients. <code>max_sessions</code> changes that. After <code>nginr upgrade</code> clients get a new place, and most games and tunnels carry on.</p>
 </details>
+</section><section id="mail" data-also="mail email imap pop3 smtp dovecot postfix starttls auth_http"><h2>Mail proxy <sup class="flag">Experimental</sup></h2>
+<p class="lead">One address in front of your mail servers, for reading and sending.</p>
+<div class="either"><div data-how="Command"><p class="by"><b>By command</b></p>
+<pre><code>nginr site add mail/mail.example.com 10.0.0.5</code></pre>
+</div><div data-how="Nginrfile"><p class="by"><b>In the Nginrfile</b></p>
+<pre><code>mail/mail.example.com {
+	proxy 10.0.0.5
+}</code></pre>
+</div></div>
+<p>It opens 993 for IMAP, 995 for POP3 and 465 for SMTP, all encrypted. The mail server decides if a password is right.</p>
+<details id="mail-encryption"><summary>If the mail server wants encryption</summary>
+<p>Write <code>starttls://10.0.0.5</code> for ports 143, 110 and 587, or <code>tls://10.0.0.5</code> for 993, 995 and 465.</p>
+</details>
+<details id="mail-several-servers"><summary>Several mail servers</summary>
+<p>The name somebody logs in with decides.</p>
+<pre><code>mail/mail.example.com {
+	user *@shop.example {
+		proxy 10.0.0.6
+	}
+	proxy 10.0.0.5
+}</code></pre>
+</details>
+<details id="mail-login"><summary>A login service of your own</summary>
+<p>It answers with the headers that nginx calls <code>auth_http</code>.</p>
+<pre><code>mail/mail.example.com {
+	auth http://127.0.0.1:9000/auth
+}</code></pre>
+</details>
+<details id="mail-options"><summary>Ports and bans</summary>
+<pre><code>mail/mail.example.com {
+	imap 10.0.0.5
+	smtp 10.0.0.6
+	listen imaps smtps smtp
+	ban 10 in 5m for 1h
+}</code></pre>
+<p><code>smtp</code>, <code>imap</code> and <code>pop3</code> in <code>listen</code> are the ports with STARTTLS. Without <code>ban</code> an address is out for ten minutes after 20 wrong logins.</p>
+</details>
+<p><a href="../mail-proxy/">See how it works</a> or read the <a href="https://github.com/svviitzerland/nginr/blob/main/docs/mail.md">full guide</a></p>
 </section><section id="kubernetes" data-also="k8s helm gateway ingress service annotation"><h2>Kubernetes <sup class="flag">Experimental</sup></h2>
 <p class="lead">Install nginr once, then one line puts an app online.</p>
 <pre><code>helm install nginr oci://ghcr.io/svviitzerland/charts/nginr -n nginr --create-namespace \
@@ -1233,6 +1273,7 @@ example.com, www.example.com {
 <tr><td><code>http://example.com</code></td><td>Plain HTTP only</td></tr>
 <tr><td><code>:8080</code></td><td>Any host on port 8080, plain HTTP</td></tr>
 <tr><td><code>tcp/:5432</code>, <code>udp/:53</code></td><td><a href="#tcp">TCP and UDP</a></td></tr>
+<tr><td><code>mail/mail.example.com</code></td><td>A <a href="#mail">mail proxy</a></td></tr>
 <tr><td><code>egress/:3128</code></td><td>An <a href="#egress">egress proxy</a></td></tr>
 </table></div>
 </section><section id="placeholders" data-also="variable client_ip host uri"><h2>Placeholders</h2>
@@ -1395,7 +1436,9 @@ example.com, www.example.com {
       <a href="../architecture/">Architecture</a>
       <a href="../web-server/">Web server</a>
       <a href="../reverse-proxy/">Reverse proxy</a>
+      <a href="../tunnel/">Tunnel</a>
       <a href="../load-balancer/">Load balancer</a>
+      <a href="../mail-proxy/">Mail proxy</a>
       <a href="../ai-gateway/">AI gateway</a>
       <a href="../platforms/">Platforms</a>
       <a href="../#interface">Web interface</a>

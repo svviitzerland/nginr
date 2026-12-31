@@ -102,7 +102,12 @@ impl App {
         for h in all.into_iter().chain(also) {
             let a = parse_address(&h)?;
             let name = a.host.strip_prefix("*.").unwrap_or(&a.host);
-            if a.tcp || a.udp || name.is_empty() || !crate::http::valid_host(name.as_bytes()) {
+            if a.tcp
+                || a.udp
+                || a.mail
+                || name.is_empty()
+                || !crate::http::valid_host(name.as_bytes())
+            {
                 return Err(format!("'{h}' is not a host name"));
             }
             out.push(match h.strip_prefix("http://") {
