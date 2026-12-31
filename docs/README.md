@@ -19,6 +19,7 @@ These guides explain one topic each. Every directive and option is in the [refer
 | [Load balancing](load-balancing.md) | Share visitors between copies of an app |
 | [Security](security.md) | What is protected from the start, and the firewall |
 | [Tunnel](tunnel.md) <sup>experimental</sup> | Put an app online that is behind a router |
+| [Mail proxy](mail.md) <sup>experimental</sup> | One address in front of your mail servers |
 | [Notifications](notify.md) <sup>experimental</sup> | Get a message when an app is down |
 
 ## AI

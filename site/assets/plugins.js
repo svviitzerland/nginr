@@ -10,6 +10,7 @@
     login: ['Login', window.Iso.ICONS.lock],
     names: ['Domains and certificates', 'M12 2a10 10 0 1 0 0 20 10 10 0 0 0 0-20zM4.300 13.200h3.200q.200 2.900 1.200 5.200a7.800 7.800 0 0 1-4.400-5.200zm0-2.400a7.800 7.800 0 0 1 4.400-5.200q-1 2.300-1.200 5.200zm5.600 0q.300-4.200 2.100-6 1.800 1.800 2.100 6zm0 2.400h4.200q-.300 4.200-2.100 6-1.800-1.800-2.100-6zm6.600 0h3.200a7.800 7.800 0 0 1-4.400 5.200q1-2.300 1.200-5.200zm0-2.400q-.200-2.900-1.200-5.200a7.800 7.800 0 0 1 4.400 5.200z'],
     page: ['Web interface', 'M3 4h18v16H3zm2.500 5.500v8h13v-8zM5.500 6v1.500h2V6zm3.500 0v1.500h2V6z'],
+    visits: ['Statistics', 'M4 20V11h3.500v9zM10.250 20V4h3.500v16zM16.500 20v-6H20v6z'],
     lists: ['Address lists', window.Iso.ICONS.ban],
     other: ['Extra', 'M8 3h2.500v5h3V3H16v5h2v4a6 6 0 0 1-4.700 5.900V21h-2.600v-3.100A6 6 0 0 1 6 12V8h2z'],
   };
@@ -17,6 +18,7 @@
   const WORDS = {
     ui: ['page', 'Sites, AI, safety and users in your browser, with a light and a dark look.'],
     oidc: ['login', 'Visitors log in with Google, Keycloak, Authentik and others.'],
+    plausible: ['visits', 'Counts visitors with Plausible, without a script in your pages.'],
     hetzner: ['names', 'Certificates for domains whose DNS is at Hetzner.'],
     netcup: ['names', 'Certificates for domains whose DNS is at netcup.'],
     route53: ['names', 'Certificates for domains whose DNS is at Amazon Route 53.'],
@@ -43,8 +45,9 @@
   const official = p => !p.by && !p.repo && source(p)?.[1] === HOME;
   const kind = p => KINDS[WORDS[p.name]?.[0] || 'other'];
   const words = p => WORDS[p.name]?.[1] || p.about || '';
-  const hosts = p => (p.hosts || []).map(h => (h.startsWith('{') ? 'the login service you pick' : h));
-  const setup = p => (/^https:\/\/github\.com\//.test(p.repo || '') ? p.repo : `https://github.com/${HOME}/tree/main/plugins/${p.name}`);
+  const hosts = p => (p.hosts || []).map(h => (h.startsWith('{') ? (h === '{issuer}' ? 'the login service you pick' : 'the address you give it') : h));
+  // the list says where it is. The web interface is the one that is not in `plugins`
+  const setup = p => [p.setup, p.repo].find(u => /^https:\/\/github\.com\//.test(u || '')) || `https://github.com/${HOME}/tree/main/${p.name === 'ui' ? 'ui' : `plugins/${p.name}`}`;
 
   const make = (tag, cls, text) => {
     const e = document.createElement(tag);

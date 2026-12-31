@@ -5,7 +5,8 @@ use crate::http::matcher::{HostPattern, MatcherSet};
 use crate::http::route::{Entry, compile_block};
 use crate::logging::AccessLog;
 use crate::proxy::egress::Egress;
-use crate::proxy::stream::StreamProxy;
+use crate::proxy::mail::MailProxy;
+use crate::proxy::stream::{Pool, StreamProxy};
 use crate::proxy::udp::UdpProxy;
 use crate::tls::client_auth::ClientAuth;
 use crate::tls::dns::Dns;
@@ -523,6 +524,7 @@ pub enum ListenerKind {
     Http(HostRouter),
     Tcp(Arc<StreamProxy>),
     Egress(Arc<Egress>),
+    Mail(Arc<MailProxy>, crate::proxy::mail::Listen),
 }
 
 pub struct ListenerCfg {
@@ -650,6 +652,8 @@ pub struct Address {
     pub udp: bool,
     /// The way out. It is TCP as well.
     pub egress: bool,
+    /// A mail server of this name, on the ports for mail.
+    pub mail: bool,
 }
 
 pub fn parse_address(a: &str) -> Result<Address, String> {
@@ -669,6 +673,23 @@ pub fn parse_address(a: &str) -> Result<Address, String> {
             tcp: udp.is_none(),
             udp: udp.is_some(),
             egress: egress.is_some(),
+            mail: false,
+        });
+    }
+    if let Some(name) = of("mail") {
+        if name.is_empty() || name.starts_with('*') || !crate::http::valid_host(name.as_bytes()) {
+            return Err(format!(
+                "'{a}' needs the name of the mail server, as in mail/mail.example.com. Ports go into `listen`"
+            ));
+        }
+        return Ok(Address {
+            scheme: None,
+            host: name.to_ascii_lowercase(),
+            port: None,
+            tcp: false,
+            udp: false,
+            egress: false,
+            mail: true,
         });
     }
     let (scheme, rest) = match a.split_once("://") {
@@ -712,6 +733,7 @@ pub fn parse_address(a: &str) -> Result<Address, String> {
         tcp: false,
         udp: false,
         egress: false,
+        mail: false,
     })
 }
 
@@ -838,6 +860,122 @@ fn site_tls(site: &SiteBlock) -> Result<Option<SiteTls>, String> {
     Ok(None)
 }
 
+/// Where a site listens.
+fn bind_ips(site: &SiteBlock, usual: IpAddr) -> Result<Vec<IpAddr>, String> {
+    let mut v = Vec::new();
+    for d in site.directives.iter().filter(|d| d.name == "bind") {
+        d.no_block()?;
+        for a in &d.args {
+            v.push(
+                a.trim_matches(|c| c == '[' || c == ']')
+                    .parse::<IpAddr>()
+                    .map_err(|_| format!("{}: bad bind address '{a}'", d.loc()))?,
+            );
+        }
+    }
+    if v.is_empty() {
+        v.push(usual);
+    }
+    Ok(v)
+}
+
+/// What the upstreams of a site that is no website need.
+fn watch_pool(p: &Pool, b: &mut BuildCtx) -> Result<(), String> {
+    for t in p.ups.iter().filter_map(|u| u.tunnel()) {
+        if !b.global.tunnels.iter().any(|a| a.name == t) {
+            return Err(format!(
+                "there is no tunnel {t}. The global options need `tunnel {t} <key>`"
+            ));
+        }
+    }
+    b.ups.extend(p.ups.iter().map(|u| u.state.clone()));
+    if let Some(w) = p.watch() {
+        b.spawn(w);
+    }
+    Ok(())
+}
+
+fn mail_site(
+    site: &SiteBlock,
+    addrs: &[Address],
+    b: &mut BuildCtx,
+    listeners: &mut BTreeMap<SocketAddr, ListenerCfg>,
+    certs: &mut CertPlan,
+) -> Result<(), String> {
+    if !addrs.iter().all(|a| a.mail) {
+        return Err("mail/ and other addresses can't be mixed in one site".into());
+    }
+    let tls = site_tls(site)?;
+    if tls.as_ref().is_some_and(|t| t.client_auth.is_some()) {
+        return Err("client_auth is only for websites".into());
+    }
+    for h in addrs.iter().map(|a| &a.host) {
+        let local = is_ip(h) || is_local_name(h);
+        let mode = match &tls {
+            Some(t) if !(t.open && local) => t.mode.clone(),
+            None if b.global.auto_https == AutoHttps::Off => TlsMode::None,
+            _ if local => TlsMode::Internal,
+            _ => TlsMode::Acme,
+        };
+        match mode {
+            TlsMode::None => {
+                return Err(
+                    "nobody should send a password without encryption, so a mail site needs `tls <cert.pem> <key.pem>` here"
+                        .into(),
+                );
+            }
+            TlsMode::Manual { cert, key } => certs.manual.push((vec![h.clone()], cert, key)),
+            TlsMode::Internal => {
+                if !certs.internal.contains(h) {
+                    certs.internal.push(h.clone());
+                }
+            }
+            TlsMode::Acme => {
+                let dns = tls.as_ref().and_then(|t| t.dns.clone());
+                if let Some(d) = dns.or_else(|| b.global.acme_dns.clone()) {
+                    certs.dns.insert(h.clone(), d);
+                }
+                if !certs.acme.contains(h) {
+                    certs.acme.push(h.clone());
+                }
+            }
+        }
+    }
+    let g = &b.global;
+    let usual = g.default_bind.unwrap_or(IpAddr::V6(Ipv6Addr::UNSPECIFIED));
+    let m = MailProxy::build(
+        &addrs[0].host,
+        &site.directives,
+        g.geoip.clone(),
+        &g.trusted_proxies,
+    )?;
+    let m = Arc::new(m);
+    for p in m.pools() {
+        watch_pool(p, b)?;
+    }
+    for ip in bind_ips(site, usual)? {
+        for on in &m.listens {
+            let addr = SocketAddr::new(ip, on.port);
+            let l = ListenerCfg {
+                addr,
+                tls: false,
+                kind: ListenerKind::Mail(m.clone(), *on),
+                through: None,
+            };
+            if let Some(old) = listeners.insert(addr, l) {
+                return Err(match old.kind {
+                    ListenerKind::Mail(..) => format!(
+                        "port {} belongs to another mail site already. One site can have several names, and `user *@example.com {{ ... }}` for several servers",
+                        on.port
+                    ),
+                    _ => format!("address {addr} already in use by another server"),
+                });
+            }
+        }
+    }
+    Ok(())
+}
+
 pub fn build(mut doc: Document, source: String) -> Result<Runtime, String> {
     let mut global = parse_global(&doc.global)?;
     let saved = crate::saved::Saved::load(&global.storage)?;
@@ -929,17 +1067,7 @@ pub fn build(mut doc: Document, source: String) -> Result<Runtime, String> {
                 L4::Egress(_) => vec![],
             };
             for p in pools {
-                for t in p.ups.iter().filter_map(|u| u.tunnel()) {
-                    if !b.global.tunnels.iter().any(|a| a.name == t) {
-                        return Err(at(format!(
-                            "there is no tunnel {t}. The global options need `tunnel {t} <key>`"
-                        )));
-                    }
-                }
-                b.ups.extend(p.ups.iter().map(|u| u.state.clone()));
-                if let Some(w) = p.watch() {
-                    b.spawn(w);
-                }
+                watch_pool(p, &mut b).map_err(at)?;
             }
             if let L4::Tcp(sp) = &sp {
                 for (all, new) in [
@@ -996,25 +1124,19 @@ pub fn build(mut doc: Document, source: String) -> Result<Runtime, String> {
             continue;
         }
 
+        if addrs.iter().any(|a| a.mail) {
+            mail_site(site, &addrs, &mut b, &mut listeners, &mut certs).map_err(|e| {
+                match e.starts_with(&*site.file) {
+                    true => e,
+                    false => format!("{}:{}: {e}", site.file, site.line),
+                }
+            })?;
+            continue;
+        }
+
         let tls_dir = site_tls(site)?;
         let client_auth = tls_dir.as_ref().and_then(|t| t.client_auth.clone());
-        let bind_ips: Vec<IpAddr> = {
-            let mut v = Vec::new();
-            for d in site.directives.iter().filter(|d| d.name == "bind") {
-                d.no_block()?;
-                for a in &d.args {
-                    v.push(
-                        a.trim_matches(|c| c == '[' || c == ']')
-                            .parse::<IpAddr>()
-                            .map_err(|_| format!("{}: bad bind address '{a}'", d.loc()))?,
-                    );
-                }
-            }
-            if v.is_empty() {
-                v.push(unspecified(&global));
-            }
-            v
-        };
+        let bind_ips = bind_ips(site, unspecified(&global))?;
 
         let log = match site.directives.iter().find(|d| d.name == "log") {
             Some(d) => Some(Arc::new(AccessLog::build(d)?)),
@@ -1234,6 +1356,12 @@ pub fn build(mut doc: Document, source: String) -> Result<Runtime, String> {
                             );
                         }
                         r.add(site_obj.clone(), any)
+                    }
+                    ListenerKind::Mail(..) => {
+                        return Err(format!(
+                            "{}:{}: port {port} already used by a mail/ server",
+                            site.file, site.line
+                        ));
                     }
                     ListenerKind::Tcp(_) | ListenerKind::Egress(_) => {
                         return Err(format!(

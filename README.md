@@ -172,12 +172,12 @@ You can [run both next to each other](docs/migrate/README.md#switching-without-d
 | Topic | Guides |
 |---|---|
 | **Start** | [Install](docs/install.md) · [Commands](docs/commands.md) · [All features](docs/features.md) |
-| **Web** | [Load balancing](docs/load-balancing.md) · [Security](docs/security.md) · [Tunnel](docs/tunnel.md) · [Notifications](docs/notify.md) |
+| **Web** | [Load balancing](docs/load-balancing.md) · [Security](docs/security.md) · [Tunnel](docs/tunnel.md) · [Mail proxy](docs/mail.md) · [Notifications](docs/notify.md) |
 | **AI** | [AI gateway](docs/ai.md) · [Egress proxy](docs/egress.md) · [llms.txt](https://svviitzerland.github.io/nginr/llms.txt) |
 | **Platforms** | [Docker](docs/platforms/docker.md) · [Kubernetes](docs/platforms/kubernetes.md) · [Swarm](docs/platforms/swarm.md) · [Nomad](docs/platforms/nomad.md) |
 | **More** | [Web interface](docs/ui.md) · [Plugins](docs/plugins.md) · [Benchmarks](docs/benchmarks.md) · [Comparison](docs/comparison.md) |
 
-Every directive and option is in the [reference](https://svviitzerland.github.io/nginr/docs/). Kubernetes, Swarm, Nomad, tunnel, notifications, the egress proxy and plugins are experimental, so how they are set up may still change.
+Every directive and option is in the [reference](https://svviitzerland.github.io/nginr/docs/). Kubernetes, Swarm, Nomad, tunnel, mail proxy, notifications, the egress proxy and plugins are experimental, so how they are set up may still change.
 
 ## Contributing
 

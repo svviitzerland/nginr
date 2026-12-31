@@ -62,7 +62,9 @@ pub fn sites(rt: &crate::config::build::Runtime) -> Vec<String> {
 /// The address of a site as a browser takes it.
 pub fn url(rt: &crate::config::build::Runtime, a: &str) -> String {
     match a {
-        a if a.contains("://") || a.starts_with("tcp/") || a.starts_with("udp/") => a.to_string(),
+        a if a.contains("://") || ["tcp/", "udp/", "mail/"].iter().any(|k| a.starts_with(k)) => {
+            a.to_string()
+        }
         a if a.starts_with(':') => format!("http://localhost{a}"),
         a => match crate::config::build::parse_address(a) {
             Ok(p) if p.port == Some(rt.global.http_port) => format!("http://{a}"),

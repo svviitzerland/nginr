@@ -15,6 +15,8 @@ These change the nginr that is running. They work at once and last after a resta
 | `nginr notify add`, `test`, `remove`, `list` <sup>experimental</sup> | Who gets a [message](notify.md) when something is down |
 | `nginr ui open`, `password`, `remove`, `list` | Address and users of the [web interface](ui.md) |
 
+`nginr site add mail/mail.example.com 10.0.0.5` puts a [mail proxy](mail.md) in front of a mail server.
+
 `nginr site add` takes `--path /api <app>`, `--balance`, `--health`, `--spa`, `--php`, `--redirect`, `--login <user>`, `--allow`, `--rate` and `--waf`. Run it again with the same address to change a site. If the Nginrfile has the same address, the Nginrfile counts.
 
 ## Without a config

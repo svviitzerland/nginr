@@ -10,6 +10,7 @@ pub mod h1pool;
 mod h2pool;
 pub mod home;
 pub mod ketama;
+pub mod mail;
 pub mod names;
 pub mod smart;
 pub mod stream;

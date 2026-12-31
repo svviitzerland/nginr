@@ -62,6 +62,32 @@ fn good_port(a: &str) -> Result<(), String> {
     }
 }
 
+/// `mail/mail.example.com`, a mail server and no website.
+fn good_mail(a: &str) -> Result<(), String> {
+    let fits = |c: char| c.is_ascii_lowercase() || c.is_ascii_digit() || ".-".contains(c);
+    let name = a.strip_prefix("mail/").filter(|n| n.chars().all(fits));
+    match name.is_some() && a.len() <= 250 && parse_address(a).is_ok_and(|p| p.mail) {
+        true => Ok(()),
+        false => Err(format!(
+            "'{}' is not a mail server such as mail/mail.example.com",
+            clean(a)
+        )),
+    }
+}
+
+/// `10.0.0.5` or `tls://10.0.0.5`. The protocols have a port each, so there is none here.
+fn good_mail_server(u: &str) -> Result<(), String> {
+    let host = u.strip_prefix("tls://").or(u.strip_prefix("starttls://"));
+    let host = host.unwrap_or(u);
+    match host.len() <= 250 && crate::http::valid_host(host.as_bytes()) && !host.is_empty() {
+        true => Ok(()),
+        false => Err(format!(
+            "'{}' is not a mail server such as 10.0.0.5 or tls://10.0.0.5, without a port",
+            clean(u)
+        )),
+    }
+}
+
 fn clean(s: &str) -> String {
     let s: String = s.chars().take(80).collect();
     s.escape_debug().to_string()
@@ -175,6 +201,7 @@ impl Site {
     pub fn check(&self, admin: Option<&str>) -> Result<(), String> {
         match self.kind.as_str() {
             "stream" => good_port(&self.address)?,
+            "mail" => good_mail(&self.address)?,
             _ => good_address(&self.address)?,
         }
         match self.kind.as_str() {
@@ -193,6 +220,20 @@ impl Site {
                 }
                 if self.balance.as_deref() == Some("sticky") {
                     return Err("there are no cookies in tcp/ and udp/, so not sticky".into());
+                }
+            }
+            "mail" => {
+                if self.to.is_empty() || self.to.len() > 50 {
+                    return Err("say where the mail server is, such as 10.0.0.5".into());
+                }
+                self.to.iter().try_for_each(|u| good_mail_server(u))?;
+                let more = self.more.health.is_some() || !self.more.paths.is_empty();
+                if self.firewall || self.rate.is_some() || self.login.is_some() || more {
+                    let what = "--waf, --rate, --login, --health and --path";
+                    return Err(format!("{what} are for websites, not for mail/"));
+                }
+                if self.balance.as_deref() == Some("sticky") {
+                    return Err("there are no cookies in mail/, so not sticky".into());
                 }
             }
             "proxy" => {
@@ -214,7 +255,11 @@ impl Site {
                 _ => return Err("a site shows one folder".into()),
             },
             "ai" | "ui" if self.to.is_empty() => {}
-            _ => return Err("a site is a proxy, a redirect, files, a stream, ai or ui".into()),
+            _ => {
+                return Err(
+                    "a site is a proxy, a redirect, files, a stream, mail, ai or ui".into(),
+                );
+            }
         }
         let m = &self.more;
         if self.kind != "files" && (m.spa || m.php.is_some()) {
@@ -312,7 +357,7 @@ impl Site {
         let way = self.balance.as_ref().filter(|_| to.len() > 1);
         let way = way.map(|b| node("lb_policy", &[b], None));
         match self.kind.as_str() {
-            "stream" => d.push(node("proxy", &to, way.map(|w| vec![w]))),
+            "stream" | "mail" => d.push(node("proxy", &to, way.map(|w| vec![w]))),
             "proxy" => {
                 let mut how: Vec<Node> = way.into_iter().collect();
                 if let Some(h) = &self.more.health {
@@ -501,7 +546,7 @@ pub async fn put(server: &Arc<Server>, by: By, body: &[u8]) -> Result<Value, Str
             return Err("folders are only added on the server, with `nginr site add`".into());
         }
         let port = |o: &&Site| o.address == address && o.to == n.to;
-        if n.kind == "stream" && same.filter(port).is_none() {
+        if matches!(n.kind.as_str(), "stream" | "mail") && same.filter(port).is_none() {
             return Err("ports are only opened on the server, with `nginr site add`".into());
         }
         if n.kind == "ui" && same.is_none() {
@@ -542,7 +587,7 @@ pub async fn put(server: &Arc<Server>, by: By, body: &[u8]) -> Result<Value, Str
             new.to[0]
         ));
     }
-    if !matches!(new.kind.as_str(), "proxy" | "stream") || new.to.len() < 2 {
+    if !matches!(new.kind.as_str(), "proxy" | "stream" | "mail") || new.to.len() < 2 {
         new.balance = None;
     }
     let same = |a: &String| host_of(a) == host_of(&new.address);
@@ -680,6 +725,32 @@ mod tests {
             "tcp/:1-9",
         ] {
             assert!(good_port(a).is_err(), "{a}");
+        }
+        assert_eq!(good_mail("mail/mail.example.com"), Ok(()));
+        for a in [
+            "mail/",
+            "mail.example.com",
+            "mail/a b",
+            "mail/*.a.com",
+            "mail/a.com:1",
+            "mail/a.com {",
+        ] {
+            assert!(good_mail(a).is_err(), "{a}");
+        }
+        for u in ["10.0.0.5", "tls://mail.inside", "starttls://a"] {
+            assert_eq!(good_mail_server(u), Ok(()), "{u}");
+        }
+        for u in [
+            "",
+            "a:143",
+            "http://a",
+            "tls://",
+            "tunnel/home",
+            "a b",
+            "a {",
+            "{env.X}",
+        ] {
+            assert!(good_mail_server(u).is_err(), "{u}");
         }
         let admin = Some("localhost:2019");
         for u in [

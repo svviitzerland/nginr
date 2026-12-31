@@ -110,7 +110,7 @@ type Had = std::collections::HashSet<(String, Option<u16>)>;
 
 fn name(a: &str, ports: (u16, u16)) -> Option<(String, Option<u16>)> {
     let a = crate::config::build::parse_address(a).ok()?;
-    if a.tcp || a.udp || a.egress || a.host.is_empty() {
+    if a.tcp || a.udp || a.egress || a.mail || a.host.is_empty() {
         return None;
     }
     let port = a.port.filter(|p| *p != ports.0 && *p != ports.1);
