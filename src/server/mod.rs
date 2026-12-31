@@ -621,14 +621,17 @@ impl Server {
         let Some(ListenerKind::Http(router)) = rt.listeners.get(&key).map(|l| &l.kind) else {
             return;
         };
+        let limit = Duration::from_secs(10);
         let accept = async {
             let h2 = rt.global.h2;
-            if !router.client_auth {
+            if !router.client_auth && !router.on_demand {
                 let a = tokio_rustls::TlsAcceptor::from(crate::tls::server_config(h2));
                 return Ok((a.accept(stream).await?, None));
             }
             // the name decides whether the client is asked for a certificate
-            let hello = tokio_rustls::LazyConfigAcceptor::new(Default::default(), stream).await?;
+            let hello = tokio_rustls::LazyConfigAcceptor::new(Default::default(), stream);
+            let hello = tokio::time::timeout(limit, hello).await??;
+            let name = (hello.client_hello().server_name()).and_then(crate::http::host_name);
             let site = match hello.client_hello().server_name() {
                 Some(n) => crate::http::host_name(n).and_then(|n| router.route(&n)),
                 // a client sends none for an address
@@ -637,15 +640,25 @@ impl Server {
                     a => a.to_string(),
                 }),
             };
+            if let Some(name) = name.filter(|_| site.is_some_and(|s| s.on_demand))
+                && !crate::tls::ondemand::ensure(&rt, &name).await
+            {
+                return Err(std::io::Error::other(format!("no certificate for {name}")));
+            }
             let Some(auth) = site.and_then(|s| s.client_auth.as_ref()) else {
-                let s = hello.into_stream(crate::tls::server_config(h2)).await?;
-                return Ok((s, None));
+                let s = hello.into_stream(crate::tls::server_config(h2));
+                return Ok((tokio::time::timeout(limit, s).await??, None));
             };
-            let s = hello.into_stream(auth.config(h2)).await?;
+            let s = tokio::time::timeout(limit, hello.into_stream(auth.config(h2))).await??;
             let peer = auth.peer(s.get_ref().1);
             Ok::<_, std::io::Error>((s, Some(peer)))
         };
-        let (mut s, peer) = match tokio::time::timeout(Duration::from_secs(10), accept).await {
+        // a certificate that has to be ordered first takes longer
+        let all = match router.on_demand {
+            true => Duration::from_secs(120),
+            false => limit,
+        };
+        let (mut s, peer) = match tokio::time::timeout(all, accept).await {
             Ok(Ok(r)) => r,
             Ok(Err(e)) => {
                 metrics::TLS_HANDSHAKE_ERRORS.inc();

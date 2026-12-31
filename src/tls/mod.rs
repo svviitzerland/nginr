@@ -4,6 +4,7 @@ pub mod acme;
 pub mod client_auth;
 pub mod dns;
 pub mod internal;
+pub mod ondemand;
 
 use crate::config::build::Runtime;
 use arc_swap::ArcSwap;
@@ -165,9 +166,13 @@ impl Prepared {
 
 impl CertStore {
     pub fn insert(&self, names: &[String], ck: Arc<CertifiedKey>) {
+        let strange = names.iter().any(|n| ondemand::is(n));
         self.certs.rcu(|cur| {
             let mut c = (**cur).clone();
             names.iter().for_each(|n| c.insert(n, &ck));
+            if strange {
+                c.default = cur.default.clone();
+            }
             c
         });
     }

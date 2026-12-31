@@ -68,6 +68,27 @@ example.com {
 }
 ```
 
+## On demand TLS
+
+<sup>experimental</sup>
+
+```nginr
+{
+	on_demand_tls {
+		ask http://localhost:5555/check
+	}
+}
+
+https:// {
+	tls {
+		on_demand
+	}
+	reverse_proxy localhost:3000
+}
+```
+
+It is the same as in Caddy, except that nginr does not start without `ask`. `interval`, `burst` and `permission` are not there. `acme_eab` with `key_id` and `mac_key` is a global option too.
+
 ## A wildcard
 
 ```nginr
@@ -90,7 +111,6 @@ For another DNS provider, `dns httpreq https://my-service` calls a service of yo
 
 ## What nginr can not do (yet)
 
-- On demand TLS, ACME external account binding
 - The JSON config and its API. `POST /load` takes an Nginrfile
 - `templates`, `handle_response`, `invoke`. `intercept` is there, but is [written in its own way](https://svviitzerland.github.io/nginr/docs/)
 - `dynamic srv`. For names with many addresses there is [`resolve`](../platforms/README.md#a-name-for-all-copies)

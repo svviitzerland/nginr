@@ -55,6 +55,20 @@ nginr ui remove bob
 
 There are two kinds. One may change everything. The other may only look, which is good for somebody who wants to see the traffic. The log of nginr says who changed what.
 
+## A code from your phone
+
+<sup>experimental</sup>
+
+With an authenticator app a stolen password is not enough. On the page Users choose "Add an app", scan the picture and type the code. From then on you need one each time you sign in. Everybody does this for themselves.
+
+If a phone is lost, somebody who may change everything can remove the app on the page Users, or you do it on the server:
+
+```sh
+nginr ui password bob --no-app
+```
+
+It needs version 0.4.0 of the plugin, and `sudo nginr add ui` gets the newest one.
+
 ## Without a public address
 
 The safest interface is one that nobody else can reach. Put it on the server itself and go there through SSH.
@@ -100,7 +114,8 @@ Ports for TCP and UDP are only added there too, with `nginr site add` or [`nginr
 - It works only with HTTPS, or on the machine itself
 - The first password is set on the server. There is no default one, and no page where the first visitor could choose it
 - What somebody may do is checked by nginr for every request, not only by the page
-- After five wrong passwords an address has to wait 15 minutes
+- After five wrong passwords an address has to wait 15 minutes, and after ten wrong codes a user has to
+- A code works once. The secret behind it is encrypted on disk
 - You are signed out after two hours without use, after a day in any case, and when nginr restarts
 - Another website that is open in your browser can not use your login
 - It can do what its forms do and no more. It can not read or change the Nginrfile, see files or run commands
@@ -111,6 +126,6 @@ Whoever may change everything can send any site to any app that this server reac
 
 ## Limits
 
-There is no second factor (yet). If you need that, use the SSH way above or the [login plugin](plugins.md) in front of it.
+Passkeys and security keys do not work (yet). If you need them, put the [login plugin](plugins.md) in front of it.
 
 [← All guides](README.md)

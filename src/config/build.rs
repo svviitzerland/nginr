@@ -11,6 +11,7 @@ use crate::proxy::udp::UdpProxy;
 use crate::tls::client_auth::ClientAuth;
 use crate::tls::dns::Dns;
 use crate::util::{Cidr, parse_duration};
+use base64::Engine;
 use parking_lot::Mutex;
 use std::collections::{BTreeMap, HashMap};
 use std::future::Future;
@@ -36,6 +37,9 @@ pub struct GlobalOptions {
     pub acme_ca_root: Option<PathBuf>,
     /// DNS provider for every site that has none of its own.
     pub acme_dns: Option<Arc<Dns>>,
+    pub acme_eab: Option<Arc<crate::tls::acme::Eab>>,
+    /// Who says whether a name may have a certificate on demand.
+    pub on_demand_ask: Option<Arc<str>>,
     pub storage: PathBuf,
     pub http_port: u16,
     pub https_port: u16,
@@ -110,6 +114,8 @@ impl Default for GlobalOptions {
             acme_ca: LETS_ENCRYPT.into(),
             acme_ca_root: None,
             acme_dns: None,
+            acme_eab: None,
+            on_demand_ask: None,
             storage: default_storage(),
             http_port: 80,
             https_port: 443,
@@ -211,6 +217,45 @@ fn parse_global(nodes: &[Node]) -> Result<GlobalOptions, String> {
             }
             "acme_ca_root" => g.acme_ca_root = Some(need()?.into()),
             "acme_dns" => g.acme_dns = Some(Arc::new(Dns::build(n)?)),
+            "acme_eab" => {
+                let (mut id, mut key) = (None, None);
+                for c in n.children() {
+                    let v = c.args.first().filter(|_| c.args.len() == 1);
+                    let v = v.ok_or_else(|| format!("{}: {} needs a value", c.loc(), c.name))?;
+                    match c.name.as_str() {
+                        "key_id" => id = Some(v.clone()),
+                        "mac_key" => {
+                            let v = v.trim_end_matches('=').replace('+', "-").replace('/', "_");
+                            let b = base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(v);
+                            let b = b.map_err(|_| format!("{}: mac_key is no base64", c.loc()))?;
+                            key = Some(b).filter(|b| !b.is_empty());
+                        }
+                        o => return Err(format!("{}: unknown acme_eab option '{o}'", c.loc())),
+                    }
+                }
+                let (Some(id), Some(key)) = (id, key) else {
+                    return Err(format!("{}: acme_eab needs key_id and mac_key", n.loc()));
+                };
+                g.acme_eab = Some(Arc::new(crate::tls::acme::Eab { id, key }));
+            }
+            "on_demand_tls" => {
+                if !n.args.is_empty() || n.children().is_empty() {
+                    return Err(format!("{}: usage: on_demand_tls {{ ask <url> }}", n.loc()));
+                }
+                for c in n.children() {
+                    let url = c.args.first().map_or("", String::as_str);
+                    let http = url.starts_with("http://") || url.starts_with("https://");
+                    match c.name.as_str() {
+                        "ask" if http && c.args.len() == 1 && url.parse::<http::Uri>().is_ok() => {
+                            g.on_demand_ask = Some(url.into())
+                        }
+                        "ask" => return Err(format!("{}: ask needs a URL", c.loc())),
+                        o => {
+                            return Err(format!("{}: unknown on_demand_tls option '{o}'", c.loc()));
+                        }
+                    }
+                }
+            }
             "acme_staging" => {
                 n.at_most(0)?;
                 g.acme_ca = LETS_ENCRYPT_STAGING.into()
@@ -454,6 +499,8 @@ pub enum TlsMode {
     None,
     /// ACME-managed public certificate
     Acme,
+    /// The same, ordered when somebody comes with the name
+    OnDemand,
     /// locally-trusted internal CA
     Internal,
     Manual {
@@ -521,6 +568,8 @@ pub struct Site {
     pub fast: Option<crate::fast::Plan>,
     /// Only clients with a certificate that this accepts.
     pub client_auth: Option<Arc<ClientAuth>>,
+    /// Its certificates are ordered when somebody comes with a name.
+    pub on_demand: bool,
 }
 
 pub enum ListenerKind {
@@ -554,6 +603,8 @@ pub struct HostRouter {
     pub fast: bool,
     /// Whether any site here asks for the certificate of the client.
     pub client_auth: bool,
+    /// Whether any site here gets its certificates when somebody comes.
+    pub on_demand: bool,
 }
 
 impl HostRouter {
@@ -562,6 +613,7 @@ impl HostRouter {
     pub fn add(&mut self, site: Arc<Site>, any: bool) {
         self.fast |= site.fast.is_some();
         self.client_auth |= site.client_auth.is_some();
+        self.on_demand |= site.on_demand;
         if any && self.catch_all.is_none() {
             self.catch_all = Some(site.clone());
         }
@@ -623,6 +675,8 @@ impl HostRouter {
 pub struct CertPlan {
     pub acme: Vec<String>,
     pub internal: Vec<String>,
+    /// Some site orders for names that are not known yet.
+    pub on_demand: bool,
     /// Names in `acme` that are validated through DNS.
     pub dns: HashMap<String, Arc<Dns>>,
     pub manual: Vec<(Vec<String>, PathBuf, PathBuf)>,
@@ -808,13 +862,14 @@ fn one_tls(site: &SiteBlock) -> Result<Option<Node>, String> {
 fn site_tls(site: &SiteBlock) -> Result<Option<SiteTls>, String> {
     if let Some(d) = one_tls(site)? {
         // An option that is skipped in silence can be the one that keeps people out.
-        if let Some(c) = d
-            .children()
-            .iter()
-            .find(|c| !matches!(c.name.as_str(), "dns" | "issuer" | "client_auth"))
-        {
+        if let Some(c) = d.children().iter().find(|c| {
+            !matches!(
+                c.name.as_str(),
+                "dns" | "issuer" | "client_auth" | "on_demand"
+            )
+        }) {
             return Err(format!(
-                "{}: nginr has no tls option '{}'. It knows dns, issuer and client_auth",
+                "{}: nginr has no tls option '{}'. It knows dns, issuer, client_auth and on_demand",
                 c.loc(),
                 c.name
             ));
@@ -851,6 +906,21 @@ fn site_tls(site: &SiteBlock) -> Result<Option<SiteTls>, String> {
                     "{}: usage: tls internal | tls <email> | tls <cert> <key>",
                     d.loc()
                 ));
+            }
+        };
+        let demand = d.children().iter().find(|c| c.name == "on_demand");
+        let mode = match demand {
+            None => mode,
+            Some(c) => {
+                c.at_most(0)?;
+                c.no_block()?;
+                if mode != TlsMode::Acme || d.children().iter().any(|c| c.name == "dns") {
+                    return Err(format!(
+                        "{}: on_demand gets its certificates from a public CA, without DNS",
+                        c.loc()
+                    ));
+                }
+                TlsMode::OnDemand
             }
         };
         return Ok(Some(SiteTls {
@@ -927,6 +997,7 @@ fn mail_site(
                         .into(),
                 );
             }
+            TlsMode::OnDemand => return Err("on_demand is only for websites".into()),
             TlsMode::Manual { cert, key } => certs.manual.push((vec![h.clone()], cert, key)),
             TlsMode::Internal => {
                 if !certs.internal.contains(h) {
@@ -1013,6 +1084,7 @@ pub fn build(mut doc: Document, source: String) -> Result<Runtime, String> {
     let mut udp: BTreeMap<SocketAddr, Arc<UdpProxy>> = BTreeMap::new();
     let mut certs = CertPlan::default();
     let mut redirect_hosts: Vec<(String, u16)> = Vec::new();
+    let mut redirect_any = false;
     let mut explicit_http_hosts: Vec<String> = Vec::new();
     let unspecified =
         |g: &GlobalOptions| g.default_bind.unwrap_or(IpAddr::V6(Ipv6Addr::UNSPECIFIED));
@@ -1146,6 +1218,7 @@ pub fn build(mut doc: Document, source: String) -> Result<Runtime, String> {
             None => None,
         };
 
+        let mut on_demand = false;
         // Group addresses into (port, tls) listeners.
         let mut per_listener: BTreeMap<(u16, bool), (Vec<HostPattern>, bool)> = BTreeMap::new();
         for a in &addrs {
@@ -1197,6 +1270,19 @@ pub fn build(mut doc: Document, source: String) -> Result<Runtime, String> {
                     site.file, site.line
                 ));
             }
+            if mode == TlsMode::OnDemand {
+                if global.on_demand_ask.is_none() {
+                    return Err(format!(
+                        "{}:{}: tls on_demand needs `on_demand_tls {{ ask <url> }}` in the global options. Without it anybody could have certificates ordered in your name",
+                        site.file, site.line
+                    ));
+                }
+                certs.on_demand = true;
+                on_demand = true;
+                if !has_host && a.port.is_none_or(|p| p == global.https_port) {
+                    redirect_any = true;
+                }
+            }
             let port = a.port.unwrap_or(if tls {
                 global.https_port
             } else {
@@ -1232,6 +1318,7 @@ pub fn build(mut doc: Document, source: String) -> Result<Runtime, String> {
                             .manual
                             .push((vec![host.clone()], cert.clone(), key.clone()))
                     }
+                    TlsMode::OnDemand => {}
                     TlsMode::None => explicit_http_hosts.push(host.clone()),
                 }
                 if tls
@@ -1245,6 +1332,7 @@ pub fn build(mut doc: Document, source: String) -> Result<Runtime, String> {
                 // TLS without a hostname: its certificate, or an internal one, for whatever
                 // name arrives
                 match &mode {
+                    TlsMode::OnDemand => {}
                     TlsMode::Manual { cert, key } => {
                         let any = crate::tls::ANY.to_string();
                         certs.manual.push((vec![any], cert.clone(), key.clone()))
@@ -1313,6 +1401,7 @@ pub fn build(mut doc: Document, source: String) -> Result<Runtime, String> {
         for ((port, tls), (hosts, any)) in per_listener {
             let site_obj = Arc::new(Site {
                 client_auth: client_auth.clone(),
+                on_demand: on_demand && tls,
                 fast: (global.fast_lane && global.tracing.is_none() && client_auth.is_none())
                     .then(|| crate::fast::plan(&entries, errors.is_some()))
                     .flatten(),
@@ -1378,7 +1467,7 @@ pub fn build(mut doc: Document, source: String) -> Result<Runtime, String> {
     }
 
     // Automatic HTTP→HTTPS redirects (+ ACME HTTP-01 challenges, answered before routing).
-    if !redirect_hosts.is_empty() || !certs.acme.is_empty() {
+    if !redirect_hosts.is_empty() || !certs.acme.is_empty() || certs.on_demand {
         let sa = SocketAddr::new(unspecified(&global), global.http_port);
         let l = listeners.entry(sa).or_insert_with(|| ListenerCfg {
             addr: sa,
@@ -1387,7 +1476,10 @@ pub fn build(mut doc: Document, source: String) -> Result<Runtime, String> {
             through: None,
         });
         if let ListenerKind::Http(r) = &mut l.kind {
-            for (host, port) in &redirect_hosts {
+            let any = redirect_any && global.auto_https == AutoHttps::On;
+            // nothing: whatever name no other site has
+            let any = any.then(|| (String::new(), global.https_port));
+            for (host, port) in redirect_hosts.iter().chain(&any) {
                 if explicit_http_hosts.contains(host) {
                     continue;
                 }
@@ -1405,16 +1497,20 @@ pub fn build(mut doc: Document, source: String) -> Result<Runtime, String> {
                 .map_err(|e| e.0)?;
                 let entries = compile_block(&doc.sites[0].directives, &mut b, true)?;
                 let site = Site {
-                    hosts: vec![HostPattern::parse(host)],
+                    hosts: match host.as_str() {
+                        "" => vec![],
+                        h => vec![HostPattern::parse(h)],
+                    },
                     entries,
                     errors: None,
                     log: None,
                     fast: None,
                     client_auth: None,
+                    on_demand: false,
                     stats: crate::metrics::site(&format!("redirect {host}")),
                     label: format!("redirect {host}"),
                 };
-                r.add(Arc::new(site), false);
+                r.add(Arc::new(site), host.is_empty());
             }
         }
     }

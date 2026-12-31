@@ -844,7 +844,7 @@ networks:
 ]</code></pre>
 <p>A change of the file counts within a second or so. An address works too, as in <code>apps https://10.0.0.1/apps.json</code>, and is asked every ten seconds. <code>every</code>, <code>token_file</code> and <code>ca_file</code> go in a block. If the list can not be read, the last good one stays in use.</p>
 </details>
-</section><section id="https" data-also="ssl tls certificate letsencrypt wildcard acme http3 quic dns"><h2>HTTPS</h2>
+</section><section id="https" data-also="ssl tls certificate letsencrypt on demand custom domain customer eab wildcard acme http3 quic dns"><h2>HTTPS</h2>
 <p class="lead">Every site with a public name gets a certificate, and it renews itself.</p>
 <pre><code>{
 	email you@example.com
@@ -862,6 +862,22 @@ networks:
 <pre><code>sudo nginr add hetzner       # then write: dns hetzner {$HETZNER_TOKEN}</code></pre>
 <p>For any other provider, <code>dns httpreq https://my-service</code> sends the record to a service of your own at <code>/present</code> and <code>/cleanup</code>. A record gets 20 seconds to spread, change that with <code>wait 1m</code>.</p>
 </details>
+<details id="https-on-demand"><summary>Domains of your customers <sup class="flag">Experimental</sup></summary>
+<p>You run a service, and customers point their own domains at it. nginr orders a certificate when somebody comes with a new name.</p>
+<pre><code>{
+	on_demand_tls {
+		ask http://localhost:5555/check
+	}
+}
+
+https:// {
+	tls {
+		on_demand
+	}
+	reverse_proxy localhost:3000
+}</code></pre>
+<p>Before it orders, nginr asks your app at <code>/check?domain=shop.example.org</code>. A status of 200 means yes, everything else no. Say yes only to domains you know, because every CA has limits. The first visitor waits a few seconds.</p>
+</details>
 <details id="https-a-certificate-of-your-own-or-none"><summary>A certificate of your own, or none</summary>
 <div class="tscroll"><table><tr><th>Directive</th><th>Effect</th></tr>
 <tr><td><code>tls cert.pem key.pem</code></td><td>Use your own certificate</td></tr>
@@ -869,6 +885,7 @@ networks:
 <tr><td><code>auto_https off</code></td><td>Global option to turn it all off</td></tr>
 <tr><td><code>acme_staging</code></td><td>Global option to test without limits</td></tr>
 <tr><td><code>acme_ca</code>, <code>acme_ca_root</code></td><td>Global options for a CA of your own</td></tr>
+<tr><td><code>acme_eab</code> <sup class="flag">Experimental</sup></td><td>Global option for a CA that gives you an account, with <code>key_id</code> and <code>mac_key</code> in its block</td></tr>
 </table></div>
 </details>
 <details id="https-http-3"><summary>HTTP/3</summary>
@@ -1240,7 +1257,7 @@ nginr notify remove telegram</code></pre>
 <p>The first three are on by themselves. Once you choose, only what you choose counts. The last one is how long something has to be down first, a minute if you do not say.</p>
 </details>
 <p><a href="https://github.com/svviitzerland/nginr/blob/main/docs/notify.md">Full guide</a></p>
-</section><section id="interface" data-also="ui dashboard gui browser panel"><h2>Web interface</h2>
+</section><section id="interface" data-also="ui dashboard gui browser panel 2fa totp authenticator second factor"><h2>Web interface</h2>
 <p class="lead">Manage sites, AI and users in your browser.</p>
 <div class="either"><div data-how="Command"><p class="by"><b>By command</b></p>
 <pre><code>sudo nginr add ui
@@ -1260,9 +1277,14 @@ nginr ui password                # for the user admin</code></pre>
 nginr ui list
 nginr ui remove bob</code></pre>
 </details>
+<details id="interface-a-code"><summary>A code from your phone <sup class="flag">Experimental</sup></summary>
+<p>With an authenticator app a stolen password is not enough. On the page Users choose <b>Add an app</b>, scan the picture and type the code. Everybody does this for themselves.</p>
+<p>If a phone is lost, run this on the server.</p>
+<pre><code>nginr ui password bob --no-app</code></pre>
+</details>
 <details id="interface-keep-it-safe"><summary>Keep it safe</summary>
 <p>It works only with HTTPS or on the machine itself. After five wrong passwords an address has to wait 15 minutes. It can not read or change the Nginrfile, see files, run commands or add plugins.</p>
-<p>Whoever may change everything can send any site to any app that this server reaches. There is no second factor (yet). So the safest one is one nobody else can reach. Put it on <code>http://localhost:8080</code> with <code>bind 127.0.0.1</code> and go there with <code>ssh -L 8080:localhost:8080 you@your-server</code>.</p>
+<p>Whoever may change everything can send any site to any app that this server reaches. So the safest one is one nobody else can reach. Put it on <code>http://localhost:8080</code> with <code>bind 127.0.0.1</code> and go there with <code>ssh -L 8080:localhost:8080 you@your-server</code>.</p>
 </details>
 </section><section id="site-command" data-also="cli add site without config"><h2>Sites by command</h2>
 <p class="lead">Add a site without a file. It is live at once, with a certificate.</p>
