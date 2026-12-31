@@ -833,3 +833,36 @@ async fn a_cache_after_forward_auth() {
         assert_eq!(r.contains("x-cache: hit"), hit, "{r}");
     }
 }
+
+#[test]
+fn many_that_wait_for_each_other() {
+    let pads: String = (0..90).map(|i| format!("header X-P-{i} ok\n")).collect();
+    // both load, and neither goes round for ever
+    for rules in [
+        "vars {\na 1\nc 2\n}\nvars {\na 3\nb 4\n}\nmap {vars.c} {m} {\ndefault x\n}\nvars {\nb 5\nd {m}\n}",
+        "map {vars.a} {m} {\ndefault x\n}\nvars a {m}\nvars a {vars.a}",
+    ] {
+        assert!(load(&format!("http://:80 {{\n{pads}{rules}\nrespond ok\n}}")).is_ok());
+    }
+    // the port of the CA
+    let mail = "mail/mail.example.com {\nproxy 127.0.0.1\nlisten imap:80\n}";
+    assert!(load(mail).is_err());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn what_is_written_last_counts() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(dir.path().join("one/last")).unwrap();
+    std::fs::write(dir.path().join("one/f"), "first").unwrap();
+    std::fs::write(dir.path().join("one/last/f"), "last").unwrap();
+    let d = dir.path().display();
+    let pads: String = (0..90).map(|i| format!(" header X-P-{i} ok\n")).collect();
+    let port = free_port();
+    let _s = start(&format!(
+        "http://:{port} {{\n handle /f {{\n vars base one\n map {{vars.base}} {{mapped}} {{\n default one\n }}\n vars folder {{mapped}}\n root * {d}/{{vars.folder}}\n root * {d}/{{mapped}}/last\n file_server\n }}\n \
+         handle {{\n{pads} vars {{\n a first-a\n c source\n }}\n vars {{\n a last-a\n b first-b\n }}\n map {{vars.c}} {{m}} {{\n default mapped\n }}\n vars {{\n b last-b\n d {{m}}\n }}\n respond \"{{vars.a}}:{{vars.b}}:{{vars.d}}\"\n }}\n}}"
+    ))
+    .await;
+    assert_eq!(body(&get(port, "/f", "").await), "last");
+    assert_eq!(body(&get(port, "/", "").await), "last-a:last-b:mapped");
+}

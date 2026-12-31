@@ -246,6 +246,9 @@ impl Header {
             Op::Set(_, t) | Op::Add(_, t) | Op::Default(_, t) => t.direct(),
             _ => false,
         };
+        let host = |o: &Op| matches!(o, Op::Set(h, _) | Op::Add(h, _) | Op::Default(h, _) if *h == http::header::HOST);
+        // the host counts as a part of the address, also for a `cache` around this
+        ctx.private |= self.ops.iter().any(|o| host(o) && tells(o));
         if !self.ops.iter().all(tells) {
             ctx.choose();
         }

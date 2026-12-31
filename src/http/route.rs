@@ -87,7 +87,6 @@ fn order_of(n: &Node) -> usize {
 /// the one that sets it, also when its own place is before that.
 fn in_order(items: Vec<&Node>) -> Vec<&Node> {
     use crate::http::handlers::map::name;
-    let mut at: Vec<_> = items.iter().map(|n| (order_of(n), false)).collect();
     fn own(n: &Node) -> impl Iterator<Item = String> + '_ {
         n.args
             .iter()
@@ -136,48 +135,66 @@ fn in_order(items: Vec<&Node>) -> Vec<&Node> {
         (on.collect(), user)
     };
     let waits: Vec<_> = (0..items.len()).map(waits).collect();
-    // what each one waits for, also by way of others
-    let far = |i: usize| {
-        let (mut seen, mut todo) = (vec![false; items.len()], vec![i]);
-        while let Some(i) = todo.pop() {
-            for j in &waits[i].0 {
-                if !std::mem::replace(&mut seen[*j], true) {
-                    todo.push(*j);
-                }
+    let n = items.len();
+    // Of two that need each other the one written first comes first
+    let mut on: Vec<Vec<usize>> = vec![Vec::new(); n];
+    let mut group: Vec<usize> = (0..n).collect();
+    fn needs(on: &[Vec<usize>], group: &[usize], from: usize, to: usize) -> bool {
+        let (mut seen, mut todo) = (vec![false; on.len()], vec![group[from]]);
+        while let Some(g) = todo.pop() {
+            if g == group[to] {
+                return true;
+            }
+            if !std::mem::replace(&mut seen[g], true) {
+                let all = (0..on.len()).filter(|i| group[*i] == g);
+                todo.extend(all.flat_map(|i| on[i].iter().map(|j| group[*j])));
             }
         }
-        seen
-    };
-    let far: Vec<_> = (0..items.len()).map(far).collect();
+        false
+    }
+    for (i, (all, _)) in waits.iter().enumerate() {
+        for j in all {
+            if !needs(&on, &group, *j, i) {
+                on[i].push(*j);
+            }
+        }
+    }
     // Of two `vars` for the same name the last one counts, so they stay together. Unless one
     // is needed for the other.
-    let pair = |i: usize, j: usize| {
-        let vars = i != j && items[i].name == "vars" && items[j].name == "vars";
-        vars && !far[i][j] && !far[j][i] && sets[i].iter().any(|n| sets[j].contains(n))
-    };
-    // one more round for each that waits for one that waits
-    for _ in 0..2 * items.len() {
+    for i in (0..n).filter(|i| items[*i].name == "vars") {
+        for j in (0..i).filter(|j| items[*j].name == "vars") {
+            if sets[i].iter().any(|n| sets[j].contains(n))
+                && !needs(&on, &group, i, j)
+                && !needs(&on, &group, j, i)
+            {
+                let (a, b) = (group[i], group[j]);
+                group.iter_mut().filter(|g| **g == a).for_each(|g| *g = b);
+            }
+        }
+    }
+    // The place, and how many others there it comes after. Nothing goes round in a circle, so
+    // this ends.
+    let mut at: Vec<_> = items.iter().map(|n| (order_of(n), 0)).collect();
+    loop {
         let before = at.clone();
-        for (i, (on, user)) in waits.iter().enumerate() {
-            let map = items[i].name == "map";
-            if *user {
-                at[i] = at[i].max((order_of_name("basic_auth") + 1, false));
+        for i in 0..n {
+            if waits[i].1 {
+                at[i] = at[i].max((order_of_name("basic_auth") + 1, 0));
             }
-            for j in on {
-                let (o, _) = at[*j];
-                let o = o + (items[*j].name == "vars") as usize;
-                at[i] = at[i].max((o, !map));
+            for j in &on[i] {
+                at[i] = at[i].max((at[*j].0, at[*j].1 + 1));
             }
-            for j in (0..items.len()).filter(|j| pair(i, *j)) {
-                at[i] = at[i].max(at[j]);
-            }
+            let same = (0..n).filter(|j| group[*j] == group[i]);
+            at[i] = same.map(|j| at[j]).max().unwrap_or(at[i]);
         }
         if at == before {
             break;
         }
     }
+    // those of one kind stay together
+    let kind = |n: &Node| ["map", "vars", "root"].iter().position(|k| n.name == *k);
     let mut all: Vec<_> = at.into_iter().zip(items).collect();
-    all.sort_by_key(|(o, _)| *o); // stable: keeps relative order
+    all.sort_by_key(|(at, n)| (*at, kind(n))); // stable: keeps relative order
     all.into_iter().map(|(_, n)| n).collect()
 }
 
@@ -361,9 +378,10 @@ pub fn compile_block(nodes: &[Node], b: &mut BuildCtx, sorted: bool) -> Result<V
         }
         roots = items.iter().copied().filter(|n| is_root(n)).collect();
         items = in_order(items);
-        // only those that are apart have to know their place
+        // only those that are apart, or in another order, have to know their place
         let first = items.iter().position(|n| is_root(n)).unwrap_or(0);
-        if (items[first..].iter().take(roots.len())).all(|n| is_root(n)) {
+        let mut run = items[first..].iter().zip(&roots);
+        if run.all(|(a, b)| std::ptr::eq(*a, *b)) {
             roots.clear();
         } else {
             first_that_fits(&mut roots, b);

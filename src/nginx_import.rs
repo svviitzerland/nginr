@@ -585,11 +585,15 @@ fn known(ctx: &mut Ctx, v: &str) -> String {
 }
 
 /// The name of a variable from a `map`. Some mean something else in nginr.
-fn map_name(name: &str) -> String {
-    match crate::http::placeholder::built_in(name) {
-        true => format!("map_{name}"),
-        false => name.to_string(),
+fn map_name(ctx: &Ctx, name: &str) -> String {
+    if !crate::http::placeholder::built_in(name) {
+        return name.to_string();
     }
+    let mut out = format!("map_{name}");
+    while ctx.maps.contains_key(&out) {
+        out += "_";
+    }
+    out
 }
 
 /// Take the `map` of this variable into the site.
@@ -607,7 +611,7 @@ fn use_map(ctx: &mut Ctx, name: &str, app: Option<App>) -> Option<String> {
 
 /// What the variable is called here. Each way to use it as an address has a name of its own.
 fn out_name(ctx: &Ctx, name: &str, app: Option<&App>) -> String {
-    let mut out = map_name(name);
+    let mut out = map_name(ctx, name);
     let Some((scheme, port)) = app else {
         return out;
     };
@@ -942,7 +946,7 @@ fn condition(ctx: &mut Ctx, args: &[String]) -> Option<String> {
         && ctx.maps.contains_key(name)
     {
         use_map(ctx, name, None);
-        return Some(format!("not vars {} 0 \"\"", map_name(name)));
+        return Some(format!("not vars {} 0 \"\"", map_name(ctx, name)));
     }
     let mut words = all.splitn(3, ' ');
     let (var, op, v) = (words.next()?, words.next()?, words.next()?.trim());
@@ -955,7 +959,7 @@ fn condition(ctx: &mut Ctx, args: &[String]) -> Option<String> {
         return None;
     }
     if ctx.maps.contains_key(var) && placeholder(var).is_none() {
-        let name = map_name(var);
+        let name = map_name(ctx, var);
         let line = match op {
             "=" if !v.contains('*') => format!("{not}vars {name} {}", q(v)),
             "~" | "~*" => {
@@ -3238,7 +3242,8 @@ fn mail_servers(ctx: &mut Ctx, block: &[Dir]) -> Vec<String> {
             let s = if tls { "s" } else { "" };
             let on = format!("{proto}{s}:{}", l.port);
             match places.iter_mut().find(|(i, _)| *i == ip) {
-                Some((_, all)) => all.push(on),
+                // IPv6 can have a line of its own
+                Some((_, all)) => push_unique(all, on),
                 None => places.push((ip, vec![on])),
             }
         }
@@ -3735,7 +3740,7 @@ mod tests {
         let c = conv(
             "mail { server_name mail.a.com; auth_http localhost:9000/auth; auth_http_header X-Key k; imap_capabilities IDLE;
                ssl_certificate /c.pem; ssl_certificate_key /k.pem;
-               server { listen 993 ssl; protocol imap; }
+               server { listen 993 ssl; listen [::]:993 ssl; protocol imap; }
                server { listen 143; protocol imap; starttls on; }
                server { listen 465 ssl; xclient off; }
                server { listen 25; protocol smtp; smtp_auth none; } }",
@@ -4587,6 +4592,15 @@ mod tests {
                 c.nginrfile
             );
         }
+        let c = conv(
+            "http { map $host $path { default 1; } map $host $map_path { default 0; } server { listen 81; if ($path) { return 403; } return 200 $map_path; } }",
+        );
+        assert!(
+            c.nginrfile.contains("not vars map_path_ 0"),
+            "{}",
+            c.nginrfile
+        );
+        assert!(c.nginrfile.contains("{map_path_} {"), "{}", c.nginrfile);
         let c = conv(
             "http { map $uri $b { /new new:80; default old:80; } server { listen 81; rewrite ^/old$ /new break; location / { proxy_pass http://$b; } } }",
         );
