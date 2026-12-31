@@ -838,7 +838,12 @@ async fn with_a_code_too() {
     let post = async |c: &str, v: Value| n.api(Method::POST, "/second", c, v).await;
     // the password again, so that an open browser is not enough
     assert_eq!(post("", json!({"password": PASSWORD})).await.status(), 401);
-    assert_eq!(post(&cookie, json!({"password": "x"})).await.status(), 400);
+    assert_eq!(
+        post(&cookie, json!({"password": PASSWORD.to_uppercase()}))
+            .await
+            .status(),
+        400
+    );
     assert_eq!(post(&cookie, json!({"code": "123456"})).await.status(), 400);
     let v = json(post(&cookie, json!({"password": PASSWORD})).await).await;
     let secret = v["secret"].as_str().unwrap().to_string();
@@ -868,7 +873,7 @@ async fn with_a_code_too() {
     assert_eq!(json(r).await["code"], true);
     assert_eq!(login(&used).await.status(), 401, "used already");
     // a wrong password does not say that there is a code
-    let r = n.sign_in("wrong").await;
+    let r = n.sign_in(&PASSWORD.to_uppercase()).await;
     assert_eq!(json(r).await.get("code"), None);
     // the right password alone does not start the count again
     for _ in 0..2 {
