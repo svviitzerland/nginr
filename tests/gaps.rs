@@ -186,6 +186,36 @@ async fn a_map_and_what_is_around_it() {
 		vars a 1
 		respond \"{{b}}\"
 	}}
+	handle /last {{
+		map {{path}} {{b}} {{
+			default mapped
+		}}
+		vars a {{b}}
+		vars a final
+		respond \"{{vars.a}}\"
+	}}
+	handle /two {{
+		vars sub one
+		root * /nowhere
+		root * {0}/{{vars.sub}}
+		rewrite * /a.txt
+		file_server
+	}}
+	handle /nested {{
+		vars who {{header.X-Who}}
+		cache {{
+			ttl 1m
+			key {{path}}{{vars.who}}
+		}}
+		handle {{
+			cache {{
+				ttl 1m
+			}}
+			@ann vars who ann
+			respond @ann \"secret\"
+			respond \"open\"
+		}}
+	}}
 	handle /later {{
 		map {{vars.a}} {{b}} {{
 			1 yes
@@ -242,6 +272,13 @@ async fn a_map_and_what_is_around_it() {
     assert_eq!(body(&r), "gold", "{r}");
     assert_eq!(body(&get(port, "/set", "").await), "yes");
     assert_eq!(body(&get(port, "/later", "").await), "yes");
+    assert_eq!(body(&get(port, "/last", "").await), "final");
+    assert_eq!(body(&get(port, "/two", "").await), "file one");
+    // the key of the outer cache says nothing about the inner one
+    for (who, want) in [("ann", "secret"), ("bob", "open"), ("ann", "secret")] {
+        let r = get(port, "/nested", &format!("X-Who: {who}\r\n")).await;
+        assert_eq!(body(&r), want, "{r}");
+    }
     // a folder for each user takes nothing from the others
     assert_eq!(body(&get(port, "/f.txt", "").await), "f");
     assert_eq!(body(&get(port, "/none", "").await), "index");

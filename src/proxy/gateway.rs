@@ -237,23 +237,38 @@ impl Gateway {
         let left = sized(resp.headers()).filter(|_| !empty);
         let state = (Some(rd), buf.freeze(), left);
         let body = futures_util::stream::unfold(state, |(rd, first, left)| async move {
-            let after = |n: usize| left.map(|l| l.saturating_sub(n as u64));
+            // what is longer than the app said ends where it said, as in nginx
+            let cut = |mut b: Bytes| {
+                let Some(l) = left else { return (b, None) };
+                if b.len() as u64 > l {
+                    tracing::warn!("the app sent more than its Content-Length");
+                    b.truncate(l as usize);
+                }
+                let left = l - b.len() as u64;
+                (b, Some(left))
+            };
+            if left == Some(0) {
+                return None;
+            }
             if !first.is_empty() {
-                let left = after(first.len());
-                return Some((Ok(http_body::Frame::data(first)), (rd, Bytes::new(), left)));
+                let (b, left) = cut(first);
+                return Some((Ok(http_body::Frame::data(b)), (rd, Bytes::new(), left)));
             }
             let mut rd = rd?;
             let mut buf = BytesMut::with_capacity(16 * 1024);
             match rd.more(&mut buf).await {
                 // half a page must not pass for a whole one, a `cache` would keep it
-                Ok(0) if left.is_some_and(|l| l > 0) => {
+                Ok(0) if left.is_some() => {
                     let e = std::io::Error::from(std::io::ErrorKind::UnexpectedEof);
                     Some((Err(Box::new(e) as BoxError), (None, Bytes::new(), None)))
                 }
                 Ok(0) => None,
-                Ok(n) => {
-                    let f = http_body::Frame::data(buf.freeze());
-                    Some((Ok(f), (Some(rd), Bytes::new(), after(n))))
+                Ok(_) => {
+                    let (b, left) = cut(buf.freeze());
+                    Some((
+                        Ok(http_body::Frame::data(b)),
+                        (Some(rd), Bytes::new(), left),
+                    ))
                 }
                 Err(e) => Some((Err(Box::new(e) as BoxError), (None, Bytes::new(), None))),
             }

@@ -136,8 +136,27 @@ fn in_order(items: Vec<&Node>) -> Vec<&Node> {
         (on.collect(), user)
     };
     let waits: Vec<_> = (0..items.len()).map(waits).collect();
+    // what each one waits for, also by way of others
+    let far = |i: usize| {
+        let (mut seen, mut todo) = (vec![false; items.len()], vec![i]);
+        while let Some(i) = todo.pop() {
+            for j in &waits[i].0 {
+                if !std::mem::replace(&mut seen[*j], true) {
+                    todo.push(*j);
+                }
+            }
+        }
+        seen
+    };
+    let far: Vec<_> = (0..items.len()).map(far).collect();
+    // Of two `vars` for the same name the last one counts, so they stay together. Unless one
+    // is needed for the other.
+    let pair = |i: usize, j: usize| {
+        let vars = i != j && items[i].name == "vars" && items[j].name == "vars";
+        vars && !far[i][j] && !far[j][i] && sets[i].iter().any(|n| sets[j].contains(n))
+    };
     // one more round for each that waits for one that waits
-    for _ in 0..items.len() {
+    for _ in 0..2 * items.len() {
         let before = at.clone();
         for (i, (on, user)) in waits.iter().enumerate() {
             let map = items[i].name == "map";
@@ -149,18 +168,25 @@ fn in_order(items: Vec<&Node>) -> Vec<&Node> {
                 let o = o + (items[*j].name == "vars") as usize;
                 at[i] = at[i].max((o, !map));
             }
+            for j in (0..items.len()).filter(|j| pair(i, *j)) {
+                at[i] = at[i].max(at[j]);
+            }
         }
         if at == before {
             break;
         }
     }
+    let is_root = |n: &Node| n.name == "root";
+    let roots: Vec<_> = items.iter().copied().filter(|n| is_root(n)).collect();
     let mut all: Vec<_> = at.into_iter().zip(items).collect();
-    // The last `root` counts, so once one has to wait the others run again next to it. They
-    // also stay where they are, for `try_files`.
-    let roots: Vec<_> = (all.iter().filter(|(_, n)| n.name == "root").copied()).collect();
-    if let Some(last) = roots.iter().map(|(o, _)| *o).max() {
-        let early = roots.iter().filter(|(o, _)| *o < last);
-        all.extend(early.map(|(_, n)| (last, *n)));
+    // The last `root` counts, so once one has to wait all of them run there, as they are
+    // written. The others also stay where they are, for `try_files`.
+    let places = || all.iter().filter(|(_, n)| is_root(n)).map(|(o, _)| *o);
+    if let (Some(first), Some(last)) = (places().min(), places().max())
+        && first < last
+    {
+        all.retain(|(o, n)| !is_root(n) || *o < last);
+        all.extend(roots.into_iter().map(|n| (last, n)));
     }
     all.sort_by_key(|(o, _)| *o); // stable: keeps relative order
     all.into_iter().map(|(_, n)| n).collect()

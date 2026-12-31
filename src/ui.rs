@@ -52,7 +52,8 @@ const SHORTEST: usize = 12;
 const CODES: u32 = 10;
 
 struct Session {
-    name: String,
+    /// As they signed in. With another password or app since then it is over.
+    who: Person,
     made: Instant,
     used: Instant,
 }
@@ -71,20 +72,35 @@ struct Codes {
     wrong: u32,
 }
 
+const CHANGED: &str = "Something has changed. Sign in again.";
 /// The steps in `USED`, so that a code does not count again after a restart.
 const STEPS: &str = "codes.json";
 
-fn steps(storage: &Path) -> HashMap<String, u64> {
-    let text = std::fs::read(storage.join(STEPS)).unwrap_or_default();
-    serde_json::from_slice(&text).unwrap_or_default()
+/// None: they are lost.
+fn steps(storage: &Path) -> Option<HashMap<String, u64>> {
+    match std::fs::read(storage.join(STEPS)) {
+        Ok(text) => serde_json::from_slice(&text).ok(),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Some(HashMap::new()),
+        Err(_) => None,
+    }
+}
+
+/// The last step that counted for `name` before this process. If that is lost, no code from
+/// until now counts.
+fn last_step(storage: &Path, name: &str, time: u64) -> u64 {
+    match steps(storage) {
+        Some(all) => all.get(name).copied().unwrap_or(0),
+        None => time / crate::totp::STEP + 1,
+    }
 }
 
 /// Is this the code of the app of `name` now? It counts once. An error: too many were wrong.
 fn code(storage: &Path, name: &str, secret: &str, given: &str) -> Result<bool, Duration> {
     let now = Instant::now();
+    let time = crate::tls::acme::now().max(0) as u64;
     let mut all = USED.lock();
     let c = all.entry(name.to_string()).or_insert_with(|| Codes {
-        last: steps(storage).get(name).copied().unwrap_or(0),
+        last: last_step(storage, name, time),
         since: now,
         wrong: 0,
     });
@@ -94,17 +110,21 @@ fn code(storage: &Path, name: &str, secret: &str, given: &str) -> Result<bool, D
     if c.wrong >= CODES {
         return Err(WINDOW - (now - c.since));
     }
-    let time = crate::tls::acme::now().max(0) as u64;
     match crate::totp::check(secret, given, time, c.last) {
         Some(step) => {
             (c.last, c.wrong) = (step, 0);
-            let mut kept = steps(storage);
+            let mut kept = steps(storage).unwrap_or_default();
             // one that is long gone can not come again
             kept.retain(|_, s| *s + 10 > step);
             kept.insert(name.to_string(), step);
             let text = json!(kept).to_string();
-            if let Err(e) = crate::tls::internal::write_private(&storage.join(STEPS), &text) {
-                tracing::warn!("ui: a code may count again after a restart: {e}");
+            let file = storage.join(STEPS);
+            if let Err(e) = crate::tls::internal::write_private(&file, &text) {
+                tracing::warn!("ui: the used codes can not be saved: {e}");
+                // an empty one says that they are lost, and that fits on a full disk
+                if let Err(e) = std::fs::File::create(&file) {
+                    tracing::warn!("ui: a code may count again after a restart: {e}");
+                }
             }
             Ok(true)
         }
@@ -123,7 +143,7 @@ fn sha(b: &[u8]) -> [u8; 32] {
     d.as_ref().try_into().expect("SHA-256 has 32 bytes")
 }
 
-fn begin(name: &str) -> Result<String, String> {
+fn begin(who: &Person) -> Result<String, String> {
     let mut b = [0u8; 32];
     aws_lc_rs::rand::fill(&mut b).map_err(|_| "no random numbers")?;
     let token = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(b);
@@ -137,7 +157,7 @@ fn begin(name: &str) -> Result<String, String> {
     all.insert(
         sha(token.as_bytes()),
         Session {
-            name: name.into(),
+            who: who.clone(),
             made: now,
             used: now,
         },
@@ -150,13 +170,13 @@ fn alive(s: &Session, now: Instant) -> bool {
 }
 
 /// The one who signed in with this.
-fn known(token: &str) -> Option<String> {
+fn known(token: &str) -> Option<Person> {
     let now = Instant::now();
     let mut all = SESSIONS_NOW.lock();
     match all.get_mut(&sha(token.as_bytes())) {
         Some(s) if alive(s, now) => {
             s.used = now;
-            Some(s.name.clone())
+            Some(s.who.clone())
         }
         _ => None,
     }
@@ -200,7 +220,7 @@ fn still(storage: &Path, p: &Person) -> bool {
 
 /// Where this one is signed in, that ends.
 fn sign_out(name: &str) {
-    SESSIONS_NOW.lock().retain(|_, s| !same(&s.name, name));
+    SESSIONS_NOW.lock().retain(|_, s| !same(&s.who.name, name));
 }
 
 /// What the admin API and those who may change things have under `/people`.
@@ -212,7 +232,10 @@ pub async fn people(
 ) -> Option<Result<Value, String>> {
     Some(match (method.as_str(), name) {
         ("GET", _) => all_people(server),
-        ("POST", _) => put_person(server, body).await,
+        ("POST", _) => match put_person(server, body, None).await {
+            Ok(_) => Ok(json!({"urls": urls(server)})),
+            Err(e) => Err(e),
+        },
         ("DELETE", Some(n)) => remove_person(server, n).await,
         ("DELETE", None) => Err("which one? Say ?name=".into()),
         _ => return None,
@@ -254,7 +277,12 @@ fn somebody_left(s: &Saved) -> Result<(), String> {
     }
 }
 
-async fn put_person(server: &Arc<Server>, body: &[u8]) -> Result<Value, String> {
+/// `was`: only if they still sign in like that. Returns them as they are now.
+async fn put_person(
+    server: &Arc<Server>,
+    body: &[u8],
+    was: Option<&Person>,
+) -> Result<Person, String> {
     let n: NewPerson = serde_json::from_slice(body)
         .map_err(|e| format!("the request is not valid, at column {}", e.column()))?;
     crate::sites::good_user(&n.name)?;
@@ -269,9 +297,12 @@ async fn put_person(server: &Arc<Server>, body: &[u8]) -> Result<Value, String> 
         p => Some(crate::sites::hash(p.to_string()).await?),
     };
     let name = n.name.clone();
-    crate::saved::change(server, |s, storage| {
+    let now = crate::saved::change(server, |s, storage| {
         let full = s.people.len() >= 200;
         let old = s.people.iter_mut().find(|p| same(&p.name, &n.name));
+        if was.is_some_and(|w| old.as_ref().is_none_or(|p| !p.same_login(w))) {
+            return Err(CHANGED.into());
+        }
         match (old, hash) {
             (Some(_), _) if n.new => return Err(format!("there is a {} already", n.name)),
             (Some(p), hash) => {
@@ -291,24 +322,32 @@ async fn put_person(server: &Arc<Server>, body: &[u8]) -> Result<Value, String> 
                 s.people.push(Person::new(n.name, hash, look))
             }
         }
-        somebody_left(s)
+        somebody_left(s)?;
+        let now = s.people.iter().find(|p| same(&p.name, &name));
+        now.cloned().ok_or_else(|| CHANGED.into())
     })
     .await?;
     sign_out(&name);
     WRONG.lock().clear();
-    Ok(json!({"urls": urls(server)}))
+    Ok(now)
 }
 
 /// Their own authenticator app. None takes it away.
-async fn put_second(server: &Arc<Server>, me: &str, with: Option<String>) -> Result<(), String> {
-    crate::saved::change(server, |s, storage| {
-        let p = s.people.iter_mut().find(|p| p.name == me);
-        let p = p.ok_or("you are not there any more")?;
-        p.set_second(storage, with.as_deref())
+async fn put_second(
+    server: &Arc<Server>,
+    me: &Person,
+    with: Option<String>,
+) -> Result<Person, String> {
+    let now = crate::saved::change(server, |s, storage| {
+        let p = s.people.iter_mut().find(|p| p.name == me.name);
+        // the password was looked at a while ago
+        let p = p.filter(|p| p.same_login(me)).ok_or(CHANGED)?;
+        p.set_second(storage, with.as_deref())?;
+        Ok(p.clone())
     })
     .await?;
-    sign_out(me);
-    Ok(())
+    sign_out(&me.name);
+    Ok(now)
 }
 
 async fn remove_person(server: &Arc<Server>, name: &str) -> Result<Value, String> {
@@ -415,7 +454,10 @@ impl Ui {
         let storage = server.current.load().global.storage.clone();
         let all = Saved::load(&storage).map(|s| s.people).unwrap_or_default();
         // what somebody may do is looked up each time, so taking it away counts at once
-        let me = known(&token).and_then(|n| all.iter().find(|p| p.name == n).cloned());
+        let me = known(&token).and_then(|w| {
+            let mut all = all.iter();
+            all.find(|p| p.name == w.name && p.same_login(&w)).cloned()
+        });
         if get && path == "/session" {
             let v = json!({"in": me.is_some(), "ready": !all.is_empty(),
                 "name": me.as_ref().map(|p| &p.name), "look": me.as_ref().map(|p| p.look),
@@ -499,17 +541,14 @@ impl Ui {
                     }
                 }
                 WRONG.lock().remove(&network(ctx.client));
-                let Ok(token) = begin(&p.name) else {
+                let Ok(token) = begin(&p) else {
                     return no(StatusCode::INTERNAL_SERVER_ERROR, "Something went wrong.");
                 };
                 // checking takes a while. Who has a new password or an app since then was
                 // signed out before this session began, so it is looked at once more
                 if !still(&storage, &p) {
                     SESSIONS_NOW.lock().remove(&sha(token.as_bytes()));
-                    return no(
-                        StatusCode::UNAUTHORIZED,
-                        "Something has changed. Sign in again.",
-                    );
+                    return no(StatusCode::UNAUTHORIZED, CHANGED);
                 }
                 let name = p.name;
                 tracing::info!("ui: {name} signed in from {}", ctx.client);
@@ -528,15 +567,18 @@ impl Ui {
                     Err(r) => return r,
                 }
                 WRONG.lock().remove(&network(ctx.client));
-                let name = me.map(|p| p.name).unwrap_or_default();
+                let Some(me) = me else {
+                    return no(StatusCode::UNAUTHORIZED, "Sign in first.");
+                };
+                let name = me.name.clone();
                 let new = json!({"name": name, "password": field("new")}).to_string();
                 if field("new").is_empty() {
                     return no(StatusCode::BAD_REQUEST, "A new password is needed.");
                 }
-                let work = async move { put_person(&server, new.as_bytes()).await };
+                let work = async move { put_person(&server, new.as_bytes(), Some(&me)).await };
                 match control.spawn(work).await {
                     // elsewhere it is over, here it goes on
-                    Ok(Ok(_)) => match begin(&name) {
+                    Ok(Ok(now)) => match begin(&now) {
                         Ok(t) => {
                             tracing::info!("ui: {name} has a new password");
                             with_cookie(cookie, &t, ctx.tls)
@@ -592,10 +634,9 @@ impl Ui {
                     Some(s)
                 };
                 let on = with.is_some();
-                let who = name.clone();
-                let work = async move { put_second(&server, &who, with).await };
+                let work = async move { put_second(&server, &me, with).await };
                 match control.spawn(work).await {
-                    Ok(Ok(())) => match begin(&name) {
+                    Ok(Ok(now)) => match begin(&now) {
                         Ok(t) => {
                             let what = if on {
                                 "needs a code now"
@@ -819,9 +860,29 @@ mod tests {
     }
 
     #[test]
+    fn a_code_counts_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let (secret, time) = (
+            crate::totp::create().unwrap(),
+            crate::tls::acme::now() as u64,
+        );
+        let given = crate::totp::show(&secret, time).unwrap();
+        let ask = || code(dir.path(), "once", &secret, &given).unwrap();
+        let restart = || USED.lock().remove("once");
+        assert!(ask());
+        assert!(!ask());
+        restart();
+        assert!(!ask(), "kept");
+        // nobody knows which ones were used
+        std::fs::write(dir.path().join(STEPS), "").unwrap();
+        restart();
+        assert!(!ask(), "lost");
+    }
+
+    #[test]
     fn a_session_is_only_its_token() {
-        let t = begin("a").unwrap();
-        assert_eq!(known(&t).as_deref(), Some("a"));
+        let t = begin(&Person::new("a".into(), String::new(), false)).unwrap();
+        assert_eq!(known(&t).unwrap().name, "a");
         for bad in ["", &t[1..], &t.to_lowercase()] {
             assert!(known(bad).is_none());
         }

@@ -6,7 +6,6 @@ use http::HeaderName;
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::fmt::Write;
-use std::sync::atomic::Ordering;
 
 #[derive(Debug, Clone)]
 enum Var {
@@ -432,8 +431,8 @@ fn render_var(v: &Var, req: &Req, ctx: &Ctx, out: &mut String) {
         }
         Var::Named(name) => {
             if let Some(v) = ctx.vars.get(name) {
-                if ctx.is_own(name) {
-                    ctx.shown.store(true, Ordering::Relaxed);
+                if let Some(m) = ctx.mark(name) {
+                    ctx.shown.lock().push(m);
                 }
                 out.push_str(v);
             }

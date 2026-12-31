@@ -3,7 +3,7 @@
 use aws_lc_rs::hmac;
 
 const LETTERS: &[u8; 32] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZ234567";
-const STEP: u64 = 30;
+pub const STEP: u64 = 30;
 
 /// A new secret as such an app takes it.
 pub fn create() -> Result<String, String> {

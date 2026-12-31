@@ -485,11 +485,14 @@ impl Handler for Root {
         ctx: &'a mut Ctx,
         next: Next<'a>,
     ) -> BoxFut<'a, HandlerResult> {
+        if let Some(p) = &self.fixed {
+            ctx.root = Some(p.clone());
+            return next.run(req, ctx);
+        }
         let root = self.path.render(&req, ctx);
         // a placeholder may pick a directory below the path, not climb out of it
         // and one that is empty would leave the folder nginr was started in
-        let bad = root.is_empty() || ups(&root) != self.ups || root.contains('\0');
-        if self.fixed.is_none() && bad {
+        if root.is_empty() || ups(&root) != self.ups || root.contains('\0') {
             return Box::pin(async { Ok(super::not_found()) });
         }
         ctx.root = Some(root.into());

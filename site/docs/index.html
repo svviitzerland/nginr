@@ -894,7 +894,7 @@ https:// {
 		protocols h1 h2 h3
 	}
 }</code></pre>
-<p>Open UDP port 443 in the firewall, and in Docker add <code>-p 443:443/udp</code>. Visitors without HTTP/3 stay on HTTP/2. There is no early data (0-RTT), because it can be replayed.</p>
+<p>Open UDP port 443 in the firewall, and in Docker add <code>-p 443:443/udp</code>. Visitors without HTTP/3 stay on HTTP/2. There is no early data (0-RTT), because it can be replayed. Sites with certificates on demand are not offered over HTTP/3 (yet).</p>
 </details>
 </section><section id="access" data-also="rate limit basic auth allow deny ip block upload size"><h2>Limits and passwords</h2>
 <p class="lead">Decide who gets in and how often.</p>

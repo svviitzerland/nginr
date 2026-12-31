@@ -90,8 +90,11 @@ pub struct Ctx {
     /// The answer depends on who asks: a `cache` around the handler that said so must not
     /// keep it.
     pub private: bool,
-    /// The same, once a variable that says something about who asks was put into a text.
-    pub shown: std::sync::atomic::AtomicBool,
+    /// The variables that say something about who asks and that counted for the answer, by
+    /// their marks. A `cache` that has them in its key can keep it.
+    pub shown: parking_lot::Mutex<Vec<u32>>,
+    marks: HashMap<String, u32>,
+    last_mark: u32,
     /// It is left out of the access log.
     pub quiet: bool,
     /// The `location` the request is in.
@@ -123,6 +126,8 @@ impl Ctx {
             peer: None,
             private: false,
             shown: Default::default(),
+            marks: HashMap::new(),
+            last_mark: 0,
             quiet: false,
             location: None,
             moved: None,
@@ -140,19 +145,24 @@ impl Ctx {
     /// `own`: it says something about who asks.
     pub fn set_var(&mut self, name: &str, value: String, own: bool) {
         self.vars.insert(name.to_string(), value);
-        let mark = format!("\0{name}");
-        match own {
-            true => self.vars.insert(mark, String::new()),
-            false => self.vars.remove(&mark),
-        };
+        if own {
+            self.last_mark += 1;
+            self.marks.insert(name.to_string(), self.last_mark);
+        } else {
+            self.marks.remove(name);
+        }
     }
-    /// Whether this variable says something about who asks.
+    /// The mark of a variable that says something about who asks. Each value has another one.
+    pub fn mark(&self, name: &str) -> Option<u32> {
+        self.marks.get(name).copied()
+    }
     pub fn is_own(&self, name: &str) -> bool {
-        !self.vars.is_empty() && self.vars.contains_key(&format!("\0{name}"))
+        self.marks.contains_key(name)
     }
     /// A variable that decides what the answer is.
     pub fn var(&mut self, name: &str) -> Option<String> {
-        self.private |= self.is_own(name);
+        let mark = self.mark(name);
+        self.shown.get_mut().extend(mark);
         self.vars.get(name).cloned()
     }
     pub fn scheme(&self) -> &'static str {

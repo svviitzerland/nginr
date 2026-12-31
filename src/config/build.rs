@@ -1363,8 +1363,9 @@ pub fn build(mut doc: Document, source: String) -> Result<Runtime, String> {
             .map(|(p, _)| format!("h3=\":{p}\"; ma=86400"))
             .collect();
         let mut directives = std::borrow::Cow::Borrowed(&site.directives);
-        // a certificate of the client is only asked for over TCP
-        if global.h3 && !ports.is_empty() && client_auth.is_none() {
+        // A certificate of the client is only asked for over TCP, and one on demand is only
+        // ordered, renewed and read from the disk there
+        if global.h3 && !ports.is_empty() && client_auth.is_none() && !on_demand {
             // The last `header` acts first, so that one of the site can change or remove it.
             directives.to_mut().push(Node {
                 name: "header".into(),
