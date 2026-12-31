@@ -175,6 +175,11 @@ impl Person {
         format!("second\n{}", self.name)
     }
 
+    /// Whether both have the same password and the same app.
+    pub fn same_login(&self, o: &Person) -> bool {
+        self.hash == o.hash && self.second == o.second
+    }
+
     pub fn has_second(&self) -> bool {
         self.second.is_some()
     }

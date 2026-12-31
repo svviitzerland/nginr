@@ -487,7 +487,9 @@ impl Handler for Root {
     ) -> BoxFut<'a, HandlerResult> {
         let root = self.path.render(&req, ctx);
         // a placeholder may pick a directory below the path, not climb out of it
-        if self.fixed.is_none() && (ups(&root) != self.ups || root.contains('\0')) {
+        // and one that is empty would leave the folder nginr was started in
+        let bad = root.is_empty() || ups(&root) != self.ups || root.contains('\0');
+        if self.fixed.is_none() && bad {
             return Box::pin(async { Ok(super::not_found()) });
         }
         ctx.root = Some(root.into());
@@ -526,7 +528,8 @@ impl Handler for Vars {
     ) -> BoxFut<'a, HandlerResult> {
         for (k, t) in &self.pairs {
             let v = t.render(&req, ctx);
-            ctx.set_var(k, v, t.personal());
+            let own = t.personal(ctx);
+            ctx.set_var(k, v, own);
         }
         next.run(req, ctx)
     }

@@ -12,6 +12,7 @@ import json
 import os
 import re
 import sys
+import time
 import urllib.error
 import urllib.request
 from concurrent.futures import ThreadPoolExecutor
@@ -31,6 +32,11 @@ def text(f):
         return h.read()
 
 
+def heads(f):
+    all = re.findall(r"^#+ (.+)$", re.sub(r"^```.*?^```", "", text(f), flags=re.M | re.S), re.M)
+    return [re.sub(r"[^\w -]", "", h.lower()).replace(" ", "-") for h in all]
+
+
 def there(src, path, anchor, url):
     if os.path.isdir(path) and path.startswith("site"):
         path = os.path.join(path, "index.html")
@@ -42,6 +48,9 @@ def there(src, path, anchor, url):
     elif anchor and path.endswith(".html"):
         if unquote(anchor) not in re.findall(r'\bid="([^"]+)"', text(path)):
             bad.add((src, url, "no such part on the page"))
+    elif anchor and path.endswith(".md"):
+        if unquote(anchor) not in heads(path):
+            bad.add((src, url, "no such heading"))
 
 
 def look(src, url):
@@ -58,15 +67,19 @@ def look(src, url):
 
 for f in glob.glob("site/**/*.html", recursive=True):
     base = SITE + f[5:].removesuffix("index.html")
-    for a in re.findall(r'(?:href|src|content)="([^"]+)"', text(f)):
+    # `content` is mostly words, and only some are addresses
+    found = re.findall(r'\b(?:href|src)="([^"]+)"', text(f))
+    found += re.findall(r'\bcontent="(https?:[^"]+)"', text(f))
+    for a in found:
         a = html.unescape(a)
-        if re.match(r"https?:|\.|/|#(?![0-9a-fA-F]{6}$)", a):
-            look(f, urljoin(base, a))
+        look(f, urljoin(base, a))
 
 for f in ["README.md", *glob.glob("*.md"), *glob.glob("docs/**/*.md", recursive=True)]:
     for a in re.findall(r"\]\(([^)\s]+)\)", text(f)):
-        if not re.match(r"[a-z]+:|#", a):
-            there(f, os.path.normpath(os.path.join(os.path.dirname(f), a.split("#")[0])), "", a)
+        if not re.match(r"[a-z]+:", a):
+            to, _, part = a.partition("#")
+            to = os.path.normpath(os.path.join(os.path.dirname(f), to)) if to else f
+            there(f, to, part, a)
 
 more = ["site/llms.txt", *glob.glob("site/assets/*.js"), *glob.glob("*.md")]
 more += glob.glob("docs/**/*.md", recursive=True) + glob.glob("src/**/*.rs", recursive=True)
@@ -79,18 +92,28 @@ for f in more:
 # the guides that platforms.js links to
 for g in re.findall(r"guide: '([^']+)'", text("site/assets/platforms.js")):
     f, _, part = g.partition("#")
-    there("site/assets/platforms.js", f"docs/{f}", "", g)
-    heads = re.findall(r"^#+ (.+)$", text(f"docs/{f}"), re.M) if os.path.exists(f"docs/{f}") else []
-    if part and part not in [re.sub(r"[^\w -]", "", h.lower()).replace(" ", "-") for h in heads]:
-        bad.add(("site/assets/platforms.js", g, "no such heading"))
+    there("site/assets/platforms.js", f"docs/{f}", part, g)
 
 # the button on each plugin, put together as plugins.js does it
 HOME = "https://github.com/svviitzerland/nginr-plugins"
-with urllib.request.urlopen(RAW + "nginr-plugins/main/index.json", timeout=30) as r:
-    for p in json.load(r)["plugins"]:
-        own = "ui" if p["name"] == "ui" else f"plugins/{p['name']}"
-        url = p.get("setup") or p.get("repo") or f"{HOME}/tree/main/{own}"
-        online[url] = f"the plugin {p['name']}"
+plugins = []
+for n in range(3):
+    try:
+        with urllib.request.urlopen(RAW + "nginr-plugins/main/index.json", timeout=20) as r:
+            plugins = json.load(r)["plugins"]
+        break
+    except urllib.error.HTTPError as e:
+        if e.code in (404, 410):
+            bad.add(("site/assets/plugins.js", e.url, str(e.code)))
+            break
+        print("could not read the list of plugins", e)
+    except (OSError, ValueError) as e:
+        print("could not read the list of plugins", e)
+    time.sleep(2 * n + 1)
+for p in plugins:
+    own = "ui" if p["name"] == "ui" else f"plugins/{p['name']}"
+    url = p.get("setup") or p.get("repo") or f"{HOME}/tree/main/{own}"
+    online[url] = f"the plugin {p['name']}"
 
 
 def get(url):

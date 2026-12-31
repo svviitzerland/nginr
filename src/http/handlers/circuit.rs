@@ -41,6 +41,8 @@ enum State {
 struct Inner {
     state: State,
     slots: [Slot; SLOTS],
+    /// How often there was a rest.
+    rests: u64,
 }
 
 struct Breaker {
@@ -56,7 +58,8 @@ pub struct Circuit(Arc<Breaker>);
 
 #[derive(PartialEq, Debug)]
 enum Go {
-    Yes,
+    /// With the number of rests so far.
+    Yes(u64),
     /// It decides how things go on.
     Try,
     No(Duration),
@@ -66,7 +69,7 @@ impl Breaker {
     fn enter(&self, now: Instant) -> Go {
         let mut s = self.inner.lock();
         match s.state {
-            State::Closed => Go::Yes,
+            State::Closed => Go::Yes(s.rests),
             State::Open(until) if now < until => Go::No(until - now),
             State::Open(_) => {
                 s.state = State::Trying(0, true);
@@ -81,9 +84,10 @@ impl Breaker {
     }
 
     /// None: the client went away, which says nothing about the app.
-    fn leave(&self, tried: bool, ok: Option<bool>, now: Instant) {
+    /// `since`: the rests when it came, None for one that decides.
+    fn leave(&self, since: Option<u64>, ok: Option<bool>, now: Instant) {
         let mut s = self.inner.lock();
-        if tried {
+        let Some(since) = since else {
             let State::Trying(n, _) = s.state else { return };
             s.state = match ok {
                 None => State::Trying(n, false),
@@ -96,9 +100,9 @@ impl Breaker {
                 Some(false) => State::Open(now + self.rest),
             };
             return;
-        }
-        // one from before the rest does not count any more
-        let (State::Closed, Some(ok)) = (&s.state, ok) else {
+        };
+        // one from before the rest does not count any more, not even after it
+        let (State::Closed, Some(ok), true) = (&s.state, ok, since == s.rests) else {
             return;
         };
         let at = (now.duration_since(self.start).as_nanos() / self.step.as_nanos()) as u64 + 1;
@@ -119,6 +123,7 @@ impl Breaker {
                 self.rest
             );
             s.state = State::Open(now + self.rest);
+            s.rests += 1;
         }
     }
 }
@@ -163,6 +168,7 @@ impl Circuit {
             inner: Mutex::new(Inner {
                 state: State::Closed,
                 slots: Default::default(),
+                rests: 0,
             }),
         })))
     }
@@ -171,13 +177,13 @@ impl Circuit {
 /// Also tells of a client that went away in the middle.
 struct Turn {
     of: Arc<Breaker>,
-    tried: bool,
+    since: Option<u64>,
     ok: Option<bool>,
 }
 
 impl Drop for Turn {
     fn drop(&mut self) {
-        self.of.leave(self.tried, self.ok, Instant::now());
+        self.of.leave(self.since, self.ok, Instant::now());
     }
 }
 
@@ -189,9 +195,9 @@ impl Handler for Circuit {
         next: Next<'a>,
     ) -> BoxFut<'a, HandlerResult> {
         Box::pin(async move {
-            let tried = match self.0.enter(Instant::now()) {
-                Go::Yes => false,
-                Go::Try => true,
+            let since = match self.0.enter(Instant::now()) {
+                Go::Yes(n) => Some(n),
+                Go::Try => None,
                 Go::No(left) => {
                     let s = StatusCode::SERVICE_UNAVAILABLE;
                     ctx.error_status = Some(s);
@@ -203,7 +209,7 @@ impl Handler for Circuit {
             };
             let mut turn = Turn {
                 of: self.0.clone(),
-                tried,
+                since,
                 ok: None,
             };
             let r = next.run(req, ctx).await;
@@ -225,27 +231,32 @@ mod tests {
         let t = b.start;
         let at = |s: u64| t + Duration::from_secs(s);
         for ok in [true, true, false] {
-            assert_eq!(b.enter(t), Go::Yes);
-            b.leave(false, Some(ok), t);
+            assert_eq!(b.enter(t), Go::Yes(0));
+            b.leave(Some(0), Some(ok), t);
         }
         // the old ones are forgotten by then
-        b.leave(false, Some(false), at(30));
-        assert_eq!(b.enter(at(30)), Go::Yes);
+        b.leave(Some(0), Some(false), at(30));
+        assert_eq!(b.enter(at(30)), Go::Yes(0));
         for _ in 0..3 {
-            b.leave(false, Some(false), at(30));
+            b.leave(Some(0), Some(false), at(30));
         }
         assert!(matches!(b.enter(at(31)), Go::No(_)));
         assert_eq!(b.enter(at(41)), Go::Try);
         assert!(matches!(b.enter(at(41)), Go::No(_)));
         // somebody who left is no answer
-        b.leave(true, None, at(41));
+        b.leave(None, None, at(41));
         assert_eq!(b.enter(at(41)), Go::Try);
-        b.leave(true, Some(false), at(41));
+        b.leave(None, Some(false), at(41));
         assert!(matches!(b.enter(at(42)), Go::No(_)));
         for _ in 0..TRIES {
             assert_eq!(b.enter(at(60)), Go::Try);
-            b.leave(true, Some(true), at(60));
+            b.leave(None, Some(true), at(60));
         }
-        assert_eq!(b.enter(at(60)), Go::Yes);
+        assert_eq!(b.enter(at(60)), Go::Yes(1));
+        // those that came before the rest say nothing about the app of now
+        for _ in 0..4 {
+            b.leave(Some(0), Some(false), at(60));
+        }
+        assert_eq!(b.enter(at(60)), Go::Yes(1));
     }
 }

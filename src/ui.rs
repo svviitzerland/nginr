@@ -35,6 +35,7 @@ use parking_lot::Mutex;
 use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::net::IpAddr;
+use std::path::Path;
 use std::sync::{Arc, LazyLock};
 use std::time::{Duration, Instant};
 
@@ -70,12 +71,20 @@ struct Codes {
     wrong: u32,
 }
 
+/// The steps in `USED`, so that a code does not count again after a restart.
+const STEPS: &str = "codes.json";
+
+fn steps(storage: &Path) -> HashMap<String, u64> {
+    let text = std::fs::read(storage.join(STEPS)).unwrap_or_default();
+    serde_json::from_slice(&text).unwrap_or_default()
+}
+
 /// Is this the code of the app of `name` now? It counts once. An error: too many were wrong.
-fn code(name: &str, secret: &str, given: &str) -> Result<bool, Duration> {
+fn code(storage: &Path, name: &str, secret: &str, given: &str) -> Result<bool, Duration> {
     let now = Instant::now();
     let mut all = USED.lock();
-    let c = all.entry(name.to_string()).or_insert(Codes {
-        last: 0,
+    let c = all.entry(name.to_string()).or_insert_with(|| Codes {
+        last: steps(storage).get(name).copied().unwrap_or(0),
         since: now,
         wrong: 0,
     });
@@ -89,6 +98,14 @@ fn code(name: &str, secret: &str, given: &str) -> Result<bool, Duration> {
     match crate::totp::check(secret, given, time, c.last) {
         Some(step) => {
             (c.last, c.wrong) = (step, 0);
+            let mut kept = steps(storage);
+            // one that is long gone can not come again
+            kept.retain(|_, s| *s + 10 > step);
+            kept.insert(name.to_string(), step);
+            let text = json!(kept).to_string();
+            if let Err(e) = crate::tls::internal::write_private(&storage.join(STEPS), &text) {
+                tracing::warn!("ui: a code may count again after a restart: {e}");
+            }
             Ok(true)
         }
         None => {
@@ -176,6 +193,12 @@ fn may_try(ip: IpAddr) -> Result<(), Duration> {
 }
 
 /// Where this one is signed in, that ends.
+/// Whether what `p` signs in with is as it was.
+fn still(storage: &Path, p: &Person) -> bool {
+    let all = Saved::load(storage).map(|s| s.people).unwrap_or_default();
+    all.iter().any(|n| n.name == p.name && n.same_login(p))
+}
+
 fn sign_out(name: &str) {
     SESSIONS_NOW.lock().retain(|_, s| !same(&s.name, name));
 }
@@ -455,7 +478,7 @@ impl Ui {
                             json!({"error": "The code of your app is needed too.", "code": true});
                         return say(StatusCode::UNAUTHORIZED, v);
                     }
-                    Ok(Some(s)) => match code(&p.name, &s, &field("code")) {
+                    Ok(Some(s)) => match code(&storage, &p.name, &s, &field("code")) {
                         Ok(true) => {}
                         Ok(false) => {
                             tracing::warn!("ui: a wrong code for {} from {}", p.name, ctx.client);
@@ -468,15 +491,27 @@ impl Ui {
                         tracing::error!("ui: the authenticator app of {}: {e}", p.name);
                         return no(
                             StatusCode::INTERNAL_SERVER_ERROR,
-                            "Your app can not be checked. Run `nginr ui password --no-app` on the server.",
+                            &format!(
+                                "Your app can not be checked. Run `nginr ui password {} --no-app` on the server.",
+                                p.name
+                            ),
                         );
                     }
                 }
                 WRONG.lock().remove(&network(ctx.client));
-                let name = p.name;
-                let Ok(token) = begin(&name) else {
+                let Ok(token) = begin(&p.name) else {
                     return no(StatusCode::INTERNAL_SERVER_ERROR, "Something went wrong.");
                 };
+                // checking takes a while. Who has a new password or an app since then was
+                // signed out before this session began, so it is looked at once more
+                if !still(&storage, &p) {
+                    SESSIONS_NOW.lock().remove(&sha(token.as_bytes()));
+                    return no(
+                        StatusCode::UNAUTHORIZED,
+                        "Something has changed. Sign in again.",
+                    );
+                }
+                let name = p.name;
                 tracing::info!("ui: {name} signed in from {}", ctx.client);
                 with_cookie(cookie, &token, ctx.tls)
             }
@@ -543,7 +578,7 @@ impl Ui {
                     let Some((_, s)) = s else {
                         return no(StatusCode::BAD_REQUEST, "That took too long. Begin again.");
                     };
-                    match code(&name, &s, &given) {
+                    match code(&storage, &name, &s, &given) {
                         Ok(true) => {}
                         Ok(false) => {
                             return no(

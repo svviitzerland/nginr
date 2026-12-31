@@ -338,6 +338,9 @@ struct Upstream {
     policy: Option<String>,
 }
 
+/// How a `map` is used as the address of an app: what comes before the value and its port.
+type App = (&'static str, String);
+
 #[derive(Default)]
 struct Ctx {
     warnings: Vec<String>,
@@ -349,7 +352,7 @@ struct Ctx {
     /// The other `map` blocks of `http`, by the variable they set.
     maps: HashMap<String, Dir>,
     /// Those the server at hand asks for, and whether as the address of an app and how.
-    used: Vec<(String, Option<&'static str>)>,
+    used: Vec<(String, Option<App>)>,
     zones: HashMap<String, String>,
     matchers: usize,
     servers_seen: usize,
@@ -423,23 +426,23 @@ impl Ctx {
 }
 
 /// What `uwsgi_params` and `scgi_params` hold, which nginr sends too.
-const CGI: &[&str] = &[
-    "QUERY_STRING",
-    "REQUEST_METHOD",
-    "CONTENT_TYPE",
-    "CONTENT_LENGTH",
-    "REQUEST_URI",
-    "PATH_INFO",
-    "DOCUMENT_URI",
-    "DOCUMENT_ROOT",
-    "SERVER_PROTOCOL",
-    "REQUEST_SCHEME",
-    "HTTPS",
-    "REMOTE_ADDR",
-    "REMOTE_PORT",
-    "SERVER_PORT",
-    "SERVER_NAME",
-    "SCGI",
+const CGI: &[(&str, &[&str])] = &[
+    ("QUERY_STRING", &["$query_string", "$args"]),
+    ("REQUEST_METHOD", &["$request_method"]),
+    ("CONTENT_TYPE", &["$content_type"]),
+    ("CONTENT_LENGTH", &["$content_length"]),
+    ("REQUEST_URI", &["$request_uri"]),
+    ("PATH_INFO", &["$document_uri", "$uri"]),
+    ("DOCUMENT_URI", &["$document_uri", "$uri"]),
+    ("DOCUMENT_ROOT", &["$document_root"]),
+    ("SERVER_PROTOCOL", &["$server_protocol"]),
+    ("REQUEST_SCHEME", &["$scheme"]),
+    ("HTTPS", &["$https"]),
+    ("REMOTE_ADDR", &["$remote_addr"]),
+    ("REMOTE_PORT", &["$remote_port"]),
+    ("SERVER_PORT", &["$server_port"]),
+    ("SERVER_NAME", &["$server_name", "$host"]),
+    ("SCGI", &["1"]),
 ];
 
 /// Inheritable per-block state (server → location → nested location).
@@ -456,6 +459,8 @@ struct Inh {
     read: Option<String>,    // proxy_read_timeout
     /// The server runs PHP, so its scripts must never be sent as text.
     scripts: bool,
+    /// sub_filter_types
+    sub_types: Vec<String>,
 }
 
 struct Loc {
@@ -553,12 +558,13 @@ fn todo(d: &Dir) -> String {
     format!("# TODO nginx: {}", render(d).replace('\n', "\\n"))
 }
 
+static VAR: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+    regex::Regex::new(r"\$\{([A-Za-z_][A-Za-z0-9_]*)\}|\$([A-Za-z_][A-Za-z0-9_]*)").expect("tested")
+});
+
 /// A value for visitors without the variables that nobody knows here, whose names would be
 /// sent as they are.
 fn known(ctx: &mut Ctx, v: &str) -> String {
-    static VAR: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
-        regex::Regex::new(r"\$\{([a-z_][A-Za-z0-9_]*)\}|\$([a-z_][A-Za-z0-9_]*)").expect("tested")
-    });
     let all = VAR.replace_all(v, |c: &regex::Captures| {
         let name = c.get(1).or(c.get(2)).map_or("", |m| m.as_str());
         if placeholder(name).is_some() || ctx.maps.contains_key(name) {
@@ -581,44 +587,111 @@ fn map_name(name: &str) -> String {
 }
 
 /// Take the `map` of this variable into the site.
-fn use_map(ctx: &mut Ctx, name: &str, app: Option<&'static str>) -> Option<String> {
+fn use_map(ctx: &mut Ctx, name: &str, app: Option<App>) -> Option<String> {
     let known = ctx.maps.contains_key(name);
     known.then(|| {
+        let to = format!("{{{}}}", out_name(ctx, name, app.as_ref()));
         let new = (name.to_string(), app);
         if !ctx.used.contains(&new) {
             ctx.used.push(new);
         }
-        match app {
-            Some(_) => format!("{{{}_app}}", map_name(name)),
-            None => format!("{{{}}}", map_name(name)),
-        }
+        to
     })
 }
 
+/// What the variable is called here. Each way to use it as an address has a name of its own.
+fn out_name(ctx: &Ctx, name: &str, app: Option<&App>) -> String {
+    let mut out = map_name(name);
+    let Some((scheme, port)) = app else {
+        return out;
+    };
+    out += "_app";
+    if !scheme.is_empty() {
+        out += "_tls";
+    }
+    out += &port.replace(':', "_");
+    while ctx.maps.contains_key(&out) {
+        out += "_";
+    }
+    out
+}
+
+/// The maps that this server uses. One may ask for another, which has to come before it.
+fn all_maps(ctx: &mut Ctx) -> Vec<String> {
+    fn visit(
+        ctx: &mut Ctx,
+        one: (String, Option<App>),
+        done: &mut Vec<(String, Option<App>)>,
+    ) -> Vec<String> {
+        if done.contains(&one) {
+            return Vec::new();
+        }
+        done.push(one.clone());
+        let Some(d) = ctx.maps.get(&one.0) else {
+            return Vec::new();
+        };
+        let mut texts = vec![d.args[0].clone()];
+        texts.extend(
+            d.block
+                .iter()
+                .flatten()
+                .filter_map(|r| r.args.first().cloned()),
+        );
+        let mut out = Vec::new();
+        for c in texts.iter().flat_map(|t| VAR.captures_iter(t)) {
+            let name = c.get(1).or(c.get(2)).map_or("", |m| m.as_str());
+            if placeholder(name).is_none() && ctx.maps.contains_key(name) {
+                out.extend(visit(ctx, (name.to_string(), None), done));
+            }
+        }
+        out.extend(map_lines(ctx, &one.0, one.1.as_ref()));
+        out
+    }
+    let (mut out, mut done, mut i) = (Vec::new(), Vec::new(), 0);
+    while let Some(one) = ctx.used.get(i).cloned() {
+        out.extend(visit(ctx, one, &mut done));
+        i += 1;
+    }
+    out
+}
+
 /// A `map` as nginr has it.
-fn map_lines(ctx: &mut Ctx, name: &str, app: Option<&'static str>) -> Vec<String> {
+fn map_lines(ctx: &mut Ctx, name: &str, app: Option<&App>) -> Vec<String> {
     let Some(d) = ctx.maps.get(name).cloned() else {
         return Vec::new();
     };
     let from = map_vars(ctx, &d.args[0], &Caps::Vars);
-    let to = map_name(name) + if app.is_some() { "_app" } else { "" };
+    let to = out_name(ctx, name, app);
     let mut out = vec![ind(1, &format!("map {} {{{to}}} {{", q(&from)))];
     let rows = d.block.as_deref().unwrap_or(&[]);
     let hosts = rows.iter().any(|r| r.name == "hostnames");
+    // nginx takes large and small letters for the same in what is no expression. `{host}`
+    // has small ones only
+    let small = from == "{host}";
+    let any = if small { "" } else { "(?i)" };
+    // what fits exactly counts first, then the longest name with a star in front, then the
+    // longest with one at the end, then the expressions as they are written
+    let mut anyway = false;
+    let mut sorted: Vec<((u8, std::cmp::Reverse<usize>), String)> = Vec::new();
     for r in rows {
         let Some(v) = r.args.first() else { continue };
         let k = r.name.strip_prefix('\\').unwrap_or(&r.name);
         let own = r.name.starts_with('\\');
-        let name = |s: &str| regex::escape(s);
-        let (key, re) = match k {
-            "default" if !own => ("default".to_string(), None),
+        let name = |s: &str| match small {
+            true => regex::escape(&s.to_lowercase()),
+            false => regex::escape(s),
+        };
+        let len = std::cmp::Reverse(k.trim_matches(['*', '.']).len());
+        let first = (0, std::cmp::Reverse(0));
+        let (key, re, at) = match k {
+            "default" if !own => ("default".to_string(), None, first),
             _ if !own && k.starts_with('~') => {
                 let re = match k.strip_prefix("~*") {
                     Some(p) => format!("(?i){p}"),
                     None => k[1..].to_string(),
                 };
                 match regex::Regex::new(&re) {
-                    Ok(x) => (format!("~{re}"), Some(x)),
+                    Ok(x) => (format!("~{re}"), Some(x), (3, std::cmp::Reverse(0))),
                     Err(_) => {
                         ctx.warn(format!(
                             "line {}: the expression {k} of a `map` can not be used, left out",
@@ -628,28 +701,58 @@ fn map_lines(ctx: &mut Ctx, name: &str, app: Option<&'static str>) -> Vec<String
                     }
                 }
             }
-            _ if hosts && k.starts_with('.') => (format!("~^(.+\\.)?{}$", name(&k[1..])), None),
-            _ if hosts && k.starts_with("*.") => (format!("~^.+{}$", name(&k[1..])), None),
-            _ if hosts && k.ends_with(".*") => (format!("~^{}.+$", name(&k[..k.len() - 1])), None),
-            _ => (k.to_string(), None),
+            _ if hosts && !own && k.starts_with('.') => {
+                (format!("~{any}^(.+\\.)?{}$", name(&k[1..])), None, (1, len))
+            }
+            _ if hosts && !own && k.starts_with("*.") => {
+                (format!("~{any}^.+{}$", name(&k[1..])), None, (1, len))
+            }
+            _ if hosts && !own && k.ends_with(".*") => (
+                format!("~{any}^{}.+$", name(&k[..k.len() - 1])),
+                None,
+                (2, len),
+            ),
+            // these would mean something else
+            _ if k == "default" || k == "any_case" || k.starts_with('~') => {
+                (format!("~(?i)^{}$", regex::escape(k)), None, first)
+            }
+            _ if small => (k.to_lowercase(), None, first),
+            _ => (k.to_string(), None, first),
         };
         let v = match app {
-            Some(scheme) => match ctx.http_ups.get(v).cloned() {
+            Some((scheme, port)) if !port.is_empty() => format!("{scheme}{v}{port}"),
+            Some((scheme, _)) => match ctx.http_ups.get(v).cloned() {
                 Some(u) => expand(ctx, v, &u, scheme).0.join(" "),
                 None => format!("{scheme}{v}"),
             },
             None => {
                 // `$name` can be a group of the expression, which counts first
-                let mut v = v.clone();
-                for g in re.iter().flat_map(|x| x.capture_names().flatten()) {
-                    v = v.replace(&format!("${{{g}}}"), &format!("{{re.{g}}}"));
-                    v = v.replace(&format!("${g}"), &format!("{{re.{g}}}"));
-                }
+                let groups: Vec<_> = re
+                    .iter()
+                    .flat_map(|x| x.capture_names().flatten())
+                    .collect();
+                let v = VAR.replace_all(v, |c: &regex::Captures| {
+                    let name = c.get(1).or(c.get(2)).map_or("", |m| m.as_str());
+                    match groups.contains(&name) {
+                        true => format!("{{re.{name}}}"),
+                        false => c[0].to_string(),
+                    }
+                });
                 map_vars(ctx, &v, &Caps::Vars).replace("{vars.", "{re.")
             }
         };
-        out.push(ind(2, &format!("{} {}", q(&key), q(&v))));
+        let letters =
+            !key.starts_with('~') && key != "default" && key.to_lowercase() != key.to_uppercase();
+        if letters && !small {
+            anyway = true;
+        }
+        sorted.push((at, ind(2, &format!("{} {}", q(&key), q(&v)))));
     }
+    if anyway {
+        out.push(ind(2, "any_case"));
+    }
+    sorted.sort_by_key(|(at, _)| *at);
+    out.extend(sorted.into_iter().map(|(_, l)| l));
     out.push(ind(1, "}"));
     out
 }
@@ -671,7 +774,7 @@ fn secure_link(ctx: &mut Ctx, dirs: &[Dir]) -> Option<Vec<String>> {
 }
 
 /// The files that an app may send with `X-Accel-Redirect`: locations that are `internal`.
-fn accel(dirs: &[Dir]) -> Vec<String> {
+fn accel(ctx: &mut Ctx, dirs: &[Dir]) -> Vec<String> {
     let app = |d: &Dir| {
         ["proxy_pass", "fastcgi_pass", "uwsgi_pass", "scgi_pass"].contains(&d.name.as_str())
     };
@@ -691,6 +794,14 @@ fn accel(dirs: &[Dir]) -> Vec<String> {
         };
         let own = d.block.as_deref().unwrap_or(&[]);
         if !path.starts_with('/') || path == "/" || !own.iter().any(|x| x.name == "internal") {
+            continue;
+        }
+        // the files go out without a look at the rules of the location
+        if own.iter().any(keeps_out) {
+            ctx.warn(format!(
+                "line {}: the files in {path} have rules of their own, which accel_redirect does not ask, so the app can not send them. Have the app decide and take the rules out",
+                d.line
+            ));
             continue;
         }
         let path = path.trim_end_matches('/');
@@ -793,6 +904,19 @@ fn fill(dirs: &mut Vec<Dir>) {
 }
 
 /// `if ($ssl_client_verify != SUCCESS) { return 403; }`
+/// `if ($secure_link = "") { return 403; }`, which `secure_link` does itself.
+fn refuses_link(d: &Dir) -> bool {
+    let all: String = d.args.concat();
+    let bad = ["=)", "=0)", "!=1)"];
+    let all = all.replace('"', "");
+    let first = d.args.first().is_some_and(|a| a == "($secure_link");
+    let only = match d.block.as_deref() {
+        Some([r]) => r.name == "return" && r.args.first().is_some_and(|c| c.starts_with('4')),
+        _ => false,
+    };
+    first && only && bad.iter().any(|b| all == format!("($secure_link{b}"))
+}
+
 fn asks_for_certificate(d: &Dir) -> bool {
     d.name == "if" && d.args == ["($ssl_client_verify", "!=", "SUCCESS)"] && keeps_out(d)
 }
@@ -1533,13 +1657,9 @@ fn http_server(ctx: &mut Ctx, own: &[Dir], inherited: &[Dir]) -> Option<String> 
     }
     ctx.used.clear();
     emit_block(ctx, &dirs, &inh, None, 1, &mut body);
-    body.splice(0..0, accel(&dirs));
-    // one `map` may ask for another, which has to come before it
-    let (mut maps, mut i) = (Vec::new(), 0);
-    while let Some((name, app)) = ctx.used.get(i).cloned() {
-        maps.splice(0..0, map_lines(ctx, &name, app));
-        i += 1;
-    }
+    let files = accel(ctx, &dirs);
+    body.splice(0..0, files);
+    let maps = all_maps(ctx);
     body.splice(0..0, maps);
     let mut all = addresses(&listens, &names);
     all.extend(all_names);
@@ -1696,6 +1816,7 @@ fn emit_block(
         let a0 = d.args.first().cloned().unwrap_or_default();
         match d.name.as_str() {
             "root" | "alias" => inh.root = Some(a0),
+            "sub_filter_types" => inh.sub_types = d.args.clone(),
             // a path is where nginx looks again, which `try_files` and `php_fastcgi` do here
             "index" => {
                 let all = d.args.iter().filter(|a| !a.starts_with('/')).cloned();
@@ -2088,10 +2209,15 @@ fn emit_block(
             "if" if asks_for_certificate(d)
                 && dirs.iter().any(|x| x.name == "ssl_verify_client") => {}
             // what `secure_link` answers itself
-            "if" if had_secure
-                && d.args
-                    .first()
-                    .is_some_and(|a| a.starts_with("($secure_link")) => {}
+            "if" if had_secure && refuses_link(d) => {
+                let code = d.block.iter().flatten().find_map(|x| x.args.first());
+                if code.is_some_and(|c| c != "403" && c != "410") {
+                    ctx.warn(format!(
+                        "line {}: a wrong link gets a 403 and an old one a 410",
+                        d.line
+                    ));
+                }
+            }
             "if" if emit_if(ctx, d, n, first, out) => {}
             "if" => {
                 // it lets in only those that show something
@@ -2138,12 +2264,31 @@ fn emit_block(
                     Some((_, r)) => ("h2c://", r),
                     None => ("h2c://", a[0].as_str()),
                 };
+                strong = true;
+                // it speaks TLS, and without it nobody would notice what is missing
+                if a[0].starts_with("suwsgi://") {
+                    out.push(ind(n, &ctx.unsupported(d)));
+                    continue;
+                }
                 let scheme = if grpc { scheme } else { "" };
                 let ups = match ctx.http_ups.get(to).cloned() {
-                    Some(u) => expand(ctx, to, &u, scheme).0,
+                    Some(u) if grpc => expand(ctx, to, &u, scheme).0,
+                    // only reverse_proxy has weights
+                    Some(mut u) => {
+                        let weighs = |o: &String| o.starts_with("weight=") && o != "weight=1";
+                        if u.servers.iter().any(|(_, o)| o.iter().any(weighs)) {
+                            ctx.warn(format!(
+                                "line {}: the servers of {to} take turns here, without their weights",
+                                d.line
+                            ));
+                        }
+                        for (_, o) in &mut u.servers {
+                            o.retain(|o| !o.starts_with("weight="));
+                        }
+                        expand(ctx, to, &u, scheme).0
+                    }
                     None => vec![format!("{scheme}{to}")],
                 };
-                strong = true;
                 if ups.is_empty() {
                     out.push(ind(n, &ctx.unsupported(d)));
                     continue;
@@ -2154,11 +2299,19 @@ fn emit_block(
                 };
                 let mut sub = Vec::new();
                 for p in dirs.iter().filter(|p| p.name == format!("{name}_param")) {
-                    // the usual ones are there anyway
-                    if let [k, v, ..] = p.args.as_slice()
-                        && !CGI.contains(&k.as_str())
-                    {
-                        let v = known(ctx, v);
+                    if let [k, v, ..] = p.args.as_slice() {
+                        // the usual ones are there anyway, and the length is what it is
+                        let usual = CGI.iter().find(|(n, _)| n == k);
+                        if usual.is_some_and(|(_, u)| u.contains(&v.as_str()))
+                            || k == "CONTENT_LENGTH"
+                        {
+                            continue;
+                        }
+                        let was = v;
+                        let v = known(ctx, was);
+                        if usual.is_some() && v.is_empty() && !was.is_empty() {
+                            continue;
+                        }
                         sub.push(format!(
                             "env {} {}",
                             q(k),
@@ -2209,6 +2362,10 @@ fn emit_block(
                 }
                 // in a block, where a text that starts with a slash is no path
                 out.push(ind(n, "replace {"));
+                out.push(ind(n + 1, "any_case"));
+                let mut types = vec!["text/html".to_string()];
+                types.extend(inh.sub_types.iter().filter(|t| *t != "text/html").cloned());
+                out.push(ind(n + 1, &format!("types={}", types.join(","))));
                 out.push(ind(n + 1, &format!("{} {}", qq(&old), qq(&new))));
                 out.push(ind(n, "}"));
             }
@@ -2424,7 +2581,8 @@ fn emit_proxy(
         .unwrap_or(d.args.first().map_or("", String::as_str));
     let asked = target;
     let mut target = target.to_string();
-    let app = regex::Regex::new(r"^(https?://)\$(?:\{(\w+)\}|(\w+))").expect("tested");
+    let app =
+        regex::Regex::new(r"^(https?://)\$(?:\{(\w+)\}|(\w+))(:\d+)?(/.*)?$").expect("tested");
     if let Some(c) = app.captures(asked)
         && let Some(name) = c.get(2).or(c.get(3))
         && let Some(map) = ctx.maps.get(name.as_str())
@@ -2432,9 +2590,14 @@ fn emit_proxy(
         let rows = map.block.iter().flatten();
         let mut values = rows.filter_map(|r| r.args.first());
         let scheme = if &c[1] == "https://" { "https://" } else { "" };
-        if values.all(|v| !v.contains(['$', '/']) && !v.is_empty()) {
-            let to = use_map(ctx, name.as_str(), Some(scheme)).unwrap_or_default();
-            target = format!("{to}{}", &asked[c[0].len()..]);
+        let port = c.get(4).map_or("", |m| m.as_str());
+        let fits = |v: &String| {
+            !v.contains(['$', '/']) && !v.is_empty() && (port.is_empty() || !v.contains(':'))
+        };
+        if values.all(fits) {
+            let app = (scheme, port.to_string());
+            let to = use_map(ctx, name.as_str(), Some(app)).unwrap_or_default();
+            target = format!("{to}{}", c.get(5).map_or("", |m| m.as_str()));
         }
     }
     let target = target.as_str();
@@ -2924,17 +3087,27 @@ fn mail_servers(ctx: &mut Ctx, block: &[Dir]) -> Vec<String> {
             ));
             "mail.example.com".into()
         });
-        let mut listens = Vec::new();
+        if first("ssl_verify_client").is_some_and(|v| v != "off") {
+            ctx.warn(format!(
+                "line {}: mail server skipped, it asks for a certificate of the client, which nginr can not do for mail",
+                s.line
+            ));
+            continue;
+        }
+        // by the address they are at
+        let mut places: Vec<(Option<std::net::IpAddr>, Vec<String>)> = Vec::new();
         for d in own.iter().filter(|d| d.name == "listen") {
             let Some(l) = parse_listen(ctx, d) else {
                 continue;
             };
-            if l.ip.is_some() {
+            let ip = l.ip.as_ref().map(|i| i.trim_matches(['[', ']']).parse());
+            let Ok(ip) = ip.transpose() else {
                 ctx.warn(format!(
-                    "line {}: a mail site listens on all addresses, `bind` can change that",
+                    "line {}: a mail site needs an IP address to listen on, left out",
                     d.line
                 ));
-            }
+                continue;
+            };
             let proto = first("protocol").unwrap_or_else(|| {
                 match l.port.as_str() {
                     "143" | "993" => "imap",
@@ -2958,9 +3131,13 @@ fn mail_servers(ctx: &mut Ctx, block: &[Dir]) -> Vec<String> {
                 ));
             }
             let s = if tls { "s" } else { "" };
-            listens.push(format!("{proto}{s}:{}", l.port));
+            let on = format!("{proto}{s}:{}", l.port);
+            match places.iter_mut().find(|(i, _)| *i == ip) {
+                Some((_, all)) => all.push(on),
+                None => places.push((ip, vec![on])),
+            }
         }
-        if listens.is_empty() {
+        if places.is_empty() {
             continue;
         }
         let url = match auth.contains("://") {
@@ -3011,9 +3188,15 @@ fn mail_servers(ctx: &mut Ctx, block: &[Dir]) -> Vec<String> {
                 _ => other_directive(ctx, d, "mail"),
             }
         }
-        match all.iter_mut().find(|(n, _, b)| *n == name && *b == body) {
-            Some((_, l, _)) => listens.into_iter().for_each(|x| push_unique(l, x)),
-            None => all.push((name, listens, body)),
+        for (ip, listens) in places {
+            let mut body = body.clone();
+            if let Some(ip) = ip {
+                body.push(ind(1, &format!("bind {ip}")));
+            }
+            match all.iter_mut().find(|(n, _, b)| *n == name && *b == body) {
+                Some((_, l, _)) => listens.into_iter().for_each(|x| push_unique(l, x)),
+                None => all.push((name.clone(), listens, body)),
+            }
         }
     }
     all.into_iter()
@@ -4224,6 +4407,72 @@ mod tests {
         ] {
             assert!(t.contains(want), "{want}\n{t}");
         }
-        assert!(!t.contains("env HTTPS") && !t.contains("deny all"), "{t}");
+        assert!(!t.contains("deny all"), "{t}");
+        // it says so although the listener speaks plain HTTP
+        assert!(t.contains("env HTTPS on"), "{t}");
+        assert!(t.contains("types=text/html\n"), "{t}");
+    }
+
+    #[test]
+    fn maps_mean_the_same() {
+        let t = runs(
+            r#"http {
+             map $http_x_mode $mode { default a; ADMIN b; \default c; \~x d; }
+             map $host $kind { hostnames; default x; *.example.com public; *.private.example.com private; ~^z last; A.com exact; }
+             map $host $one { default ready; }
+             map $one $two { ready yes; default no; }
+             map $uri $id { ~^/(?<id>\d+)$ $id-$id_more; default ""; }
+             map $uri $id_more { default m; }
+             map $host $b { default 10.0.0.9; x.com 10.0.0.3; }
+             server { listen 81; server_name a.com;
+               location / { return 200 "$mode $kind $one $two $id"; }
+               location /p/ { proxy_pass http://$b:3000; }
+               location /q/ { proxy_pass http://$b/; }
+               location /s/ { proxy_pass https://$b; } } }"#,
+        );
+        let at = |s: &str| t.find(s).unwrap_or_else(|| panic!("{s}\n{t}"));
+        assert!(at("any_case") < at("ADMIN b"));
+        at("~(?i)^default$ c");
+        at("~(?i)^\\~x$ d");
+        assert!(at("a.com exact") < at("private\\.example\\.com$ private"));
+        assert!(at("private\\.example\\.com$ private") < at("^.+\\.example\\.com$ public"));
+        assert!(at("example\\.com$ public") < at("~^z last"));
+        assert!(at("{one} {") < at("{two} {") && at("{id_more} {") < at("{id} {"));
+        at("{re.id}-{id_more}");
+        at("x.com 10.0.0.3:3000");
+        at("reverse_proxy {b_app_3000}");
+        at("reverse_proxy {b_app_tls}");
+        at("x.com https://10.0.0.3");
+    }
+
+    #[test]
+    fn nothing_is_opened_up() {
+        let c = conv(
+            r#"http { upstream w { server a:1 weight=3; server b:1; }
+             server { listen 81; server_name a.com;
+             location / { proxy_pass http://b:80; }
+             location /in/ { internal; alias /data/; deny all; }
+             location /u/ { uwsgi_pass suwsgi://app:3031; }
+             location /w/ { uwsgi_pass w; }
+             location /v/ { secure_link $arg_s,$arg_e; secure_link_md5 "$secure_link_expires$uri x";
+               if ($secure_link = "") { return 403; } if ($secure_link = "1") { return 302 /yes; } } } }
+             mail { auth_http localhost:9; ssl_certificate /c.pem; ssl_certificate_key /k.pem;
+               server { listen 127.0.0.1:993 ssl; server_name m.a.com; }
+               server { listen 995 ssl; server_name n.a.com; ssl_verify_client on; } }"#,
+        );
+        let t = &c.nginrfile;
+        assert!(
+            !t.contains("accel_redirect {") && !t.contains("uwsgi app:3031"),
+            "{t}"
+        );
+        assert!(t.contains("uwsgi a:1 b:1"), "{t}");
+        assert!(t.contains("# TODO nginx: if ($secure_link = "), "{t}");
+        assert_eq!(t.matches("# TODO nginx: if").count(), 1, "{t}");
+        assert!(
+            t.contains("bind 127.0.0.1") && !t.contains("n.a.com {"),
+            "{t}"
+        );
+        let said = c.warnings.join("\n");
+        assert!(said.contains("rules of their own") && said.contains("certificate of the client"));
     }
 }

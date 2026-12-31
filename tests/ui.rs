@@ -875,8 +875,18 @@ async fn with_a_code_too() {
     // a wrong password does not say that there is a code
     let r = n.sign_in(&PASSWORD.to_uppercase()).await;
     assert_eq!(json(r).await.get("code"), None);
+    // the next one is good, and a session comes with it
+    let next = nginr::totp::show(&secret, now() + 30).unwrap();
+    let r = login(&next).await;
+    assert_eq!(r.status(), 200);
+    let c = r.headers()["set-cookie"].to_str().unwrap();
+    let c = c.split(';').next().unwrap().to_string();
+    assert_eq!(state(&c).await, 200);
+    // after a restart it is still known which ones were used
+    let kept = std::fs::read_to_string(n.dir.path().join("data/codes.json")).unwrap();
+    assert!(kept.contains("admin"), "{kept}");
     // the right password alone does not start the count again
-    for _ in 0..2 {
+    for _ in 0..5 {
         assert_eq!(login("000000x").await.status(), 401);
     }
     assert_eq!(login("").await.status(), 429);

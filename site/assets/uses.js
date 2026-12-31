@@ -61,7 +61,7 @@
         ['Make a key', [['Terminal', 'openssl rand -hex 32']], null, SERVER],
         ['Write the Nginrfile', [['Nginrfile', `{\n\ttunnel app <your tunnel key>\n}\n\n${block}`, ['tunnel', 'reverse_proxy', 'proxy']]], null, SERVER],
         [...RUN, null, SERVER],
-        home('Connect your app', own),
+        home('Connect your app', `--name app ${own}`),
       ],
     };
   };
@@ -690,7 +690,7 @@
   ways.forEach(b => b.addEventListener('click', () => move(b.dataset.way, true)));
   const asked = new URLSearchParams(location.search).get('with');
   // the tunnel has a page of its own now, and old links lead here
-  if (asked === 'tunnel' && page.dataset.use === 'reverse-proxy') location.replace('../tunnel/');
+  if (asked === 'tunnel' && page.dataset.use === 'reverse-proxy') location.replace(`../tunnel/${location.hash}`);
   move(Object.hasOwn(all, asked || '') ? asked : Object.keys(all)[0]);
   let seen = false;
   new IntersectionObserver(e => { seen = e[e.length - 1].isIntersecting; }).observe(svg);

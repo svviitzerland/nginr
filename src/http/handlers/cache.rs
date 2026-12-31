@@ -872,13 +872,19 @@ impl Handler for Cache {
             // An access rule further in is not asked on a hit, so what it let through stays
             // out of the cache.
             let outer = std::mem::replace(&mut ctx.private, false);
+            let outer = std::mem::take(ctx.shown.get_mut()) || outer;
+            // what the key has in it is told apart already
+            let marks = self.key.names().map(|n| format!("\0{n}"));
+            let told: Vec<_> = marks.filter_map(|m| ctx.vars.remove_entry(&m)).collect();
             let before = ctx.decided;
             let resp = next.run(req, ctx).await;
             if let Some(g) = &mut guard {
                 *g.lock = true;
             }
             let resp = resp?;
-            let private = std::mem::replace(&mut ctx.private, outer) || ctx.private;
+            ctx.vars.extend(told);
+            ctx.private |= std::mem::take(ctx.shown.get_mut());
+            let private = std::mem::replace(&mut ctx.private, outer);
             ctx.private |= private;
             // an error page is made for each request, by `handle_errors`
             let keep = !private

@@ -9,6 +9,7 @@
 //! reverse_proxy {backend}
 //! ```
 //!
+//! With `any_case` in the block large and small letters are the same for what has to fit exactly.
 //! What fits exactly counts first, then the first expression. `{backend}` works wherever a
 //! placeholder does, and in the matcher `vars`. As the address of an app it can only be one
 //! of those written here, so nobody can send nginr somewhere else.
@@ -16,9 +17,11 @@
 use crate::config::build::BuildCtx;
 use crate::config::parser::Node;
 use crate::http::placeholder::{self, Template};
+use crate::http::route::first_arg_is_matcher;
 use crate::http::{BoxFut, Ctx, Handler, HandlerResult, Next, Req, SharedHandler, error_response};
 use http::StatusCode;
 use regex::Regex;
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::sync::Arc;
 
@@ -28,10 +31,11 @@ pub struct Map {
     exact: HashMap<String, Vec<Option<Template>>>,
     patterns: Vec<(Regex, Vec<Option<Template>>)>,
     default: Vec<Option<Template>>,
+    any_case: bool,
 }
 
 /// `{name}`
-fn name(a: &str) -> Option<&str> {
+pub fn name(a: &str) -> Option<&str> {
     let n = a.strip_prefix('{')?.strip_suffix('}')?;
     let n = n.strip_prefix("vars.").unwrap_or(n);
     let ok = |b: u8| b.is_ascii_alphanumeric() || b"_-.".contains(&b);
@@ -42,7 +46,8 @@ fn name(a: &str) -> Option<&str> {
 pub fn names(nodes: &[Node], out: &mut HashMap<String, Vec<String>>) {
     for n in nodes {
         if n.name == "map" {
-            for (i, a) in n.args.iter().skip(1).enumerate() {
+            let from = 1 + first_arg_is_matcher(n) as usize;
+            for (i, a) in n.args.iter().skip(from).enumerate() {
                 let Some(k) = name(a) else { continue };
                 let all = out.entry(k.to_string()).or_default();
                 let rows = n.children().iter().filter_map(|c| c.args.get(i));
@@ -51,6 +56,11 @@ pub fn names(nodes: &[Node], out: &mut HashMap<String, Vec<String>>) {
         }
         names(n.children(), out);
     }
+}
+
+/// The option, which has no value as a row has.
+fn any_case(n: &Node) -> bool {
+    n.name == "any_case" && n.args.is_empty() && n.block.is_none()
 }
 
 impl Map {
@@ -65,6 +75,7 @@ impl Map {
             exact: HashMap::new(),
             patterns: Vec::new(),
             default: vec![None; to.len()],
+            any_case: n.children().iter().any(any_case),
         };
         for a in to {
             let Some(k) = name(a) else {
@@ -79,7 +90,7 @@ impl Map {
             return e(n, "usage: map {host} {name} { … }".into());
         }
         let groups = Regex::new(r"\$\{(\w+)\}|\$(\d+)").expect("a constant");
-        for c in n.children() {
+        for c in n.children().iter().filter(|c| !any_case(c)) {
             if c.args.len() > to.len() || c.args.is_empty() || c.block.is_some() {
                 let s = if to.len() == 1 { "" } else { "s" };
                 return e(c, format!("'{}' needs {} value{s}", c.name, to.len()));
@@ -101,24 +112,31 @@ impl Map {
                 m.patterns.push((re, row));
             } else if c.name == "default" {
                 m.default = row;
-            } else if m.exact.insert(c.name.clone(), row).is_some() {
+            } else if m.exact.insert(m.key(&c.name).into_owned(), row).is_some() {
                 return e(c, format!("'{}' is there twice", c.name));
             }
         }
         Ok(m)
     }
 
-    fn row(&self, v: &str, ctx: &mut Ctx) -> &[Option<Template>] {
-        if let Some(r) = self.exact.get(v) {
+    fn key<'a>(&self, v: &'a str) -> Cow<'a, str> {
+        match self.any_case {
+            true => v.to_lowercase().into(),
+            false => v.into(),
+        }
+    }
+
+    fn row(&self, v: &str, own: bool, ctx: &mut Ctx) -> &[Option<Template>] {
+        if let Some(r) = self.exact.get(&*self.key(v)) {
             return r;
         }
         for (re, row) in &self.patterns {
             let Some(caps) = re.captures(v) else { continue };
             for (i, name) in re.capture_names().enumerate() {
                 let text = caps.get(i).map_or("", |m| m.as_str());
-                ctx.vars.insert(format!("re.{i}"), text.into());
+                ctx.set_var(&format!("re.{i}"), text.into(), own);
                 if let Some(name) = name {
-                    ctx.vars.insert(format!("re.{name}"), text.into());
+                    ctx.set_var(&format!("re.{name}"), text.into(), own);
                 }
             }
             return row;
@@ -135,11 +153,12 @@ impl Handler for Map {
         next: Next<'a>,
     ) -> BoxFut<'a, HandlerResult> {
         let v = self.from.render(&req, ctx);
-        let row = self.row(&v, ctx);
+        let from = self.from.personal(ctx);
+        let row = self.row(&v, from, ctx);
         for (i, k) in self.to.iter().enumerate() {
             let t = row[i].as_ref().or(self.default[i].as_ref());
             let v = t.map_or(String::new(), |t| t.render(&req, ctx));
-            let own = self.from.personal() || t.is_some_and(Template::personal);
+            let own = from || t.is_some_and(|t| t.personal(ctx));
             ctx.set_var(k, v, own);
         }
         next.run(req, ctx)
@@ -159,7 +178,17 @@ impl Chosen {
             let k = name(a)?;
             Some((i, k.to_string(), placeholder::declared(k)?))
         }) else {
-            return Ok(None);
+            let part = |a: &&String| {
+                let t = Template::parse(a);
+                t.names().any(|n| placeholder::declared(n).is_some())
+            };
+            return match n.args.iter().find(part) {
+                Some(a) => Err(format!(
+                    "{}: '{a}' is more than a name from a `map`. Write the whole address, with its port, into the `map`",
+                    n.loc()
+                )),
+                None => Ok(None),
+            };
         };
         let mut out: HashMap<String, SharedHandler> = HashMap::new();
         for v in all {
@@ -173,8 +202,7 @@ impl Chosen {
                 ));
             }
             let mut one = n.clone();
-            let to = v.split_whitespace().map(str::to_string);
-            one.args.splice(at..=at, to);
+            one.args[at] = v.clone();
             let p = crate::proxy::ReverseProxy::build(&one, b)?;
             out.insert(v, Arc::new(p));
         }

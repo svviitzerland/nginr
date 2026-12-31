@@ -8,11 +8,13 @@
 //! }
 //! ```
 //!
-//! Only in text such as HTML, CSS, JavaScript and JSON. With plain words a page passes
+//! With `any_case` in the block large and small letters are the same, and
+//! `types=text/html,text/css` names the kinds of pages, else it is all text: HTML, CSS,
+//! JavaScript, JSON and so on. With plain words a page passes
 //! through while it is changed. An expression needs the whole page, so up to 16 MB are
 //! collected, and a longer one goes on as it is.
 
-use super::encode::compressible;
+use super::encode::{compressible, kind};
 use crate::config::parser::Node;
 use crate::http::placeholder::Template;
 use crate::http::{
@@ -22,7 +24,7 @@ use aho_corasick::{AhoCorasick, MatchKind};
 use bytes::{Bytes, BytesMut};
 use http::{HeaderValue, Method, StatusCode, header};
 use http_body_util::{BodyExt, StreamBody};
-use regex::bytes::Regex;
+use regex::bytes::{Regex, RegexBuilder};
 use std::sync::Arc;
 
 const MAX: usize = 16 << 20;
@@ -32,6 +34,10 @@ pub struct Replace {
     with: Vec<Template>,
     list: Arc<Vec<String>>,
     patterns: Vec<(Regex, Template)>,
+    any_case: bool,
+    types: Vec<String>,
+    /// The new text can be another one the next time, for the same address.
+    varies: bool,
 }
 
 impl Replace {
@@ -43,13 +49,23 @@ impl Replace {
         if !n.args.is_empty() {
             rows.push((n, n.args.iter().collect()));
         }
+        let (mut any_case, mut types) = (false, Vec::new());
         for c in n.children() {
+            if c.args.is_empty() && c.name == "any_case" {
+                any_case = true;
+                continue;
+            }
+            if let (true, Some(t)) = (c.args.is_empty(), c.name.strip_prefix("types=")) {
+                types.extend(t.split(',').map(kind));
+                continue;
+            }
             rows.push((c, std::iter::once(&c.name).chain(&c.args).collect()));
         }
         for (n, row) in rows {
             match row.as_slice() {
                 [re, p, t] if *re == "re" => {
-                    let re = Regex::new(p).map_err(|e| format!("{}: bad regex: {e}", n.loc()))?;
+                    let re = RegexBuilder::new(p).case_insensitive(any_case).build();
+                    let re = re.map_err(|e| format!("{}: bad regex: {e}", n.loc()))?;
                     patterns.push((re, Template::parse(t)));
                 }
                 [w, t] if !w.is_empty() => {
@@ -70,13 +86,18 @@ impl Replace {
         let list = Arc::new(words);
         let words = AhoCorasick::builder()
             .match_kind(MatchKind::LeftmostLongest)
+            .ascii_case_insensitive(any_case)
             .build(list.iter())
             .map_err(|e| format!("{}: {e}", n.loc()))?;
+        let varies = |t: &Template| !t.by_address();
         Ok(Replace {
             words,
+            varies: with.iter().any(varies) || patterns.iter().any(|(_, t)| varies(t)),
             with,
             list,
             patterns,
+            any_case,
+            types,
         })
     }
 }
@@ -86,6 +107,7 @@ struct Pass {
     words: AhoCorasick,
     list: Arc<Vec<String>>,
     with: Vec<String>,
+    any_case: bool,
     /// What could be the start of a word that goes on in the next piece.
     held: BytesMut,
 }
@@ -99,7 +121,14 @@ impl Pass {
         let longest = self.list.iter().map(String::len).max().unwrap_or(0);
         let part = |i: &usize| {
             let tail = &self.held[*i..];
-            let goes_on = |w: &String| w.len() > tail.len() && w.as_bytes().starts_with(tail);
+            let goes_on = |w: &String| {
+                let start = w.as_bytes().get(..tail.len());
+                w.len() > tail.len()
+                    && start.is_some_and(|s| match self.any_case {
+                        true => s.eq_ignore_ascii_case(tail),
+                        false => s == tail,
+                    })
+            };
             self.list.iter().any(goes_on)
         };
         let sure = match end {
@@ -164,7 +193,7 @@ async fn gather(mut body: Body) -> Result<(BytesMut, Option<Body>), BoxError> {
     Ok((out, None))
 }
 
-fn is_text(r: &Resp) -> bool {
+fn is_text(r: &Resp, types: &[String]) -> bool {
     let h = r.headers();
     let ct = h.get(header::CONTENT_TYPE).and_then(|v| v.to_str().ok());
     let plain = h
@@ -178,10 +207,17 @@ fn is_text(r: &Resp) -> bool {
     ]
     .contains(&r.status());
     let text = |ct: &str| {
-        compressible(ct)
-            && !["font/", "image/x-", "application/wasm"]
-                .iter()
-                .any(|p| ct.starts_with(p))
+        let ct = kind(ct);
+        if !types.is_empty() {
+            return types.iter().any(|t| *t == ct || t == "*");
+        }
+        let bytes = [
+            "font/",
+            "image/x-",
+            "application/wasm",
+            "application/vnd.ms-fontobject",
+        ];
+        compressible(&ct) && !bytes.iter().any(|p| ct.starts_with(p))
     };
     whole && plain && ct.is_some_and(text)
 }
@@ -197,6 +233,12 @@ impl Handler for Replace {
         for h in [header::ACCEPT_ENCODING, header::RANGE, header::IF_RANGE] {
             req.headers_mut().remove(h);
         }
+        // the page below may be the same while the text put into it is not
+        if self.varies {
+            for h in [header::IF_NONE_MATCH, header::IF_MODIFIED_SINCE] {
+                req.headers_mut().remove(h);
+            }
+        }
         let with: Vec<String> = self.with.iter().map(|t| t.render(&req, ctx)).collect();
         let patterns: Vec<String> = (self.patterns.iter())
             .map(|(_, t)| t.render(&req, ctx))
@@ -204,7 +246,7 @@ impl Handler for Replace {
         let head = req.method() == Method::HEAD;
         Box::pin(async move {
             let r = next.run(req, ctx).await?;
-            if !is_text(&r) {
+            if !is_text(&r, &self.types) {
                 return Ok(r);
             }
             let (mut parts, body) = r.into_parts();
@@ -213,6 +255,10 @@ impl Handler for Replace {
             h.remove(header::ACCEPT_RANGES);
             h.remove("content-md5");
             h.remove("digest");
+            if self.varies {
+                h.remove(header::ETAG);
+                h.remove(header::LAST_MODIFIED);
+            }
             if let Some(e) = h.get(header::ETAG).and_then(|v| v.to_str().ok())
                 && !e.starts_with("W/")
                 && let Ok(weak) = HeaderValue::from_str(&format!("W/{e}"))
@@ -226,6 +272,7 @@ impl Handler for Replace {
                 words: self.words.clone(),
                 list: self.list.clone(),
                 with,
+                any_case: self.any_case,
                 held: BytesMut::new(),
             };
             let events = (parts.headers.get(header::CONTENT_TYPE))
@@ -283,6 +330,7 @@ mod tests {
                     .unwrap(),
                 with: with.map(str::to_string).to_vec(),
                 list: Arc::new(words.map(str::to_string).to_vec()),
+                any_case: false,
                 held: BytesMut::new(),
             };
             let mut out = Vec::new();

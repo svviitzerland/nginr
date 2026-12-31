@@ -187,6 +187,9 @@ impl MatcherSet {
                 (Cond::RemoteIp(a), Cond::RemoteIp(b)) | (Cond::ClientIp(a), Cond::ClientIp(b)) => {
                     return a.extend(b.iter().cloned());
                 }
+                (Cond::Vars(n, a), Cond::Vars(m, b)) if n == m => {
+                    return a.extend(b.iter().cloned());
+                }
                 (Cond::Header(n, a), Cond::Header(m, b))
                     if n == m && !a.is_empty() && !b.is_empty() =>
                 {
@@ -462,20 +465,25 @@ fn keep(
     names: &[String],
     re: &Regex,
     caps: &regex::Captures,
+    own: bool,
     text: impl Fn(&str) -> String,
 ) {
+    let mut set = |k: String, v: String| match own {
+        true => ctx.set_var(&k, v, true),
+        false => drop(ctx.vars.insert(k, v)),
+    };
     for n in names {
         for (i, m) in caps.iter().enumerate() {
             if let Some(m) = m {
                 let v = text(m.as_str());
                 // `{re.1}` is short for the last expression that fitted
-                ctx.vars.insert(format!("re.{i}"), v.clone());
-                ctx.vars.insert(format!("re.{n}.{i}"), v);
+                set(format!("re.{i}"), v.clone());
+                set(format!("re.{n}.{i}"), v);
             }
         }
         for group in re.capture_names().flatten() {
             if let Some(m) = caps.name(group) {
-                ctx.vars.insert(format!("re.{n}.{group}"), text(m.as_str()));
+                set(format!("re.{n}.{group}"), text(m.as_str()));
             }
         }
     }
@@ -514,7 +522,7 @@ fn cond_matches(c: &Cond, req: &Req, ctx: &mut Ctx) -> bool {
                     .replace('+', "%2B")
                     .replace('=', "%3D")
             };
-            keep(ctx, cap, re, &caps, text);
+            keep(ctx, cap, re, &caps, false, text);
             true
         }
         Cond::Host(hs) => {
@@ -546,7 +554,7 @@ fn cond_matches(c: &Cond, req: &Req, ctx: &mut Ctx) -> bool {
             for v in req.headers().get_all(h) {
                 let v = String::from_utf8_lossy(v.as_bytes());
                 if let Some(caps) = re.captures(&v) {
-                    keep(ctx, names, re, &caps, str::to_string);
+                    keep(ctx, names, re, &caps, true, str::to_string);
                     ctx.private = true;
                     return true;
                 }
@@ -562,7 +570,8 @@ fn cond_matches(c: &Cond, req: &Req, ctx: &mut Ctx) -> bool {
             let Some(caps) = re.captures(&v) else {
                 return false;
             };
-            keep(ctx, names, re, &caps, str::to_string);
+            let own = ctx.is_own(k);
+            keep(ctx, names, re, &caps, own, str::to_string);
             true
         }
         Cond::Query(kvs) => {

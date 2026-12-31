@@ -170,7 +170,9 @@ impl CertStore {
         self.certs.rcu(|cur| {
             let mut c = (**cur).clone();
             names.iter().for_each(|n| c.insert(n, &ck));
-            if strange {
+            // unless the config has made this name the default one
+            let chosen = |(d, _): &(String, _)| names.iter().any(|n| n.eq_ignore_ascii_case(d));
+            if strange && !cur.default.as_ref().is_some_and(chosen) {
                 c.default = cur.default.clone();
             }
             c

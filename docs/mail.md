@@ -107,7 +107,7 @@ Several names can share a site, as in `mail/mail.example.com mail/imap.example.c
 ## Security
 
 - No password is taken before the connection is encrypted
-- After 3 wrong logins the connection ends, and after 20 in ten minutes the address is shut out for ten minutes. `nginr bans` shows them
+- After 3 wrong logins the connection ends, and after 20 in ten minutes the address is shut out for ten minutes. `curl localhost:2019/bans` shows them
 - Bans are shared with websites that use `ban`
 - A name or password with a line break in it is refused, so no command can hide in one
 

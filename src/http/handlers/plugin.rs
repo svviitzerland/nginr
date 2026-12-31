@@ -262,19 +262,20 @@ impl Handler for PluginH {
         let input = describe(&req, ctx, &self.trusted);
         Box::pin(async move {
             let seen = self.after.as_ref().map(|b| (b, input.clone()));
-            if self.before {
-                let v = match self.pool.ask("request", input).await {
-                    Ok(v) => v,
-                    Err(e) => return Ok(self.failed(&e)),
-                };
-                if v.get("status").is_some() {
-                    return Ok(answer(&v).unwrap_or_else(|e| self.odd(&e)));
-                }
-                if let Err(e) = change(&mut req, &v) {
-                    return Ok(self.odd(&e));
-                }
-            }
-            let r = next.run(req, ctx).await?;
+            let own = match self.before {
+                false => None,
+                true => match self.pool.ask("request", input).await {
+                    Err(e) => Some(self.failed(&e)),
+                    Ok(v) if v.get("status").is_some() => {
+                        Some(answer(&v).unwrap_or_else(|e| self.odd(&e)))
+                    }
+                    Ok(v) => change(&mut req, &v).err().map(|e| self.odd(&e)),
+                },
+            };
+            let r = match own {
+                Some(r) => r,
+                None => next.run(req, ctx).await?,
+            };
             if let Some((b, input)) = seen {
                 self.report(b, input, &r);
             }
