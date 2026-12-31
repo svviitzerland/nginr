@@ -136,8 +136,27 @@ fn in_order(items: Vec<&Node>) -> Vec<&Node> {
         (on.collect(), user)
     };
     let waits: Vec<_> = (0..items.len()).map(waits).collect();
+    // what each one waits for, also by way of others
+    let far = |i: usize| {
+        let (mut seen, mut todo) = (vec![false; items.len()], vec![i]);
+        while let Some(i) = todo.pop() {
+            for j in &waits[i].0 {
+                if !std::mem::replace(&mut seen[*j], true) {
+                    todo.push(*j);
+                }
+            }
+        }
+        seen
+    };
+    let far: Vec<_> = (0..items.len()).map(far).collect();
+    // Of two `vars` for the same name the last one counts, so they stay together. Unless one
+    // is needed for the other.
+    let pair = |i: usize, j: usize| {
+        let vars = i != j && items[i].name == "vars" && items[j].name == "vars";
+        vars && !far[i][j] && !far[j][i] && sets[i].iter().any(|n| sets[j].contains(n))
+    };
     // one more round for each that waits for one that waits
-    for _ in 0..items.len() {
+    for _ in 0..2 * items.len() {
         let before = at.clone();
         for (i, (on, user)) in waits.iter().enumerate() {
             let map = items[i].name == "map";
@@ -149,19 +168,15 @@ fn in_order(items: Vec<&Node>) -> Vec<&Node> {
                 let o = o + (items[*j].name == "vars") as usize;
                 at[i] = at[i].max((o, !map));
             }
+            for j in (0..items.len()).filter(|j| pair(i, *j)) {
+                at[i] = at[i].max(at[j]);
+            }
         }
         if at == before {
             break;
         }
     }
     let mut all: Vec<_> = at.into_iter().zip(items).collect();
-    // The last `root` counts, so once one has to wait the others run again next to it. They
-    // also stay where they are, for `try_files`.
-    let roots: Vec<_> = (all.iter().filter(|(_, n)| n.name == "root").copied()).collect();
-    if let Some(last) = roots.iter().map(|(o, _)| *o).max() {
-        let early = roots.iter().filter(|(o, _)| *o < last);
-        all.extend(early.map(|(_, n)| (last, *n)));
-    }
     all.sort_by_key(|(o, _)| *o); // stable: keeps relative order
     all.into_iter().map(|(_, n)| n).collect()
 }
@@ -335,6 +350,8 @@ pub fn compile_block(nodes: &[Node], b: &mut BuildCtx, sorted: bool) -> Result<V
         .iter()
         .filter(|n| !n.name.starts_with('@') && !SITE_LEVEL.contains(&n.name.as_str()))
         .collect();
+    let is_root = |n: &Node| n.name == "root";
+    let mut roots: Vec<&Node> = Vec::new();
     if sorted {
         for n in &items {
             if order_of(n) == 2 * ORDER.len() && !crate::http::handlers::is_known(&n.name) {
@@ -342,9 +359,19 @@ pub fn compile_block(nodes: &[Node], b: &mut BuildCtx, sorted: bool) -> Result<V
                 return Err(crate::http::handlers::unknown(n));
             }
         }
+        roots = items.iter().copied().filter(|n| is_root(n)).collect();
         items = in_order(items);
+        // only those that are apart have to know their place
+        let first = items.iter().position(|n| is_root(n)).unwrap_or(0);
+        if (items[first..].iter().take(roots.len())).all(|n| is_root(n)) {
+            roots.clear();
+        } else {
+            first_that_fits(&mut roots, b);
+            b.roots += 1;
+        }
         first_that_fits(&mut items, b);
     }
+    let block = b.roots;
 
     let mut out = Vec::new();
     let mut i = 0;
@@ -457,6 +484,8 @@ pub fn compile_block(nodes: &[Node], b: &mut BuildCtx, sorted: bool) -> Result<V
                 }
                 _ => {
                     let (m, rest) = take_matcher(n, b)?;
+                    let at = roots.iter().position(|r| std::ptr::eq(*r, n));
+                    b.root_at = at.map(|i| (block, i as u32));
                     let h = crate::http::handlers::build(&rest, b)?;
                     if n.name == "plugin" && m.is_some() {
                         let own = crate::plugins::paths(&rest)?;
@@ -500,6 +529,7 @@ impl Handler for Subroute {
         ctx: &'a mut Ctx,
         next: Next<'a>,
     ) -> BoxFut<'a, HandlerResult> {
+        let by = ctx.by_visitor();
         Box::pin(async move {
             if let Some(pre) = &self.strip_prefix {
                 strip_path_prefix(&mut req, pre);
@@ -508,9 +538,13 @@ impl Handler for Subroute {
             let sub = Next {
                 chain: &self.entries,
                 parent: Some(&parent),
+                by,
             };
             sub.run(req, ctx).await
         })
+    }
+    fn skipped(&self, ctx: &mut Ctx) {
+        ctx.about().chosen_by = true;
     }
 }
 
@@ -520,6 +554,7 @@ impl Subroute {
         let all = Next {
             chain: entries,
             parent: None,
+            by: false,
         };
         all.run(req, ctx).await
     }
@@ -596,15 +631,30 @@ impl HandleGroup {
 impl Handler for HandleGroup {
     fn handle<'a>(
         &'a self,
-        req: Req,
+        mut req: Req,
         ctx: &'a mut Ctx,
         next: Next<'a>,
     ) -> BoxFut<'a, HandlerResult> {
         Box::pin(async move {
+            // not to be in one block is a choice too
+            let mut by = false;
             for (m, sub) in &self.arms {
-                if m.as_ref().is_none_or(|m| m.matches(&req, ctx)) {
-                    return sub.handle(req, ctx, next).await;
+                let fits = ctx.asks(m.as_ref(), &req);
+                by |= ctx.by_visitor();
+                if fits {
+                    let next = Next {
+                        chain: &sub.entries,
+                        parent: Some(&next),
+                        by,
+                    };
+                    if let Some(pre) = &sub.strip_prefix {
+                        strip_path_prefix(&mut req, pre);
+                    }
+                    return next.run(req, ctx).await;
                 }
+            }
+            if by {
+                ctx.about().chosen_by = true;
             }
             next.run(req, ctx).await
         })
@@ -762,6 +812,7 @@ impl Handler for LocationGroup {
                 if !outer {
                     return self.blocks[i].handle(req, ctx, next).await;
                 }
+                ctx.asks(None, &req);
                 let (root, decided) = (ctx.root.clone(), ctx.decided);
                 ctx.location = Some((self.pick.clone(), i));
                 let r = self.blocks[i].handle(req, ctx, next).await;

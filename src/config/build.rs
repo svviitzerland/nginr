@@ -420,6 +420,9 @@ pub struct BuildCtx {
     /// Every upstream there is.
     pub ups: Vec<Arc<crate::proxy::upstream::UpstreamState>>,
     pub names_set: crate::http::handlers::headers::Names,
+    /// For the next `root`, see there. And how many blocks have some that are apart.
+    pub root_at: Option<(u32, u32)>,
+    pub roots: u32,
 }
 
 impl BuildCtx {
@@ -438,6 +441,8 @@ impl BuildCtx {
             resolve: Default::default(),
             ups: vec![],
             names_set: Default::default(),
+            root_at: None,
+            roots: 0,
         }
     }
     /// Start with a site: who it is, and all its directives.
@@ -1363,8 +1368,9 @@ pub fn build(mut doc: Document, source: String) -> Result<Runtime, String> {
             .map(|(p, _)| format!("h3=\":{p}\"; ma=86400"))
             .collect();
         let mut directives = std::borrow::Cow::Borrowed(&site.directives);
-        // a certificate of the client is only asked for over TCP
-        if global.h3 && !ports.is_empty() && client_auth.is_none() {
+        // A certificate of the client is only asked for over TCP, and one on demand is only
+        // ordered, renewed and read from the disk there
+        if global.h3 && !ports.is_empty() && client_auth.is_none() && !on_demand {
             // The last `header` acts first, so that one of the site can change or remove it.
             directives.to_mut().push(Node {
                 name: "header".into(),
@@ -1553,6 +1559,7 @@ impl crate::http::Handler for SharedRoute {
             let n = crate::http::Next {
                 chain: &self.0,
                 parent: Some(&parent),
+                by: false,
             };
             n.run(req, ctx).await
         })

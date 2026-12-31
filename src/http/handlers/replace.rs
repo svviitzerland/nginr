@@ -276,7 +276,8 @@ impl Handler for Replace {
                 held: BytesMut::new(),
             };
             let events = (parts.headers.get(header::CONTENT_TYPE))
-                .is_some_and(|v| v.as_bytes().starts_with(b"text/event-stream"));
+                .and_then(|v| v.to_str().ok())
+                .is_some_and(|v| kind(v) == "text/event-stream");
             if self.patterns.is_empty() || events {
                 return Ok(Resp::from_parts(parts, stream(body, pass)));
             }

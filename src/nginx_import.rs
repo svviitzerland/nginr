@@ -351,6 +351,12 @@ struct Ctx {
     sni: HashMap<String, Vec<(String, String)>>,
     /// The other `map` blocks of `http`, by the variable they set.
     maps: HashMap<String, Dir>,
+    /// Those that can not be the same here.
+    no_maps: BTreeSet<String>,
+    /// What the server at hand has a `set` for that is still there after `fill`.
+    sets: BTreeSet<String>,
+    /// `no_maps` and what the server at hand makes of them.
+    lost: BTreeSet<String>,
     /// Those the server at hand asks for, and whether as the address of an app and how.
     used: Vec<(String, Option<App>)>,
     zones: HashMap<String, String>,
@@ -692,13 +698,8 @@ fn map_lines(ctx: &mut Ctx, name: &str, app: Option<&App>) -> Vec<String> {
                 };
                 match regex::Regex::new(&re) {
                     Ok(x) => (format!("~{re}"), Some(x), (3, std::cmp::Reverse(0))),
-                    Err(_) => {
-                        ctx.warn(format!(
-                            "line {}: the expression {k} of a `map` can not be used, left out",
-                            r.line
-                        ));
-                        continue;
-                    }
+                    // see `drop_maps`
+                    Err(_) => continue,
                 }
             }
             _ if hosts && !own && k.starts_with('.') => {
@@ -1210,6 +1211,83 @@ fn collect_map(ctx: &mut Ctx, d: &Dir) {
     }
 }
 
+/// Takes out each `map` with a row that can not be the same here, and those that ask it. With
+/// that row left out an `if` that keeps visitors away would let them in.
+fn drop_maps(ctx: &mut Ctx) {
+    let asks = |d: &Dir, no: &BTreeSet<String>| {
+        let rows = d.block.iter().flatten().filter_map(|r| r.args.first());
+        let mut texts = d.args.first().into_iter().chain(rows);
+        texts.any(|t| uses(t, no))
+    };
+    loop {
+        let bad = ctx.maps.iter().find_map(|(name, d)| {
+            let row = d.block.iter().flatten().find(|r| {
+                let re = r.name.strip_prefix('~');
+                let re = re.map(|p| p.strip_prefix('*').unwrap_or(p));
+                // a value of `-` means none here
+                re.is_some_and(|p| regex::Regex::new(p).is_err()) || r.args == ["-"]
+            });
+            let why = match row {
+                Some(r) => (r.line, format!("`{}`", render(r))),
+                None if asks(d, &ctx.no_maps) => (d.line, "another `map`".into()),
+                None => return None,
+            };
+            Some((name.clone(), why))
+        });
+        let Some((name, (line, why))) = bad else {
+            return;
+        };
+        ctx.maps.remove(&name);
+        ctx.warn(format!(
+            "line {line}: the `map` for ${name} is left out, because {why} in it can not be converted"
+        ));
+        ctx.no_maps.insert(name);
+    }
+}
+
+/// Whether a text has one of these variables in it.
+fn uses(text: &str, names: &BTreeSet<String>) -> bool {
+    let mut all = VAR.captures_iter(text);
+    all.any(|c| (c.get(1).or(c.get(2))).is_some_and(|m| names.contains(m.as_str())))
+}
+
+fn leads(d: &Dir) -> bool {
+    let mut all = d.block.iter().flatten();
+    all.any(|d| matches!(d.name.as_str(), "return" | "rewrite" | "set") || leads(d))
+}
+
+/// The variables that a `set` gives a value from one of `lost`.
+fn lose(dirs: &[Dir], lost: &mut BTreeSet<String>) {
+    for d in dirs {
+        let mut args = d.args.iter();
+        let from = args.any(|a| uses(a, lost));
+        if let ("set", Some(n), true) = (d.name.as_str(), d.args.first(), from) {
+            lost.insert(n.trim_start_matches('$').to_string());
+        }
+        let inner = d.block.as_deref().unwrap_or(&[]);
+        if d.name == "if" && from {
+            set_names(inner, lost);
+        }
+        lose(inner, lost);
+    }
+}
+
+/// The variables of each `set` in here.
+fn set_names(dirs: &[Dir], out: &mut BTreeSet<String>) {
+    for d in dirs {
+        if let ("set", Some(n)) = (d.name.as_str(), d.args.first()) {
+            out.insert(n.trim_start_matches('$').to_string());
+        }
+        set_names(d.block.as_deref().unwrap_or(&[]), out);
+    }
+}
+
+/// Whether there is a `rewrite` anywhere in here.
+fn rewrites(dirs: &[Dir]) -> bool {
+    let mut all = dirs.iter();
+    all.any(|d| d.name == "rewrite" || d.block.as_deref().is_some_and(rewrites))
+}
+
 fn collect_zone(ctx: &mut Ctx, d: &Dir) {
     let key = d.args.first().map(String::as_str).unwrap_or("");
     if key != "$binary_remote_addr" && key != "$remote_addr" {
@@ -1667,10 +1745,21 @@ fn http_server(ctx: &mut Ctx, own: &[Dir], inherited: &[Dir]) -> Option<String> 
         }
     }
     ctx.used.clear();
+    ctx.sets.clear();
+    set_names(&dirs, &mut ctx.sets);
+    ctx.lost = ctx.no_maps.clone();
+    lose(&dirs, &mut ctx.lost);
     emit_block(ctx, &dirs, &inh, None, 1, &mut body);
     let files = accel(ctx, &dirs);
     body.splice(0..0, files);
     let maps = all_maps(ctx);
+    let by_path = |l: &String| l.trim_start().starts_with("map ") && l.contains("{path}");
+    if maps.iter().any(by_path) && rewrites(&dirs) {
+        ctx.warn(format!(
+            "line {}: a `map` of $uri sees the path as it was before any `rewrite` here, in nginx it can be the one after it",
+            dirs.first().map_or(0, |d| d.line)
+        ));
+    }
     body.splice(0..0, maps);
     let mut all = addresses(&listens, &names);
     all.extend(all_names);
@@ -2232,7 +2321,12 @@ fn emit_block(
             "if" if emit_if(ctx, d, n, first, out) => {}
             "if" => {
                 // it lets in only those that show something
-                close |= keeps_out(d) && d.args.iter().any(|a| a.starts_with('!'));
+                let lost =
+                    |a: &String| a.starts_with('!') || uses(a, &ctx.sets) || uses(a, &ctx.lost);
+                close |= keeps_out(d) && d.args.iter().any(lost);
+                // it may have led away from here
+                let mut args = d.args.iter();
+                close |= leads(d) && args.any(|a| uses(a, &ctx.lost));
                 ctx.warn(format!(
                     "line {}: `if` blocks are not supported; emitted as a comment",
                     d.line
@@ -3324,6 +3418,7 @@ pub fn convert_in(src: &str, base: Option<&Path>) -> Result<Converted, String> {
             _ => {}
         }
     }
+    drop_maps(&mut ctx);
     let mut n = 0;
     for d in &dirs {
         let all: Vec<&Dir> = match d.name.as_str() {
@@ -4455,6 +4550,53 @@ mod tests {
         at("reverse_proxy {b_app_3000}");
         at("reverse_proxy {b_app_tls}");
         at("x.com https://10.0.0.3");
+    }
+
+    #[test]
+    fn a_map_that_can_not_be_the_same() {
+        for map in [
+            "map $uri $bad { ~^/private/(?!public) 1; default 0; }",
+            "map $host $bad { known.test 0; default -; }",
+            "map $uri $x { ~(?!a) 1; } map $x $bad { 1 1; default 0; }",
+        ] {
+            let c = conv(&format!(
+                "http {{ {map} server {{ listen 81; if ($bad) {{ return 403; }} location / {{ proxy_pass http://a:80; }} }} }}"
+            ));
+            let t = &c.nginrfile;
+            assert!(t.contains("\n\tdeny all"), "{t}");
+            assert!(!t.contains("map {"), "{t}");
+            assert!(
+                c.warnings.iter().any(|w| w.contains("$bad is left out")),
+                "{:?}",
+                c.warnings
+            );
+        }
+        for how in [
+            "if ($bad) { return 302 /login; }",
+            "if ($bad) { rewrite ^ /denied last; }",
+            "set $b $bad; if ($b) { return 403; }",
+            "set $b $bad; if ($b) { return 302 /login; }",
+            "set $b 0; if ($bad) { set $b 1; } if ($b) { return 403; }",
+        ] {
+            let c = conv(&format!(
+                "http {{ map $uri $bad {{ ~(?!a) 1; default 0; }} server {{ listen 81; {how} location / {{ proxy_pass http://a:80; }} }} }}"
+            ));
+            assert!(
+                c.nginrfile.contains("\n\tdeny all"),
+                "{how}\n{}",
+                c.nginrfile
+            );
+        }
+        let c = conv(
+            "http { map $uri $b { /new new:80; default old:80; } server { listen 81; rewrite ^/old$ /new break; location / { proxy_pass http://$b; } } }",
+        );
+        assert!(
+            c.warnings
+                .iter()
+                .any(|w| w.contains("before any `rewrite`")),
+            "{:?}",
+            c.warnings
+        );
     }
 
     #[test]

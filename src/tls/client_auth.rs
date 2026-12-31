@@ -51,7 +51,7 @@ struct Cert {
 }
 
 /// What placeholders can ask for.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub enum Field {
     Subject,
     Issuer,

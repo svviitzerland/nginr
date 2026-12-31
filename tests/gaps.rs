@@ -186,6 +186,72 @@ async fn a_map_and_what_is_around_it() {
 		vars a 1
 		respond \"{{b}}\"
 	}}
+	handle /last {{
+		map {{path}} {{b}} {{
+			default mapped
+		}}
+		vars a {{b}}
+		vars a final
+		respond \"{{vars.a}}\"
+	}}
+	handle /two {{
+		vars sub one
+		root * /nowhere
+		root * {0}/{{vars.sub}}
+		rewrite * /a.txt
+		file_server
+	}}
+	handle /nested {{
+		vars who {{header.X-Who}}
+		cache {{
+			ttl 1m
+			key {{path}}{{vars.who}}
+		}}
+		handle {{
+			cache {{
+				ttl 1m
+			}}
+			@ann vars who ann
+			respond @ann \"secret\"
+			respond \"open\"
+		}}
+	}}
+	handle /folder/* {{
+		map {{header.X-Who}} {{folder}} {{
+			bob two
+			default one
+		}}
+		root * {0}/{{folder}}
+		cache {{
+			ttl 1m
+		}}
+		uri strip_prefix /folder
+		file_server
+	}}
+	handle /tier {{
+		@beta header X-Who bob
+		vars tier std
+		vars @beta tier beta
+		request_header X-Tier {{vars.tier}}
+		cache {{
+			ttl 1m
+		}}
+		respond \"{{header.X-Tier}}\"
+	}}
+	handle /gold/* {{
+		map {{user}} {{role}} {{
+			default nobody
+		}}
+		basic_auth {{
+			ann {hash}
+		}}
+		@g header X-Gold 1
+		root * /nowhere
+		root /gold/* {0}/one
+		root @g {0}/{{role}}
+		uri strip_prefix /gold
+		file_server
+	}}
 	handle /later {{
 		map {{vars.a}} {{b}} {{
 			1 yes
@@ -242,6 +308,26 @@ async fn a_map_and_what_is_around_it() {
     assert_eq!(body(&r), "gold", "{r}");
     assert_eq!(body(&get(port, "/set", "").await), "yes");
     assert_eq!(body(&get(port, "/later", "").await), "yes");
+    assert_eq!(body(&get(port, "/last", "").await), "final");
+    assert_eq!(body(&get(port, "/two", "").await), "file one");
+    std::fs::create_dir_all(dir.path().join("two")).unwrap();
+    std::fs::write(dir.path().join("two/a.txt"), "file two").unwrap();
+    for (path, bob, ann) in [
+        ("/folder/a.txt", "file two", "file one"),
+        ("/tier", "beta", "std"),
+    ] {
+        for (who, want) in [("ann", ann), ("bob", bob), ("ann", ann)] {
+            let r = get(port, path, &format!("X-Who: {who}\r\n")).await;
+            assert_eq!(body(&r), want, "{r}");
+        }
+    }
+    let ann = "Authorization: Basic YW5uOnB3\r\n";
+    assert_eq!(body(&get(port, "/gold/a.txt", ann).await), "file one");
+    // the key of the outer cache says nothing about the inner one
+    for (who, want) in [("ann", "secret"), ("bob", "open"), ("ann", "secret")] {
+        let r = get(port, "/nested", &format!("X-Who: {who}\r\n")).await;
+        assert_eq!(body(&r), want, "{r}");
+    }
     // a folder for each user takes nothing from the others
     assert_eq!(body(&get(port, "/f.txt", "").await), "f");
     assert_eq!(body(&get(port, "/none", "").await), "index");
@@ -622,4 +708,128 @@ async fn python_apps() {
         r.contains(":CONTENT_LENGTH|0|") && r.contains("|PATH_INFO|/y|"),
         "{r}"
     );
+}
+
+/// What was chosen for one visitor before a `cache` is not for the next one.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_cache_after_a_choice() {
+    let dir = tempfile::tempdir().unwrap();
+    for n in ["a", "b"] {
+        std::fs::create_dir(dir.path().join(n)).unwrap();
+        std::fs::write(dir.path().join(n).join("f"), n).unwrap();
+    }
+    let d = dir.path().display();
+    let end = "cache {\n ttl 1m\n }\n file_server";
+    let text = |t: &str| format!("cache {{\n ttl 1m\n }}\n respond \"{t}\"");
+    // with the field the first is right, without it the second
+    let all = [
+        (format!("root * {d}/b\n root @in {d}/a\n {end}"), "a", "b"),
+        (format!("root * {d}/a\n root @out {d}/b\n {end}"), "a", "b"),
+        (
+            format!("vars t a\n vars @out t b\n {}", text("{vars.t}")),
+            "a",
+            "b",
+        ),
+        (format!("vars @out t b\n {}", text("{vars.t}.")), ".", "b."),
+        (
+            format!(
+                "map @in {{path}} {{l}} {{\n default a\n }}\n {}",
+                text("{l}.")
+            ),
+            "a.",
+            ".",
+        ),
+        (
+            format!("request_header @in X-T a\n {}", text("{header.X-T}.")),
+            "a.",
+            ".",
+        ),
+        (
+            format!("request_header @out X-T b\n {}", text("{header.X-T}.")),
+            ".",
+            "b.",
+        ),
+        (
+            format!("root * {d}/b\n route {{\n route @in {{\n root * {d}/a\n }}\n {end}\n }}"),
+            "a",
+            "b",
+        ),
+        (
+            format!("root * {d}/a\n route {{\n route @out {{\n root * {d}/b\n }}\n {end}\n }}"),
+            "a",
+            "b",
+        ),
+        (
+            format!("root * {d}/b\n route {{\n handle @in {{\n root * {d}/a\n }}\n {end}\n }}"),
+            "a",
+            "b",
+        ),
+        (
+            format!(
+                "root * {d}/b\n root @in {d}/a\n cache {{\n ttl 1m\n key {{path}}{{header.Accept-Language}}\n }}\n file_server"
+            ),
+            "a",
+            "b",
+        ),
+    ];
+    for (rules, yes, no) in all {
+        for turn in [[true, false], [false, true]] {
+            let port = free_port();
+            let _s = start(&format!(
+                "http://:{port} {{\n @in header X-In 1\n @out not header X-In 1\n {rules}\n}}"
+            ))
+            .await;
+            for inside in turn.into_iter().chain(turn) {
+                let r = get(port, "/f", if inside { "X-In: 1\r\n" } else { "" }).await;
+                assert_eq!(body(&r), if inside { yes } else { no }, "{rules}\n{r}");
+            }
+        }
+    }
+    // these are the same for all who have the same key
+    for rules in [
+        format!(
+            "root * {d}/{{header.X-In}}\n cache {{\n ttl 1m\n key {{path}}{{header.X-In}}\n }}\n file_server"
+        ),
+        "vars t a\n vars @in t b\n cache {\n ttl 1m\n key {path}{vars.t}\n }\n respond {vars.t}"
+            .to_string(),
+        format!(
+            "request_header X-Real-IP {{remote_host}}\n map {{header.Host}} {{x}} {{\n default a\n }}\n root * {d}/{{x}}\n {end}"
+        ),
+    ] {
+        let port = free_port();
+        let _s = start(&format!(
+            "http://:{port} {{\n @in header X-In b\n {rules}\n}}"
+        ))
+        .await;
+        get(port, "/f", "X-In: b\r\n").await;
+        let r = get(port, "/f", "X-In: b\r\n").await.to_ascii_lowercase();
+        assert!(r.contains("x-cache: hit"), "{rules}\n{r}");
+    }
+}
+
+/// The app sees who it is, so the page is for them alone.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_cache_after_forward_auth() {
+    let auth = http(|r| {
+        let who = if r.contains("x-in: 1") { "ann" } else { "bob" };
+        vec![format!("HTTP/1.1 200 OK\r\nRemote-User: {who}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").into_bytes()]
+    })
+    .await;
+    for (key, hit) in [("{path}", false), ("{path}{header.Remote-User}", true)] {
+        let port = free_port();
+        let _s = start(&format!(
+            "http://:{port} {{\n forward_auth 127.0.0.1:{auth} {{\n uri /\n copy_headers Remote-User\n }}\n cache {{\n ttl 1m\n key {key}\n }}\n respond \"{{header.Remote-User}}\"\n}}"
+        ))
+        .await;
+        for (field, want) in [
+            ("X-In: 1\r\n", "ann"),
+            ("X-In: 2\r\n", "bob"),
+            ("X-In: 1\r\n", "ann"),
+        ] {
+            let r = get(port, "/", field).await;
+            assert_eq!(body(&r), want, "{r}");
+        }
+        let r = get(port, "/", "X-In: 1\r\n").await.to_ascii_lowercase();
+        assert_eq!(r.contains("x-cache: hit"), hit, "{r}");
+    }
 }

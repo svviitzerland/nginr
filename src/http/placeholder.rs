@@ -6,9 +6,8 @@ use http::HeaderName;
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::fmt::Write;
-use std::sync::atomic::Ordering;
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 enum Var {
     Host,
     HostPort,
@@ -147,25 +146,30 @@ impl Template {
 
     /// Whether this is about who asks and not only what is asked for.
     pub fn personal(&self, ctx: &Ctx) -> bool {
-        self.parts.iter().any(|p| {
-            use Var::*;
-            let Part::Var(v) = p else { return false };
-            if let Named(n) = v {
-                return ctx.is_own(n);
-            }
-            matches!(
-                v,
-                Cookie(_)
-                    | Header(_)
-                    | User
-                    | Client(_)
-                    | RemoteHost
-                    | RemotePort
-                    | RemoteAddr
-                    | ClientIp
-                    | Country
-            )
+        self.direct() || self.names().any(|n| ctx.is_own(n))
+    }
+
+    /// The same, without what variables of the config hold.
+    pub fn direct(&self) -> bool {
+        self.about().next().is_some()
+    }
+
+    fn about(&self) -> impl Iterator<Item = &Var> {
+        use Var::*;
+        self.parts.iter().filter_map(|p| match p {
+            // the host is a part of the address
+            Part::Var(Header(h)) if *h == http::header::HOST => None,
+            Part::Var(
+                v @ (Cookie(_) | Header(_) | User | Client(_) | RemoteHost | RemotePort
+                | RemoteAddr | ClientIp | Country),
+            ) => Some(v),
+            _ => None,
         })
+    }
+
+    /// Whether this has all that `other` asks about who asks.
+    pub fn has_all_of(&self, other: &Template) -> bool {
+        other.about().all(|v| self.about().any(|o| o == v))
     }
 
     pub fn raw(&self) -> &str {
@@ -431,10 +435,9 @@ fn render_var(v: &Var, req: &Req, ctx: &Ctx, out: &mut String) {
             }
         }
         Var::Named(name) => {
+            // also one that others have a value for
+            ctx.show(name);
             if let Some(v) = ctx.vars.get(name) {
-                if ctx.is_own(name) {
-                    ctx.shown.store(true, Ordering::Relaxed);
-                }
                 out.push_str(v);
             }
         }

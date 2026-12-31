@@ -409,6 +409,16 @@ impl Cache {
 
     /// Whether everyone who shares `key` can read this encoding. The client that asked may
     /// have named one that the key does not know.
+    /// Whether the key has what was chosen for this visitor, such as another `root`.
+    fn tells_apart(&self, ctx: &Ctx) -> bool {
+        let has = |m: &u32| self.key.names().any(|n| ctx.mark(n) == Some(*m));
+        let Some(a) = &ctx.about else { return true };
+        !a.chosen_by
+            && a.chosen.iter().all(has)
+            && (a.chosen_vars.iter()).all(|v| self.key.names().any(|n| n == v))
+            && a.chosen_as.iter().all(|t| self.key.has_all_of(t))
+    }
+
     fn readable(key: &str, h: &HeaderMap) -> bool {
         let known = key.rsplit('|').next().unwrap_or("");
         h.get_all(header::CONTENT_ENCODING).iter().all(|v| {
@@ -762,6 +772,7 @@ impl Handler for Cache {
                 // a WebSocket can have the address of a page
                 || req.headers().contains_key(header::UPGRADE)
                 || (ctx.user.is_some() && !self.key.uses_user())
+                || !self.tells_apart(ctx)
             {
                 ctx.cache_status = Some("BYPASS");
                 // methods that change something
@@ -872,20 +883,19 @@ impl Handler for Cache {
             // An access rule further in is not asked on a hit, so what it let through stays
             // out of the cache.
             let outer = std::mem::replace(&mut ctx.private, false);
-            let outer = std::mem::take(ctx.shown.get_mut()) || outer;
-            // what the key has in it is told apart already
-            let marks = self.key.names().map(|n| format!("\0{n}"));
-            let told: Vec<_> = marks.filter_map(|m| ctx.vars.remove_entry(&m)).collect();
+            let shown = ctx.shown();
+            // what the key has in it is told apart already, as long as it has this value
+            let told: Vec<_> = self.key.names().filter_map(|n| ctx.mark(n)).collect();
             let before = ctx.decided;
             let resp = next.run(req, ctx).await;
             if let Some(g) = &mut guard {
                 *g.lock = true;
             }
             let resp = resp?;
-            ctx.vars.extend(told);
-            ctx.private |= std::mem::take(ctx.shown.get_mut());
-            let private = std::mem::replace(&mut ctx.private, outer);
-            ctx.private |= private;
+            // a `cache` around this one has a key of its own
+            let mut seen = ctx.shown_since(shown).iter();
+            let private = seen.any(|m| !told.contains(m)) || ctx.private || !self.tells_apart(ctx);
+            ctx.private |= outer;
             // an error page is made for each request, by `handle_errors`
             let keep = !private
                 && resp

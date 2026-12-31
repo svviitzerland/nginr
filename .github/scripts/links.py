@@ -34,7 +34,14 @@ def text(f):
 
 def heads(f):
     all = re.findall(r"^#+ (.+)$", re.sub(r"^```.*?^```", "", text(f), flags=re.M | re.S), re.M)
-    return [re.sub(r"[^\w -]", "", h.lower()).replace(" ", "-") for h in all]
+    ids, seen = [], {}
+    for h in all:
+        # of a link only its text counts
+        h = re.sub(r"!?\[([^\]]*)\]\([^)]*\)", r"\1", h)
+        i = re.sub(r"[^\w -]", "", h.lower()).replace(" ", "-")
+        n = seen[i] = seen.get(i, -1) + 1
+        ids.append(f"{i}-{n}" if n else i)
+    return ids
 
 
 def there(src, path, anchor, url):

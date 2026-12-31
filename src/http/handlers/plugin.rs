@@ -234,15 +234,15 @@ fn answer(v: &Value) -> Result<Resp, String> {
     Ok(r)
 }
 
-fn change(req: &mut Req, v: &Value) -> Result<(), String> {
+fn change(req: &mut Req, ctx: &mut Ctx, v: &Value) -> Result<(), String> {
     for k in v["remove"].as_array().into_iter().flatten() {
-        remove_alike(
-            req.headers_mut(),
-            &k.as_str().unwrap_or("").to_ascii_lowercase(),
-        );
+        let k = k.as_str().unwrap_or("").to_ascii_lowercase();
+        remove_alike(req.headers_mut(), &k);
+        ctx.choose_field(&k);
     }
     for (k, all) in fields(&v["set"])? {
         remove_alike(req.headers_mut(), k.as_str());
+        ctx.choose_field(k.as_str());
         for one in all {
             req.headers_mut().append(k.clone(), one);
         }
@@ -269,7 +269,7 @@ impl Handler for PluginH {
                     Ok(v) if v.get("status").is_some() => {
                         Some(answer(&v).unwrap_or_else(|e| self.odd(&e)))
                     }
-                    Ok(v) => change(&mut req, &v).err().map(|e| self.odd(&e)),
+                    Ok(v) => change(&mut req, ctx, &v).err().map(|e| self.odd(&e)),
                 },
             };
             let r = match own {
