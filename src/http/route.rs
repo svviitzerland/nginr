@@ -85,7 +85,7 @@ fn order_of(n: &Node) -> usize {
 
 /// The places of all directives of a block. What takes a value from `map` or `vars` comes after
 /// the one that sets it, also when its own place is before that.
-fn orders(items: &[&Node]) -> Vec<(usize, bool)> {
+fn in_order(items: Vec<&Node>) -> Vec<&Node> {
     use crate::http::handlers::map::name;
     let mut at: Vec<_> = items.iter().map(|n| (order_of(n), false)).collect();
     fn own(n: &Node) -> impl Iterator<Item = String> + '_ {
@@ -107,7 +107,9 @@ fn orders(items: &[&Node]) -> Vec<(usize, bool)> {
     };
     let sets: Vec<_> = items.iter().map(|n| sets(n)).collect();
     if sets.iter().all(Vec::is_empty) && !items.iter().any(|n| n.name == "map") {
-        return at;
+        let mut items = items;
+        items.sort_by_key(|n| order_of(n)); // stable: keeps relative order
+        return items;
     }
     // which of the others each one waits for, and whether for the user
     let waits = |i: usize| -> (Vec<usize>, bool) {
@@ -117,6 +119,9 @@ fn orders(items: &[&Node]) -> Vec<(usize, bool)> {
                 .chain(n.children().iter().flat_map(|c| c.args.clone()))
                 .collect(),
             "root" => own(n).collect(),
+            "vars" => (own(n).skip(1))
+                .chain(n.children().iter().flat_map(|c| c.args.clone()))
+                .collect(),
             "rate_limit" => (n.children().iter().filter(|c| c.name == "key"))
                 .flat_map(|c| c.args.clone())
                 .collect(),
@@ -124,8 +129,11 @@ fn orders(items: &[&Node]) -> Vec<(usize, bool)> {
         };
         let texts: Vec<_> = texts.iter().map(|t| Template::parse(t)).collect();
         let used = |name: &String| texts.iter().any(|t| t.names().any(|n| n == name));
-        let on = (0..items.len()).filter(|j| *j != i && sets[*j].iter().any(used));
-        (on.collect(), texts.iter().any(Template::uses_user))
+        // several `vars` run as they are written
+        let fits = |j: &usize| *j != i && !(n.name == "vars" && items[*j].name == "vars");
+        let on = (0..items.len()).filter(|j| fits(j) && sets[*j].iter().any(used));
+        let user = n.name == "map" && texts.iter().any(Template::uses_user);
+        (on.collect(), user)
     };
     let waits: Vec<_> = (0..items.len()).map(waits).collect();
     // one more round for each that waits for one that waits
@@ -146,12 +154,16 @@ fn orders(items: &[&Node]) -> Vec<(usize, bool)> {
             break;
         }
     }
-    // the last `root` counts, so they stay together
-    let root = |i: &usize| items[*i].name == "root";
-    if let Some(last) = (0..at.len()).filter(root).map(|i| at[i]).max() {
-        (0..at.len()).filter(root).for_each(|i| at[i] = last);
+    let mut all: Vec<_> = at.into_iter().zip(items).collect();
+    // The last `root` counts, so once one has to wait the others run again next to it. They
+    // also stay where they are, for `try_files`.
+    let roots: Vec<_> = (all.iter().filter(|(_, n)| n.name == "root").copied()).collect();
+    if let Some(last) = roots.iter().map(|(o, _)| *o).max() {
+        let early = roots.iter().filter(|(o, _)| *o < last);
+        all.extend(early.map(|(_, n)| (last, *n)));
     }
-    at
+    all.sort_by_key(|(o, _)| *o); // stable: keeps relative order
+    all.into_iter().map(|(_, n)| n).collect()
 }
 
 fn order_of_name(name: &str) -> usize {
@@ -330,9 +342,7 @@ pub fn compile_block(nodes: &[Node], b: &mut BuildCtx, sorted: bool) -> Result<V
                 return Err(crate::http::handlers::unknown(n));
             }
         }
-        let mut all: Vec<_> = orders(&items).into_iter().zip(items).collect();
-        all.sort_by_key(|(o, _)| *o); // stable: keeps relative order
-        items = all.into_iter().map(|(_, n)| n).collect();
+        items = in_order(items);
         first_that_fits(&mut items, b);
     }
 
