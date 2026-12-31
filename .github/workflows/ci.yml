@@ -78,6 +78,9 @@ jobs:
       - name: Configs and links in the guides
         if: env.DOCS == 'true'
         run: cargo test --locked --test docs
+      - name: No dead links
+        if: env.DOCS == 'true' || (env.CODE == 'true' && matrix.os == 'ubuntu-latest')
+        run: python3 .github/scripts/links.py
 
   image:
     name: container image
