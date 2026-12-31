@@ -489,13 +489,15 @@ impl Handler for Root {
         ctx: &'a mut Ctx,
         next: Next<'a>,
     ) -> BoxFut<'a, HandlerResult> {
-        if let (Some((block, at)), Some((b, last))) = (self.at, ctx.root_at)
-            && block == b
-            && at < last
-        {
-            return next.run(req, ctx);
+        if let Some((block, at)) = self.at {
+            let so_far = &mut ctx.about().root_at;
+            if so_far.is_some_and(|(b, last)| b == block && at < last) {
+                return next.run(req, ctx);
+            }
+            *so_far = self.at;
+        } else if let Some(a) = &mut ctx.about {
+            a.root_at = None;
         }
-        ctx.root_at = self.at;
         if let Some(p) = &self.fixed {
             ctx.root = Some(p.clone());
             ctx.choose();
@@ -510,7 +512,7 @@ impl Handler for Root {
         ctx.root = Some(root.into());
         ctx.choose();
         if self.path.direct() {
-            ctx.chosen_as.push(self.path.clone());
+            ctx.about().chosen_as.push(self.path.clone());
         }
         next.run(req, ctx)
     }

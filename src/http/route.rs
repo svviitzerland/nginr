@@ -544,7 +544,7 @@ impl Handler for Subroute {
         })
     }
     fn skipped(&self, ctx: &mut Ctx) {
-        ctx.chosen_by = true;
+        ctx.about().chosen_by = true;
     }
 }
 
@@ -653,7 +653,9 @@ impl Handler for HandleGroup {
                     return next.run(req, ctx).await;
                 }
             }
-            ctx.chosen_by |= by;
+            if by {
+                ctx.about().chosen_by = true;
+            }
             next.run(req, ctx).await
         })
     }

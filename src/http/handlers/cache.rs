@@ -412,10 +412,11 @@ impl Cache {
     /// Whether the key has what was chosen for this visitor, such as another `root`.
     fn tells_apart(&self, ctx: &Ctx) -> bool {
         let has = |m: &u32| self.key.names().any(|n| ctx.mark(n) == Some(*m));
-        !ctx.chosen_by
-            && ctx.chosen.iter().all(has)
-            && (ctx.chosen_vars.iter()).all(|v| self.key.names().any(|n| n == v))
-            && ctx.chosen_as.iter().all(|t| self.key.has_all_of(t))
+        let Some(a) = &ctx.about else { return true };
+        !a.chosen_by
+            && a.chosen.iter().all(has)
+            && (a.chosen_vars.iter()).all(|v| self.key.names().any(|n| n == v))
+            && a.chosen_as.iter().all(|t| self.key.has_all_of(t))
     }
 
     fn readable(key: &str, h: &HeaderMap) -> bool {
@@ -882,7 +883,7 @@ impl Handler for Cache {
             // An access rule further in is not asked on a hit, so what it let through stays
             // out of the cache.
             let outer = std::mem::replace(&mut ctx.private, false);
-            let mut shown = std::mem::take(ctx.shown.get_mut());
+            let shown = ctx.shown();
             // what the key has in it is told apart already, as long as it has this value
             let told: Vec<_> = self.key.names().filter_map(|n| ctx.mark(n)).collect();
             let before = ctx.decided;
@@ -892,11 +893,8 @@ impl Handler for Cache {
             }
             let resp = resp?;
             // a `cache` around this one has a key of its own
-            let seen = std::mem::take(ctx.shown.get_mut());
-            let private =
-                ctx.private || seen.iter().any(|m| !told.contains(m)) || !self.tells_apart(ctx);
-            shown.extend(seen);
-            *ctx.shown.get_mut() = shown;
+            let mut seen = ctx.shown_since(shown).iter();
+            let private = seen.any(|m| !told.contains(m)) || ctx.private || !self.tells_apart(ctx);
             ctx.private |= outer;
             // an error page is made for each request, by `handle_errors`
             let keep = !private

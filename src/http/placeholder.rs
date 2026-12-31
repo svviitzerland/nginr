@@ -436,9 +436,7 @@ fn render_var(v: &Var, req: &Req, ctx: &Ctx, out: &mut String) {
         }
         Var::Named(name) => {
             // also one that others have a value for
-            if let Some(m) = ctx.mark(name) {
-                ctx.shown.lock().push(m);
-            }
+            ctx.show(name);
             if let Some(v) = ctx.vars.get(name) {
                 out.push_str(v);
             }
