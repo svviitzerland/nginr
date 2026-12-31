@@ -109,6 +109,17 @@ enum Cmd {
         #[arg(long, default_value_t = 12)]
         cost: u32,
     },
+    /// Make a link that works for a while, for `secure_link` (experimental)
+    Sign {
+        /// The whole address, such as https://example.com/files/a.zip
+        url: String,
+        /// How long it works, such as 30m, 24h or 7d
+        #[arg(long = "for", default_value = "24h")]
+        time: String,
+        /// A file with the secret of `secure_link`. Else it is in NGINR_LINK_SECRET
+        #[arg(long)]
+        key_file: Option<PathBuf>,
+    },
     /// Providers, models and keys of `ai` in a running server
     #[command(subcommand)]
     Ai(cli::Ai),
@@ -204,9 +215,37 @@ fn plugin_work(f: impl Future<Output = i32>) -> i32 {
 /// From this file or else from the environment.
 fn secret(file: Option<&Path>, var: &str) -> Result<String, String> {
     match file {
-        Some(f) => std::fs::read_to_string(f).map_err(|e| format!("{}: {e}", f.display())),
+        Some(f) => std::fs::read_to_string(f)
+            .map(|s| s.trim().to_string())
+            .map_err(|e| format!("{}: {e}", f.display())),
         None => std::env::var(var).map_err(|_| format!("set {var} or --key-file")),
     }
+}
+
+fn sign(url: &str, time: &str, key_file: Option<&Path>) -> Result<String, String> {
+    let secret = secret(key_file, "NGINR_LINK_SECRET")?;
+    if secret.len() < 16 {
+        return Err("the secret is shorter than 16 characters".into());
+    }
+    let uri: http::Uri = url.parse().map_err(|e| format!("{url}: {e}"))?;
+    if uri.scheme().is_none() {
+        return Err("write the whole address, with https://".into());
+    }
+    let time = nginr::util::parse_duration(time).ok_or("--for takes a time such as 24h")?;
+    let now = std::time::UNIX_EPOCH.elapsed().unwrap_or_default();
+    let until = (now + time).as_secs();
+    let more = nginr::http::handlers::secure_link::sign(&secret, uri.path(), until);
+    let url = url.split('#').next().unwrap_or(url);
+    let base = url.split('?').next().unwrap_or(url);
+    // the ones of an older signature would count first
+    let old = |kv: &&str| {
+        use nginr::http::placeholder::query_param;
+        query_param(kv, "expires").is_some() || query_param(kv, "sig").is_some()
+    };
+    let query = uri.query().unwrap_or("").split('&');
+    let query = query.filter(|kv| !kv.is_empty() && !old(kv));
+    let all: Vec<&str> = query.chain([more.as_str()]).collect();
+    Ok(format!("{base}?{}", all.join("&")))
 }
 
 async fn asked_to_stop() {
@@ -581,6 +620,20 @@ fn main() {
             print!("{}", nginr::plugins::store::show().await);
             0
         }),
+        Cmd::Sign {
+            url,
+            time,
+            key_file,
+        } => match sign(&url, &time, key_file.as_deref()) {
+            Ok(l) => {
+                println!("{l}");
+                0
+            }
+            Err(e) => {
+                eprintln!("{e}");
+                1
+            }
+        },
         Cmd::Trust => match nginr::tls::internal::trust(&nginr::config::build::default_storage()) {
             Ok(()) => 0,
             Err(e) => {

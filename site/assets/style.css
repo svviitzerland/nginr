@@ -100,6 +100,8 @@ table { border-collapse: collapse; width: 100%; }
 .usemenu b { display: block; font-size: 16px; font-weight: 650; color: var(--ink); }
 .usemenu span { display: block; font-size: 14.5px; font-weight: 450; color: var(--muted); }
 .nav .usemenu .small { display: none; }
+/* a low window: it scrolls, and that cuts off the way, so it sits right below the button */
+@media (min-width: 641px) and (max-height: 700px) { .usemenu { top: 100%; max-height: calc(100vh - 90px); overflow-y: auto; } }
 
 /* buttons and links */
 .btn {
@@ -307,6 +309,7 @@ footer { position: relative; padding: 40px 0 0; overflow: hidden; }
 /* what is about AI is blue */
 .prose .of-ai, .use.ice { --rust: var(--ice); --rust-deep: #c6e7f4; --rust-wash: #2b4552; --from: #1b2e37; }
 .prose .of-ai .flag { color: var(--on-ice); }
+.prose summary .flag { margin: 0 auto 0 10px; }
 /* a place for a key, and where the key comes from */
 .fill { padding: 1px 7px 1px 5px; border-radius: 7px; outline: 1.5px dashed color-mix(in srgb, var(--rust) 60%, transparent); outline-offset: -1px; background: color-mix(in srgb, var(--rust) 14%, transparent); color: var(--rust-deep); }
 .fill::before { content: ""; display: inline-block; flex: none; width: 1em; height: 1em; margin-right: 5px; vertical-align: -0.14em; background: currentColor; -webkit-mask: var(--key) center / contain no-repeat; mask: var(--key) center / contain no-repeat; }

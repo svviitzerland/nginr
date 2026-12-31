@@ -16,7 +16,8 @@
 //! | `present`, `cleanup` | `tls { dns <plugin> }` |
 //! | `address` | `dynamic_dns <plugin>` |
 //! | `addresses` | `trusted_proxies`, `allow`, `deny` and others that take networks |
-//! | `request` | `plugin <plugin>` in a site |
+//! | `request` | `plugin <plugin>` in a site, before the answer |
+//! | `after` | `plugin <plugin>` in a site, once there is an answer |
 //!
 //! One more kind has no functions, only files in sections named `page:<file>`. Those of the
 //! plugin `ui` are the web interface. nginr hands them to a browser and runs nothing of it.
@@ -390,7 +391,11 @@ impl Pool {
         })
     }
 
-    pub async fn ask(self: &Arc<Self>, mut input: Value) -> Result<Value, String> {
+    pub async fn ask(
+        self: &Arc<Self>,
+        what: &'static str,
+        mut input: Value,
+    ) -> Result<Value, String> {
         input["args"] = json!(self.args);
         input["options"] = self.options.clone();
         let secrets = secrets(&input);
@@ -412,7 +417,7 @@ impl Pool {
                 }
             };
             live.store.data_mut().rt = Some(rt);
-            let out = live.call("request", &input)?;
+            let out = live.call(what, &input)?;
             let mut idle = me.idle.lock();
             if idle.len() < KEEP && live.calls < CALLS {
                 idle.push(live);
@@ -533,12 +538,17 @@ pub fn find(name: &str) -> Result<Option<Plugin>, String> {
 
 /// The installed plugin `name`, which has to have the function `f`.
 pub fn need(name: &str, f: &str) -> Result<Plugin, String> {
+    need_any(name, &[f])
+}
+
+/// The same with at least one of these functions.
+pub fn need_any(name: &str, all: &[&str]) -> Result<Plugin, String> {
     let p = find(name)?.ok_or_else(|| {
         format!(
             "'{name}' is not built in. If there is a plugin for it, `nginr add {name}` installs it"
         )
     })?;
-    if !p.has(f) {
+    if !all.iter().any(|f| p.has(f)) {
         return Err(format!(
             "the plugin {name} is not made for this. It works as {}",
             p.places().join(" or ")
@@ -583,9 +593,11 @@ impl Plugin {
                 format!("`{name}` where an address can be, as in `deny` or `trusted_proxies`"),
             ),
             ("request", format!("`plugin {u}` in a site")),
+            ("after", format!("`plugin {u}` in a site")),
         ];
         let used = all.into_iter().filter(|(f, _)| self.has(f));
         let mut used: Vec<String> = used.map(|(_, how)| how).collect();
+        used.dedup();
         if self.has_pages() {
             used.push(format!("`{name}` in a site"));
         }

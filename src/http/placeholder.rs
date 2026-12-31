@@ -3,9 +3,11 @@
 
 use super::{Ctx, Req};
 use http::HeaderName;
+use std::cell::RefCell;
+use std::collections::HashMap;
 use std::fmt::Write;
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 enum Var {
     Host,
     HostPort,
@@ -142,8 +144,61 @@ impl Template {
         })
     }
 
+    /// Whether this is about who asks and not only what is asked for.
+    pub fn personal(&self, ctx: &Ctx) -> bool {
+        self.direct() || self.names().any(|n| ctx.is_own(n))
+    }
+
+    /// The same, without what variables of the config hold.
+    pub fn direct(&self) -> bool {
+        self.about().next().is_some()
+    }
+
+    fn about(&self) -> impl Iterator<Item = &Var> {
+        use Var::*;
+        self.parts.iter().filter_map(|p| match p {
+            // the host is a part of the address
+            Part::Var(Header(h)) if *h == http::header::HOST => None,
+            Part::Var(
+                v @ (Cookie(_) | Header(_) | User | Client(_) | RemoteHost | RemotePort
+                | RemoteAddr | ClientIp | Country),
+            ) => Some(v),
+            _ => None,
+        })
+    }
+
+    /// Whether this has all that `other` asks about who asks.
+    pub fn has_all_of(&self, other: &Template) -> bool {
+        other.about().all(|v| self.about().any(|o| o == v))
+    }
+
     pub fn raw(&self) -> &str {
         &self.raw
+    }
+
+    /// Whether the same address always gives the same text.
+    pub fn by_address(&self) -> bool {
+        self.parts.iter().all(|p| {
+            use Var::*;
+            matches!(
+                p,
+                Part::Lit(_) | Part::Var(Host | HostPort | Port | Scheme | Path | Uri)
+            )
+        })
+    }
+
+    /// Whether this takes `name` from the query.
+    pub fn uses_query(&self, name: &str) -> bool {
+        let is = |p: &Part| matches!(p, Part::Var(Var::QueryArg(q)) if q == name);
+        self.parts.iter().any(is)
+    }
+
+    /// The names from `vars`, `map` and expressions in here.
+    pub fn names(&self) -> impl Iterator<Item = &str> {
+        self.parts.iter().filter_map(|p| match p {
+            Part::Var(Var::Named(n)) => Some(n.as_str()),
+            _ => None,
+        })
     }
 
     pub fn render(&self, req: &Req, ctx: &Ctx) -> String {
@@ -161,7 +216,31 @@ impl Template {
     }
 }
 
+thread_local! {
+    /// The names that a `map` of the site being read sets, with all they can be.
+    static DECLARED: RefCell<HashMap<String, Vec<String>>> = RefCell::default();
+}
+
+/// `{name}` stands for these from now on, until the next site is read.
+pub fn declare(names: HashMap<String, Vec<String>>) {
+    DECLARED.with(|d| *d.borrow_mut() = names);
+}
+
+/// All that `{name}` can be, if a `map` sets it.
+pub fn declared(name: &str) -> Option<Vec<String>> {
+    DECLARED.with(|d| d.borrow().get(name).cloned())
+}
+
+/// Whether `{name}` means something already.
+pub fn built_in(name: &str) -> bool {
+    parse_built_in(name).is_some()
+}
+
 fn parse_var(name: &str) -> Option<Var> {
+    parse_built_in(name).or_else(|| declared(name).map(|_| Var::Named(name.to_string())))
+}
+
+fn parse_built_in(name: &str) -> Option<Var> {
     let n = name.strip_prefix("http.request.").unwrap_or(name);
     Some(match n {
         "host" => Var::Host,
@@ -356,6 +435,8 @@ fn render_var(v: &Var, req: &Req, ctx: &Ctx, out: &mut String) {
             }
         }
         Var::Named(name) => {
+            // also one that others have a value for
+            ctx.show(name);
             if let Some(v) = ctx.vars.get(name) {
                 out.push_str(v);
             }

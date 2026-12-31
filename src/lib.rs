@@ -28,6 +28,7 @@ pub mod saved;
 pub mod server;
 pub mod sites;
 pub mod tls;
+pub mod totp;
 pub mod ui;
 pub mod util;
 

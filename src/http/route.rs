@@ -20,6 +20,7 @@ pub struct Entry {
 /// Caddyfile intuition carries over; nginx-inspired directives slot in sensibly.
 pub const ORDER: &[&str] = &[
     "root",
+    "map",
     "vars",
     "skip_log",
     "allow",
@@ -38,11 +39,15 @@ pub const ORDER: &[&str] = &[
     "limit_conn",
     "basic_auth",
     "forward_auth",
+    "secure_link",
     "plugin",
     "request_header",
     "encode",
+    "replace",
     "intercept",
+    "accel_redirect",
     "cache",
+    "circuit_breaker",
     "mirror",
     "handle",
     "location",
@@ -58,6 +63,8 @@ pub const ORDER: &[&str] = &[
     "ui",
     "reverse_proxy",
     "php_fastcgi",
+    "uwsgi",
+    "scgi",
     "file_server",
 ];
 
@@ -76,6 +83,121 @@ fn order_of(n: &Node) -> usize {
     order_of_name(&n.name)
 }
 
+/// The places of all directives of a block. What takes a value from `map` or `vars` comes after
+/// the one that sets it, also when its own place is before that.
+fn in_order(items: Vec<&Node>) -> Vec<&Node> {
+    use crate::http::handlers::map::name;
+    fn own(n: &Node) -> impl Iterator<Item = String> + '_ {
+        n.args
+            .iter()
+            .skip(first_arg_is_matcher(n) as usize)
+            .cloned()
+    }
+    let sets = |n: &Node| -> Vec<String> {
+        match n.name.as_str() {
+            "map" => (own(n).skip(1))
+                .filter_map(|a| name(&a).map(str::to_string))
+                .collect(),
+            "vars" => (own(n).take(1))
+                .chain(n.children().iter().map(|c| c.name.clone()))
+                .collect(),
+            _ => Vec::new(),
+        }
+    };
+    let sets: Vec<_> = items.iter().map(|n| sets(n)).collect();
+    if sets.iter().all(Vec::is_empty) && !items.iter().any(|n| n.name == "map") {
+        let mut items = items;
+        items.sort_by_key(|n| order_of(n)); // stable: keeps relative order
+        return items;
+    }
+    // which of the others each one waits for, and whether for the user
+    let waits = |i: usize| -> (Vec<usize>, bool) {
+        let n = items[i];
+        let texts: Vec<String> = match n.name.as_str() {
+            "map" => (own(n).take(1))
+                .chain(n.children().iter().flat_map(|c| c.args.clone()))
+                .collect(),
+            "root" => own(n).collect(),
+            "vars" => (own(n).skip(1))
+                .chain(n.children().iter().flat_map(|c| c.args.clone()))
+                .collect(),
+            "rate_limit" => (n.children().iter().filter(|c| c.name == "key"))
+                .flat_map(|c| c.args.clone())
+                .collect(),
+            _ => Vec::new(),
+        };
+        let texts: Vec<_> = texts.iter().map(|t| Template::parse(t)).collect();
+        let used = |name: &String| texts.iter().any(|t| t.names().any(|n| n == name));
+        // several `vars` run as they are written
+        let fits = |j: &usize| *j != i && !(n.name == "vars" && items[*j].name == "vars");
+        let on = (0..items.len()).filter(|j| fits(j) && sets[*j].iter().any(used));
+        let user = n.name == "map" && texts.iter().any(Template::uses_user);
+        (on.collect(), user)
+    };
+    let waits: Vec<_> = (0..items.len()).map(waits).collect();
+    let n = items.len();
+    // Of two that need each other the one written first comes first
+    let mut on: Vec<Vec<usize>> = vec![Vec::new(); n];
+    let mut group: Vec<usize> = (0..n).collect();
+    fn needs(on: &[Vec<usize>], group: &[usize], from: usize, to: usize) -> bool {
+        let (mut seen, mut todo) = (vec![false; on.len()], vec![group[from]]);
+        while let Some(g) = todo.pop() {
+            if g == group[to] {
+                return true;
+            }
+            if !std::mem::replace(&mut seen[g], true) {
+                let all = (0..on.len()).filter(|i| group[*i] == g);
+                todo.extend(all.flat_map(|i| on[i].iter().map(|j| group[*j])));
+            }
+        }
+        false
+    }
+    for (i, (all, _)) in waits.iter().enumerate() {
+        for j in all {
+            if !needs(&on, &group, *j, i) {
+                on[i].push(*j);
+            }
+        }
+    }
+    // Of two `vars` for the same name the last one counts, so they stay together. Unless one
+    // is needed for the other.
+    for i in (0..n).filter(|i| items[*i].name == "vars") {
+        for j in (0..i).filter(|j| items[*j].name == "vars") {
+            if sets[i].iter().any(|n| sets[j].contains(n))
+                && !needs(&on, &group, i, j)
+                && !needs(&on, &group, j, i)
+            {
+                let (a, b) = (group[i], group[j]);
+                group.iter_mut().filter(|g| **g == a).for_each(|g| *g = b);
+            }
+        }
+    }
+    // The place, and how many others there it comes after. Nothing goes round in a circle, so
+    // this ends.
+    let mut at: Vec<_> = items.iter().map(|n| (order_of(n), 0)).collect();
+    loop {
+        let before = at.clone();
+        for i in 0..n {
+            if waits[i].1 {
+                at[i] = at[i].max((order_of_name("basic_auth") + 1, 0));
+            }
+            for j in &on[i] {
+                at[i] = at[i].max((at[*j].0, at[*j].1 + 1));
+            }
+            let same = (0..n).filter(|j| group[*j] == group[i]);
+            at[i] = same.map(|j| at[j]).max().unwrap_or(at[i]);
+        }
+        if at == before {
+            break;
+        }
+    }
+    // those of one kind stay together
+    let kind = |n: &Node| ["map", "vars", "root"].iter().position(|k| n.name == *k);
+    let mut all: Vec<_> = at.into_iter().zip(items).collect();
+    all.sort_by_key(|(at, n)| (*at, kind(n))); // stable: keeps relative order
+    all.into_iter().map(|(_, n)| n).collect()
+}
+
 fn order_of_name(name: &str) -> usize {
     let n = match name {
         // one list, checked in the order it is written
@@ -89,10 +211,14 @@ fn order_of_name(name: &str) -> usize {
 }
 
 /// Whether args[0] should be read as a matcher for this directive.
-fn first_arg_is_matcher(n: &Node) -> bool {
+pub fn first_arg_is_matcher(n: &Node) -> bool {
     let Some(a) = n.args.first() else {
         return false;
     };
+    // two texts, whatever they look like
+    if n.name == "replace" && n.args.len() == 2 {
+        return false;
+    }
     if a.starts_with('@') || a == "*" {
         return true;
     }
@@ -107,7 +233,8 @@ fn first_arg_is_matcher(n: &Node) -> bool {
         // `try_files /maintenance.html {path}` names two files
         "try_files" => n.args.len() > 1 && a.contains('*'),
         "redir" | "rewrite" | "root" => n.args.len() > 1,
-        "location" => false,
+        // `/protected/*` belongs to the directive
+        "location" | "accel_redirect" => false,
         _ => true,
     }
 }
@@ -165,6 +292,8 @@ fn first_that_fits(items: &mut [&Node], b: &BuildCtx) {
         "respond",
         "reverse_proxy",
         "php_fastcgi",
+        "uwsgi",
+        "scgi",
         "file_server",
     ];
     let is = |n: &Node, name: &str| n.name == name || (name == "handle" && n.name == "handle_path");
@@ -238,6 +367,8 @@ pub fn compile_block(nodes: &[Node], b: &mut BuildCtx, sorted: bool) -> Result<V
         .iter()
         .filter(|n| !n.name.starts_with('@') && !SITE_LEVEL.contains(&n.name.as_str()))
         .collect();
+    let is_root = |n: &Node| n.name == "root";
+    let mut roots: Vec<&Node> = Vec::new();
     if sorted {
         for n in &items {
             if order_of(n) == 2 * ORDER.len() && !crate::http::handlers::is_known(&n.name) {
@@ -245,9 +376,20 @@ pub fn compile_block(nodes: &[Node], b: &mut BuildCtx, sorted: bool) -> Result<V
                 return Err(crate::http::handlers::unknown(n));
             }
         }
-        items.sort_by_key(|n| order_of(n)); // stable: keeps relative order
+        roots = items.iter().copied().filter(|n| is_root(n)).collect();
+        items = in_order(items);
+        // only those that are apart, or in another order, have to know their place
+        let first = items.iter().position(|n| is_root(n)).unwrap_or(0);
+        let mut run = items[first..].iter().zip(&roots);
+        if run.all(|(a, b)| std::ptr::eq(*a, *b)) {
+            roots.clear();
+        } else {
+            first_that_fits(&mut roots, b);
+            b.roots += 1;
+        }
         first_that_fits(&mut items, b);
     }
+    let block = b.roots;
 
     let mut out = Vec::new();
     let mut i = 0;
@@ -360,6 +502,8 @@ pub fn compile_block(nodes: &[Node], b: &mut BuildCtx, sorted: bool) -> Result<V
                 }
                 _ => {
                     let (m, rest) = take_matcher(n, b)?;
+                    let at = roots.iter().position(|r| std::ptr::eq(*r, n));
+                    b.root_at = at.map(|i| (block, i as u32));
                     let h = crate::http::handlers::build(&rest, b)?;
                     if n.name == "plugin" && m.is_some() {
                         let own = crate::plugins::paths(&rest)?;
@@ -403,6 +547,7 @@ impl Handler for Subroute {
         ctx: &'a mut Ctx,
         next: Next<'a>,
     ) -> BoxFut<'a, HandlerResult> {
+        let by = ctx.by_visitor();
         Box::pin(async move {
             if let Some(pre) = &self.strip_prefix {
                 strip_path_prefix(&mut req, pre);
@@ -411,9 +556,13 @@ impl Handler for Subroute {
             let sub = Next {
                 chain: &self.entries,
                 parent: Some(&parent),
+                by,
             };
             sub.run(req, ctx).await
         })
+    }
+    fn skipped(&self, ctx: &mut Ctx) {
+        ctx.about().chosen_by = true;
     }
 }
 
@@ -423,6 +572,7 @@ impl Subroute {
         let all = Next {
             chain: entries,
             parent: None,
+            by: false,
         };
         all.run(req, ctx).await
     }
@@ -499,15 +649,30 @@ impl HandleGroup {
 impl Handler for HandleGroup {
     fn handle<'a>(
         &'a self,
-        req: Req,
+        mut req: Req,
         ctx: &'a mut Ctx,
         next: Next<'a>,
     ) -> BoxFut<'a, HandlerResult> {
         Box::pin(async move {
+            // not to be in one block is a choice too
+            let mut by = false;
             for (m, sub) in &self.arms {
-                if m.as_ref().is_none_or(|m| m.matches(&req, ctx)) {
-                    return sub.handle(req, ctx, next).await;
+                let fits = ctx.asks(m.as_ref(), &req);
+                by |= ctx.by_visitor();
+                if fits {
+                    let next = Next {
+                        chain: &sub.entries,
+                        parent: Some(&next),
+                        by,
+                    };
+                    if let Some(pre) = &sub.strip_prefix {
+                        strip_path_prefix(&mut req, pre);
+                    }
+                    return next.run(req, ctx).await;
                 }
+            }
+            if by {
+                ctx.about().chosen_by = true;
             }
             next.run(req, ctx).await
         })
@@ -665,6 +830,7 @@ impl Handler for LocationGroup {
                 if !outer {
                     return self.blocks[i].handle(req, ctx, next).await;
                 }
+                ctx.asks(None, &req);
                 let (root, decided) = (ctx.root.clone(), ctx.decided);
                 ctx.location = Some((self.pick.clone(), i));
                 let r = self.blocks[i].handle(req, ctx, next).await;

@@ -14,6 +14,9 @@ These change the nginr that is running. They work at once and last after a resta
 | `nginr ai add`, `open`, `model`, `key`, `remove`, `list` | Providers, models and keys of [`ai`](ai.md) |
 | `nginr notify add`, `test`, `remove`, `list` <sup>experimental</sup> | Who gets a [message](notify.md) when something is down |
 | `nginr ui open`, `password`, `remove`, `list` | Address and users of the [web interface](ui.md) |
+| `nginr ui password <name> --no-app` <sup>experimental</sup> | Take the authenticator app of a user away, for a lost phone |
+
+`nginr site add mail/mail.example.com 10.0.0.5` puts a [mail proxy](mail.md) in front of a mail server.
 
 `nginr site add` takes `--path /api <app>`, `--balance`, `--health`, `--spa`, `--php`, `--redirect`, `--login <user>`, `--allow`, `--rate` and `--waf`. Run it again with the same address to change a site. If the Nginrfile has the same address, the Nginrfile counts.
 
@@ -47,6 +50,7 @@ These need no file and no running nginr, and stop with Ctrl C.
 | `nginr fmt` | Format a config |
 | `nginr adapt` | Convert an nginx config |
 | `nginr hash-password` | Make a bcrypt hash for basic auth |
+| `nginr sign <url> --for 24h` <sup>experimental</sup> | Make a link for [`secure_link`](https://svviitzerland.github.io/nginr/docs/#secure-links) that works for a day. The secret comes from `NGINR_LINK_SECRET` |
 | `nginr trust` | Trust the local CA |
 
 ## Plugins

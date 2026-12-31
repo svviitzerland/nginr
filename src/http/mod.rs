@@ -51,6 +51,9 @@ pub trait Handler: Send + Sync {
     fn fast(&self) -> Option<FastKind<'_>> {
         None
     }
+    /// It did not run, and that says something about who asks: `@guest not remote_ip …`. What
+    /// it would have done has to count as chosen for them all the same.
+    fn skipped(&self, _ctx: &mut Ctx) {}
 }
 
 /// The handlers the fast lane knows how to replace.
@@ -90,6 +93,11 @@ pub struct Ctx {
     /// The answer depends on who asks: a `cache` around the handler that said so must not
     /// keep it.
     pub private: bool,
+    /// What is known about choices for who asks. Most requests need none of it.
+    pub about: Option<Box<About>>,
+    /// Whether the matcher of the directive at hand has looked at who asks, and how many
+    /// marks there were before it.
+    fits: (bool, u32),
     /// It is left out of the access log.
     pub quiet: bool,
     /// The `location` the request is in.
@@ -100,6 +108,25 @@ pub struct Ctx {
     pub decided: u64,
     /// Where to look up countries.
     pub geo: Option<std::sync::Arc<crate::geoip::Geo>>,
+}
+
+/// Variables that say something about who asks have a mark, and each value has another one.
+#[derive(Default)]
+pub struct About {
+    marks: HashMap<String, u32>,
+    last_mark: u32,
+    /// The marks that counted for the answer. A `cache` that has them in its key can keep it.
+    shown: parking_lot::Mutex<Vec<u32>>,
+    /// The marks of what decided about the folder or went into the request, and whether
+    /// something without a mark did. A `cache` further in has to know, it sees neither.
+    pub chosen: Vec<u32>,
+    pub chosen_by: bool,
+    /// Variables that have another value for others, or none.
+    pub chosen_vars: Vec<String>,
+    /// Paths with a part about who asks that comes straight from the request.
+    pub chosen_as: Vec<Arc<placeholder::Template>>,
+    /// The block and the place of the `root` that counts so far, if they are not together.
+    pub root_at: Option<(u32, u32)>,
 }
 
 impl Ctx {
@@ -120,6 +147,8 @@ impl Ctx {
             user: None,
             peer: None,
             private: false,
+            about: None,
+            fits: (false, 0),
             quiet: false,
             location: None,
             moved: None,
@@ -134,6 +163,88 @@ impl Ctx {
             None => crate::geoip::Place::Nowhere,
         }
     }
+    /// `own`: it says something about who asks.
+    pub fn set_var(&mut self, name: &str, value: String, own: bool) {
+        self.vars.insert(name.to_string(), value);
+        self.set_mark(name, own);
+    }
+    pub fn about(&mut self) -> &mut About {
+        self.about.get_or_insert_default()
+    }
+    /// How many marks have counted so far.
+    pub fn shown(&mut self) -> usize {
+        let about = self.about.as_mut();
+        about.map_or(0, |a| a.shown.get_mut().len())
+    }
+    /// The marks that counted after the first `n`.
+    pub fn shown_since(&mut self, n: usize) -> &[u32] {
+        let shown = self.about.as_mut().and_then(|a| a.shown.get_mut().get(n..));
+        shown.unwrap_or_default()
+    }
+    /// The value of this variable goes into a text.
+    fn show(&self, name: &str) {
+        if let Some(a) = &self.about
+            && let Some(m) = a.marks.get(name)
+        {
+            a.shown.lock().push(*m);
+        }
+    }
+    /// Somebody who was asked about the visitor has put this field into the request.
+    pub fn choose_field(&mut self, name: &str) {
+        let t = placeholder::Template::parse(&format!("{{header.{name}}}"));
+        self.about().chosen_as.push(Arc::new(t));
+    }
+    /// The matcher of the directive at hand has decided about this variable.
+    pub fn choose_var(&mut self, name: &str) {
+        self.set_mark(name, true);
+        self.about().chosen_vars.push(name.to_string());
+    }
+    fn set_mark(&mut self, name: &str, own: bool) {
+        if own {
+            let a = self.about();
+            a.last_mark += 1;
+            a.marks.insert(name.to_string(), a.last_mark);
+        } else if let Some(a) = &mut self.about {
+            a.marks.remove(name);
+        }
+    }
+    /// The mark of a variable that says something about who asks. Each value has another one.
+    pub fn mark(&self, name: &str) -> Option<u32> {
+        self.about.as_ref()?.marks.get(name).copied()
+    }
+    pub fn is_own(&self, name: &str) -> bool {
+        self.mark(name).is_some()
+    }
+    /// Whether `m` fits, for the directive at hand.
+    pub fn asks(&mut self, m: Option<&Arc<matcher::MatcherSet>>, req: &Req) -> bool {
+        self.fits = (false, self.shown() as u32);
+        let Some(m) = m else { return true };
+        let before = std::mem::replace(&mut self.private, false);
+        let fits = m.matches(req, self);
+        self.fits.0 = self.private;
+        self.private |= before;
+        fits
+    }
+    /// Whether the directive at hand runs, or not, because of who asks.
+    pub fn by_visitor(&mut self) -> bool {
+        self.fits.0 || self.shown() > self.fits.1 as usize
+    }
+    /// The directive at hand has changed the request, or would have for others.
+    pub fn choose(&mut self) {
+        if !self.by_visitor() {
+            return;
+        }
+        let (by, n) = self.fits;
+        let a = self.about();
+        a.chosen_by |= by;
+        let new = a.shown.get_mut().get(n as usize..);
+        a.chosen.extend(new.into_iter().flatten());
+    }
+    /// A variable that decides what the answer is.
+    pub fn var(&mut self, name: &str) -> Option<String> {
+        self.show(name);
+        self.vars.get(name).cloned()
+    }
     pub fn scheme(&self) -> &'static str {
         if self.tls { "https" } else { "http" }
     }
@@ -144,6 +255,8 @@ impl Ctx {
 pub struct Next<'a> {
     pub(crate) chain: &'a [route::Entry],
     pub(crate) parent: Option<&'a Next<'a>>,
+    /// The chain is a block that not everybody gets into.
+    pub(crate) by: bool,
 }
 
 impl<'a> Next<'a> {
@@ -151,6 +264,7 @@ impl<'a> Next<'a> {
         Next {
             chain: &[],
             parent: None,
+            by: false,
         }
     }
 
@@ -163,13 +277,21 @@ impl<'a> Next<'a> {
             while idx < self.chain.len() {
                 let e = &self.chain[idx];
                 idx += 1;
-                if e.matcher.as_ref().is_none_or(|m| m.matches(&req, ctx)) {
+                if ctx.asks(e.matcher.as_ref(), &req) {
                     let next = Next {
                         chain: &self.chain[idx..],
                         parent: self.parent,
+                        by: self.by,
                     };
                     return e.handler.handle(req, ctx, next).await;
                 }
+                if ctx.by_visitor() {
+                    e.handler.skipped(ctx);
+                }
+            }
+            // others do not come from this block
+            if self.by {
+                ctx.about().chosen_by = true;
             }
             match self.parent {
                 Some(p) => (*p).run(req, ctx).await,

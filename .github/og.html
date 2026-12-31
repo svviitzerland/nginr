@@ -212,6 +212,31 @@ const PAGES = {
     cube(-4.4, -0.5);
     s.laptop(-8, -1.3);
   }],
+  tunnel: ['Tunnel', 'No open port, still online.', () => {
+    at(842, 345, 27);
+    s.block(-8.4, -6, -0.7, 17.8, 12, 0.7, 'ground');
+    cable(null, [[-6, 0, 0.02], [8, 0, 0.02]]);
+    const h = s.group('awake');
+    s.block(5, -1.7, 0, 3.4, 3.4, 3.4, 'warm', h);
+    for (let z = 0.6; z < 2.8; z += 1.25) for (let y = -1.2; y < 1.2; y += 1.25) s.face(h, 'pane', [[5, y, z + 0.8], [5, y + 0.75, z + 0.8], [5, y + 0.75, z], [5, y, z]]);
+    // no door in this wall, only the line goes under it
+    s.block(2.9, -6, 0, 0.8, 12, 1.5, 'rock');
+    nginr(-2.6, -1.9, 0, 3.8, 3.8);
+    cube(-4.4, -0.5);
+    s.laptop(-8, -1.3);
+  }],
+  'mail-proxy': ['Mail proxy', 'One address for your mail.', () => {
+    at(842, 345, 27);
+    s.block(-8.4, -6, -0.7, 17.8, 12, 0.7, 'ground');
+    [-3.6, 0, 3.6].forEach(y => cable(null, [[1, 0, 0.02], [3, 0, 0.02], [3, y, 0.02], [5, y, 0.02]]));
+    cable(null, [[-6, 0, 0.02], [0, 0, 0.02]]);
+    [-3.6, 0, 3.6].forEach(y => s.block(5, y - 1.2, 0, 2.4, 2.4, 2.2, 'warm', s.group('awake')));
+    nginr(-2.2, -1.9, 0, 3.8, 3.8);
+    // a letter on its way
+    const f = s.group('page');
+    s.block(-4.9, -0.95, 0.5, 1.3, 1.9, 0.2, 'page', f);
+    s.laptop(-8.2, -1.3);
+  }],
   'load-balancer': ['Load balancer', 'Several copies, one address.', () => {
     at(842, 335, 27);
     s.block(-9.2, -7, -0.7, 18.6, 14, 0.7, 'ground');

@@ -38,7 +38,7 @@ const STDOUT: u8 = 6;
 const STDERR: u8 = 7;
 
 /// The largest response head PHP may send.
-const MAX_HEAD: usize = 128 * 1024;
+pub(super) const MAX_HEAD: usize = 128 * 1024;
 /// A body of unknown length is collected first, because PHP wants to know the length. So much
 /// of it in memory, and a longer one in a file.
 const IN_MEMORY: usize = 16 << 20;
@@ -46,11 +46,11 @@ const IN_MEMORY: usize = 16 << 20;
 const ON_DISK: u64 = 1 << 30;
 static STORED: AtomicU64 = AtomicU64::new(0);
 
-trait Io: AsyncRead + AsyncWrite + Unpin + Send {}
+pub(super) trait Io: AsyncRead + AsyncWrite + Unpin + Send {}
 impl<T: AsyncRead + AsyncWrite + Unpin + Send> Io for T {}
 
 #[derive(Debug, Clone, PartialEq)]
-enum Addr {
+pub(super) enum Addr {
     Tcp(String),
     Unix(PathBuf),
 }
@@ -62,11 +62,20 @@ impl Addr {
             let p = p.trim_start_matches("//").trim_start_matches('/');
             return (!p.is_empty()).then(|| Addr::Unix(PathBuf::from(format!("/{p}"))));
         }
-        let s = s.strip_prefix("fastcgi://").unwrap_or(s);
+        let s = ["fastcgi://", "uwsgi://", "scgi://"]
+            .iter()
+            .find_map(|p| s.strip_prefix(p))
+            .unwrap_or(s);
         let (h, p) = s.rsplit_once(':')?;
         let h = if h.is_empty() { "127.0.0.1" } else { h };
         p.parse::<u16>().ok()?;
         Some(Addr::Tcp(format!("{h}:{p}")))
+    }
+    pub(super) fn shown(&self) -> Arc<str> {
+        match self {
+            Addr::Tcp(a) => a.as_str().into(),
+            Addr::Unix(p) => p.display().to_string().into(),
+        }
     }
     async fn dial(&self, limit: Duration) -> std::io::Result<Box<dyn Io>> {
         match self {
@@ -82,18 +91,23 @@ impl Addr {
 /// How long an address that could not be reached is asked last, in milliseconds.
 const REST: u64 = 10_000;
 
-pub struct PhpFastCgi {
+/// The addresses of an app.
+pub(super) struct Backends {
     ups: Vec<Addr>,
     /// Until when each of them comes last, because it could not be reached.
     down: Vec<AtomicU64>,
     turn: AtomicUsize,
+    pub(super) dial_timeout: Duration,
+}
+
+pub struct PhpFastCgi {
+    ups: Backends,
     /// Where PHP sees the files, when that is not where nginr sees them.
     root: Option<String>,
     index: String,
     /// Whether `/a.php/more` runs `a.php`.
     path_info: bool,
     env: Vec<(String, Template)>,
-    dial_timeout: Duration,
     read_timeout: Duration,
     trusted: Vec<Cidr>,
     /// Where long bodies of unknown length wait.
@@ -119,36 +133,67 @@ async fn is_file(root: &Path, path: &str) -> bool {
     }
 }
 
+impl Backends {
+    pub(super) fn build(n: &Node, such: &str) -> Result<Backends, String> {
+        if n.args.is_empty() {
+            return Err(format!(
+                "{}: {} needs an address such as {such}",
+                n.loc(),
+                n.name
+            ));
+        }
+        let ups = n.args.iter().map(|a| {
+            Addr::parse(a).ok_or_else(|| {
+                format!(
+                    "{}: '{a}' is not an address for {}. Use {such}",
+                    n.loc(),
+                    n.name
+                )
+            })
+        });
+        let ups = ups.collect::<Result<Vec<_>, _>>()?;
+        Ok(Backends {
+            down: ups.iter().map(|_| AtomicU64::new(0)).collect(),
+            ups,
+            turn: AtomicUsize::new(0),
+            dial_timeout: Duration::from_secs(3),
+        })
+    }
+
+    pub(super) async fn dial(&self, who: &str) -> Option<(Box<dyn Io>, &Addr)> {
+        let first = self.turn.fetch_add(1, Ordering::Relaxed);
+        let all = (0..self.ups.len()).map(|i| first.wrapping_add(i) % self.ups.len());
+        let now = watch::now_ms();
+        let rests = |i: &usize| self.down[*i].load(Ordering::Relaxed) > now;
+        let (late, order): (Vec<_>, Vec<_>) = all.partition(rests);
+        for i in order.into_iter().chain(late) {
+            let a = &self.ups[i];
+            match tokio::time::timeout(self.dial_timeout, a.dial(self.dial_timeout)).await {
+                Ok(Ok(s)) => {
+                    self.down[i].store(0, Ordering::Relaxed);
+                    return Some((s, a));
+                }
+                Ok(Err(e)) => tracing::warn!("{who}: {a:?}: {e}"),
+                Err(_) => tracing::warn!("{who}: {a:?}: no connection in time"),
+            }
+            self.down[i].store(watch::now_ms() + REST, Ordering::Relaxed);
+        }
+        None
+    }
+}
+
 impl PhpFastCgi {
     pub fn build(n: &Node, trusted: &[Cidr], storage: &Path) -> Result<PhpFastCgi, String> {
         let mut p = PhpFastCgi {
-            ups: Vec::new(),
-            down: Vec::new(),
-            turn: AtomicUsize::new(0),
+            ups: Backends::build(n, "php:9000 or unix//run/php/php-fpm.sock")?,
             root: None,
             index: "index.php".into(),
             path_info: true,
             env: Vec::new(),
-            dial_timeout: Duration::from_secs(3),
             read_timeout: Duration::from_secs(60),
             trusted: trusted.to_vec(),
             storage: storage.to_path_buf(),
         };
-        for a in &n.args {
-            p.ups.push(Addr::parse(a).ok_or_else(|| {
-                format!(
-                    "{}: '{a}' is not a PHP-FPM address. Use php:9000 or unix//run/php/php-fpm.sock",
-                    n.loc()
-                )
-            })?);
-        }
-        p.down = p.ups.iter().map(|_| AtomicU64::new(0)).collect();
-        if p.ups.is_empty() {
-            return Err(format!(
-                "{}: php_fastcgi needs an address such as php:9000 or unix//run/php/php-fpm.sock",
-                n.loc()
-            ));
-        }
         for c in n.children() {
             let a0 = || {
                 c.args
@@ -170,7 +215,7 @@ impl PhpFastCgi {
                     [k, v] => p.env.push((k.clone(), Template::parse(v))),
                     _ => return Err(format!("{}: usage: env <name> <value>", c.loc())),
                 },
-                "dial_timeout" => p.dial_timeout = c.duration()?,
+                "dial_timeout" => p.ups.dial_timeout = c.duration()?,
                 "read_timeout" => p.read_timeout = c.duration()?,
                 o => return Err(format!("{}: unknown php_fastcgi option '{o}'", c.loc())),
             }
@@ -309,64 +354,17 @@ impl PhpFastCgi {
         let ctype = req.headers().get(header::CONTENT_TYPE);
         put("CONTENT_TYPE", ctype.map_or(b"", |v| v.as_bytes()));
         let trusted = self.trusted.iter().any(|c| c.contains(ctx.remote.ip()));
-        for k in req.headers().keys() {
-            let n = k.as_str();
-            // `Proxy` would become HTTP_PROXY, which programs take for a setting. A name with
-            // an underscore would pass for the one with a dash. What a client says about
-            // forwarding counts only when a trusted proxy says it.
-            if n == "proxy"
-                || n.contains('_')
-                || matches!(*k, header::CONTENT_LENGTH | header::CONTENT_TYPE)
-                || (!trusted
-                    && (n.starts_with("x-forwarded-") || n == "forwarded" || n == "x-real-ip"))
-            {
-                continue;
-            }
-            let sep: &[u8] = if n == "cookie" { b"; " } else { b", " };
-            let v: Vec<&[u8]> = req
-                .headers()
-                .get_all(k)
-                .iter()
-                .map(|v| v.as_bytes())
-                .collect();
-            let name = format!("HTTP_{}", n.to_ascii_uppercase().replace('-', "_"));
-            put(&name, &v.join(sep));
-        }
+        header_vars(req, trusted, &mut put);
         for (k, t) in &self.env {
             put(k, t.render(req, ctx).as_bytes());
         }
         out
     }
 
-    async fn dial(&self) -> Option<(Box<dyn Io>, &Addr)> {
-        let first = self.turn.fetch_add(1, Ordering::Relaxed);
-        let all = (0..self.ups.len()).map(|i| first.wrapping_add(i) % self.ups.len());
-        let now = watch::now_ms();
-        let rests = |i: &usize| self.down[*i].load(Ordering::Relaxed) > now;
-        let (late, order): (Vec<_>, Vec<_>) = all.partition(rests);
-        for i in order.into_iter().chain(late) {
-            let a = &self.ups[i];
-            match tokio::time::timeout(self.dial_timeout, a.dial(self.dial_timeout)).await {
-                Ok(Ok(s)) => {
-                    self.down[i].store(0, Ordering::Relaxed);
-                    return Some((s, a));
-                }
-                Ok(Err(e)) => tracing::warn!("php_fastcgi: {a:?}: {e}"),
-                Err(_) => tracing::warn!("php_fastcgi: {a:?}: no connection in time"),
-            }
-            self.down[i].store(watch::now_ms() + REST, Ordering::Relaxed);
-        }
-        None
-    }
-
     async fn run(&self, req: Req, ctx: &mut Ctx, root: &Path, script: &str, info: &str) -> Resp {
         let fail = |ctx: &mut Ctx, s: StatusCode| {
             ctx.error_status = Some(s);
             error_response(s)
-        };
-        let sized = |h: &http::HeaderMap| {
-            h.get(header::CONTENT_LENGTH)
-                .and_then(|v| v.to_str().ok()?.trim().parse::<u64>().ok())
         };
         use http_body::Body as _;
         let mut length = sized(req.headers());
@@ -381,15 +379,12 @@ impl PhpFastCgi {
             req = Req::from_parts(p, body);
         }
         let params = self.params(&req, ctx, root, script, info, length);
-        let Some((io, addr)) = self.dial().await else {
+        let Some((io, addr)) = self.ups.dial("php_fastcgi").await else {
             crate::metrics::UPSTREAM_ERRORS.inc();
             return fail(ctx, StatusCode::BAD_GATEWAY);
         };
         crate::metrics::UPSTREAM_REQUESTS.inc();
-        ctx.upstream = Some(match addr {
-            Addr::Tcp(a) => a.as_str().into(),
-            Addr::Unix(p) => p.display().to_string().into(),
-        });
+        ctx.upstream = Some(addr.shown());
         let (r, w) = tokio::io::split(io);
         let moved = Arc::new(AtomicU64::new(watch::now_ms()));
         let writer = tokio::spawn(send(w, params, req.into_body(), moved.clone()));
@@ -408,15 +403,7 @@ impl PhpFastCgi {
                 Err(e) => {
                     crate::metrics::UPSTREAM_ERRORS.inc();
                     tracing::warn!(%script, "php_fastcgi: {e}");
-                    let late = e.kind() == std::io::ErrorKind::TimedOut;
-                    return fail(
-                        ctx,
-                        if late {
-                            StatusCode::GATEWAY_TIMEOUT
-                        } else {
-                            StatusCode::BAD_GATEWAY
-                        },
-                    );
+                    return fail(ctx, no_answer(&e));
                 }
             }
             if let Some(s) = head_end(&head) {
@@ -453,8 +440,47 @@ impl PhpFastCgi {
     }
 }
 
+/// The headers of a request as an app of this kind wants them, `HTTP_USER_AGENT`.
+pub(super) fn header_vars(req: &Req, trusted: bool, mut put: impl FnMut(&str, &[u8])) {
+    for k in req.headers().keys() {
+        let n = k.as_str();
+        // `Proxy` would become HTTP_PROXY, which programs take for a setting. A name with
+        // an underscore would pass for the one with a dash. What a client says about
+        // forwarding counts only when a trusted proxy says it.
+        if n == "proxy"
+            || n.contains('_')
+            || matches!(*k, header::CONTENT_LENGTH | header::CONTENT_TYPE)
+            || (!trusted && (n.starts_with("x-forwarded-") || n == "forwarded" || n == "x-real-ip"))
+        {
+            continue;
+        }
+        let sep: &[u8] = if n == "cookie" { b"; " } else { b", " };
+        let v: Vec<&[u8]> = req
+            .headers()
+            .get_all(k)
+            .iter()
+            .map(|v| v.as_bytes())
+            .collect();
+        let name = format!("HTTP_{}", n.to_ascii_uppercase().replace('-', "_"));
+        put(&name, &v.join(sep));
+    }
+}
+
+pub(super) fn sized(h: &http::HeaderMap) -> Option<u64> {
+    let v = h.get(header::CONTENT_LENGTH)?.to_str().ok()?;
+    v.trim().parse().ok()
+}
+
+/// What a client is told when an app did not answer.
+pub(super) fn no_answer(e: &std::io::Error) -> StatusCode {
+    match e.kind() {
+        std::io::ErrorKind::TimedOut => StatusCode::GATEWAY_TIMEOUT,
+        _ => StatusCode::BAD_GATEWAY,
+    }
+}
+
 /// Where the head ends, and how long the empty line is.
-fn head_end(b: &[u8]) -> Option<(usize, usize)> {
+pub(super) fn head_end(b: &[u8]) -> Option<(usize, usize)> {
     (0..b.len()).find_map(|i| {
         let r = &b[i..];
         if r.starts_with(b"\r\n\r\n") {
@@ -467,12 +493,20 @@ fn head_end(b: &[u8]) -> Option<(usize, usize)> {
     })
 }
 
-fn parse_head(b: &[u8]) -> Option<http::Response<()>> {
+pub(super) fn parse_head(b: &[u8]) -> Option<http::Response<()>> {
     let mut r = http::Response::new(());
     let mut status = None;
     for l in b.split(|b| *b == b'\n') {
         let l = l.strip_suffix(b"\r").unwrap_or(l);
         if l.is_empty() {
+            continue;
+        }
+        // uWSGI starts with `HTTP/1.1 200 OK`
+        if status.is_none() && r.headers().is_empty() && l.starts_with(b"HTTP/") {
+            let code = l.split(|b| *b == b' ').nth(1)?;
+            let code = StatusCode::from_bytes(code).ok()?;
+            status = Some(code).filter(|c| c.as_u16() >= 200);
+            status?;
             continue;
         }
         let i = l.iter().position(|b| *b == b':')?;
@@ -528,12 +562,12 @@ async fn nameless(dir: &Path) -> std::io::Result<tokio::fs::File> {
 }
 
 /// Take in a whole body to learn its length.
-async fn collect(
+pub(super) async fn collect(
     mut body: crate::http::Body,
     dir: &Path,
 ) -> Result<(crate::http::Body, u64), StatusCode> {
     let disk = |e: std::io::Error| {
-        tracing::error!("php_fastcgi: a request body in {}: {e}", dir.display());
+        tracing::error!("a request body in {}: {e}", dir.display());
         StatusCode::INSUFFICIENT_STORAGE
     };
     let mut head = BytesMut::new();
@@ -573,7 +607,7 @@ async fn collect(
     Ok((StreamBody::new(all).boxed_unsync(), whole))
 }
 
-struct AbortOnDrop(tokio::task::JoinHandle<()>);
+pub(super) struct AbortOnDrop(pub(super) tokio::task::JoinHandle<()>);
 impl Drop for AbortOnDrop {
     fn drop(&mut self) {
         self.0.abort();
@@ -628,6 +662,28 @@ async fn send(
     }
 }
 
+/// Read what there is. The time counts from when the request last moved: an app says nothing
+/// until it has all of it, and how long that takes is up to the client.
+pub(super) async fn read_more(
+    io: &mut (impl AsyncRead + Unpin),
+    buf: &mut BytesMut,
+    moved: &AtomicU64,
+    limit: Duration,
+) -> std::io::Result<usize> {
+    let from = Instant::now();
+    loop {
+        let end = from.max(watch::at(moved.load(Ordering::Relaxed))) + limit;
+        match tokio::time::timeout_at(end.into(), io.read_buf(buf)).await {
+            Ok(r) => return r,
+            Err(_) if watch::at(moved.load(Ordering::Relaxed)) + limit > end => {}
+            Err(_) => {
+                let e = std::io::ErrorKind::TimedOut;
+                return Err(std::io::Error::new(e, "no answer in time"));
+            }
+        }
+    }
+}
+
 struct Records<R> {
     io: R,
     buf: BytesMut,
@@ -663,19 +719,7 @@ impl<R: AsyncRead + Unpin> Records<R> {
                     _ => {}
                 }
             }
-            let from = Instant::now();
-            let n = loop {
-                let end = from.max(watch::at(self.moved.load(Ordering::Relaxed))) + self.limit;
-                let read = self.io.read_buf(&mut self.buf);
-                match tokio::time::timeout_at(end.into(), read).await {
-                    Ok(r) => break r?,
-                    Err(_) if watch::at(self.moved.load(Ordering::Relaxed)) + self.limit > end => {}
-                    Err(_) => {
-                        let e = std::io::ErrorKind::TimedOut;
-                        return Err(std::io::Error::new(e, "no answer in time"));
-                    }
-                }
-            };
+            let n = read_more(&mut self.io, &mut self.buf, &self.moved, self.limit).await?;
             if n == 0 {
                 return Err(std::io::ErrorKind::UnexpectedEof.into());
             }

@@ -84,13 +84,14 @@ impl Encode {
     }
 }
 
+/// `text/html` of `Text/HTML; charset=utf-8`
+pub fn kind(ct: &str) -> String {
+    let k = ct.split(';').next().unwrap_or("");
+    k.trim().to_ascii_lowercase()
+}
+
 pub fn compressible(ct: &str) -> bool {
-    let ct = ct
-        .split(';')
-        .next()
-        .unwrap_or("")
-        .trim()
-        .to_ascii_lowercase();
+    let ct = kind(ct);
     ct.starts_with("text/")
         || ct.ends_with("+json")
         || ct.ends_with("+xml")

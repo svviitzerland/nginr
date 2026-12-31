@@ -132,6 +132,9 @@ pub enum Cond {
     /// header must be present (value None) or equal one of values (`*` globs allowed)
     Header(HeaderName, Vec<String>),
     HeaderRegexp(Vec<String>, HeaderName, Regex),
+    /// What `vars` or `map` has set, one of these values.
+    Vars(String, Vec<String>),
+    VarsRegexp(Vec<String>, String, Regex),
     Query(Vec<(String, String)>),
     QueryRegexp(String, Regex),
     /// The name in the certificate that the client has shown.
@@ -184,6 +187,9 @@ impl MatcherSet {
                 (Cond::RemoteIp(a), Cond::RemoteIp(b)) | (Cond::ClientIp(a), Cond::ClientIp(b)) => {
                     return a.extend(b.iter().cloned());
                 }
+                (Cond::Vars(n, a), Cond::Vars(m, b)) if n == m => {
+                    return a.extend(b.iter().cloned());
+                }
                 (Cond::Header(n, a), Cond::Header(m, b))
                     if n == m && !a.is_empty() && !b.is_empty() =>
                 {
@@ -210,7 +216,9 @@ impl MatcherSet {
         }
         // without a name of its own a pattern goes by the one of the matcher
         for c in &mut set.conds {
-            if let Cond::PathRegexp(names, _) | Cond::HeaderRegexp(names, _, _) = c
+            if let Cond::PathRegexp(names, _)
+            | Cond::HeaderRegexp(names, _, _)
+            | Cond::VarsRegexp(names, _, _) = c
                 && names[0] == "0"
             {
                 names.push(n.name.trim_start_matches('@').into());
@@ -321,6 +329,23 @@ fn parse_cond(name: &str, args: &[String], n: &Node) -> Result<Cond, String> {
                 h,
                 Regex::new(re).map_err(|e| format!("{}: bad regex: {e}", n.loc()))?,
             )
+        }
+        "vars" | "vars_regexp" => {
+            need(2)?;
+            let (cap, args) = match args {
+                [cap, k, re] if name == "vars_regexp" => (cap.clone(), vec![k, re]),
+                all => ("0".to_string(), all.iter().collect()),
+            };
+            let k = args[0].trim_start_matches('{').trim_end_matches('}');
+            let k = k.strip_prefix("vars.").unwrap_or(k).to_string();
+            if name == "vars" {
+                return Ok(Cond::Vars(
+                    k,
+                    args[1..].iter().map(|a| a.to_string()).collect(),
+                ));
+            }
+            let re = Regex::new(args[1]).map_err(|e| format!("{}: bad regex: {e}", n.loc()))?;
+            Cond::VarsRegexp(vec![cap], k, re)
         }
         "query" => {
             need(1)?;
@@ -440,20 +465,25 @@ fn keep(
     names: &[String],
     re: &Regex,
     caps: &regex::Captures,
+    own: bool,
     text: impl Fn(&str) -> String,
 ) {
+    let mut set = |k: String, v: String| match own {
+        true => ctx.set_var(&k, v, true),
+        false => drop(ctx.vars.insert(k, v)),
+    };
     for n in names {
         for (i, m) in caps.iter().enumerate() {
             if let Some(m) = m {
                 let v = text(m.as_str());
                 // `{re.1}` is short for the last expression that fitted
-                ctx.vars.insert(format!("re.{i}"), v.clone());
-                ctx.vars.insert(format!("re.{n}.{i}"), v);
+                set(format!("re.{i}"), v.clone());
+                set(format!("re.{n}.{i}"), v);
             }
         }
         for group in re.capture_names().flatten() {
             if let Some(m) = caps.name(group) {
-                ctx.vars.insert(format!("re.{n}.{group}"), text(m.as_str()));
+                set(format!("re.{n}.{group}"), text(m.as_str()));
             }
         }
     }
@@ -492,7 +522,7 @@ fn cond_matches(c: &Cond, req: &Req, ctx: &mut Ctx) -> bool {
                     .replace('+', "%2B")
                     .replace('=', "%3D")
             };
-            keep(ctx, cap, re, &caps, text);
+            keep(ctx, cap, re, &caps, false, text);
             true
         }
         Cond::Host(hs) => {
@@ -517,19 +547,34 @@ fn cond_matches(c: &Cond, req: &Req, ctx: &mut Ctx) -> bool {
                     present.iter().any(|p| glob_eq(want, p))
                 })
             };
-            ctx.private |= hit;
+            // the host is a part of the address
+            ctx.private |= hit && *h != http::header::HOST;
             hit
         }
         Cond::HeaderRegexp(names, h, re) => {
+            let own = *h != http::header::HOST;
             for v in req.headers().get_all(h) {
                 let v = String::from_utf8_lossy(v.as_bytes());
                 if let Some(caps) = re.captures(&v) {
-                    keep(ctx, names, re, &caps, str::to_string);
-                    ctx.private = true;
+                    keep(ctx, names, re, &caps, own, str::to_string);
+                    ctx.private |= own;
                     return true;
                 }
             }
             false
+        }
+        Cond::Vars(k, vals) => {
+            let v = ctx.var(k).unwrap_or_default();
+            vals.iter().any(|want| glob_eq(want, &v))
+        }
+        Cond::VarsRegexp(names, k, re) => {
+            let v = ctx.var(k).unwrap_or_default();
+            let Some(caps) = re.captures(&v) else {
+                return false;
+            };
+            let own = ctx.is_own(k);
+            keep(ctx, names, re, &caps, own, str::to_string);
+            true
         }
         Cond::Query(kvs) => {
             let q = req.uri().query().unwrap_or("");

@@ -1000,7 +1000,9 @@ async fn what_a_log_holds() {
         }
         let read = |n: &str| std::fs::read_to_string(dir.path().join(n)).unwrap_or_default();
         for name in ["combined", "clf", "common", "json", "error"] {
-            until(name, async || read(name).contains("/bad")).await;
+            // each line comes after its answer, so the two can change places
+            let all = |t: String| t.contains("/bad") && (name == "error" || t.contains("/fine"));
+            until(name, async || all(read(name))).await;
             assert_eq!(read(name).contains("/fine"), name != "error", "{name}");
         }
         for name in ["combined", "clf", "common"] {

@@ -239,7 +239,28 @@ pub fn snapshot(req: &Req) -> Req {
     s
 }
 
+impl Header {
+    /// `X-Real-IP {remote_host}` tells the app who asks and chooses nothing.
+    fn chosen(&self, ctx: &mut Ctx) {
+        let tells = |o: &Op| match o {
+            Op::Set(_, t) | Op::Add(_, t) | Op::Default(_, t) => t.direct(),
+            _ => false,
+        };
+        let host = |o: &Op| matches!(o, Op::Set(h, _) | Op::Add(h, _) | Op::Default(h, _) if *h == http::header::HOST);
+        // the host counts as a part of the address, also for a `cache` around this
+        ctx.private |= self.ops.iter().any(|o| host(o) && tells(o));
+        if !self.ops.iter().all(tells) {
+            ctx.choose();
+        }
+    }
+}
+
 impl Handler for Header {
+    fn skipped(&self, ctx: &mut Ctx) {
+        if self.request {
+            self.chosen(ctx);
+        }
+    }
     fn handle<'a>(
         &'a self,
         mut req: Req,
@@ -252,6 +273,7 @@ impl Handler for Header {
                 let mut h = req.headers().clone();
                 apply(&self.ops, &mut h, &req, ctx);
                 *req.headers_mut() = h;
+                self.chosen(ctx);
                 return next.run(req, ctx).await;
             }
             // Snapshot what placeholders might need from the request before handing it on.

@@ -26,10 +26,13 @@ pub async fn fetch_all(
     body: impl Into<Bytes>,
     limit: Duration,
 ) -> Result<(StatusCode, HeaderMap, Bytes), String> {
-    let mut b = Request::builder()
-        .method(method)
-        .uri(url)
-        .header("user-agent", concat!("nginr/", env!("CARGO_PKG_VERSION")));
+    let mut b = Request::builder().method(method).uri(url);
+    if !headers
+        .iter()
+        .any(|(k, _)| k.eq_ignore_ascii_case("user-agent"))
+    {
+        b = b.header("user-agent", concat!("nginr/", env!("CARGO_PKG_VERSION")));
+    }
     for (k, v) in headers {
         b = b.header(*k, *v);
     }

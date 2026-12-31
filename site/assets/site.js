@@ -59,12 +59,15 @@ window.nginrAt = document.currentScript.src;
   const YOURS = {
     'your tunnel key': how => (how === 'Nginrfile' ? MADE : 'from `nginr tunnel add`'),
     'your agent key': () => MADE,
+    'your auth key': () => MADE,
+    'your link secret': () => MADE,
     'your AI key': () => 'from `nginr ai key web`',
     'your bot token': () => 'from @BotFather',
     'your chat number': () => 'from `getUpdates`, see below',
     'your password hash': () => 'from `nginr hash-password`',
   };
   const VARIABLES = {
+    LINK_SECRET: MADE,
     CF_TOKEN: 'from your Cloudflare account',
     HETZNER_TOKEN: 'from your Hetzner account',
     OPENAI_API_KEY: 'from OpenAI',
@@ -455,8 +458,9 @@ window.remember = async (url, pick = x => x) => {
     ['', 'Home', 'Start, config builder and web interface', 'try demo builder generator'],
     ['web-server/', 'Web server', 'Show files, an app or PHP', 'static react vue wordpress laravel folder'],
     ['reverse-proxy/', 'Reverse proxy', 'Put an app online', 'websocket'],
-    ['reverse-proxy/?with=tunnel', 'Tunnel', 'Reach an app behind a router', 'router ngrok cloudflared homelab'],
+    ['tunnel/', 'Tunnel', 'Reach an app behind a router', 'router ngrok cloudflared homelab'],
     ['load-balancer/', 'Load balancer', 'Share the visitors', 'smart sticky'],
+    ['mail-proxy/', 'Mail proxy', 'One address for your mail', 'imap pop3 smtp email dovecot postfix'],
     ['ai-gateway/', 'AI gateway', 'One address for all models', 'claude gpt gemini ollama openai llm'],
     ['architecture/', 'Architecture', 'What happens inside', 'how it works'],
     ['platforms/', 'Platforms', 'Docker, Swarm, Nomad and Kubernetes', 'compose container k8s'],

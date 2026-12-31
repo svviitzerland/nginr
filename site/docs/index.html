@@ -35,7 +35,9 @@
         <div class="usemenu" id="uses">
           <a href="../web-server/"><b>Web server</b><span>Show files, an app or PHP</span></a>
           <a href="../reverse-proxy/"><b>Reverse proxy</b><span>Put an app online</span></a>
+          <a href="../tunnel/"><b>Tunnel</b><span>Reach an app behind a router</span></a>
           <a href="../load-balancer/"><b>Load balancer</b><span>Share the visitors</span></a>
+          <a href="../mail-proxy/"><b>Mail proxy</b><span>One address for your mail</span></a>
           <a href="../ai-gateway/"><b>AI gateway</b><span>One address for all models</span></a>
           <a class="small" href="../architecture/"><b>Architecture</b></a>
           <a class="small" href="../platforms/"><b>Platforms</b></a>
@@ -57,7 +59,7 @@
 <main id="main" class="wrap">
   <button class="btn plain doc-menu" type="button" aria-expanded="false">Sections</button>
   <div class="docs">
-    <aside class="side" aria-label="Docs"><a class="first" href="#introduction">All topics</a><h2>Start</h2><a href="#install">Install</a><a href="#quick-start">Your first site</a><a href="#service">Run it as a service</a><a href="#with-an-ai">Let an AI write it</a><a href="#migrate">Move to nginr</a><h2>Sites and apps</h2><a href="#reverse-proxy">Reverse proxy</a><a href="#tunnel">Tunnel</a><a href="#static-files">Static files</a><a href="#matchers">Paths</a><a href="#redirects">Redirects</a><a href="#load-balancing">Load balancing</a><a href="#health-checks">Health checks</a><a href="#php">PHP</a><a href="#headers">Headers</a><a href="#compression">Compression</a><a href="#cache">Cache</a><a href="#tcp">TCP and UDP</a><h2>Platforms</h2><a href="#kubernetes">Kubernetes</a><a href="#containers">Compose, Swarm and Nomad</a><a href="#options">Options for apps</a><a href="#elsewhere">Other platforms</a><h2>Safety</h2><a href="#https">HTTPS</a><a href="#access">Limits and passwords</a><a href="#login">Login</a><a href="#countries">Countries</a><a href="#waf">Firewall</a><a href="#bans">Bans and bots</a><a href="#mtls">Client certificates</a><a href="#security">Security</a><h2>AI</h2><a href="#ai">AI gateway</a><a href="#ai-names">Limits and backup models</a><a href="#egress">Egress proxy</a><h2>Day to day</h2><a href="#zero-downtime">Reload and upgrade</a><a href="#logging">Logs</a><a href="#admin">Metrics</a><a href="#notify">Notifications</a><a href="#interface">Web interface</a><a href="#site-command">Sites by command</a><a href="#plugins">Plugins</a><h2>Look up</h2><a href="#nginrfile">The Nginrfile</a><a href="#addresses">Site addresses</a><a href="#placeholders">Placeholders</a><a href="#global-options">Global options</a><a href="#cli">Commands</a><a href="#benchmarks">Benchmarks</a></aside>
+    <aside class="side" aria-label="Docs"><a class="first" href="#introduction">All topics</a><h2>Start</h2><a href="#install">Install</a><a href="#quick-start">Your first site</a><a href="#service">Run it as a service</a><a href="#with-an-ai">Let an AI write it</a><a href="#migrate">Move to nginr</a><h2>Sites and apps</h2><a href="#reverse-proxy">Reverse proxy</a><a href="#tunnel">Tunnel</a><a href="#static-files">Static files</a><a href="#matchers">Paths</a><a href="#redirects">Redirects</a><a href="#load-balancing">Load balancing</a><a href="#health-checks">Health checks</a><a href="#php">PHP</a><a href="#headers">Headers</a><a href="#compression">Compression</a><a href="#cache">Cache</a><a href="#tcp">TCP and UDP</a><a href="#mail">Mail proxy</a><h2>Platforms</h2><a href="#kubernetes">Kubernetes</a><a href="#containers">Compose, Swarm and Nomad</a><a href="#options">Options for apps</a><a href="#elsewhere">Other platforms</a><h2>Safety</h2><a href="#https">HTTPS</a><a href="#access">Limits and passwords</a><a href="#login">Login</a><a href="#countries">Countries</a><a href="#waf">Firewall</a><a href="#bans">Bans and bots</a><a href="#mtls">Client certificates</a><a href="#security">Security</a><h2>AI</h2><a href="#ai">AI gateway</a><a href="#ai-names">Limits and backup models</a><a href="#egress">Egress proxy</a><h2>Day to day</h2><a href="#zero-downtime">Reload and upgrade</a><a href="#logging">Logs</a><a href="#admin">Metrics</a><a href="#notify">Notifications</a><a href="#interface">Web interface</a><a href="#site-command">Sites by command</a><a href="#plugins">Plugins</a><h2>Look up</h2><a href="#nginrfile">The Nginrfile</a><a href="#addresses">Site addresses</a><a href="#placeholders">Placeholders</a><a href="#global-options">Global options</a><a href="#cli">Commands</a><a href="#benchmarks">Benchmarks</a></aside>
     <article class="prose"><section id="introduction"><h1>What do you want to do?</h1>
 <p class="lead">Pick one, or search for a word.</p>
 <ul class="tasks">
@@ -152,7 +154,7 @@ and write an Nginrfile for app.example.com, my app runs on port 3000.</code></pr
 <details id="from-nginx"><summary>nginx</summary>
 <pre><code>nginr adapt --nginx /etc/nginx/nginx.conf --out Nginrfile
 nginr validate --config Nginrfile</code></pre>
-<p>Your certificates come along as <code>tls cert key</code> lines. Delete those lines to let nginr handle HTTPS. What has no match, like <code>if</code> or <code>map</code>, stays as a <code># TODO nginx:</code> comment.</p>
+<p>Your certificates come along as <code>tls cert key</code> lines. Delete those lines to let nginr handle HTTPS. What has no match, like many an <code>if</code>, stays as a <code># TODO nginx:</code> comment.</p>
 <div class="note"><p>In nginx a location with its own <code>allow</code> and <code>deny</code> drops the outer list. nginr applies both, and the converter warns about it.</p></div>
 <p><a href="https://github.com/svviitzerland/nginr/blob/main/docs/migrate/nginx.md">Full guide</a></p>
 </details>
@@ -261,6 +263,16 @@ reverse_proxy unix//run/app.sock</code></pre>
 }</code></pre>
 <p>With these there is no need for <code>tls_insecure_skip_verify</code>, which accepts any certificate.</p>
 </details>
+<details id="reverse-proxy-replace"><summary>Change text in the pages of an app <sup class="flag">Experimental</sup></summary>
+<pre><code>example.com {
+	replace {
+		http://old.example.com https://example.com
+		re "v[0-9]+" v2
+	}
+	reverse_proxy localhost:3000
+}</code></pre>
+<p>It works on HTML, CSS, JavaScript, JSON and other text. A line <code>types=text/html,text/css</code> in the block names the kinds it is for, and with <code>any_case</code> it does not matter how a word is written. After <code>re</code> stands an expression. For those nginr needs the whole page in memory, up to 16 MB.</p>
+</details>
 <details id="reverse-proxy-a-page-of-your-own-when-the-app-has-an-error"><summary>A page of your own when the app has an error</summary>
 <pre><code>intercept 404 5xx {
 	reverse_proxy error-pages:8080
@@ -327,7 +339,7 @@ udp/:51820 {
 <p>The server reaches only what <code>--to</code> and <code>--udp</code> name. A key made by command is only shown once. If you lost it, take the name out with <code>nginr tunnel remove</code> and add it again.</p>
 <p>UDP travels inside a TCP connection, so on a bad line a game notices lost packets more than without a tunnel.</p>
 </details>
-<p><a href="../reverse-proxy/?with=tunnel">See how it works</a> or read the <a href="https://github.com/svviitzerland/nginr/blob/main/docs/tunnel.md">full guide</a></p>
+<p><a href="../tunnel/">See how it works</a> or read the <a href="https://github.com/svviitzerland/nginr/blob/main/docs/tunnel.md">full guide</a></p>
 </section><section id="static-files" data-also="static html folder spa single page browse error page"><h2>Static files</h2>
 <p class="lead">Name the folder. Caching in the browser and resumed downloads work by themselves.</p>
 <div class="either"><div data-how="Command"><p class="by"><b>By command</b></p>
@@ -354,6 +366,23 @@ app.example.com {
 	rewrite * /error.html
 	file_server
 }</code></pre>
+</details>
+<details id="static-files-from-your-app"><summary>Files that your app gives out <sup class="flag">Experimental</sup></summary>
+<pre><code>example.com {
+	accel_redirect /protected/* /srv/files
+	reverse_proxy localhost:3000
+}</code></pre>
+<p>Your app checks who asks and answers with the header <code>X-Accel-Redirect: /protected/a.zip</code>. The visitor gets <code>/srv/files/a.zip</code>, and nobody gets it without the app.</p>
+</details>
+<details id="secure-links"><summary>Links that stop working <sup class="flag">Experimental</sup></summary>
+<pre><code>example.com {
+	secure_link /files/* {$LINK_SECRET}
+	root * /srv/www
+	file_server
+}</code></pre>
+<p>Make a secret with <code>openssl rand -hex 32</code>. This prints a link that works for a day.</p>
+<pre><code>NGINR_LINK_SECRET=&lt;your link secret&gt; nginr sign https://example.com/files/a.zip --for 24h</code></pre>
+<p>An app can make them itself. The end of the link is <code>?expires=</code> with the time in seconds since 1970 and <code>&amp;sig=</code> with the HMAC-SHA256 of the path, a line feed and that time, in base64 for URLs without <code>=</code>. Sign the path as it reads, so <code>/files/a b.zip</code> and not <code>/files/a%20b.zip</code>, without <code>//</code> or <code>..</code> in it. A wrong link gets a 403, an old one a 410.</p>
 </details>
 <details id="static-files-more-options"><summary>More options</summary>
 <pre><code>file_server {
@@ -388,8 +417,20 @@ app.example.com {
 }</code></pre>
 </div></div>
 <details id="matchers-everything-you-can-ask-for"><summary>Everything you can ask for</summary>
-<p><code>path</code>, <code>path_case</code> where capital letters count, <code>path_regexp</code>, <code>host</code>, <code>method</code>, <code>header</code>, <code>header_regexp</code>, <code>query</code>, <code>remote_ip</code>, <code>client_ip</code>, <a href="#countries"><code>country</code></a>, <code>protocol</code> and <code>not</code>.</p>
+<p><code>path</code>, <code>path_case</code> where capital letters count, <code>path_regexp</code>, <code>host</code>, <code>method</code>, <code>header</code>, <code>header_regexp</code>, <code>query</code>, <code>vars</code>, <code>vars_regexp</code>, <code>remote_ip</code>, <code>client_ip</code>, <a href="#countries"><code>country</code></a>, <code>protocol</code> and <code>not</code>.</p>
 <p>Paths are compared after decoding. <code>/%61dmin</code>, <code>//admin</code> and <code>/x/../admin</code> all match <code>/admin</code>, so a rule can not be dodged by another spelling. <code>/..;/</code> is refused with a 400.</p>
+</details>
+<details id="matchers-map"><summary>A value that depends on another one <sup class="flag">Experimental</sup></summary>
+<pre><code>example.com, *.example.com {
+	map {host} {app} {
+		shop.example.com   10.0.0.2:3000
+		~^(.+)\.example\.com$ 10.0.0.3:3000
+		default            10.0.0.4:3000
+	}
+	reverse_proxy {app}
+}</code></pre>
+<p>What fits exactly counts first, then the first expression after <code>~</code>. A group of it is <code>$1</code> on the right. Several names in a row, as in <code>map {host} {app} {color}</code>, take one value each, and <code>-</code> stands for the default. With a line <code>any_case</code> large and small letters are the same.</p>
+<p>To choose a block by it, write <code>@blue vars {color} blue</code> and <code>handle @blue { … }</code>.</p>
 </details>
 <details id="matchers-one-block-or-the-other"><summary>One block or the other</summary>
 <p>The most specific <code>handle</code> wins. <code>handle_path</code> also takes the matched part off.</p>
@@ -495,6 +536,17 @@ respond /health "ok" 200</code></pre>
 <tr><td><code>buffer_requests 1MB</code></td><td>Read a body up to this size first, so that it can be sent again</td></tr>
 </table></div>
 </details>
+<details id="load-balancing-circuit-breaker"><summary>A rest for an app that fails <sup class="flag">Experimental</sup></summary>
+<pre><code>example.com {
+	circuit_breaker 50% {
+		window 10s
+		rest 10s
+		min 20
+	}
+	reverse_proxy localhost:3000
+}</code></pre>
+<p>If half of the answers in ten seconds are errors, and there were at least 20, visitors get a 503 at once for the next ten seconds. Then three requests try it, one after the other. If they work the app is back.</p>
+</details>
 <details id="load-balancing-a-name-with-many-addresses"><summary>A name with many addresses</summary>
 <pre><code>reverse_proxy my-app.internal:3000 {
 	resolve
@@ -545,6 +597,12 @@ respond /health "ok" 200</code></pre>
 }</code></pre>
 </div></div>
 <p>A <code>.php</code> file that exists runs, other files are served, and everything else goes to <code>index.php</code>.</p>
+<details id="python"><summary>Python and others with uWSGI or SCGI <sup class="flag">Experimental</sup></summary>
+<pre><code>example.com {
+	uwsgi localhost:3031
+}</code></pre>
+<p>Use <code>scgi</code> for an app that speaks SCGI. Both take several addresses, a socket such as <code>unix//run/app.sock</code>, and the options <code>env</code>, <code>dial_timeout</code> and <code>read_timeout</code>.</p>
+</details>
 <details id="php-options"><summary>Options</summary>
 <div class="tscroll"><table><tr><th>Option</th><th>Effect</th></tr>
 <tr><td><code>root /var/www/html</code></td><td>Where PHP sees the files, if it runs in a container of its own</td></tr>
@@ -643,6 +701,44 @@ udp/:53 {
 }</code></pre>
 <p>A client keeps its place until nothing has come for <code>idle_timeout</code>, 60 seconds by default. The sender of a UDP packet can be forged, so a site keeps at most 10,000 clients. <code>max_sessions</code> changes that. After <code>nginr upgrade</code> clients get a new place, and most games and tunnels carry on.</p>
 </details>
+</section><section id="mail" data-also="mail email imap pop3 smtp dovecot postfix starttls auth_http"><h2>Mail proxy <sup class="flag">Experimental</sup></h2>
+<p class="lead">One address in front of your mail servers, for reading and sending.</p>
+<div class="either"><div data-how="Command"><p class="by"><b>By command</b></p>
+<pre><code>nginr site add mail/mail.example.com 10.0.0.5</code></pre>
+</div><div data-how="Nginrfile"><p class="by"><b>In the Nginrfile</b></p>
+<pre><code>mail/mail.example.com {
+	proxy 10.0.0.5
+}</code></pre>
+</div></div>
+<p>It opens 993 for IMAP, 995 for POP3 and 465 for SMTP, all encrypted. The mail server decides if a password is right.</p>
+<details id="mail-encryption"><summary>If the mail server wants encryption</summary>
+<p>Write <code>starttls://10.0.0.5</code> for ports 143, 110 and 587, or <code>tls://10.0.0.5</code> for 993, 995 and 465.</p>
+</details>
+<details id="mail-several-servers"><summary>Several mail servers</summary>
+<p>The name somebody logs in with decides.</p>
+<pre><code>mail/mail.example.com {
+	user *@shop.example {
+		proxy 10.0.0.6
+	}
+	proxy 10.0.0.5
+}</code></pre>
+</details>
+<details id="mail-login"><summary>A login service of your own</summary>
+<p>It answers with the headers that nginx calls <code>auth_http</code>.</p>
+<pre><code>mail/mail.example.com {
+	auth http://127.0.0.1:9000/auth
+}</code></pre>
+</details>
+<details id="mail-options"><summary>Ports and bans</summary>
+<pre><code>mail/mail.example.com {
+	imap 10.0.0.5
+	smtp 10.0.0.6
+	listen imaps smtps smtp
+	ban 10 in 5m for 1h
+}</code></pre>
+<p><code>smtp</code>, <code>imap</code> and <code>pop3</code> in <code>listen</code> are the ports with STARTTLS. Without <code>ban</code> an address is out for ten minutes after 20 wrong logins.</p>
+</details>
+<p><a href="../mail-proxy/">See how it works</a> or read the <a href="https://github.com/svviitzerland/nginr/blob/main/docs/mail.md">full guide</a></p>
 </section><section id="kubernetes" data-also="k8s helm gateway ingress service annotation"><h2>Kubernetes <sup class="flag">Experimental</sup></h2>
 <p class="lead">Install nginr once, then one line puts an app online.</p>
 <pre><code>helm install nginr oci://ghcr.io/svviitzerland/charts/nginr -n nginr --create-namespace \
@@ -748,7 +844,7 @@ networks:
 ]</code></pre>
 <p>A change of the file counts within a second or so. An address works too, as in <code>apps https://10.0.0.1/apps.json</code>, and is asked every ten seconds. <code>every</code>, <code>token_file</code> and <code>ca_file</code> go in a block. If the list can not be read, the last good one stays in use.</p>
 </details>
-</section><section id="https" data-also="ssl tls certificate letsencrypt wildcard acme http3 quic dns"><h2>HTTPS</h2>
+</section><section id="https" data-also="ssl tls certificate letsencrypt on demand custom domain customer eab wildcard acme http3 quic dns"><h2>HTTPS</h2>
 <p class="lead">Every site with a public name gets a certificate, and it renews itself.</p>
 <pre><code>{
 	email you@example.com
@@ -766,6 +862,22 @@ networks:
 <pre><code>sudo nginr add hetzner       # then write: dns hetzner {$HETZNER_TOKEN}</code></pre>
 <p>For any other provider, <code>dns httpreq https://my-service</code> sends the record to a service of your own at <code>/present</code> and <code>/cleanup</code>. A record gets 20 seconds to spread, change that with <code>wait 1m</code>.</p>
 </details>
+<details id="https-on-demand"><summary>Domains of your customers <sup class="flag">Experimental</sup></summary>
+<p>You run a service, and customers point their own domains at it. nginr orders a certificate when somebody comes with a new name.</p>
+<pre><code>{
+	on_demand_tls {
+		ask http://localhost:5555/check
+	}
+}
+
+https:// {
+	tls {
+		on_demand
+	}
+	reverse_proxy localhost:3000
+}</code></pre>
+<p>Before it orders, nginr asks your app at <code>/check?domain=shop.example.org</code>. A status from 200 to 299 means yes, everything else no. Say yes only to domains you know, because every CA has limits. The first visitor waits a few seconds. With several nginr in Kubernetes each may order its own certificate for a new name.</p>
+</details>
 <details id="https-a-certificate-of-your-own-or-none"><summary>A certificate of your own, or none</summary>
 <div class="tscroll"><table><tr><th>Directive</th><th>Effect</th></tr>
 <tr><td><code>tls cert.pem key.pem</code></td><td>Use your own certificate</td></tr>
@@ -773,6 +885,7 @@ networks:
 <tr><td><code>auto_https off</code></td><td>Global option to turn it all off</td></tr>
 <tr><td><code>acme_staging</code></td><td>Global option to test without limits</td></tr>
 <tr><td><code>acme_ca</code>, <code>acme_ca_root</code></td><td>Global options for a CA of your own</td></tr>
+<tr><td><code>acme_eab</code> <sup class="flag">Experimental</sup></td><td>Global option for a CA that gives you an account, with <code>key_id</code> and <code>mac_key</code> in its block</td></tr>
 </table></div>
 </details>
 <details id="https-http-3"><summary>HTTP/3</summary>
@@ -781,7 +894,7 @@ networks:
 		protocols h1 h2 h3
 	}
 }</code></pre>
-<p>Open UDP port 443 in the firewall, and in Docker add <code>-p 443:443/udp</code>. Visitors without HTTP/3 stay on HTTP/2. There is no early data (0-RTT), because it can be replayed.</p>
+<p>Open UDP port 443 in the firewall, and in Docker add <code>-p 443:443/udp</code>. Visitors without HTTP/3 stay on HTTP/2. There is no early data (0-RTT), because it can be replayed. Sites with certificates on demand are not offered over HTTP/3 (yet).</p>
 </details>
 </section><section id="access" data-also="rate limit basic auth allow deny ip block upload size"><h2>Limits and passwords</h2>
 <p class="lead">Decide who gets in and how often.</p>
@@ -1144,7 +1257,7 @@ nginr notify remove telegram</code></pre>
 <p>The first three are on by themselves. Once you choose, only what you choose counts. The last one is how long something has to be down first, a minute if you do not say.</p>
 </details>
 <p><a href="https://github.com/svviitzerland/nginr/blob/main/docs/notify.md">Full guide</a></p>
-</section><section id="interface" data-also="ui dashboard gui browser panel"><h2>Web interface</h2>
+</section><section id="interface" data-also="ui dashboard gui browser panel 2fa totp authenticator second factor"><h2>Web interface</h2>
 <p class="lead">Manage sites, AI and users in your browser.</p>
 <div class="either"><div data-how="Command"><p class="by"><b>By command</b></p>
 <pre><code>sudo nginr add ui
@@ -1164,9 +1277,14 @@ nginr ui password                # for the user admin</code></pre>
 nginr ui list
 nginr ui remove bob</code></pre>
 </details>
+<details id="interface-a-code"><summary>A code from your phone <sup class="flag">Experimental</sup></summary>
+<p>With an authenticator app a stolen password is not enough. On the page Users choose <b>Add an app</b>, scan the picture and type the code. Everybody does this for themselves.</p>
+<p>If a phone is lost, run this on the server.</p>
+<pre><code>nginr ui password bob --no-app</code></pre>
+</details>
 <details id="interface-keep-it-safe"><summary>Keep it safe</summary>
 <p>It works only with HTTPS or on the machine itself. After five wrong passwords an address has to wait 15 minutes. It can not read or change the Nginrfile, see files, run commands or add plugins.</p>
-<p>Whoever may change everything can send any site to any app that this server reaches. There is no second factor (yet). So the safest one is one nobody else can reach. Put it on <code>http://localhost:8080</code> with <code>bind 127.0.0.1</code> and go there with <code>ssh -L 8080:localhost:8080 you@your-server</code>.</p>
+<p>Whoever may change everything can send any site to any app that this server reaches. So the safest one is one nobody else can reach. Put it on <code>http://localhost:8080</code> with <code>bind 127.0.0.1</code> and go there with <code>ssh -L 8080:localhost:8080 you@your-server</code>.</p>
 </details>
 </section><section id="site-command" data-also="cli add site without config"><h2>Sites by command</h2>
 <p class="lead">Add a site without a file. It is live at once, with a certificate.</p>
@@ -1233,6 +1351,7 @@ example.com, www.example.com {
 <tr><td><code>http://example.com</code></td><td>Plain HTTP only</td></tr>
 <tr><td><code>:8080</code></td><td>Any host on port 8080, plain HTTP</td></tr>
 <tr><td><code>tcp/:5432</code>, <code>udp/:53</code></td><td><a href="#tcp">TCP and UDP</a></td></tr>
+<tr><td><code>mail/mail.example.com</code></td><td>A <a href="#mail">mail proxy</a></td></tr>
 <tr><td><code>egress/:3128</code></td><td>An <a href="#egress">egress proxy</a></td></tr>
 </table></div>
 </section><section id="placeholders" data-also="variable client_ip host uri"><h2>Placeholders</h2>
@@ -1395,7 +1514,9 @@ example.com, www.example.com {
       <a href="../architecture/">Architecture</a>
       <a href="../web-server/">Web server</a>
       <a href="../reverse-proxy/">Reverse proxy</a>
+      <a href="../tunnel/">Tunnel</a>
       <a href="../load-balancer/">Load balancer</a>
+      <a href="../mail-proxy/">Mail proxy</a>
       <a href="../ai-gateway/">AI gateway</a>
       <a href="../platforms/">Platforms</a>
       <a href="../#interface">Web interface</a>

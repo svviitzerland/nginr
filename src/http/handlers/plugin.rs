@@ -2,6 +2,10 @@
 //!
 //! It sees everything but the body, and lets the request pass, changes its headers or
 //! answers it. If it fails nobody gets through.
+//!
+//! One with the function `after` hears of a request once there is an answer to it, as a
+//! service that counts visitors does. Nobody waits for that, and nothing it does changes
+//! what the client gets.
 
 use super::forward_auth::remove_alike;
 use crate::config::build::BuildCtx;
@@ -12,17 +16,31 @@ use crate::http::{
 };
 use crate::plugins::Pool;
 use crate::util::Cidr;
-use http::{HeaderName, HeaderValue, StatusCode, header};
+use http::{HeaderMap, HeaderName, HeaderValue, StatusCode, header};
 use serde_json::{Map, Value, json};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use tokio::sync::Semaphore;
 
 pub struct PluginH {
     pool: Arc<Pool>,
     trusted: Vec<Cidr>,
+    before: bool,
+    after: Option<Behind>,
     /// When an error was last logged, a client could cause many.
-    told: AtomicU64,
+    told: Arc<AtomicU64>,
 }
+
+/// What still has to be told to `after`. More than that is dropped: with a service that
+/// hangs, the memory and the threads of nginr stay free for the clients.
+struct Behind {
+    queue: Arc<Semaphore>,
+    turns: Arc<Semaphore>,
+}
+
+const QUEUE: usize = 1000;
+/// Fewer than a pool runs at once, so that `request` of the same plugin has room.
+const TURNS: usize = 24;
 
 /// Fields that say how a message is sent and not what it means.
 fn framing(k: &HeaderName) -> bool {
@@ -45,7 +63,7 @@ impl PluginH {
         let [name, args @ ..] = n.args.as_slice() else {
             return Err(e("usage: plugin <name> <its arguments>".into()));
         };
-        let p = crate::plugins::need(name, "request").map_err(e)?;
+        let p = crate::plugins::need_any(name, &["request", "after"]).map_err(e)?;
         if args.len() != p.about.args.len() {
             return Err(e(format!("usage: plugin {}", p.about.usage())));
         }
@@ -77,12 +95,19 @@ impl PluginH {
                 a.extend(c.args.iter().map(|a| json!(a)));
             }
         }
+        let before = p.has("request");
+        let after = p.has("after").then(|| Behind {
+            queue: Arc::new(Semaphore::new(QUEUE)),
+            turns: Arc::new(Semaphore::new(TURNS)),
+        });
         let pool = Pool::new(p, args.to_vec(), Value::Object(options), api);
         let pool = pool.map_err(|m| e(format!("{name}: {m}")))?;
         Ok(PluginH {
             pool: Arc::new(pool),
             trusted: b.global.trusted_proxies.clone(),
-            told: AtomicU64::new(0),
+            before,
+            after,
+            told: Default::default(),
         })
     }
 
@@ -91,26 +116,56 @@ impl PluginH {
     }
 
     fn failed(&self, e: &str) -> Resp {
-        let now = std::time::UNIX_EPOCH.elapsed().map_or(0, |d| d.as_secs());
-        let last = self.told.load(Ordering::Relaxed);
-        if now >= last + 10 {
-            self.told.store(now, Ordering::Relaxed);
-            tracing::error!("plugin {e}");
-        }
+        tell(&self.told, e);
         error_response(StatusCode::BAD_GATEWAY)
+    }
+
+    /// Tell `after` about an answer, behind the back of the client.
+    fn report(&self, b: &Behind, mut input: Value, r: &Resp) {
+        let Ok(place) = b.queue.clone().try_acquire_owned() else {
+            let name = &self.pool.plugin.about.name;
+            return tell(
+                &self.told,
+                &format!("{name}: it is too slow, some requests are left out"),
+            );
+        };
+        input["status"] = json!(r.status().as_u16());
+        input["response"] = Value::Object(listed(r.headers()));
+        let (pool, turns, told) = (self.pool.clone(), b.turns.clone(), self.told.clone());
+        tokio::spawn(async move {
+            let _place = place;
+            let _turn = turns.acquire_owned().await;
+            if let Err(e) = pool.ask("after", input).await {
+                tell(&told, &e);
+            }
+        });
     }
 }
 
-fn describe(req: &Req, ctx: &Ctx, trusted: &[Cidr]) -> Value {
+fn tell(told: &AtomicU64, e: &str) {
+    let now = std::time::UNIX_EPOCH.elapsed().map_or(0, |d| d.as_secs());
+    if now >= told.load(Ordering::Relaxed) + 10 {
+        told.store(now, Ordering::Relaxed);
+        tracing::error!("plugin {e}");
+    }
+}
+
+/// Each header once, with all its values.
+fn listed(from: &HeaderMap) -> Map<String, Value> {
     let mut headers = Map::new();
-    for k in req.headers().keys() {
-        let all = req.headers().get_all(k).iter();
+    for k in from.keys() {
+        let all = from.get_all(k).iter();
         let all: Vec<_> = all
             .map(|v| String::from_utf8_lossy(v.as_bytes()).into_owned())
             .collect();
         let with = if k == header::COOKIE { "; " } else { ", " };
         headers.insert(k.to_string(), json!(all.join(with)));
     }
+    headers
+}
+
+fn describe(req: &Req, ctx: &Ctx, trusted: &[Cidr]) -> Value {
+    let headers = listed(req.headers());
     // a proxy in front may have taken the TLS off
     let before = req.headers().get("x-forwarded-proto");
     let before = before.and_then(|p| p.to_str().ok()?.split(',').next());
@@ -179,15 +234,15 @@ fn answer(v: &Value) -> Result<Resp, String> {
     Ok(r)
 }
 
-fn change(req: &mut Req, v: &Value) -> Result<(), String> {
+fn change(req: &mut Req, ctx: &mut Ctx, v: &Value) -> Result<(), String> {
     for k in v["remove"].as_array().into_iter().flatten() {
-        remove_alike(
-            req.headers_mut(),
-            &k.as_str().unwrap_or("").to_ascii_lowercase(),
-        );
+        let k = k.as_str().unwrap_or("").to_ascii_lowercase();
+        remove_alike(req.headers_mut(), &k);
+        ctx.choose_field(&k);
     }
     for (k, all) in fields(&v["set"])? {
         remove_alike(req.headers_mut(), k.as_str());
+        ctx.choose_field(k.as_str());
         for one in all {
             req.headers_mut().append(k.clone(), one);
         }
@@ -202,20 +257,29 @@ impl Handler for PluginH {
         ctx: &'a mut Ctx,
         next: Next<'a>,
     ) -> BoxFut<'a, HandlerResult> {
-        ctx.private = true;
+        // one that only looks on leaves the answer the same for everybody
+        ctx.private |= self.before;
         let input = describe(&req, ctx, &self.trusted);
         Box::pin(async move {
-            let v = match self.pool.ask(input).await {
-                Ok(v) => v,
-                Err(e) => return Ok(self.failed(&e)),
+            let seen = self.after.as_ref().map(|b| (b, input.clone()));
+            let own = match self.before {
+                false => None,
+                true => match self.pool.ask("request", input).await {
+                    Err(e) => Some(self.failed(&e)),
+                    Ok(v) if v.get("status").is_some() => {
+                        Some(answer(&v).unwrap_or_else(|e| self.odd(&e)))
+                    }
+                    Ok(v) => change(&mut req, ctx, &v).err().map(|e| self.odd(&e)),
+                },
             };
-            if v.get("status").is_some() {
-                return Ok(answer(&v).unwrap_or_else(|e| self.odd(&e)));
+            let r = match own {
+                Some(r) => r,
+                None => next.run(req, ctx).await?,
+            };
+            if let Some((b, input)) = seen {
+                self.report(b, input, &r);
             }
-            if let Err(e) = change(&mut req, &v) {
-                return Ok(self.odd(&e));
-            }
-            next.run(req, ctx).await
+            Ok(r)
         })
     }
 }

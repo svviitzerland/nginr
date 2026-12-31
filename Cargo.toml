@@ -1,6 +1,6 @@
 [package]
 name = "nginr"
-version = "0.7.3"
+version = "0.7.4"
 license = "Apache-2.0"
 description = "An extremely fast web server, reverse proxy, load balancer and AI gateway, all in one. Written in Rust."
 repository = "https://github.com/svviitzerland/nginr"
@@ -40,6 +40,7 @@ parking_lot = "0.13.0"
 tower-service = "0.3"
 percent-encoding = "2.3.2"
 rcgen = { version = "0.14.12", default-features = false, features = ["aws_lc_rs", "crypto", "pem", "x509-parser"] }
+aho-corasick = "1.1"
 regex = "1.13.2"
 rustls = { version = "0.23.49", default-features = false, features = ["std", "tls12", "logging", "aws_lc_rs", "prefer-post-quantum"] }
 serde = { version = "1.0.230", features = ["derive"] }

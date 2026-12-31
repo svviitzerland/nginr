@@ -50,9 +50,10 @@ jobs:
     runs-on: ${{ needs.changes.outputs.what == 'code' && matrix.os || 'ubuntu-latest' }}
     env:
       CODE: ${{ needs.changes.outputs.what == 'code' }}
+      SITE: ${{ needs.changes.outputs.what == 'site' && strategy.job-index == 0 }}
       DOCS: ${{ needs.changes.outputs.what == 'docs' && matrix.os == 'ubuntu-latest' }}
     steps:
-      - if: env.CODE == 'true' || env.DOCS == 'true'
+      - if: env.CODE == 'true' || env.DOCS == 'true' || env.SITE == 'true'
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           persist-credentials: false
@@ -78,6 +79,9 @@ jobs:
       - name: Configs and links in the guides
         if: env.DOCS == 'true'
         run: cargo test --locked --test docs
+      - name: No dead links
+        if: env.DOCS == 'true' || env.SITE == 'true' || (env.CODE == 'true' && matrix.os == 'ubuntu-latest')
+        run: python3 .github/scripts/links.py
 
   image:
     name: container image

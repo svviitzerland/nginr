@@ -4,6 +4,7 @@ pub mod acme;
 pub mod client_auth;
 pub mod dns;
 pub mod internal;
+pub mod ondemand;
 
 use crate::config::build::Runtime;
 use arc_swap::ArcSwap;
@@ -165,9 +166,15 @@ impl Prepared {
 
 impl CertStore {
     pub fn insert(&self, names: &[String], ck: Arc<CertifiedKey>) {
+        let strange = names.iter().any(|n| ondemand::is(n));
         self.certs.rcu(|cur| {
             let mut c = (**cur).clone();
             names.iter().for_each(|n| c.insert(n, &ck));
+            // unless the config has made this name the default one
+            let chosen = |(d, _): &(String, _)| names.iter().any(|n| n.eq_ignore_ascii_case(d));
+            if strange && !cur.default.as_ref().is_some_and(chosen) {
+                c.default = cur.default.clone();
+            }
             c
         });
     }
@@ -282,6 +289,26 @@ pub fn plain_config(cert: Option<Arc<CertifiedKey>>) -> Arc<rustls::ServerConfig
             c.ticketer = t;
         }
     }
+    Arc::new(c)
+}
+
+/// Gives the certificate of one name to everybody who asks for none that is here. Mail
+/// programs often say no name at all.
+#[derive(Debug)]
+struct Named(String);
+
+impl ResolvesServerCert for Named {
+    fn resolve(&self, hello: ClientHello<'_>) -> Option<Arc<CertifiedKey>> {
+        let asked = hello.server_name().and_then(|n| STORE.lookup(n));
+        asked.or_else(|| STORE.lookup(&self.0))
+    }
+}
+
+/// TLS for what is not HTTP, on a port that belongs to `name`.
+pub fn named_config(name: &str) -> Arc<rustls::ServerConfig> {
+    let mut c = rustls::ServerConfig::clone(&TLS_H1);
+    c.alpn_protocols = Vec::new();
+    c.cert_resolver = Arc::new(Named(name.to_string()));
     Arc::new(c)
 }
 

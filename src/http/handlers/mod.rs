@@ -1,9 +1,11 @@
 //! Directive registry and the small built-in handlers.
 
+pub mod accel;
 pub mod auth;
 pub mod ban;
 pub mod cache;
 pub mod challenge;
+pub mod circuit;
 pub mod encode;
 pub mod file_server;
 pub mod forward_auth;
@@ -11,9 +13,12 @@ pub mod headers;
 pub mod htpasswd;
 pub mod intercept;
 pub mod limits;
+pub mod map;
 pub mod mirror;
 pub mod plugin;
+pub mod replace;
 pub mod rewrite;
+pub mod secure_link;
 pub mod split;
 pub mod waf;
 
@@ -62,6 +67,13 @@ const KNOWN: &[&str] = &[
     "ai",
     "ui",
     "php_fastcgi",
+    "uwsgi",
+    "scgi",
+    "map",
+    "replace",
+    "secure_link",
+    "accel_redirect",
+    "circuit_breaker",
     "reverse_proxy",
     "file_server",
 ];
@@ -100,7 +112,7 @@ pub fn build(n: &Node, b: &mut BuildCtx) -> Result<SharedHandler, String> {
         "redir" => Arc::new(Redir::build(n)?),
         "abort" => Arc::new(AbortH),
         "error" => Arc::new(ErrorH::build(n)?),
-        "root" => Arc::new(Root::build(n)?),
+        "root" => Arc::new(Root::build(n, b.root_at.take())?),
         "vars" => Arc::new(Vars::build(n)?),
         "header" => Arc::new(headers::Header::build(n, false, &b.names_set)?),
         "request_header" => Arc::new(headers::Header::build(n, true, &b.names_set)?),
@@ -121,7 +133,20 @@ pub fn build(n: &Node, b: &mut BuildCtx) -> Result<SharedHandler, String> {
         "encode" => Arc::new(encode::Encode::build(n)?),
         "cache" => Arc::new(cache::Cache::build(n, b)?),
         "file_server" => Arc::new(file_server::FileServer::build(n)?),
-        "reverse_proxy" => Arc::new(crate::proxy::ReverseProxy::build(n, b)?),
+        "reverse_proxy" => match map::Chosen::build(n, b)? {
+            Some(c) => Arc::new(c),
+            None => Arc::new(crate::proxy::ReverseProxy::build(n, b)?),
+        },
+        "map" => Arc::new(map::Map::build(n)?),
+        "replace" => Arc::new(replace::Replace::build(n)?),
+        "secure_link" => Arc::new(secure_link::SecureLink::build(n)?),
+        "accel_redirect" => Arc::new(accel::Accel::build(n)?),
+        "circuit_breaker" => Arc::new(circuit::Circuit::build(n)?),
+        "uwsgi" | "scgi" => Arc::new(crate::proxy::gateway::Gateway::build(
+            n,
+            &b.global.trusted_proxies,
+            &b.global.storage,
+        )?),
         "forward_auth" => Arc::new(forward_auth::ForwardAuth::build(n, b)?),
         "ai" => {
             let ai = Arc::new(crate::ai::Ai::build(n, &b.global.storage, &b.saved)?);
@@ -427,11 +452,14 @@ impl Handler for ErrorH {
 
 /// `root [<matcher>] <path>`
 pub struct Root {
-    path: Template,
+    path: Arc<Template>,
     /// Set when the path has no placeholders.
     fixed: Option<std::path::PathBuf>,
     /// How many `..` the config itself has in the path.
     ups: usize,
+    /// Its block and its place among those there, if some of them wait for a variable. The
+    /// last one that fits counts, whenever it runs.
+    at: Option<(u32, u32)>,
 }
 
 fn ups(path: &str) -> usize {
@@ -439,7 +467,7 @@ fn ups(path: &str) -> usize {
 }
 
 impl Root {
-    fn build(n: &Node) -> Result<Root, String> {
+    fn build(n: &Node, at: Option<(u32, u32)>) -> Result<Root, String> {
         let p = n
             .args
             .first()
@@ -447,9 +475,10 @@ impl Root {
         let path = Template::parse(p);
         let fixed = (path.is_static() && !p.contains('\\')).then(|| p.into());
         Ok(Root {
-            path,
+            path: path.into(),
             fixed,
             ups: ups(p),
+            at,
         })
     }
 }
@@ -460,16 +489,38 @@ impl Handler for Root {
         ctx: &'a mut Ctx,
         next: Next<'a>,
     ) -> BoxFut<'a, HandlerResult> {
+        if let Some((block, at)) = self.at {
+            let so_far = &mut ctx.about().root_at;
+            if so_far.is_some_and(|(b, last)| b == block && at < last) {
+                return next.run(req, ctx);
+            }
+            *so_far = self.at;
+        } else if let Some(a) = &mut ctx.about {
+            a.root_at = None;
+        }
+        if let Some(p) = &self.fixed {
+            ctx.root = Some(p.clone());
+            ctx.choose();
+            return next.run(req, ctx);
+        }
         let root = self.path.render(&req, ctx);
         // a placeholder may pick a directory below the path, not climb out of it
-        if self.fixed.is_none() && (ups(&root) != self.ups || root.contains('\0')) {
+        // and one that is empty would leave the folder nginr was started in
+        if root.is_empty() || ups(&root) != self.ups || root.contains('\0') {
             return Box::pin(async { Ok(super::not_found()) });
         }
         ctx.root = Some(root.into());
+        ctx.choose();
+        if self.path.direct() {
+            ctx.about().chosen_as.push(self.path.clone());
+        }
         next.run(req, ctx)
     }
     fn fast(&self) -> Option<super::FastKind<'_>> {
         self.fixed.as_deref().map(super::FastKind::Root)
+    }
+    fn skipped(&self, ctx: &mut Ctx) {
+        ctx.choose();
     }
 }
 
@@ -499,11 +550,20 @@ impl Handler for Vars {
         ctx: &'a mut Ctx,
         next: Next<'a>,
     ) -> BoxFut<'a, HandlerResult> {
+        // a value can be the same for all, and who gets it not
+        let by = ctx.by_visitor();
         for (k, t) in &self.pairs {
             let v = t.render(&req, ctx);
-            ctx.vars.insert(k.clone(), v);
+            let own = t.personal(ctx);
+            ctx.set_var(k, v, own);
+            if by {
+                ctx.choose_var(k);
+            }
         }
         next.run(req, ctx)
+    }
+    fn skipped(&self, ctx: &mut Ctx) {
+        self.pairs.iter().for_each(|(k, _)| ctx.choose_var(k));
     }
 }
 

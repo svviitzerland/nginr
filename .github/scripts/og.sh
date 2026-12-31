@@ -4,7 +4,7 @@
 set -eu
 cd "$(dirname "$0")/../.."
 chrome=${CHROME:-/Applications/Google Chrome.app/Contents/MacOS/Google Chrome}
-[ $# -gt 0 ] || set -- home architecture web-server reverse-proxy load-balancer ai-gateway platforms plugins docs
+[ $# -gt 0 ] || set -- home architecture web-server reverse-proxy tunnel load-balancer mail-proxy ai-gateway platforms plugins docs
 tmp=$(mktemp -d)
 python3 -m http.server 18123 --bind 127.0.0.1 >/dev/null 2>&1 &
 server=$!

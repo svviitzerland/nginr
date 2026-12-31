@@ -156,6 +156,52 @@ pub struct Person {
     /// May look and change nothing. One that does not say so in the file may not either.
     #[serde(default = "yes")]
     pub look: bool,
+    /// The secret of their authenticator app. Sealed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    second: Option<String>,
+}
+
+impl Person {
+    pub fn new(name: String, hash: String, look: bool) -> Person {
+        Person {
+            name,
+            hash,
+            look,
+            second: None,
+        }
+    }
+
+    fn bound_to(&self) -> String {
+        format!("second\n{}", self.name)
+    }
+
+    /// Whether both have the same password and the same app.
+    pub fn same_login(&self, o: &Person) -> bool {
+        self.hash == o.hash && self.second == o.second
+    }
+
+    pub fn has_second(&self) -> bool {
+        self.second.is_some()
+    }
+
+    pub fn set_second(&mut self, storage: &Path, with: Option<&str>) -> Result<(), String> {
+        self.second = match with {
+            Some(s) => Some(seal(&secret(storage, true)?, &self.bound_to(), s)?),
+            None => None,
+        };
+        Ok(())
+    }
+
+    /// The secret of the app. An error if it is there and can not be read, which must not
+    /// look as if there was none.
+    pub fn second(&self, storage: &Path) -> Result<Option<String>, String> {
+        let Some(s) = &self.second else {
+            return Ok(None);
+        };
+        let key = secret(storage, false)?;
+        let s = open(&key, &self.bound_to(), s);
+        s.map(Some).ok_or_else(|| "it can not be read".into())
+    }
 }
 
 fn yes() -> bool {

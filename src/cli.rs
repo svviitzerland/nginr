@@ -225,6 +225,9 @@ pub enum Ui {
         /// They may look and change nothing
         #[arg(long)]
         look: bool,
+        /// Only take their authenticator app away, for a lost phone. The password stays
+        #[arg(long, conflicts_with = "look")]
+        no_app: bool,
         #[arg(long, default_value = ADDRESS)]
         address: String,
     },
@@ -621,13 +624,14 @@ pub fn site(c: Site) -> i32 {
             address,
         } => {
             let folder = match to.as_slice() {
-                [f] if !redirect && !port(&site) => folder(f),
+                [f] if !redirect && !port(&site) && !mail(&site) => folder(f),
                 _ => None,
             };
             let (kind, to) = match folder {
                 Some(f) => ("files", vec![f]),
                 None if redirect => ("redirect", to),
                 None if port(&site) => ("stream", to),
+                None if mail(&site) => ("mail", to),
                 None => ("proxy", to),
             };
             let php = match php.map(|p| p.map_or_else(find_php, Ok)).transpose() {
@@ -724,6 +728,11 @@ fn find_php() -> Result<String, String> {
 /// Whether this is a port for TCP or UDP, and not a site.
 fn port(site: &str) -> bool {
     site.starts_with("tcp/") || site.starts_with("udp/")
+}
+
+/// Whether this is a mail server.
+fn mail(site: &str) -> bool {
+    site.starts_with("mail/")
 }
 
 pub fn tunnel(c: Tunnel) -> i32 {
@@ -927,13 +936,29 @@ pub fn ui(c: Ui) -> i32 {
         }
         Ui::Password {
             name,
+            no_app: true,
+            address,
+            ..
+        } => {
+            let v = json!({"name": name, "second": false});
+            ask(&address, "POST", "/ui/people", v)
+                .map(|_| println!("✓ {name} signs in with the password only"))
+        }
+        Ui::Password {
+            name,
             look,
             address,
+            ..
         } => password(&address, &name, look),
         Ui::List { address } => ask(&address, "GET", "/ui/people", Value::Null).map(|v| {
             for p in v["people"].as_array().into_iter().flatten() {
                 let look = if p["look"] == true { "  may look" } else { "" };
-                println!("  {}{look}", p["name"].as_str().unwrap_or(""));
+                let app = if p["second"] == true {
+                    "  with a code"
+                } else {
+                    ""
+                };
+                println!("  {}{look}{app}", p["name"].as_str().unwrap_or(""));
             }
         }),
         Ui::Remove { name, address } => {
