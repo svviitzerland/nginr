@@ -216,6 +216,42 @@ async fn a_map_and_what_is_around_it() {
 			respond \"open\"
 		}}
 	}}
+	handle /folder/* {{
+		map {{header.X-Who}} {{folder}} {{
+			bob two
+			default one
+		}}
+		root * {0}/{{folder}}
+		cache {{
+			ttl 1m
+		}}
+		uri strip_prefix /folder
+		file_server
+	}}
+	handle /tier {{
+		@beta header X-Who bob
+		vars tier std
+		vars @beta tier beta
+		request_header X-Tier {{vars.tier}}
+		cache {{
+			ttl 1m
+		}}
+		respond \"{{header.X-Tier}}\"
+	}}
+	handle /gold/* {{
+		map {{user}} {{role}} {{
+			default nobody
+		}}
+		basic_auth {{
+			ann {hash}
+		}}
+		@g header X-Gold 1
+		root * /nowhere
+		root /gold/* {0}/one
+		root @g {0}/{{role}}
+		uri strip_prefix /gold
+		file_server
+	}}
 	handle /later {{
 		map {{vars.a}} {{b}} {{
 			1 yes
@@ -274,6 +310,19 @@ async fn a_map_and_what_is_around_it() {
     assert_eq!(body(&get(port, "/later", "").await), "yes");
     assert_eq!(body(&get(port, "/last", "").await), "final");
     assert_eq!(body(&get(port, "/two", "").await), "file one");
+    std::fs::create_dir_all(dir.path().join("two")).unwrap();
+    std::fs::write(dir.path().join("two/a.txt"), "file two").unwrap();
+    for (path, bob, ann) in [
+        ("/folder/a.txt", "file two", "file one"),
+        ("/tier", "beta", "std"),
+    ] {
+        for (who, want) in [("ann", ann), ("bob", bob), ("ann", ann)] {
+            let r = get(port, path, &format!("X-Who: {who}\r\n")).await;
+            assert_eq!(body(&r), want, "{r}");
+        }
+    }
+    let ann = "Authorization: Basic YW5uOnB3\r\n";
+    assert_eq!(body(&get(port, "/gold/a.txt", ann).await), "file one");
     // the key of the outer cache says nothing about the inner one
     for (who, want) in [("ann", "secret"), ("bob", "open"), ("ann", "secret")] {
         let r = get(port, "/nested", &format!("X-Who: {who}\r\n")).await;

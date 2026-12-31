@@ -547,15 +547,17 @@ fn cond_matches(c: &Cond, req: &Req, ctx: &mut Ctx) -> bool {
                     present.iter().any(|p| glob_eq(want, p))
                 })
             };
-            ctx.private |= hit;
+            // the host is a part of the address
+            ctx.private |= hit && *h != http::header::HOST;
             hit
         }
         Cond::HeaderRegexp(names, h, re) => {
+            let own = *h != http::header::HOST;
             for v in req.headers().get_all(h) {
                 let v = String::from_utf8_lossy(v.as_bytes());
                 if let Some(caps) = re.captures(&v) {
-                    keep(ctx, names, re, &caps, true, str::to_string);
-                    ctx.private = true;
+                    keep(ctx, names, re, &caps, own, str::to_string);
+                    ctx.private |= own;
                     return true;
                 }
             }

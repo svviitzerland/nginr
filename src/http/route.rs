@@ -176,18 +176,7 @@ fn in_order(items: Vec<&Node>) -> Vec<&Node> {
             break;
         }
     }
-    let is_root = |n: &Node| n.name == "root";
-    let roots: Vec<_> = items.iter().copied().filter(|n| is_root(n)).collect();
     let mut all: Vec<_> = at.into_iter().zip(items).collect();
-    // The last `root` counts, so once one has to wait all of them run there, as they are
-    // written. The others also stay where they are, for `try_files`.
-    let places = || all.iter().filter(|(_, n)| is_root(n)).map(|(o, _)| *o);
-    if let (Some(first), Some(last)) = (places().min(), places().max())
-        && first < last
-    {
-        all.retain(|(o, n)| !is_root(n) || *o < last);
-        all.extend(roots.into_iter().map(|n| (last, n)));
-    }
     all.sort_by_key(|(o, _)| *o); // stable: keeps relative order
     all.into_iter().map(|(_, n)| n).collect()
 }
@@ -361,6 +350,8 @@ pub fn compile_block(nodes: &[Node], b: &mut BuildCtx, sorted: bool) -> Result<V
         .iter()
         .filter(|n| !n.name.starts_with('@') && !SITE_LEVEL.contains(&n.name.as_str()))
         .collect();
+    let is_root = |n: &Node| n.name == "root";
+    let mut roots: Vec<&Node> = Vec::new();
     if sorted {
         for n in &items {
             if order_of(n) == 2 * ORDER.len() && !crate::http::handlers::is_known(&n.name) {
@@ -368,9 +359,19 @@ pub fn compile_block(nodes: &[Node], b: &mut BuildCtx, sorted: bool) -> Result<V
                 return Err(crate::http::handlers::unknown(n));
             }
         }
+        roots = items.iter().copied().filter(|n| is_root(n)).collect();
         items = in_order(items);
+        // only those that are apart have to know their place
+        let first = items.iter().position(|n| is_root(n)).unwrap_or(0);
+        if (items[first..].iter().take(roots.len())).all(|n| is_root(n)) {
+            roots.clear();
+        } else {
+            first_that_fits(&mut roots, b);
+            b.roots += 1;
+        }
         first_that_fits(&mut items, b);
     }
+    let block = b.roots;
 
     let mut out = Vec::new();
     let mut i = 0;
@@ -483,6 +484,8 @@ pub fn compile_block(nodes: &[Node], b: &mut BuildCtx, sorted: bool) -> Result<V
                 }
                 _ => {
                     let (m, rest) = take_matcher(n, b)?;
+                    let at = roots.iter().position(|r| std::ptr::eq(*r, n));
+                    b.root_at = at.map(|i| (block, i as u32));
                     let h = crate::http::handlers::build(&rest, b)?;
                     if n.name == "plugin" && m.is_some() {
                         let own = crate::plugins::paths(&rest)?;

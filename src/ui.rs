@@ -89,7 +89,10 @@ fn steps(storage: &Path) -> Option<HashMap<String, u64>> {
 /// until now counts.
 fn last_step(storage: &Path, name: &str, time: u64) -> u64 {
     match steps(storage) {
-        Some(all) => all.get(name).copied().unwrap_or(0),
+        Some(all) => ([name, ""].iter())
+            .filter_map(|n| all.get(*n).copied())
+            .max()
+            .unwrap_or(0),
         None => time / crate::totp::STEP + 1,
     }
 }
@@ -113,7 +116,9 @@ fn code(storage: &Path, name: &str, secret: &str, given: &str) -> Result<bool, D
     match crate::totp::check(secret, given, time, c.last) {
         Some(step) => {
             (c.last, c.wrong) = (step, 0);
-            let mut kept = steps(storage).unwrap_or_default();
+            // no user has an empty name: this one is for all whose steps are lost
+            let lost = || HashMap::from([(String::new(), time / crate::totp::STEP + 1)]);
+            let mut kept = steps(storage).unwrap_or_else(lost);
             // one that is long gone can not come again
             kept.retain(|_, s| *s + 10 > step);
             kept.insert(name.to_string(), step);

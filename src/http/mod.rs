@@ -95,6 +95,15 @@ pub struct Ctx {
     pub shown: parking_lot::Mutex<Vec<u32>>,
     marks: HashMap<String, u32>,
     last_mark: u32,
+    /// The marks of what decided about the folder or went into the request, and whether
+    /// something without a mark did. A `cache` further in has to know, it sees neither.
+    pub chosen: Vec<u32>,
+    pub chosen_by: bool,
+    /// Whether the matcher of the directive at hand fits because of who asks, and how many
+    /// marks there were before it.
+    pub fits: (bool, usize),
+    /// The block and the place of the `root` that counts so far, if they are not together.
+    pub root_at: Option<(u32, u32)>,
     /// It is left out of the access log.
     pub quiet: bool,
     /// The `location` the request is in.
@@ -128,6 +137,10 @@ impl Ctx {
             shown: Default::default(),
             marks: HashMap::new(),
             last_mark: 0,
+            chosen: Vec::new(),
+            chosen_by: false,
+            fits: (false, 0),
+            root_at: None,
             quiet: false,
             location: None,
             moved: None,
@@ -158,6 +171,13 @@ impl Ctx {
     }
     pub fn is_own(&self, name: &str) -> bool {
         self.marks.contains_key(name)
+    }
+    /// What the directive at hand has made of the request is about who asks if one of its
+    /// variables or its matcher is.
+    pub fn choose(&mut self) {
+        let shown = self.shown.get_mut();
+        self.chosen
+            .extend(shown.get(self.fits.1..).into_iter().flatten());
     }
     /// A variable that decides what the answer is.
     pub fn var(&mut self, name: &str) -> Option<String> {
@@ -194,7 +214,16 @@ impl<'a> Next<'a> {
             while idx < self.chain.len() {
                 let e = &self.chain[idx];
                 idx += 1;
-                if e.matcher.as_ref().is_none_or(|m| m.matches(&req, ctx)) {
+                let shown = ctx.shown.get_mut().len();
+                ctx.fits = (false, shown);
+                let fits = e.matcher.as_ref().is_none_or(|m| {
+                    let before = std::mem::replace(&mut ctx.private, false);
+                    let fits = m.matches(&req, ctx);
+                    ctx.fits.0 = ctx.private;
+                    ctx.private |= before;
+                    fits
+                });
+                if fits {
                     let next = Next {
                         chain: &self.chain[idx..],
                         parent: self.parent,

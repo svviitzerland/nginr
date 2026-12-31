@@ -353,6 +353,8 @@ struct Ctx {
     maps: HashMap<String, Dir>,
     /// Those that can not be the same here.
     no_maps: BTreeSet<String>,
+    /// What the server at hand has a `set` for that is still there after `fill`.
+    sets: BTreeSet<String>,
     /// Those the server at hand asks for, and whether as the address of an app and how.
     used: Vec<(String, Option<App>)>,
     zones: HashMap<String, String>,
@@ -1247,6 +1249,21 @@ fn uses(text: &str, names: &BTreeSet<String>) -> bool {
     all.any(|c| (c.get(1).or(c.get(2))).is_some_and(|m| names.contains(m.as_str())))
 }
 
+fn leads(d: &Dir) -> bool {
+    let mut all = d.block.iter().flatten();
+    all.any(|d| matches!(d.name.as_str(), "return" | "rewrite" | "set") || leads(d))
+}
+
+/// The variables of each `set` in here.
+fn set_names(dirs: &[Dir], out: &mut BTreeSet<String>) {
+    for d in dirs {
+        if let ("set", Some(n)) = (d.name.as_str(), d.args.first()) {
+            out.insert(n.trim_start_matches('$').to_string());
+        }
+        set_names(d.block.as_deref().unwrap_or(&[]), out);
+    }
+}
+
 /// Whether there is a `rewrite` anywhere in here.
 fn rewrites(dirs: &[Dir]) -> bool {
     let mut all = dirs.iter();
@@ -1710,6 +1727,8 @@ fn http_server(ctx: &mut Ctx, own: &[Dir], inherited: &[Dir]) -> Option<String> 
         }
     }
     ctx.used.clear();
+    ctx.sets.clear();
+    set_names(&dirs, &mut ctx.sets);
     emit_block(ctx, &dirs, &inh, None, 1, &mut body);
     let files = accel(ctx, &dirs);
     body.splice(0..0, files);
@@ -2282,8 +2301,11 @@ fn emit_block(
             "if" if emit_if(ctx, d, n, first, out) => {}
             "if" => {
                 // it lets in only those that show something
-                let lost = |a: &String| a.starts_with('!') || uses(a, &ctx.no_maps);
+                let lost = |a: &String| a.starts_with('!') || uses(a, &ctx.sets);
                 close |= keeps_out(d) && d.args.iter().any(lost);
+                // it may have led away from here
+                let mut args = d.args.iter();
+                close |= leads(d) && args.any(|a| uses(a, &ctx.no_maps));
                 ctx.warn(format!(
                     "line {}: `if` blocks are not supported; emitted as a comment",
                     d.line
@@ -4526,6 +4548,21 @@ mod tests {
                 c.warnings.iter().any(|w| w.contains("$bad is left out")),
                 "{:?}",
                 c.warnings
+            );
+        }
+        for how in [
+            "if ($bad) { return 302 /login; }",
+            "if ($bad) { rewrite ^ /denied last; }",
+            "set $b $bad; if ($b) { return 403; }",
+            "set $b 0; if ($bad) { set $b 1; } if ($b) { return 403; }",
+        ] {
+            let c = conv(&format!(
+                "http {{ map $uri $bad {{ ~(?!a) 1; default 0; }} server {{ listen 81; {how} location / {{ proxy_pass http://a:80; }} }} }}"
+            ));
+            assert!(
+                c.nginrfile.contains("\n\tdeny all"),
+                "{how}\n{}",
+                c.nginrfile
             );
         }
         let c = conv(

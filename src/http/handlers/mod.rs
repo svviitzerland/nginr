@@ -112,7 +112,7 @@ pub fn build(n: &Node, b: &mut BuildCtx) -> Result<SharedHandler, String> {
         "redir" => Arc::new(Redir::build(n)?),
         "abort" => Arc::new(AbortH),
         "error" => Arc::new(ErrorH::build(n)?),
-        "root" => Arc::new(Root::build(n)?),
+        "root" => Arc::new(Root::build(n, b.root_at.take())?),
         "vars" => Arc::new(Vars::build(n)?),
         "header" => Arc::new(headers::Header::build(n, false, &b.names_set)?),
         "request_header" => Arc::new(headers::Header::build(n, true, &b.names_set)?),
@@ -457,6 +457,9 @@ pub struct Root {
     fixed: Option<std::path::PathBuf>,
     /// How many `..` the config itself has in the path.
     ups: usize,
+    /// Its block and its place among those there, if some of them wait for a variable. The
+    /// last one that fits counts, whenever it runs.
+    at: Option<(u32, u32)>,
 }
 
 fn ups(path: &str) -> usize {
@@ -464,7 +467,7 @@ fn ups(path: &str) -> usize {
 }
 
 impl Root {
-    fn build(n: &Node) -> Result<Root, String> {
+    fn build(n: &Node, at: Option<(u32, u32)>) -> Result<Root, String> {
         let p = n
             .args
             .first()
@@ -475,6 +478,7 @@ impl Root {
             path,
             fixed,
             ups: ups(p),
+            at,
         })
     }
 }
@@ -485,8 +489,17 @@ impl Handler for Root {
         ctx: &'a mut Ctx,
         next: Next<'a>,
     ) -> BoxFut<'a, HandlerResult> {
+        if let (Some((block, at)), Some((b, last))) = (self.at, ctx.root_at)
+            && block == b
+            && at < last
+        {
+            return next.run(req, ctx);
+        }
+        ctx.root_at = self.at;
         if let Some(p) = &self.fixed {
             ctx.root = Some(p.clone());
+            ctx.chosen_by |= ctx.fits.0;
+            ctx.choose();
             return next.run(req, ctx);
         }
         let root = self.path.render(&req, ctx);
@@ -496,6 +509,8 @@ impl Handler for Root {
             return Box::pin(async { Ok(super::not_found()) });
         }
         ctx.root = Some(root.into());
+        ctx.chosen_by |= ctx.fits.0 || self.path.direct();
+        ctx.choose();
         next.run(req, ctx)
     }
     fn fast(&self) -> Option<super::FastKind<'_>> {
@@ -529,9 +544,11 @@ impl Handler for Vars {
         ctx: &'a mut Ctx,
         next: Next<'a>,
     ) -> BoxFut<'a, HandlerResult> {
+        // a value can be the same for all, and who gets it not
+        let by = ctx.fits.0 || ctx.shown.get_mut().len() > ctx.fits.1;
         for (k, t) in &self.pairs {
             let v = t.render(&req, ctx);
-            let own = t.personal(ctx);
+            let own = by || t.personal(ctx);
             ctx.set_var(k, v, own);
         }
         next.run(req, ctx)

@@ -420,6 +420,9 @@ pub struct BuildCtx {
     /// Every upstream there is.
     pub ups: Vec<Arc<crate::proxy::upstream::UpstreamState>>,
     pub names_set: crate::http::handlers::headers::Names,
+    /// For the next `root`, see there. And how many blocks have some that are apart.
+    pub root_at: Option<(u32, u32)>,
+    pub roots: u32,
 }
 
 impl BuildCtx {
@@ -438,6 +441,8 @@ impl BuildCtx {
             resolve: Default::default(),
             ups: vec![],
             names_set: Default::default(),
+            root_at: None,
+            roots: 0,
         }
     }
     /// Start with a site: who it is, and all its directives.

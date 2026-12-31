@@ -252,6 +252,7 @@ impl Handler for Header {
                 let mut h = req.headers().clone();
                 apply(&self.ops, &mut h, &req, ctx);
                 *req.headers_mut() = h;
+                ctx.choose();
                 return next.run(req, ctx).await;
             }
             // Snapshot what placeholders might need from the request before handing it on.

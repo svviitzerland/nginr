@@ -409,6 +409,13 @@ impl Cache {
 
     /// Whether everyone who shares `key` can read this encoding. The client that asked may
     /// have named one that the key does not know.
+    /// Whether the key has what was chosen for this visitor, such as another `root`.
+    fn tells_apart(&self, ctx: &Ctx) -> bool {
+        let has = |m: &u32| self.key.names().any(|n| ctx.mark(n) == Some(*m));
+        // what has no name is not looked at closer
+        (!ctx.chosen_by || self.key.direct()) && ctx.chosen.iter().all(has)
+    }
+
     fn readable(key: &str, h: &HeaderMap) -> bool {
         let known = key.rsplit('|').next().unwrap_or("");
         h.get_all(header::CONTENT_ENCODING).iter().all(|v| {
@@ -762,6 +769,7 @@ impl Handler for Cache {
                 // a WebSocket can have the address of a page
                 || req.headers().contains_key(header::UPGRADE)
                 || (ctx.user.is_some() && !self.key.uses_user())
+                || !self.tells_apart(ctx)
             {
                 ctx.cache_status = Some("BYPASS");
                 // methods that change something
@@ -883,7 +891,8 @@ impl Handler for Cache {
             let resp = resp?;
             // a `cache` around this one has a key of its own
             let seen = std::mem::take(ctx.shown.get_mut());
-            let private = ctx.private || seen.iter().any(|m| !told.contains(m));
+            let private =
+                ctx.private || seen.iter().any(|m| !told.contains(m)) || !self.tells_apart(ctx);
             shown.extend(seen);
             *ctx.shown.get_mut() = shown;
             ctx.private |= outer;

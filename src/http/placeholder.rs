@@ -146,12 +146,14 @@ impl Template {
 
     /// Whether this is about who asks and not only what is asked for.
     pub fn personal(&self, ctx: &Ctx) -> bool {
+        self.direct() || self.names().any(|n| ctx.is_own(n))
+    }
+
+    /// The same, without what variables of the config hold.
+    pub fn direct(&self) -> bool {
         self.parts.iter().any(|p| {
             use Var::*;
             let Part::Var(v) = p else { return false };
-            if let Named(n) = v {
-                return ctx.is_own(n);
-            }
             matches!(
                 v,
                 Cookie(_)
