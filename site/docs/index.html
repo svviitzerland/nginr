@@ -263,6 +263,16 @@ reverse_proxy unix//run/app.sock</code></pre>
 }</code></pre>
 <p>With these there is no need for <code>tls_insecure_skip_verify</code>, which accepts any certificate.</p>
 </details>
+<details id="reverse-proxy-replace"><summary>Change text in the pages of an app <sup class="flag">Experimental</sup></summary>
+<pre><code>example.com {
+	replace {
+		http://old.example.com https://example.com
+		re "v[0-9]+" v2
+	}
+	reverse_proxy localhost:3000
+}</code></pre>
+<p>It works on HTML, CSS, JavaScript, JSON and other text. After <code>re</code> stands an expression. For those nginr needs the whole page in memory, up to 16 MB.</p>
+</details>
 <details id="reverse-proxy-a-page-of-your-own-when-the-app-has-an-error"><summary>A page of your own when the app has an error</summary>
 <pre><code>intercept 404 5xx {
 	reverse_proxy error-pages:8080
@@ -357,6 +367,23 @@ app.example.com {
 	file_server
 }</code></pre>
 </details>
+<details id="static-files-from-your-app"><summary>Files that your app gives out <sup class="flag">Experimental</sup></summary>
+<pre><code>example.com {
+	accel_redirect /protected/* /srv/files
+	reverse_proxy localhost:3000
+}</code></pre>
+<p>Your app checks who asks and answers with the header <code>X-Accel-Redirect: /protected/a.zip</code>. The visitor gets <code>/srv/files/a.zip</code>, and nobody gets it without the app.</p>
+</details>
+<details id="secure-links"><summary>Links that stop working <sup class="flag">Experimental</sup></summary>
+<pre><code>example.com {
+	secure_link /files/* {$LINK_SECRET}
+	root * /srv/www
+	file_server
+}</code></pre>
+<p>Make a secret with <code>openssl rand -hex 32</code>. This prints a link that works for a day.</p>
+<pre><code>NGINR_LINK_SECRET=&lt;your link secret&gt; nginr sign https://example.com/files/a.zip --for 24h</code></pre>
+<p>An app can make them itself. The end of the link is <code>?expires=</code> with the time in seconds since 1970 and <code>&amp;sig=</code> with the HMAC-SHA256 of the path, a line feed and that time, in base64 for URLs without <code>=</code>. A wrong link gets a 403, an old one a 410.</p>
+</details>
 <details id="static-files-more-options"><summary>More options</summary>
 <pre><code>file_server {
 	browse                      # show what is in a folder
@@ -390,8 +417,20 @@ app.example.com {
 }</code></pre>
 </div></div>
 <details id="matchers-everything-you-can-ask-for"><summary>Everything you can ask for</summary>
-<p><code>path</code>, <code>path_case</code> where capital letters count, <code>path_regexp</code>, <code>host</code>, <code>method</code>, <code>header</code>, <code>header_regexp</code>, <code>query</code>, <code>remote_ip</code>, <code>client_ip</code>, <a href="#countries"><code>country</code></a>, <code>protocol</code> and <code>not</code>.</p>
+<p><code>path</code>, <code>path_case</code> where capital letters count, <code>path_regexp</code>, <code>host</code>, <code>method</code>, <code>header</code>, <code>header_regexp</code>, <code>query</code>, <code>vars</code>, <code>vars_regexp</code>, <code>remote_ip</code>, <code>client_ip</code>, <a href="#countries"><code>country</code></a>, <code>protocol</code> and <code>not</code>.</p>
 <p>Paths are compared after decoding. <code>/%61dmin</code>, <code>//admin</code> and <code>/x/../admin</code> all match <code>/admin</code>, so a rule can not be dodged by another spelling. <code>/..;/</code> is refused with a 400.</p>
+</details>
+<details id="matchers-map"><summary>A value that depends on another one <sup class="flag">Experimental</sup></summary>
+<pre><code>example.com, *.example.com {
+	map {host} {app} {
+		shop.example.com   10.0.0.2:3000
+		~^(.+)\.example\.com$ 10.0.0.3:3000
+		default            10.0.0.4:3000
+	}
+	reverse_proxy {app}
+}</code></pre>
+<p>What fits exactly counts first, then the first expression after <code>~</code>. A group of it is <code>$1</code> on the right. Several names in a row, as in <code>map {host} {app} {color}</code>, take one value each, and <code>-</code> stands for the default.</p>
+<p>To choose a block by it, write <code>@blue vars {color} blue</code> and <code>handle @blue { … }</code>.</p>
 </details>
 <details id="matchers-one-block-or-the-other"><summary>One block or the other</summary>
 <p>The most specific <code>handle</code> wins. <code>handle_path</code> also takes the matched part off.</p>
@@ -497,6 +536,17 @@ respond /health "ok" 200</code></pre>
 <tr><td><code>buffer_requests 1MB</code></td><td>Read a body up to this size first, so that it can be sent again</td></tr>
 </table></div>
 </details>
+<details id="load-balancing-circuit-breaker"><summary>A rest for an app that fails <sup class="flag">Experimental</sup></summary>
+<pre><code>example.com {
+	circuit_breaker 50% {
+		window 10s
+		rest 10s
+		min 20
+	}
+	reverse_proxy localhost:3000
+}</code></pre>
+<p>If half of the answers in ten seconds are errors, and there were at least 20, visitors get a 503 at once for the next ten seconds. Then three requests try it, one after the other. If they work the app is back.</p>
+</details>
 <details id="load-balancing-a-name-with-many-addresses"><summary>A name with many addresses</summary>
 <pre><code>reverse_proxy my-app.internal:3000 {
 	resolve
@@ -547,6 +597,12 @@ respond /health "ok" 200</code></pre>
 }</code></pre>
 </div></div>
 <p>A <code>.php</code> file that exists runs, other files are served, and everything else goes to <code>index.php</code>.</p>
+<details id="python"><summary>Python and others with uWSGI or SCGI <sup class="flag">Experimental</sup></summary>
+<pre><code>example.com {
+	uwsgi localhost:3031
+}</code></pre>
+<p>Use <code>scgi</code> for an app that speaks SCGI. Both take several addresses, a socket such as <code>unix//run/app.sock</code>, and the options <code>env</code>, <code>dial_timeout</code> and <code>read_timeout</code>.</p>
+</details>
 <details id="php-options"><summary>Options</summary>
 <div class="tscroll"><table><tr><th>Option</th><th>Effect</th></tr>
 <tr><td><code>root /var/www/html</code></td><td>Where PHP sees the files, if it runs in a container of its own</td></tr>

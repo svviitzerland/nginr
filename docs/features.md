@@ -8,6 +8,8 @@ Everything that is built in. How to configure each part is in the [reference](ht
 - zstd, Brotli and gzip compression on the fly
 - `try_files` for single page apps
 - PHP through PHP-FPM with `php_fastcgi`, for WordPress, Laravel and others
+- Apps that speak uWSGI or SCGI <sup>experimental</sup>
+- Files that only your app gives out, with `X-Accel-Redirect` <sup>experimental</sup>
 
 ## Reverse proxy and load balancer
 
@@ -21,6 +23,8 @@ Everything that is built in. How to configure each part is in the [reference](ht
 - UDP proxy with `udp/` site addresses
 - [Mail proxy](mail.md) <sup>experimental</sup> for IMAP, POP3 and SMTP, with one address in front of several mail servers
 - PROXY protocol, in both directions
+- `map` for values that depend on others, and `replace` for other text in pages <sup>experimental</sup>
+- `circuit_breaker`, a rest for an app that fails <sup>experimental</sup>
 - Names that lead to many copies, looked up again and again with `resolve`
 - Copies of requests to a second app, shares between versions, and second tries by status
 
@@ -40,6 +44,7 @@ Everything that is built in. How to configure each part is in the [reference](ht
 - Wildcard certificates through DNS, with Cloudflare, a service of your own or a [plugin](plugins.md) for Route 53, Hetzner, netcup and DuckDNS
 - Web application firewall, automatic bans and block lists from CrowdSec
 - `challenge`, a small puzzle for browsers that keeps scrapers out
+- `secure_link` for links that stop working after a while <sup>experimental</sup>
 - `forward_auth` for Authelia, Authentik, oauth2-proxy and others
 - [Plugins](plugins.md) <sup>experimental</sup> such as login with Google or Keycloak and the addresses of Cloudflare
 - Basic auth, allow and deny lists for addresses and countries, rate limiting and request size limits

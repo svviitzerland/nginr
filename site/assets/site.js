@@ -60,12 +60,14 @@ window.nginrAt = document.currentScript.src;
     'your tunnel key': how => (how === 'Nginrfile' ? MADE : 'from `nginr tunnel add`'),
     'your agent key': () => MADE,
     'your auth key': () => MADE,
+    'your link secret': () => MADE,
     'your AI key': () => 'from `nginr ai key web`',
     'your bot token': () => 'from @BotFather',
     'your chat number': () => 'from `getUpdates`, see below',
     'your password hash': () => 'from `nginr hash-password`',
   };
   const VARIABLES = {
+    LINK_SECRET: MADE,
     CF_TOKEN: 'from your Cloudflare account',
     HETZNER_TOKEN: 'from your Hetzner account',
     OPENAI_API_KEY: 'from OpenAI',

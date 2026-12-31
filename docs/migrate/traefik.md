@@ -171,6 +171,7 @@ labels:
 | UDP router | `udp/:53 { proxy dns:53 }` |
 | dashboard | `status` on a site of yours, behind `basic_auth` or `allow` |
 | `metrics.prometheus` | `metrics` on a site, or the admin API |
+| `circuitBreaker.expression=ResponseCodeRatio(500, 600, 0, 600) > 0.50` | `circuit_breaker 50%` |
 | CrowdSec plugin | `crowdsec http://crowdsec:8080 {$CROWDSEC_KEY}` |
 
 Response caching, the firewall and automatic bans are part of nginr as well: `cache`, `waf` and `ban`.
@@ -194,6 +195,5 @@ nas.example.com {
 - IngressRoute and Middleware of [Kubernetes](../platforms/kubernetes.md). Ingress and the Gateway API work
 - Consul, ECS and key value stores as a source of routes. A [name or a list](../platforms/README.md#a-name-for-all-copies) covers most of them
 - Several nginr that share certificates outside of Kubernetes
-- Circuit breaker
 
 [← All guides](../README.md)

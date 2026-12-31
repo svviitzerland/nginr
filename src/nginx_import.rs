@@ -346,6 +346,10 @@ struct Ctx {
     stream_ups: HashMap<String, Upstream>,
     /// By the variable that a `map` of TLS names sets: a name and where it goes.
     sni: HashMap<String, Vec<(String, String)>>,
+    /// The other `map` blocks of `http`, by the variable they set.
+    maps: HashMap<String, Dir>,
+    /// Those the server at hand asks for, and whether as the address of an app and how.
+    used: Vec<(String, Option<&'static str>)>,
     zones: HashMap<String, String>,
     matchers: usize,
     servers_seen: usize,
@@ -417,6 +421,26 @@ impl Ctx {
         todo(d)
     }
 }
+
+/// What `uwsgi_params` and `scgi_params` hold, which nginr sends too.
+const CGI: &[&str] = &[
+    "QUERY_STRING",
+    "REQUEST_METHOD",
+    "CONTENT_TYPE",
+    "CONTENT_LENGTH",
+    "REQUEST_URI",
+    "PATH_INFO",
+    "DOCUMENT_URI",
+    "DOCUMENT_ROOT",
+    "SERVER_PROTOCOL",
+    "REQUEST_SCHEME",
+    "HTTPS",
+    "REMOTE_ADDR",
+    "REMOTE_PORT",
+    "SERVER_PORT",
+    "SERVER_NAME",
+    "SCGI",
+];
 
 /// Inheritable per-block state (server → location → nested location).
 #[derive(Default, Clone)]
@@ -537,7 +561,7 @@ fn known(ctx: &mut Ctx, v: &str) -> String {
     });
     let all = VAR.replace_all(v, |c: &regex::Captures| {
         let name = c.get(1).or(c.get(2)).map_or("", |m| m.as_str());
-        if placeholder(name).is_some() {
+        if placeholder(name).is_some() || ctx.maps.contains_key(name) {
             return c[0].to_string();
         }
         ctx.warn(format!(
@@ -548,7 +572,152 @@ fn known(ctx: &mut Ctx, v: &str) -> String {
     all.into_owned()
 }
 
+/// The name of a variable from a `map`. Some mean something else in nginr.
+fn map_name(name: &str) -> String {
+    match crate::http::placeholder::built_in(name) {
+        true => format!("map_{name}"),
+        false => name.to_string(),
+    }
+}
+
+/// Take the `map` of this variable into the site.
+fn use_map(ctx: &mut Ctx, name: &str, app: Option<&'static str>) -> Option<String> {
+    let known = ctx.maps.contains_key(name);
+    known.then(|| {
+        let new = (name.to_string(), app);
+        if !ctx.used.contains(&new) {
+            ctx.used.push(new);
+        }
+        match app {
+            Some(_) => format!("{{{}_app}}", map_name(name)),
+            None => format!("{{{}}}", map_name(name)),
+        }
+    })
+}
+
+/// A `map` as nginr has it.
+fn map_lines(ctx: &mut Ctx, name: &str, app: Option<&'static str>) -> Vec<String> {
+    let Some(d) = ctx.maps.get(name).cloned() else {
+        return Vec::new();
+    };
+    let from = map_vars(ctx, &d.args[0], &Caps::Vars);
+    let to = map_name(name) + if app.is_some() { "_app" } else { "" };
+    let mut out = vec![ind(1, &format!("map {} {{{to}}} {{", q(&from)))];
+    let rows = d.block.as_deref().unwrap_or(&[]);
+    let hosts = rows.iter().any(|r| r.name == "hostnames");
+    for r in rows {
+        let Some(v) = r.args.first() else { continue };
+        let k = r.name.strip_prefix('\\').unwrap_or(&r.name);
+        let own = r.name.starts_with('\\');
+        let name = |s: &str| regex::escape(s);
+        let (key, re) = match k {
+            "default" if !own => ("default".to_string(), None),
+            _ if !own && k.starts_with('~') => {
+                let re = match k.strip_prefix("~*") {
+                    Some(p) => format!("(?i){p}"),
+                    None => k[1..].to_string(),
+                };
+                match regex::Regex::new(&re) {
+                    Ok(x) => (format!("~{re}"), Some(x)),
+                    Err(_) => {
+                        ctx.warn(format!(
+                            "line {}: the expression {k} of a `map` can not be used, left out",
+                            r.line
+                        ));
+                        continue;
+                    }
+                }
+            }
+            _ if hosts && k.starts_with('.') => (format!("~^(.+\\.)?{}$", name(&k[1..])), None),
+            _ if hosts && k.starts_with("*.") => (format!("~^.+{}$", name(&k[1..])), None),
+            _ if hosts && k.ends_with(".*") => (format!("~^{}.+$", name(&k[..k.len() - 1])), None),
+            _ => (k.to_string(), None),
+        };
+        let v = match app {
+            Some(scheme) => match ctx.http_ups.get(v).cloned() {
+                Some(u) => expand(ctx, v, &u, scheme).0.join(" "),
+                None => format!("{scheme}{v}"),
+            },
+            None => {
+                // `$name` can be a group of the expression, which counts first
+                let mut v = v.clone();
+                for g in re.iter().flat_map(|x| x.capture_names().flatten()) {
+                    v = v.replace(&format!("${{{g}}}"), &format!("{{re.{g}}}"));
+                    v = v.replace(&format!("${g}"), &format!("{{re.{g}}}"));
+                }
+                map_vars(ctx, &v, &Caps::Vars).replace("{vars.", "{re.")
+            }
+        };
+        out.push(ind(2, &format!("{} {}", q(&key), q(&v))));
+    }
+    out.push(ind(1, "}"));
+    out
+}
+
+/// `secure_link $arg_md5,$arg_expires;` with its `secure_link_md5`.
+fn secure_link(ctx: &mut Ctx, dirs: &[Dir]) -> Option<Vec<String>> {
+    let of = |n: &str| dirs.iter().find(|d| d.name == n)?.args.first().cloned();
+    let (names, text) = (of("secure_link")?, of("secure_link_md5")?);
+    let (sig, expires) = names.split_once(',').unwrap_or((&names, "$arg_expires"));
+    let (sig, expires) = (sig.strip_prefix("$arg_")?, expires.strip_prefix("$arg_")?);
+    let text = text.replace("$secure_link_expires", &format!("$arg_{expires}"));
+    let text = map_vars(ctx, &text, &Caps::Vars);
+    Some(vec![
+        "secure_link {".into(),
+        format!("\tmd5 {}", qq(&text)),
+        format!("\tnames {} {}", q(sig), q(expires)),
+        "}".into(),
+    ])
+}
+
+/// The files that an app may send with `X-Accel-Redirect`: locations that are `internal`.
+fn accel(dirs: &[Dir]) -> Vec<String> {
+    let app = |d: &Dir| {
+        ["proxy_pass", "fastcgi_pass", "uwsgi_pass", "scgi_pass"].contains(&d.name.as_str())
+    };
+    if !dirs.iter().any(|d| app(d) || nested(d, &app).is_some()) {
+        return Vec::new();
+    }
+    let mut rows = Vec::new();
+    let root = |dirs: &[Dir], n: &str| {
+        let d = dirs.iter().find(|d| d.name == n)?;
+        d.args.first().filter(|a| !a.contains('$')).cloned()
+    };
+    for d in dirs.iter().filter(|d| d.name == "location") {
+        let path = match d.args.as_slice() {
+            [p] => p,
+            [m, p] if m == "^~" => p,
+            _ => continue,
+        };
+        let own = d.block.as_deref().unwrap_or(&[]);
+        if !path.starts_with('/') || path == "/" || !own.iter().any(|x| x.name == "internal") {
+            continue;
+        }
+        let path = path.trim_end_matches('/');
+        let dir = match root(own, "alias") {
+            Some(a) => a.trim_end_matches('/').to_string(),
+            None => match root(own, "root").or_else(|| root(dirs, "root")) {
+                Some(r) => format!("{}{path}", r.trim_end_matches('/')),
+                None => continue,
+            },
+        };
+        rows.push(format!("{} {}", q(&format!("{path}/*")), q(&dir)));
+    }
+    if rows.is_empty() {
+        return Vec::new();
+    }
+    let mut out = vec![ind(1, "accel_redirect {")];
+    out.extend(rows.iter().map(|r| ind(2, r)));
+    out.push(ind(1, "}"));
+    out
+}
+
 fn var(ctx: &mut Ctx, name: &str) -> String {
+    if placeholder(name).is_none()
+        && let Some(v) = use_map(ctx, name, None)
+    {
+        return v;
+    }
     placeholder(name).unwrap_or_else(|| {
         ctx.warn(format!(
             "nginx variable ${name} has no nginr placeholder; left as-is"
@@ -632,6 +801,13 @@ fn asks_for_certificate(d: &Dir) -> bool {
 fn condition(ctx: &mut Ctx, args: &[String]) -> Option<String> {
     let all = args.join(" ");
     let all = all.trim().strip_prefix('(')?.strip_suffix(')')?.trim();
+    // `if ($bad)`, which is neither empty nor 0
+    if let Some(name) = all.strip_prefix('$')
+        && ctx.maps.contains_key(name)
+    {
+        use_map(ctx, name, None);
+        return Some(format!("not vars {} 0 \"\"", map_name(name)));
+    }
     let mut words = all.splitn(3, ' ');
     let (var, op, v) = (words.next()?, words.next()?, words.next()?.trim());
     let var = var.strip_prefix('$')?;
@@ -641,6 +817,20 @@ fn condition(ctx: &mut Ctx, args: &[String]) -> Option<String> {
     };
     if v.is_empty() || v.contains(['$', '{', '}']) && op == "=" {
         return None;
+    }
+    if ctx.maps.contains_key(var) && placeholder(var).is_none() {
+        let name = map_name(var);
+        let line = match op {
+            "=" if !v.contains('*') => format!("{not}vars {name} {}", q(v)),
+            "~" | "~*" => {
+                let re = format!("{}{v}", if op == "~*" { "(?i)" } else { "" });
+                regex::Regex::new(&re).ok()?;
+                format!("{not}vars_regexp {name} {}", q(&re))
+            }
+            _ => return None,
+        };
+        use_map(ctx, var, None);
+        return Some(line);
     }
     let field = match var {
         "http_cookie" => "Cookie".to_string(),
@@ -874,6 +1064,15 @@ fn collect_upstream(ctx: &mut Ctx, d: &Dir, stream: bool) {
     } else {
         ctx.http_ups.insert(name, u)
     };
+}
+
+fn collect_map(ctx: &mut Ctx, d: &Dir) {
+    if let [from, to] = d.args.as_slice()
+        && from != "$http_upgrade"
+        && let Some(name) = to.strip_prefix('$')
+    {
+        ctx.maps.insert(name.to_string(), d.clone());
+    }
 }
 
 fn collect_zone(ctx: &mut Ctx, d: &Dir) {
@@ -1332,7 +1531,16 @@ fn http_server(ctx: &mut Ctx, own: &[Dir], inherited: &[Dir]) -> Option<String> 
             ));
         }
     }
+    ctx.used.clear();
     emit_block(ctx, &dirs, &inh, None, 1, &mut body);
+    body.splice(0..0, accel(&dirs));
+    // one `map` may ask for another, which has to come before it
+    let (mut maps, mut i) = (Vec::new(), 0);
+    while let Some((name, app)) = ctx.used.get(i).cloned() {
+        maps.splice(0..0, map_lines(ctx, &name, app));
+        i += 1;
+    }
+    body.splice(0..0, maps);
     let mut all = addresses(&listens, &names);
     all.extend(all_names);
     Some(site(&all.join(", "), &body))
@@ -1480,6 +1688,8 @@ fn emit_block(
         out.push(ind(n, "respond \"not found\" 404"));
         return;
     }
+    let mut secure = secure_link(ctx, dirs);
+    let had_secure = secure.is_some();
     let mut inh = parent.clone();
     let (mut hdrs, mut hide) = (None::<Vec<(String, String)>>, Vec::new());
     for d in dirs {
@@ -1877,6 +2087,11 @@ fn emit_block(
             "error_page" => emit_error_page(ctx, d, dirs, &inh, n, out),
             "if" if asks_for_certificate(d)
                 && dirs.iter().any(|x| x.name == "ssl_verify_client") => {}
+            // what `secure_link` answers itself
+            "if" if had_secure
+                && d.args
+                    .first()
+                    .is_some_and(|a| a.starts_with("($secure_link")) => {}
             "if" if emit_if(ctx, d, n, first, out) => {}
             "if" => {
                 // it lets in only those that show something
@@ -1916,6 +2131,93 @@ fn emit_block(
                 // the files next to the scripts are still to be served
                 strong |= loc.is_some();
             }
+            "uwsgi_pass" | "scgi_pass" | "grpc_pass" if a.len() == 1 && !a[0].contains('$') => {
+                let grpc = d.name == "grpc_pass";
+                let (scheme, to) = match a[0].split_once("://") {
+                    Some(("grpcs", r)) => ("https://", r),
+                    Some((_, r)) => ("h2c://", r),
+                    None => ("h2c://", a[0].as_str()),
+                };
+                let scheme = if grpc { scheme } else { "" };
+                let ups = match ctx.http_ups.get(to).cloned() {
+                    Some(u) => expand(ctx, to, &u, scheme).0,
+                    None => vec![format!("{scheme}{to}")],
+                };
+                strong = true;
+                if ups.is_empty() {
+                    out.push(ind(n, &ctx.unsupported(d)));
+                    continue;
+                }
+                let name = match grpc {
+                    true => "reverse_proxy",
+                    false => d.name.trim_end_matches("_pass"),
+                };
+                let mut sub = Vec::new();
+                for p in dirs.iter().filter(|p| p.name == format!("{name}_param")) {
+                    // the usual ones are there anyway
+                    if let [k, v, ..] = p.args.as_slice()
+                        && !CGI.contains(&k.as_str())
+                    {
+                        let v = known(ctx, v);
+                        sub.push(format!(
+                            "env {} {}",
+                            q(k),
+                            q(&map_vars(ctx, &v, &Caps::Vars))
+                        ));
+                    }
+                }
+                let limit = format!("{name}_read_timeout");
+                if let Some(t) = dirs
+                    .iter()
+                    .find(|x| x.name == limit)
+                    .and_then(|x| x.args.first())
+                {
+                    sub.push(format!("read_timeout {}", dur(t)));
+                }
+                let head = format!("{name} {}", quoted(&ups));
+                if sub.is_empty() {
+                    out.push(ind(n, &head));
+                } else {
+                    out.push(ind(n, &format!("{head} {{")));
+                    out.extend(sub.iter().map(|s| ind(n + 1, s)));
+                    out.push(ind(n, "}"));
+                }
+            }
+            "uwsgi_param" | "scgi_param" | "uwsgi_read_timeout" | "scgi_read_timeout" => {}
+            "stub_status" => {
+                ctx.warn(format!(
+                    "line {}: stub_status becomes `metrics`, which speaks the language of Prometheus",
+                    d.line
+                ));
+                out.push(ind(n, "metrics"));
+                strong = true;
+            }
+            "sub_filter" if a.len() == 2 => {
+                let [old, new] = [&a[0], &a[1]].map(|t| map_vars(ctx, t, &Caps::Vars));
+                if a[0].contains('$') {
+                    out.push(ind(n, &ctx.unsupported(d)));
+                    continue;
+                }
+                if !dirs
+                    .iter()
+                    .any(|x| x.name == "sub_filter_once" && x.args == ["off"])
+                {
+                    ctx.warn(format!(
+                        "line {}: sub_filter changes the first place only, `replace` all of them",
+                        d.line
+                    ));
+                }
+                // in a block, where a text that starts with a slash is no path
+                out.push(ind(n, "replace {"));
+                out.push(ind(n + 1, &format!("{} {}", qq(&old), qq(&new))));
+                out.push(ind(n, "}"));
+            }
+            "sub_filter_once" | "sub_filter_types" | "sub_filter_last_modified" => {}
+            "secure_link" if secure.is_some() => {
+                let lines = secure.take().unwrap_or_default();
+                out.extend(lines.iter().map(|l| ind(n, l)));
+            }
+            "secure_link_md5" => {}
             "fastcgi_pass" | "uwsgi_pass" | "scgi_pass" | "grpc_pass" => {
                 ctx.warn(format!(
                     "line {}: {} is not supported by nginr; emitted as a comment",
@@ -2120,6 +2422,22 @@ fn emit_proxy(
     let target = target
         .filter(|t| !t.ends_with('/'))
         .unwrap_or(d.args.first().map_or("", String::as_str));
+    let asked = target;
+    let mut target = target.to_string();
+    let app = regex::Regex::new(r"^(https?://)\$(?:\{(\w+)\}|(\w+))").expect("tested");
+    if let Some(c) = app.captures(asked)
+        && let Some(name) = c.get(2).or(c.get(3))
+        && let Some(map) = ctx.maps.get(name.as_str())
+    {
+        let rows = map.block.iter().flatten();
+        let mut values = rows.filter_map(|r| r.args.first());
+        let scheme = if &c[1] == "https://" { "https://" } else { "" };
+        if values.all(|v| !v.contains(['$', '/']) && !v.is_empty()) {
+            let to = use_map(ctx, name.as_str(), Some(scheme)).unwrap_or_default();
+            target = format!("{to}{}", &asked[c[0].len()..]);
+        }
+    }
+    let target = target.as_str();
     let (scheme, rest) = match (
         target.strip_prefix("http://"),
         target.strip_prefix("https://"),
@@ -2402,7 +2720,8 @@ fn emit_error_page(
 
 fn include_warn(ctx: &mut Ctx, d: &Dir) {
     let p = d.args.first().map(String::as_str).unwrap_or("");
-    if p.ends_with("mime.types") || p.contains("fastcgi") {
+    let cgi = ["fastcgi", "uwsgi_params", "scgi_params"];
+    if p.ends_with("mime.types") || cgi.iter().any(|c| p.contains(c)) {
         ctx.ignored.insert(format!("include {p}"));
     } else {
         ctx.warn(format!(
@@ -2715,6 +3034,7 @@ fn other_directive(ctx: &mut Ctx, d: &Dir, scope: &str) {
         }
         // for WebSocket, which needs nothing here
         "map" if d.args.first().is_some_and(|a| a == "$http_upgrade") => {}
+        "map" if scope != "stream" && d.args.len() == 2 => {}
         _ => ctx.warn(format!(
             "line {}: {scope}-level directive `{}` not converted",
             d.line, d.name
@@ -2787,11 +3107,13 @@ pub fn convert_in(src: &str, base: Option<&Path>) -> Result<Converted, String> {
         match (d.name.as_str(), &d.block) {
             ("upstream", Some(_)) => collect_upstream(&mut ctx, d, false),
             ("limit_req_zone", None) => collect_zone(&mut ctx, d),
+            ("map", Some(_)) => collect_map(&mut ctx, d),
             ("http", Some(b)) => {
                 for x in b {
                     match x.name.as_str() {
                         "upstream" => collect_upstream(&mut ctx, x, false),
                         "limit_req_zone" => collect_zone(&mut ctx, x),
+                        "map" => collect_map(&mut ctx, x),
                         _ => {}
                     }
                 }
@@ -3430,6 +3752,7 @@ mod tests {
         for shut in [
             "auth_jwt x;",
             "secure_link $arg_a;",
+            "secure_link $arg_a; secure_link_md5 \"$foo\"; auth_jwt x;",
             "if ($arg_key != abc) { return 403; }",
             "if ($http_x_key != abc) { set $a 1; return 403; }",
             "limit_except GET { allow 10.0.0.0/8; deny all; }",
@@ -3822,5 +4145,85 @@ mod tests {
         assert_eq!(q("^/a{2}"), "\"^/a{2}\"");
         assert_eq!(q("x#y"), "\"x#y\"");
         assert_eq!(q(""), "\"\"");
+    }
+
+    /// Converts and loads.
+    fn runs(src: &str) -> String {
+        let c = conv(src);
+        crate::config::build::load_str(&c.nginrfile, "t")
+            .unwrap_or_else(|e| panic!("{e}\n{}", c.nginrfile));
+        assert!(!c.nginrfile.contains("TODO"), "{}", c.nginrfile);
+        c.nginrfile
+    }
+
+    #[test]
+    fn maps() {
+        let t = runs(
+            r#"http {
+             upstream blue { server 10.0.0.1:80; server 10.0.0.2:80; }
+             map $http_user_agent $bad { default 0; "" 1; ~*(curl|wget) 1; "a b" 1; }
+             map $host $backend { hostnames; default 10.0.0.9:3000; .a.com blue; x.com 10.0.0.3:80; }
+             map $uri $new { ~^/old/(?<rest>.+)$ /new/$rest; ~^/p/(\d+)$ /page/$1; default ""; }
+             map $new $go { "" 0; default 1; }
+             map $scheme $unused { default 1; }
+             server { listen 81; server_name a.com;
+               if ($bad) { return 403; }
+               if ($go = 1) { return 301 $new; }
+               location / { proxy_pass http://$backend; }
+               location /s/ { proxy_pass https://$backend$request_uri; } } }"#,
+        );
+        for want in [
+            "map {header.User-Agent} {bad} {",
+            "\"\" 1",
+            "~(?i)(curl|wget) 1",
+            "\"a b\" 1",
+            "not vars bad 0 \"\"",
+            "deny @if1 all",
+            "vars go 1",
+            "/new/{re.rest}",
+            "/page/{re.1}",
+            "\"10.0.0.1:80 10.0.0.2:80\"",
+            "~^(.+\\.)?a\\.com$",
+            "reverse_proxy {backend_app}",
+        ] {
+            assert!(t.contains(want), "{want}\n{t}");
+        }
+        assert!(!t.contains("unused"), "{t}");
+        assert!(
+            t.find("{new} {").unwrap() < t.find("{go} {").unwrap(),
+            "{t}"
+        );
+    }
+
+    #[test]
+    fn what_came_later() {
+        let t = runs(
+            r#"server { listen 81; server_name a.com; root /srv;
+             location / { include uwsgi_params; uwsgi_param APP_ENV prod; uwsgi_param HTTPS on;
+               uwsgi_read_timeout 90; uwsgi_pass unix:/run/a.sock; }
+             location /scgi/ { scgi_pass 127.0.0.1:4000; }
+             location /rpc/ { grpc_pass grpc://127.0.0.1:50051; }
+             location /protected/ { internal; alias /data/files/; }
+             location /more { internal; }
+             location /text/ { proxy_pass http://b:80; sub_filter "/a b" '/c "d"'; sub_filter_once off; }
+             location /dl/ { secure_link $arg_st,$arg_e; secure_link_md5 "$secure_link_expires$uri top";
+               if ($secure_link = "") { return 403; } if ($secure_link = "0") { return 410; }
+               root /srv; } }"#,
+        );
+        for want in [
+            "uwsgi unix:/run/a.sock {",
+            "env APP_ENV prod",
+            "read_timeout 90s",
+            "scgi 127.0.0.1:4000",
+            "reverse_proxy h2c://127.0.0.1:50051",
+            "/protected/* /data/files\n",
+            "/more/* /srv/more\n",
+            "\"/a b\" \"/c \\\"d\\\"\"",
+            "md5 \"{query.e}{path} top\"",
+            "names st e",
+        ] {
+            assert!(t.contains(want), "{want}\n{t}");
+        }
+        assert!(!t.contains("env HTTPS") && !t.contains("deny all"), "{t}");
     }
 }

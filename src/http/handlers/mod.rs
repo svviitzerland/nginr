@@ -1,9 +1,11 @@
 //! Directive registry and the small built-in handlers.
 
+pub mod accel;
 pub mod auth;
 pub mod ban;
 pub mod cache;
 pub mod challenge;
+pub mod circuit;
 pub mod encode;
 pub mod file_server;
 pub mod forward_auth;
@@ -11,9 +13,12 @@ pub mod headers;
 pub mod htpasswd;
 pub mod intercept;
 pub mod limits;
+pub mod map;
 pub mod mirror;
 pub mod plugin;
+pub mod replace;
 pub mod rewrite;
+pub mod secure_link;
 pub mod split;
 pub mod waf;
 
@@ -62,6 +67,13 @@ const KNOWN: &[&str] = &[
     "ai",
     "ui",
     "php_fastcgi",
+    "uwsgi",
+    "scgi",
+    "map",
+    "replace",
+    "secure_link",
+    "accel_redirect",
+    "circuit_breaker",
     "reverse_proxy",
     "file_server",
 ];
@@ -121,7 +133,20 @@ pub fn build(n: &Node, b: &mut BuildCtx) -> Result<SharedHandler, String> {
         "encode" => Arc::new(encode::Encode::build(n)?),
         "cache" => Arc::new(cache::Cache::build(n, b)?),
         "file_server" => Arc::new(file_server::FileServer::build(n)?),
-        "reverse_proxy" => Arc::new(crate::proxy::ReverseProxy::build(n, b)?),
+        "reverse_proxy" => match map::Chosen::build(n, b)? {
+            Some(c) => Arc::new(c),
+            None => Arc::new(crate::proxy::ReverseProxy::build(n, b)?),
+        },
+        "map" => Arc::new(map::Map::build(n)?),
+        "replace" => Arc::new(replace::Replace::build(n)?),
+        "secure_link" => Arc::new(secure_link::SecureLink::build(n)?),
+        "accel_redirect" => Arc::new(accel::Accel::build(n)?),
+        "circuit_breaker" => Arc::new(circuit::Circuit::build(n)?),
+        "uwsgi" | "scgi" => Arc::new(crate::proxy::gateway::Gateway::build(
+            n,
+            &b.global.trusted_proxies,
+            &b.global.storage,
+        )?),
         "forward_auth" => Arc::new(forward_auth::ForwardAuth::build(n, b)?),
         "ai" => {
             let ai = Arc::new(crate::ai::Ai::build(n, &b.global.storage, &b.saved)?);
@@ -501,7 +526,7 @@ impl Handler for Vars {
     ) -> BoxFut<'a, HandlerResult> {
         for (k, t) in &self.pairs {
             let v = t.render(&req, ctx);
-            ctx.vars.insert(k.clone(), v);
+            ctx.set_var(k, v, t.personal());
         }
         next.run(req, ctx)
     }

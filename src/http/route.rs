@@ -20,6 +20,7 @@ pub struct Entry {
 /// Caddyfile intuition carries over; nginx-inspired directives slot in sensibly.
 pub const ORDER: &[&str] = &[
     "root",
+    "map",
     "vars",
     "skip_log",
     "allow",
@@ -38,11 +39,15 @@ pub const ORDER: &[&str] = &[
     "limit_conn",
     "basic_auth",
     "forward_auth",
+    "secure_link",
     "plugin",
     "request_header",
     "encode",
+    "replace",
     "intercept",
+    "accel_redirect",
     "cache",
+    "circuit_breaker",
     "mirror",
     "handle",
     "location",
@@ -58,6 +63,8 @@ pub const ORDER: &[&str] = &[
     "ui",
     "reverse_proxy",
     "php_fastcgi",
+    "uwsgi",
+    "scgi",
     "file_server",
 ];
 
@@ -107,7 +114,9 @@ fn first_arg_is_matcher(n: &Node) -> bool {
         // `try_files /maintenance.html {path}` names two files
         "try_files" => n.args.len() > 1 && a.contains('*'),
         "redir" | "rewrite" | "root" => n.args.len() > 1,
-        "location" => false,
+        // `/old /new` are two texts, and `/protected/*` belongs to the directive
+        "replace" => n.args.len() > 2,
+        "location" | "accel_redirect" => false,
         _ => true,
     }
 }
@@ -165,6 +174,8 @@ fn first_that_fits(items: &mut [&Node], b: &BuildCtx) {
         "respond",
         "reverse_proxy",
         "php_fastcgi",
+        "uwsgi",
+        "scgi",
         "file_server",
     ];
     let is = |n: &Node, name: &str| n.name == name || (name == "handle" && n.name == "handle_path");

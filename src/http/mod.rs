@@ -134,6 +134,20 @@ impl Ctx {
             None => crate::geoip::Place::Nowhere,
         }
     }
+    /// `own`: it says something about who asks.
+    pub fn set_var(&mut self, name: &str, value: String, own: bool) {
+        self.vars.insert(name.to_string(), value);
+        let mark = format!("\0{name}");
+        match own {
+            true => self.vars.insert(mark, String::new()),
+            false => self.vars.remove(&mark),
+        };
+    }
+    /// A variable that decides what the answer is.
+    pub fn var(&mut self, name: &str) -> Option<String> {
+        self.private |= self.vars.contains_key(&format!("\0{name}"));
+        self.vars.get(name).cloned()
+    }
     pub fn scheme(&self) -> &'static str {
         if self.tls { "https" } else { "http" }
     }
