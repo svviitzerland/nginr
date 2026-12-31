@@ -256,6 +256,8 @@ impl Handler for ForwardAuth {
             // what the client sent under these names is never passed on
             for (_, to) in &self.copy {
                 remove_alike(req.headers_mut(), to.as_str());
+                // a `cache` further in must not give the page of one user to another
+                ctx.choose_field(to.as_str());
             }
             for (from, to) in &self.copy {
                 for v in head.headers.get_all(from) {

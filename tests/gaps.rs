@@ -806,3 +806,30 @@ async fn a_cache_after_a_choice() {
         assert!(r.contains("x-cache: hit"), "{rules}\n{r}");
     }
 }
+
+/// The app sees who it is, so the page is for them alone.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_cache_after_forward_auth() {
+    let auth = http(|r| {
+        let who = if r.contains("x-in: 1") { "ann" } else { "bob" };
+        vec![format!("HTTP/1.1 200 OK\r\nRemote-User: {who}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").into_bytes()]
+    })
+    .await;
+    for (key, hit) in [("{path}", false), ("{path}{header.Remote-User}", true)] {
+        let port = free_port();
+        let _s = start(&format!(
+            "http://:{port} {{\n forward_auth 127.0.0.1:{auth} {{\n uri /\n copy_headers Remote-User\n }}\n cache {{\n ttl 1m\n key {key}\n }}\n respond \"{{header.Remote-User}}\"\n}}"
+        ))
+        .await;
+        for (field, want) in [
+            ("X-In: 1\r\n", "ann"),
+            ("X-In: 2\r\n", "bob"),
+            ("X-In: 1\r\n", "ann"),
+        ] {
+            let r = get(port, "/", field).await;
+            assert_eq!(body(&r), want, "{r}");
+        }
+        let r = get(port, "/", "X-In: 1\r\n").await.to_ascii_lowercase();
+        assert_eq!(r.contains("x-cache: hit"), hit, "{r}");
+    }
+}

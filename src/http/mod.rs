@@ -169,6 +169,11 @@ impl Ctx {
         self.vars.insert(name.to_string(), value);
         self.set_mark(name, own);
     }
+    /// Somebody who was asked about the visitor has put this field into the request.
+    pub fn choose_field(&mut self, name: &str) {
+        let t = placeholder::Template::parse(&format!("{{header.{name}}}"));
+        self.chosen_as.push(Arc::new(t));
+    }
     /// The matcher of the directive at hand has decided about this variable.
     pub fn choose_var(&mut self, name: &str) {
         self.set_mark(name, true);
