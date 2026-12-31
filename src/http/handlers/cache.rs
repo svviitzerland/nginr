@@ -412,8 +412,10 @@ impl Cache {
     /// Whether the key has what was chosen for this visitor, such as another `root`.
     fn tells_apart(&self, ctx: &Ctx) -> bool {
         let has = |m: &u32| self.key.names().any(|n| ctx.mark(n) == Some(*m));
-        // what has no name is not looked at closer
-        (!ctx.chosen_by || self.key.direct()) && ctx.chosen.iter().all(has)
+        !ctx.chosen_by
+            && ctx.chosen.iter().all(has)
+            && (ctx.chosen_vars.iter()).all(|v| self.key.names().any(|n| n == v))
+            && ctx.chosen_as.iter().all(|t| self.key.has_all_of(t))
     }
 
     fn readable(key: &str, h: &HeaderMap) -> bool {

@@ -355,6 +355,8 @@ struct Ctx {
     no_maps: BTreeSet<String>,
     /// What the server at hand has a `set` for that is still there after `fill`.
     sets: BTreeSet<String>,
+    /// `no_maps` and what the server at hand makes of them.
+    lost: BTreeSet<String>,
     /// Those the server at hand asks for, and whether as the address of an app and how.
     used: Vec<(String, Option<App>)>,
     zones: HashMap<String, String>,
@@ -1254,6 +1256,22 @@ fn leads(d: &Dir) -> bool {
     all.any(|d| matches!(d.name.as_str(), "return" | "rewrite" | "set") || leads(d))
 }
 
+/// The variables that a `set` gives a value from one of `lost`.
+fn lose(dirs: &[Dir], lost: &mut BTreeSet<String>) {
+    for d in dirs {
+        let mut args = d.args.iter();
+        let from = args.any(|a| uses(a, lost));
+        if let ("set", Some(n), true) = (d.name.as_str(), d.args.first(), from) {
+            lost.insert(n.trim_start_matches('$').to_string());
+        }
+        let inner = d.block.as_deref().unwrap_or(&[]);
+        if d.name == "if" && from {
+            set_names(inner, lost);
+        }
+        lose(inner, lost);
+    }
+}
+
 /// The variables of each `set` in here.
 fn set_names(dirs: &[Dir], out: &mut BTreeSet<String>) {
     for d in dirs {
@@ -1729,6 +1747,8 @@ fn http_server(ctx: &mut Ctx, own: &[Dir], inherited: &[Dir]) -> Option<String> 
     ctx.used.clear();
     ctx.sets.clear();
     set_names(&dirs, &mut ctx.sets);
+    ctx.lost = ctx.no_maps.clone();
+    lose(&dirs, &mut ctx.lost);
     emit_block(ctx, &dirs, &inh, None, 1, &mut body);
     let files = accel(ctx, &dirs);
     body.splice(0..0, files);
@@ -2301,11 +2321,12 @@ fn emit_block(
             "if" if emit_if(ctx, d, n, first, out) => {}
             "if" => {
                 // it lets in only those that show something
-                let lost = |a: &String| a.starts_with('!') || uses(a, &ctx.sets);
+                let lost =
+                    |a: &String| a.starts_with('!') || uses(a, &ctx.sets) || uses(a, &ctx.lost);
                 close |= keeps_out(d) && d.args.iter().any(lost);
                 // it may have led away from here
                 let mut args = d.args.iter();
-                close |= leads(d) && args.any(|a| uses(a, &ctx.no_maps));
+                close |= leads(d) && args.any(|a| uses(a, &ctx.lost));
                 ctx.warn(format!(
                     "line {}: `if` blocks are not supported; emitted as a comment",
                     d.line
@@ -4554,6 +4575,7 @@ mod tests {
             "if ($bad) { return 302 /login; }",
             "if ($bad) { rewrite ^ /denied last; }",
             "set $b $bad; if ($b) { return 403; }",
+            "set $b $bad; if ($b) { return 302 /login; }",
             "set $b 0; if ($bad) { set $b 1; } if ($b) { return 403; }",
         ] {
             let c = conv(&format!(

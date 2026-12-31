@@ -529,6 +529,7 @@ impl Handler for Subroute {
         ctx: &'a mut Ctx,
         next: Next<'a>,
     ) -> BoxFut<'a, HandlerResult> {
+        let by = ctx.by_visitor();
         Box::pin(async move {
             if let Some(pre) = &self.strip_prefix {
                 strip_path_prefix(&mut req, pre);
@@ -537,9 +538,13 @@ impl Handler for Subroute {
             let sub = Next {
                 chain: &self.entries,
                 parent: Some(&parent),
+                by,
             };
             sub.run(req, ctx).await
         })
+    }
+    fn skipped(&self, ctx: &mut Ctx) {
+        ctx.chosen_by = true;
     }
 }
 
@@ -549,6 +554,7 @@ impl Subroute {
         let all = Next {
             chain: entries,
             parent: None,
+            by: false,
         };
         all.run(req, ctx).await
     }
@@ -625,16 +631,29 @@ impl HandleGroup {
 impl Handler for HandleGroup {
     fn handle<'a>(
         &'a self,
-        req: Req,
+        mut req: Req,
         ctx: &'a mut Ctx,
         next: Next<'a>,
     ) -> BoxFut<'a, HandlerResult> {
         Box::pin(async move {
+            // not to be in one block is a choice too
+            let mut by = false;
             for (m, sub) in &self.arms {
-                if m.as_ref().is_none_or(|m| m.matches(&req, ctx)) {
-                    return sub.handle(req, ctx, next).await;
+                let fits = ctx.asks(m.as_ref(), &req);
+                by |= ctx.by_visitor();
+                if fits {
+                    let next = Next {
+                        chain: &sub.entries,
+                        parent: Some(&next),
+                        by,
+                    };
+                    if let Some(pre) = &sub.strip_prefix {
+                        strip_path_prefix(&mut req, pre);
+                    }
+                    return next.run(req, ctx).await;
                 }
             }
+            ctx.chosen_by |= by;
             next.run(req, ctx).await
         })
     }
@@ -791,6 +810,7 @@ impl Handler for LocationGroup {
                 if !outer {
                     return self.blocks[i].handle(req, ctx, next).await;
                 }
+                ctx.asks(None, &req);
                 let (root, decided) = (ctx.root.clone(), ctx.decided);
                 ctx.location = Some((self.pick.clone(), i));
                 let r = self.blocks[i].handle(req, ctx, next).await;

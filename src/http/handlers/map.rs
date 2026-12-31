@@ -153,15 +153,22 @@ impl Handler for Map {
         next: Next<'a>,
     ) -> BoxFut<'a, HandlerResult> {
         let v = self.from.render(&req, ctx);
-        let from = self.from.personal(ctx);
+        let by = ctx.by_visitor();
+        let from = by || self.from.personal(ctx);
         let row = self.row(&v, from, ctx);
         for (i, k) in self.to.iter().enumerate() {
             let t = row[i].as_ref().or(self.default[i].as_ref());
             let v = t.map_or(String::new(), |t| t.render(&req, ctx));
             let own = from || t.is_some_and(|t| t.personal(ctx));
             ctx.set_var(k, v, own);
+            if by {
+                ctx.choose_var(k);
+            }
         }
         next.run(req, ctx)
+    }
+    fn skipped(&self, ctx: &mut Ctx) {
+        self.to.iter().for_each(|k| ctx.choose_var(k));
     }
 }
 

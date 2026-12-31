@@ -452,7 +452,7 @@ impl Handler for ErrorH {
 
 /// `root [<matcher>] <path>`
 pub struct Root {
-    path: Template,
+    path: Arc<Template>,
     /// Set when the path has no placeholders.
     fixed: Option<std::path::PathBuf>,
     /// How many `..` the config itself has in the path.
@@ -475,7 +475,7 @@ impl Root {
         let path = Template::parse(p);
         let fixed = (path.is_static() && !p.contains('\\')).then(|| p.into());
         Ok(Root {
-            path,
+            path: path.into(),
             fixed,
             ups: ups(p),
             at,
@@ -498,7 +498,6 @@ impl Handler for Root {
         ctx.root_at = self.at;
         if let Some(p) = &self.fixed {
             ctx.root = Some(p.clone());
-            ctx.chosen_by |= ctx.fits.0;
             ctx.choose();
             return next.run(req, ctx);
         }
@@ -509,12 +508,17 @@ impl Handler for Root {
             return Box::pin(async { Ok(super::not_found()) });
         }
         ctx.root = Some(root.into());
-        ctx.chosen_by |= ctx.fits.0 || self.path.direct();
         ctx.choose();
+        if self.path.direct() {
+            ctx.chosen_as.push(self.path.clone());
+        }
         next.run(req, ctx)
     }
     fn fast(&self) -> Option<super::FastKind<'_>> {
         self.fixed.as_deref().map(super::FastKind::Root)
+    }
+    fn skipped(&self, ctx: &mut Ctx) {
+        ctx.choose();
     }
 }
 
@@ -545,13 +549,19 @@ impl Handler for Vars {
         next: Next<'a>,
     ) -> BoxFut<'a, HandlerResult> {
         // a value can be the same for all, and who gets it not
-        let by = ctx.fits.0 || ctx.shown.get_mut().len() > ctx.fits.1;
+        let by = ctx.by_visitor();
         for (k, t) in &self.pairs {
             let v = t.render(&req, ctx);
-            let own = by || t.personal(ctx);
+            let own = t.personal(ctx);
             ctx.set_var(k, v, own);
+            if by {
+                ctx.choose_var(k);
+            }
         }
         next.run(req, ctx)
+    }
+    fn skipped(&self, ctx: &mut Ctx) {
+        self.pairs.iter().for_each(|(k, _)| ctx.choose_var(k));
     }
 }
 

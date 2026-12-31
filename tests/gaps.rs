@@ -709,3 +709,100 @@ async fn python_apps() {
         "{r}"
     );
 }
+
+/// What was chosen for one visitor before a `cache` is not for the next one.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_cache_after_a_choice() {
+    let dir = tempfile::tempdir().unwrap();
+    for n in ["a", "b"] {
+        std::fs::create_dir(dir.path().join(n)).unwrap();
+        std::fs::write(dir.path().join(n).join("f"), n).unwrap();
+    }
+    let d = dir.path().display();
+    let end = "cache {\n ttl 1m\n }\n file_server";
+    let text = |t: &str| format!("cache {{\n ttl 1m\n }}\n respond \"{t}\"");
+    // with the field the first is right, without it the second
+    let all = [
+        (format!("root * {d}/b\n root @in {d}/a\n {end}"), "a", "b"),
+        (format!("root * {d}/a\n root @out {d}/b\n {end}"), "a", "b"),
+        (
+            format!("vars t a\n vars @out t b\n {}", text("{vars.t}")),
+            "a",
+            "b",
+        ),
+        (format!("vars @out t b\n {}", text("{vars.t}.")), ".", "b."),
+        (
+            format!(
+                "map @in {{path}} {{l}} {{\n default a\n }}\n {}",
+                text("{l}.")
+            ),
+            "a.",
+            ".",
+        ),
+        (
+            format!("request_header @in X-T a\n {}", text("{header.X-T}.")),
+            "a.",
+            ".",
+        ),
+        (
+            format!("request_header @out X-T b\n {}", text("{header.X-T}.")),
+            ".",
+            "b.",
+        ),
+        (
+            format!("root * {d}/b\n route {{\n route @in {{\n root * {d}/a\n }}\n {end}\n }}"),
+            "a",
+            "b",
+        ),
+        (
+            format!("root * {d}/a\n route {{\n route @out {{\n root * {d}/b\n }}\n {end}\n }}"),
+            "a",
+            "b",
+        ),
+        (
+            format!("root * {d}/b\n route {{\n handle @in {{\n root * {d}/a\n }}\n {end}\n }}"),
+            "a",
+            "b",
+        ),
+        (
+            format!(
+                "root * {d}/b\n root @in {d}/a\n cache {{\n ttl 1m\n key {{path}}{{header.Accept-Language}}\n }}\n file_server"
+            ),
+            "a",
+            "b",
+        ),
+    ];
+    for (rules, yes, no) in all {
+        for turn in [[true, false], [false, true]] {
+            let port = free_port();
+            let _s = start(&format!(
+                "http://:{port} {{\n @in header X-In 1\n @out not header X-In 1\n {rules}\n}}"
+            ))
+            .await;
+            for inside in turn.into_iter().chain(turn) {
+                let r = get(port, "/f", if inside { "X-In: 1\r\n" } else { "" }).await;
+                assert_eq!(body(&r), if inside { yes } else { no }, "{rules}\n{r}");
+            }
+        }
+    }
+    // these are the same for all who have the same key
+    for rules in [
+        format!(
+            "root * {d}/{{header.X-In}}\n cache {{\n ttl 1m\n key {{path}}{{header.X-In}}\n }}\n file_server"
+        ),
+        "vars t a\n vars @in t b\n cache {\n ttl 1m\n key {path}{vars.t}\n }\n respond {vars.t}"
+            .to_string(),
+        format!(
+            "request_header X-Real-IP {{remote_host}}\n map {{header.Host}} {{x}} {{\n default a\n }}\n root * {d}/{{x}}\n {end}"
+        ),
+    ] {
+        let port = free_port();
+        let _s = start(&format!(
+            "http://:{port} {{\n @in header X-In b\n {rules}\n}}"
+        ))
+        .await;
+        get(port, "/f", "X-In: b\r\n").await;
+        let r = get(port, "/f", "X-In: b\r\n").await.to_ascii_lowercase();
+        assert!(r.contains("x-cache: hit"), "{rules}\n{r}");
+    }
+}

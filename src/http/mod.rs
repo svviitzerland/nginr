@@ -51,6 +51,9 @@ pub trait Handler: Send + Sync {
     fn fast(&self) -> Option<FastKind<'_>> {
         None
     }
+    /// It did not run, and that says something about who asks: `@guest not remote_ip …`. What
+    /// it would have done has to count as chosen for them all the same.
+    fn skipped(&self, _ctx: &mut Ctx) {}
 }
 
 /// The handlers the fast lane knows how to replace.
@@ -99,9 +102,13 @@ pub struct Ctx {
     /// something without a mark did. A `cache` further in has to know, it sees neither.
     pub chosen: Vec<u32>,
     pub chosen_by: bool,
-    /// Whether the matcher of the directive at hand fits because of who asks, and how many
+    /// Variables that have another value for others, or none.
+    pub chosen_vars: Vec<String>,
+    /// Paths with a part about who asks that comes straight from the request.
+    pub chosen_as: Vec<std::sync::Arc<placeholder::Template>>,
+    /// Whether the matcher of the directive at hand has looked at who asks, and how many
     /// marks there were before it.
-    pub fits: (bool, usize),
+    fits: (bool, usize),
     /// The block and the place of the `root` that counts so far, if they are not together.
     pub root_at: Option<(u32, u32)>,
     /// It is left out of the access log.
@@ -139,6 +146,8 @@ impl Ctx {
             last_mark: 0,
             chosen: Vec::new(),
             chosen_by: false,
+            chosen_vars: Vec::new(),
+            chosen_as: Vec::new(),
             fits: (false, 0),
             root_at: None,
             quiet: false,
@@ -158,6 +167,14 @@ impl Ctx {
     /// `own`: it says something about who asks.
     pub fn set_var(&mut self, name: &str, value: String, own: bool) {
         self.vars.insert(name.to_string(), value);
+        self.set_mark(name, own);
+    }
+    /// The matcher of the directive at hand has decided about this variable.
+    pub fn choose_var(&mut self, name: &str) {
+        self.set_mark(name, true);
+        self.chosen_vars.push(name.to_string());
+    }
+    fn set_mark(&mut self, name: &str, own: bool) {
         if own {
             self.last_mark += 1;
             self.marks.insert(name.to_string(), self.last_mark);
@@ -172,9 +189,23 @@ impl Ctx {
     pub fn is_own(&self, name: &str) -> bool {
         self.marks.contains_key(name)
     }
-    /// What the directive at hand has made of the request is about who asks if one of its
-    /// variables or its matcher is.
+    /// Whether `m` fits, for the directive at hand.
+    pub fn asks(&mut self, m: Option<&Arc<matcher::MatcherSet>>, req: &Req) -> bool {
+        self.fits = (false, self.shown.get_mut().len());
+        let Some(m) = m else { return true };
+        let before = std::mem::replace(&mut self.private, false);
+        let fits = m.matches(req, self);
+        self.fits.0 = self.private;
+        self.private |= before;
+        fits
+    }
+    /// Whether the directive at hand runs, or not, because of who asks.
+    pub fn by_visitor(&mut self) -> bool {
+        self.fits.0 || self.shown.get_mut().len() > self.fits.1
+    }
+    /// The directive at hand has changed the request, or would have for others.
     pub fn choose(&mut self) {
+        self.chosen_by |= self.fits.0;
         let shown = self.shown.get_mut();
         self.chosen
             .extend(shown.get(self.fits.1..).into_iter().flatten());
@@ -195,6 +226,8 @@ impl Ctx {
 pub struct Next<'a> {
     pub(crate) chain: &'a [route::Entry],
     pub(crate) parent: Option<&'a Next<'a>>,
+    /// The chain is a block that not everybody gets into.
+    pub(crate) by: bool,
 }
 
 impl<'a> Next<'a> {
@@ -202,6 +235,7 @@ impl<'a> Next<'a> {
         Next {
             chain: &[],
             parent: None,
+            by: false,
         }
     }
 
@@ -214,23 +248,20 @@ impl<'a> Next<'a> {
             while idx < self.chain.len() {
                 let e = &self.chain[idx];
                 idx += 1;
-                let shown = ctx.shown.get_mut().len();
-                ctx.fits = (false, shown);
-                let fits = e.matcher.as_ref().is_none_or(|m| {
-                    let before = std::mem::replace(&mut ctx.private, false);
-                    let fits = m.matches(&req, ctx);
-                    ctx.fits.0 = ctx.private;
-                    ctx.private |= before;
-                    fits
-                });
-                if fits {
+                if ctx.asks(e.matcher.as_ref(), &req) {
                     let next = Next {
                         chain: &self.chain[idx..],
                         parent: self.parent,
+                        by: self.by,
                     };
                     return e.handler.handle(req, ctx, next).await;
                 }
+                if ctx.by_visitor() {
+                    e.handler.skipped(ctx);
+                }
             }
+            // others do not come from this block
+            ctx.chosen_by |= self.by;
             match self.parent {
                 Some(p) => (*p).run(req, ctx).await,
                 None => Ok(not_found()),
