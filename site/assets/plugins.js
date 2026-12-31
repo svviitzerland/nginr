@@ -44,7 +44,8 @@
   const kind = p => KINDS[WORDS[p.name]?.[0] || 'other'];
   const words = p => WORDS[p.name]?.[1] || p.about || '';
   const hosts = p => (p.hosts || []).map(h => (h.startsWith('{') ? 'the login service you pick' : h));
-  const setup = p => (/^https:\/\/github\.com\//.test(p.repo || '') ? p.repo : `https://github.com/${HOME}/tree/main/plugins/${p.name}`);
+  // the list says where it is. The web interface is the one that is not in `plugins`
+  const setup = p => [p.setup, p.repo].find(u => /^https:\/\/github\.com\//.test(u || '')) || `https://github.com/${HOME}/tree/main/${p.name === 'ui' ? 'ui' : `plugins/${p.name}`}`;
 
   const make = (tag, cls, text) => {
     const e = document.createElement(tag);
