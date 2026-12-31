@@ -192,13 +192,13 @@ fn may_try(ip: IpAddr) -> Result<(), Duration> {
     Ok(())
 }
 
-/// Where this one is signed in, that ends.
 /// Whether what `p` signs in with is as it was.
 fn still(storage: &Path, p: &Person) -> bool {
     let all = Saved::load(storage).map(|s| s.people).unwrap_or_default();
     all.iter().any(|n| n.name == p.name && n.same_login(p))
 }
 
+/// Where this one is signed in, that ends.
 fn sign_out(name: &str) {
     SESSIONS_NOW.lock().retain(|_, s| !same(&s.name, name));
 }
