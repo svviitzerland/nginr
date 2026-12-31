@@ -1481,6 +1481,16 @@ pub fn build(mut doc: Document, source: String) -> Result<Runtime, String> {
             kind: ListenerKind::Http(HostRouter::default()),
             through: None,
         });
+        // a certificate over DNS does not need the port
+        let asks = |h: &String| !certs.dns.contains_key(h);
+        if matches!(l.kind, ListenerKind::Mail(..))
+            && (certs.on_demand || certs.acme.iter().any(asks))
+        {
+            return Err(format!(
+                "port {} is needed for certificates, so a mail site can not have it. Leave it out of `listen`, or get them over DNS",
+                global.http_port
+            ));
+        }
         if let ListenerKind::Http(r) = &mut l.kind {
             let any = redirect_any && global.auto_https == AutoHttps::On;
             // nothing: whatever name no other site has

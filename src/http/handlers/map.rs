@@ -152,8 +152,9 @@ impl Handler for Map {
         ctx: &'a mut Ctx,
         next: Next<'a>,
     ) -> BoxFut<'a, HandlerResult> {
-        let v = self.from.render(&req, ctx);
+        // before a text counts too
         let by = ctx.by_visitor();
+        let v = self.from.render(&req, ctx);
         let from = by || self.from.personal(ctx);
         let row = self.row(&v, from, ctx);
         for (i, k) in self.to.iter().enumerate() {
