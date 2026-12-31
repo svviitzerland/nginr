@@ -146,6 +146,8 @@ async fn a_map_and_what_is_around_it() {
     let dir = tempfile::tempdir().unwrap();
     std::fs::create_dir(dir.path().join("one")).unwrap();
     std::fs::write(dir.path().join("one/a.txt"), "file one").unwrap();
+    std::fs::write(dir.path().join("index.html"), "index").unwrap();
+    std::fs::write(dir.path().join("f.txt"), "f").unwrap();
     let up = http(|_| vec![answer("text/plain", "app")]).await;
     let hash = bcrypt::hash("pw", 4).unwrap();
     let port = free_port();
@@ -184,6 +186,25 @@ async fn a_map_and_what_is_around_it() {
 		vars a 1
 		respond \"{{b}}\"
 	}}
+	handle /later {{
+		map {{vars.a}} {{b}} {{
+			1 yes
+			default no
+		}}
+		vars a 1
+		vars c {{b}}
+		respond \"{{vars.c}}\"
+	}}
+	handle {{
+		vars a b
+		root * {0}
+		root /home/* {0}/{{user}}
+		basic_auth /home/* {{
+			one {hash}
+		}}
+		try_files {{path}} /index.html
+		file_server
+	}}
 	handle /shared {{
 		cache {{
 			ttl 1m
@@ -220,6 +241,10 @@ async fn a_map_and_what_is_around_it() {
     let r = get(port, "/me", "Authorization: Basic YW5uOnB3\r\n").await;
     assert_eq!(body(&r), "gold", "{r}");
     assert_eq!(body(&get(port, "/set", "").await), "yes");
+    assert_eq!(body(&get(port, "/later", "").await), "yes");
+    // a folder for each user takes nothing from the others
+    assert_eq!(body(&get(port, "/f.txt", "").await), "f");
+    assert_eq!(body(&get(port, "/none", "").await), "index");
     for path in ["/shared", "/keyed"] {
         for who in ["ann", "bob"] {
             let r = get(port, path, &format!("X-Who: {who}\r\n")).await;

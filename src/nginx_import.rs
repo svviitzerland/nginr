@@ -796,10 +796,21 @@ fn accel(ctx: &mut Ctx, dirs: &[Dir]) -> Vec<String> {
         if !path.starts_with('/') || path == "/" || !own.iter().any(|x| x.name == "internal") {
             continue;
         }
-        // the files go out without a look at the rules of the location
-        if own.iter().any(keeps_out) {
+        // The files go out without a look at the rules of the location, or of one that nginx
+        // would choose for some of them
+        let below = format!("{}/", path.trim_end_matches('/'));
+        let first = d.args.first().is_some_and(|m| m == "^~");
+        let inner = |o: &Dir| match o.args.as_slice() {
+            [p] => p.starts_with(&below),
+            [m, p] if m == "=" || m == "^~" => p.starts_with(&below),
+            // names with a dot in front are not given out anyway
+            [m, p] if m.starts_with('~') => !first && !p.starts_with("/\\."),
+            _ => false,
+        };
+        let mut others = dirs.iter().filter(|o| o.name == "location" && inner(o));
+        if own.iter().any(keeps_out) || others.any(keeps_out) {
             ctx.warn(format!(
-                "line {}: the files in {path} have rules of their own, which accel_redirect does not ask, so the app can not send them. Have the app decide and take the rules out",
+                "line {}: some files in {path} have rules of their own, which accel_redirect does not ask, so the app can not send them. Have the app decide and take the rules out",
                 d.line
             ));
             continue;
@@ -4387,6 +4398,7 @@ mod tests {
              location /scgi/ { scgi_pass 127.0.0.1:4000; }
              location /rpc/ { grpc_pass grpc://127.0.0.1:50051; }
              location /protected/ { internal; alias /data/files/; }
+             location ~ /\.ht { return 404; }
              location /more { internal; }
              location /text/ { proxy_pass http://b:80; sub_filter "/a b" '/c "d"'; sub_filter_once off; }
              location /dl/ { secure_link $arg_st,$arg_e; secure_link_md5 "$secure_link_expires$uri top";
@@ -4452,6 +4464,9 @@ mod tests {
              server { listen 81; server_name a.com;
              location / { proxy_pass http://b:80; }
              location /in/ { internal; alias /data/; deny all; }
+             location /wide/ { internal; alias /w/; }
+             location = /wide/key { deny all; }
+             location ~ /\.ht { deny all; }
              location /u/ { uwsgi_pass suwsgi://app:3031; }
              location /w/ { uwsgi_pass w; }
              location /v/ { secure_link $arg_s,$arg_e; secure_link_md5 "$secure_link_expires$uri x";
