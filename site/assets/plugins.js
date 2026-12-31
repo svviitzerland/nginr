@@ -32,6 +32,7 @@
     duckdns: ['www.duckdns.org'],
     hetzner: ['api.hetzner.cloud'],
     netcup: ['ccp.netcup.net'],
+    plausible: ['{address}'],
     oidc: ['{issuer}', 'oauth2.googleapis.com', 'openidconnect.googleapis.com', 'graph.microsoft.com'],
     route53: ['route53.amazonaws.com'],
     'spamhaus-drop': ['www.spamhaus.org'],

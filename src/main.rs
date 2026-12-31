@@ -215,14 +215,15 @@ fn plugin_work(f: impl Future<Output = i32>) -> i32 {
 /// From this file or else from the environment.
 fn secret(file: Option<&Path>, var: &str) -> Result<String, String> {
     match file {
-        Some(f) => std::fs::read_to_string(f).map_err(|e| format!("{}: {e}", f.display())),
+        Some(f) => std::fs::read_to_string(f)
+            .map(|s| s.trim().to_string())
+            .map_err(|e| format!("{}: {e}", f.display())),
         None => std::env::var(var).map_err(|_| format!("set {var} or --key-file")),
     }
 }
 
 fn sign(url: &str, time: &str, key_file: Option<&Path>) -> Result<String, String> {
     let secret = secret(key_file, "NGINR_LINK_SECRET")?;
-    let secret = secret.trim();
     if secret.len() < 16 {
         return Err("the secret is shorter than 16 characters".into());
     }
@@ -233,10 +234,18 @@ fn sign(url: &str, time: &str, key_file: Option<&Path>) -> Result<String, String
     let time = nginr::util::parse_duration(time).ok_or("--for takes a time such as 24h")?;
     let now = std::time::UNIX_EPOCH.elapsed().unwrap_or_default();
     let until = (now + time).as_secs();
-    let more = nginr::http::handlers::secure_link::sign(secret, uri.path(), until);
-    let with = if uri.query().is_some() { '&' } else { '?' };
+    let more = nginr::http::handlers::secure_link::sign(&secret, uri.path(), until);
     let url = url.split('#').next().unwrap_or(url);
-    Ok(format!("{url}{with}{more}"))
+    let base = url.split('?').next().unwrap_or(url);
+    // the ones of an older signature would count first
+    let old = |kv: &&str| {
+        use nginr::http::placeholder::query_param;
+        query_param(kv, "expires").is_some() || query_param(kv, "sig").is_some()
+    };
+    let query = uri.query().unwrap_or("").split('&');
+    let query = query.filter(|kv| !kv.is_empty() && !old(kv));
+    let all: Vec<&str> = query.chain([more.as_str()]).collect();
+    Ok(format!("{base}?{}", all.join("&")))
 }
 
 async fn asked_to_stop() {

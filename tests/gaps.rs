@@ -141,6 +141,142 @@ async fn a_map() {
     assert!(r.starts_with("HTTP/1.1 502"), "{r}");
 }
 
+#[tokio::test]
+async fn a_map_and_what_is_around_it() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::create_dir(dir.path().join("one")).unwrap();
+    std::fs::write(dir.path().join("one/a.txt"), "file one").unwrap();
+    let up = http(|_| vec![answer("text/plain", "app")]).await;
+    let hash = bcrypt::hash("pw", 4).unwrap();
+    let port = free_port();
+    let _s = start(&format!(
+        "http://:{port} {{
+	handle /app/* {{
+		map /app/* {{path}} {{backend}} {{
+			any_case
+			/APP/x 127.0.0.1:{up}
+		}}
+		reverse_proxy {{backend}}
+	}}
+	handle /files/* {{
+		root * {{folder}}
+		uri strip_prefix /files
+		map {{query.of}} {{folder}} {{
+			one {0}/one
+		}}
+		file_server
+	}}
+	handle /me {{
+		map {{user}} {{plan}} {{
+			ann gold
+			default none
+		}}
+		basic_auth {{
+			ann {hash}
+		}}
+		respond \"{{plan}}\"
+	}}
+	handle /set {{
+		map {{vars.a}} {{b}} {{
+			1 yes
+			default no
+		}}
+		vars a 1
+		respond \"{{b}}\"
+	}}
+	handle /shared {{
+		cache {{
+			ttl 1m
+		}}
+		map {{header.X-Who}} {{who}} {{
+			~^(.*)$ \"for $1\"
+		}}
+		respond \"{{who}}\"
+	}}
+	handle /keyed {{
+		cache {{
+			ttl 1m
+			key {{path}}{{who}}
+		}}
+		map {{header.X-Who}} {{who}} {{
+			~^(.*)$ \"for $1\"
+		}}
+		respond \"{{who}}\"
+	}}
+}}",
+        dir.path().display()
+    ))
+    .await;
+    assert_eq!(body(&get(port, "/app/x", "").await), "app");
+    assert_eq!(
+        body(&get(port, "/files/a.txt?of=one", "").await),
+        "file one"
+    );
+    // without a folder there is nothing, and not the files of the machine
+    for p in ["/files/etc/hosts", "/files/Cargo.toml"] {
+        let r = get(port, p, "").await;
+        assert!(r.starts_with("HTTP/1.1 404"), "{r}");
+    }
+    let r = get(port, "/me", "Authorization: Basic YW5uOnB3\r\n").await;
+    assert_eq!(body(&r), "gold", "{r}");
+    assert_eq!(body(&get(port, "/set", "").await), "yes");
+    for path in ["/shared", "/keyed"] {
+        for who in ["ann", "bob"] {
+            let r = get(port, path, &format!("X-Who: {who}\r\n")).await;
+            assert_eq!(body(&r), format!("for {who}"), "{path}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn half_an_answer() {
+    let up = app(
+        |b| b.len() > 4,
+        |_| vec![b"Status: 200 OK\r\nContent-Length: 10\r\n\r\nabc".to_vec()],
+    )
+    .await;
+    let port = free_port();
+    let _s = start(&format!(
+        "http://:{port} {{\n\tcache {{\n\t\tttl 1m\n\t}}\n\tuwsgi 127.0.0.1:{up}\n}}"
+    ))
+    .await;
+    for _ in 0..2 {
+        let r = get(port, "/", "").await.to_ascii_lowercase();
+        assert!(!r.contains("content-length: 3"), "{r}");
+        assert!(!r.contains("hit"), "{r}");
+    }
+}
+
+#[tokio::test]
+async fn other_text_for_some_pages() {
+    let up = http(|r| {
+        assert!(!r.to_ascii_lowercase().contains("if-none-match"), "{r}");
+        let kind = match r.starts_with("GET /j") {
+            true => "application/json",
+            false => "Text/HTML; charset=utf-8",
+        };
+        vec![answer(kind, "FOO foo Foo")]
+    })
+    .await;
+    let port = free_port();
+    let _s = start(&format!(
+        "http://:{port} {{
+	replace {{
+		any_case
+		types=text/html
+		foo \"{{header.X-Name}}\"
+	}}
+	reverse_proxy 127.0.0.1:{up}
+}}"
+    ))
+    .await;
+    let r = get(port, "/", "X-Name: b\r\nIf-None-Match: W/\"a\"\r\n").await;
+    assert_eq!(joined(&r), "b b b", "{r}");
+    assert!(!r.to_ascii_lowercase().contains("etag"), "{r}");
+    assert_eq!(body(&get(port, "/j", "").await), "FOO foo Foo");
+    assert!(load("http://:80 {\nreplace * @b\nreplace @a @b\n}").is_ok());
+}
+
 #[test]
 fn what_is_refused() {
     for (text, want) in [
@@ -151,6 +287,10 @@ fn what_is_refused() {
         (
             "map {host} {b} {\na {query.x}\n}\nreverse_proxy {b}",
             "only fixed values",
+        ),
+        (
+            "map {host} {b} {\na b\n}\nreverse_proxy {b}:3000",
+            "more than a name",
         ),
         ("replace a", "usage"),
         ("secure_link short", "shorter than 16"),
@@ -229,6 +369,12 @@ async fn links_that_run_out() {
 		}}
 		respond old
 	}}
+	handle /short/* {{
+		secure_link {{
+			md5 \"{{?expires}}{{path}} secret\"
+		}}
+		respond old
+	}}
 	secure_link /files/* {secret}
 	respond open
 }}"
@@ -249,11 +395,14 @@ async fn links_that_run_out() {
     assert_eq!(status(&format!("/files/a?{over}")).await, "410");
     // as `echo -n '…/old/x secret' | openssl md5 -binary | base64 | tr +/ -_ | tr -d =`
     use base64::Engine;
-    let old = |t: u64| {
-        let sum = md5::compute(format!("{t}/old/x secret")).0;
+    let old_at = |at: &str, t: u64| {
+        let sum = md5::compute(format!("{t}{at} secret")).0;
         let sum = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(sum);
-        format!("/old/x?md5={sum}&expires={t}")
+        format!("{at}?md5={sum}&expires={t}")
     };
+    let old = |t| old_at("/old/x", t);
+    assert_eq!(status(&old_at("/short/x", now + 60)).await, "200");
+    assert_eq!(status(&old_at("/short/x", now - 60)).await, "410");
     assert_eq!(status(&old(now + 60)).await, "200");
     assert_eq!(status(&old(now - 60)).await, "410");
     assert_eq!(status("/old/x?md5=abc&expires=9999999999").await, "403");
@@ -277,6 +426,11 @@ fn a_link_by_command() {
     let until: u64 = until.split('&').next().unwrap().parse().unwrap();
     let want = nginr::http::handlers::secure_link::sign("0123456789abcdef", "/a.zip", until);
     assert!(link.trim().ends_with(&want));
+    // signed again, and only the new signature is there
+    let (_, again) = run(link.trim(), "0123456789abcdef");
+    assert_eq!(again.matches("sig=").count(), 1, "{again}");
+    assert_eq!(again.matches("expires=").count(), 1);
+    assert!(again.starts_with("https://example.com/a.zip?x=1&expires="));
     assert!(!run("https://example.com/a", "short").0);
     assert!(!run("/a.zip", "0123456789abcdef").0);
 }
@@ -386,7 +540,20 @@ async fn python_apps() {
     )
     .await;
     let scgi = app(
-        |b| b.ends_with(b",") || b.ends_with(b",hello"),
+        |b| {
+            // `<length>:<head>,` and then as much as the head says
+            let Some(i) = b.iter().position(|c| *c == b':') else {
+                return false;
+            };
+            let head: usize = std::str::from_utf8(&b[..i]).unwrap().parse().unwrap();
+            let Some(all) = b.get(i + 1..i + 1 + head) else {
+                return false;
+            };
+            let mut parts = all.split(|c| *c == 0);
+            assert_eq!(parts.next(), Some(&b"CONTENT_LENGTH"[..]));
+            let len = std::str::from_utf8(parts.next().unwrap()).unwrap();
+            b.len() == i + 1 + head + 1 + len.parse::<usize>().unwrap()
+        },
         |b| {
             let text = String::from_utf8_lossy(b).replace('\0', "|");
             vec![format!("Status: 404 Not Found\r\nContent-Type: text/plain\r\n\r\n{text}").into()]
@@ -420,6 +587,9 @@ async fn python_apps() {
         s.read_to_string(&mut out).await.unwrap();
         assert!(out.starts_with(&format!("HTTP/1.1 {code}")), "{out}");
         assert!(out.contains("CONTENT_LENGTH") && out.contains('5'), "{out}");
+        if path == "/s/y" {
+            assert!(joined(&out).ends_with(",hello"), "{out}");
+        }
         s = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
     }
     let r = joined(&get(port, "/s/y", "").await);

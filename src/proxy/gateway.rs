@@ -181,6 +181,7 @@ impl Gateway {
             length = Some(len);
             req = Req::from_parts(p, body);
         }
+        let head_only = req.method() == http::Method::HEAD;
         let Some(first) = head(self.kind, &self.vars(&req, ctx, length)) else {
             return fail(ctx, StatusCode::REQUEST_HEADER_FIELDS_TOO_LARGE);
         };
@@ -229,20 +230,32 @@ impl Gateway {
             return fail(ctx, StatusCode::BAD_GATEWAY);
         };
         super::strip_hop(resp.headers_mut(), false);
-        let state = (Some(rd), buf.freeze());
-        let body = futures_util::stream::unfold(state, |(rd, first)| async move {
+        // what is still to come, if the app said so and there is a body at all
+        let empty = head_only
+            || resp.status() == StatusCode::NO_CONTENT
+            || resp.status() == StatusCode::NOT_MODIFIED;
+        let left = sized(resp.headers()).filter(|_| !empty);
+        let state = (Some(rd), buf.freeze(), left);
+        let body = futures_util::stream::unfold(state, |(rd, first, left)| async move {
+            let after = |n: usize| left.map(|l| l.saturating_sub(n as u64));
             if !first.is_empty() {
-                return Some((Ok(http_body::Frame::data(first)), (rd, Bytes::new())));
+                let left = after(first.len());
+                return Some((Ok(http_body::Frame::data(first)), (rd, Bytes::new(), left)));
             }
             let mut rd = rd?;
             let mut buf = BytesMut::with_capacity(16 * 1024);
             match rd.more(&mut buf).await {
-                Ok(0) => None,
-                Ok(_) => {
-                    let f = http_body::Frame::data(buf.freeze());
-                    Some((Ok(f), (Some(rd), Bytes::new())))
+                // half a page must not pass for a whole one, a `cache` would keep it
+                Ok(0) if left.is_some_and(|l| l > 0) => {
+                    let e = std::io::Error::from(std::io::ErrorKind::UnexpectedEof);
+                    Some((Err(Box::new(e) as BoxError), (None, Bytes::new(), None)))
                 }
-                Err(e) => Some((Err(Box::new(e) as BoxError), (None, Bytes::new()))),
+                Ok(0) => None,
+                Ok(n) => {
+                    let f = http_body::Frame::data(buf.freeze());
+                    Some((Ok(f), (Some(rd), Bytes::new(), after(n))))
+                }
+                Err(e) => Some((Err(Box::new(e) as BoxError), (None, Bytes::new(), None))),
             }
         });
         resp.map(|()| StreamBody::new(body).boxed_unsync())

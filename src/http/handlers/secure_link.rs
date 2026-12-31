@@ -82,7 +82,7 @@ impl SecureLink {
         let (sig, expires) = names.unwrap_or((sig.into(), "expires".into()));
         let ends = match &how {
             How::Hmac(_) => true,
-            How::Md5(t) => t.raw().contains(&format!("query.{expires}}}")),
+            How::Md5(t) => t.uses_query(&expires),
         };
         Ok(SecureLink {
             how,

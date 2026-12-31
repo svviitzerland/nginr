@@ -154,7 +154,7 @@ and write an Nginrfile for app.example.com, my app runs on port 3000.</code></pr
 <details id="from-nginx"><summary>nginx</summary>
 <pre><code>nginr adapt --nginx /etc/nginx/nginx.conf --out Nginrfile
 nginr validate --config Nginrfile</code></pre>
-<p>Your certificates come along as <code>tls cert key</code> lines. Delete those lines to let nginr handle HTTPS. What has no match, like <code>if</code> or <code>map</code>, stays as a <code># TODO nginx:</code> comment.</p>
+<p>Your certificates come along as <code>tls cert key</code> lines. Delete those lines to let nginr handle HTTPS. What has no match, like many an <code>if</code>, stays as a <code># TODO nginx:</code> comment.</p>
 <div class="note"><p>In nginx a location with its own <code>allow</code> and <code>deny</code> drops the outer list. nginr applies both, and the converter warns about it.</p></div>
 <p><a href="https://github.com/svviitzerland/nginr/blob/main/docs/migrate/nginx.md">Full guide</a></p>
 </details>
@@ -271,7 +271,7 @@ reverse_proxy unix//run/app.sock</code></pre>
 	}
 	reverse_proxy localhost:3000
 }</code></pre>
-<p>It works on HTML, CSS, JavaScript, JSON and other text. After <code>re</code> stands an expression. For those nginr needs the whole page in memory, up to 16 MB.</p>
+<p>It works on HTML, CSS, JavaScript, JSON and other text. A line <code>types=text/html,text/css</code> in the block names the kinds it is for, and with <code>any_case</code> it does not matter how a word is written. After <code>re</code> stands an expression. For those nginr needs the whole page in memory, up to 16 MB.</p>
 </details>
 <details id="reverse-proxy-a-page-of-your-own-when-the-app-has-an-error"><summary>A page of your own when the app has an error</summary>
 <pre><code>intercept 404 5xx {
@@ -382,7 +382,7 @@ app.example.com {
 }</code></pre>
 <p>Make a secret with <code>openssl rand -hex 32</code>. This prints a link that works for a day.</p>
 <pre><code>NGINR_LINK_SECRET=&lt;your link secret&gt; nginr sign https://example.com/files/a.zip --for 24h</code></pre>
-<p>An app can make them itself. The end of the link is <code>?expires=</code> with the time in seconds since 1970 and <code>&amp;sig=</code> with the HMAC-SHA256 of the path, a line feed and that time, in base64 for URLs without <code>=</code>. A wrong link gets a 403, an old one a 410.</p>
+<p>An app can make them itself. The end of the link is <code>?expires=</code> with the time in seconds since 1970 and <code>&amp;sig=</code> with the HMAC-SHA256 of the path, a line feed and that time, in base64 for URLs without <code>=</code>. Sign the path as it reads, so <code>/files/a b.zip</code> and not <code>/files/a%20b.zip</code>, without <code>//</code> or <code>..</code> in it. A wrong link gets a 403, an old one a 410.</p>
 </details>
 <details id="static-files-more-options"><summary>More options</summary>
 <pre><code>file_server {
@@ -429,7 +429,7 @@ app.example.com {
 	}
 	reverse_proxy {app}
 }</code></pre>
-<p>What fits exactly counts first, then the first expression after <code>~</code>. A group of it is <code>$1</code> on the right. Several names in a row, as in <code>map {host} {app} {color}</code>, take one value each, and <code>-</code> stands for the default.</p>
+<p>What fits exactly counts first, then the first expression after <code>~</code>. A group of it is <code>$1</code> on the right. Several names in a row, as in <code>map {host} {app} {color}</code>, take one value each, and <code>-</code> stands for the default. With a line <code>any_case</code> large and small letters are the same.</p>
 <p>To choose a block by it, write <code>@blue vars {color} blue</code> and <code>handle @blue { … }</code>.</p>
 </details>
 <details id="matchers-one-block-or-the-other"><summary>One block or the other</summary>
@@ -876,7 +876,7 @@ https:// {
 	}
 	reverse_proxy localhost:3000
 }</code></pre>
-<p>Before it orders, nginr asks your app at <code>/check?domain=shop.example.org</code>. A status of 200 means yes, everything else no. Say yes only to domains you know, because every CA has limits. The first visitor waits a few seconds.</p>
+<p>Before it orders, nginr asks your app at <code>/check?domain=shop.example.org</code>. A status from 200 to 299 means yes, everything else no. Say yes only to domains you know, because every CA has limits. The first visitor waits a few seconds. With several nginr in Kubernetes each may order its own certificate for a new name.</p>
 </details>
 <details id="https-a-certificate-of-your-own-or-none"><summary>A certificate of your own, or none</summary>
 <div class="tscroll"><table><tr><th>Directive</th><th>Effect</th></tr>

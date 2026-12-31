@@ -136,19 +136,21 @@ fn load_cached(cfg: &AcmeCfg, domain: &str) -> Option<Stored> {
     Some(s)
 }
 
+fn validity(der: &[u8]) -> Option<Validity> {
+    let (_, x) = x509_parser::parse_x509_certificate(der).ok()?;
+    Some(Validity {
+        not_before: x.validity().not_before.timestamp(),
+        not_after: x.validity().not_after.timestamp(),
+    })
+}
+
 /// A stored certificate that can be used.
 pub fn stored(cfg: &AcmeCfg, domain: &str) -> Option<(Arc<CertifiedKey>, Stored)> {
     use rustls::pki_types::pem::PemObject;
     let (c, k) = cert_paths(cfg, domain);
     let (cp, kp) = (std::fs::read(&c).ok()?, std::fs::read(&k).ok()?);
     let der = rustls::pki_types::CertificateDer::from_pem_slice(&cp).ok()?;
-    let validity = {
-        let (_, x) = x509_parser::parse_x509_certificate(&der).ok()?;
-        Validity {
-            not_before: x.validity().not_before.timestamp(),
-            not_after: x.validity().not_after.timestamp(),
-        }
-    };
+    let validity = validity(&der)?;
     if validity.not_after <= now() {
         return None;
     }
@@ -281,6 +283,9 @@ pub async fn obtain(
     let (chain, key_pem) = result?;
     let ck = super::certified_key_from_pem(chain.as_bytes(), key_pem.as_bytes())?;
     // it works, whether it can be saved or not
+    if let Some(v) = ck.cert.first().and_then(|c| validity(c)) {
+        super::ondemand::note(domain, default_time(v), v.not_after);
+    }
     STORE.insert(&[domain.to_string()], ck);
     let old_key = std::fs::read_to_string(&kp).ok();
     super::internal::write_private(&kp, &key_pem)?;

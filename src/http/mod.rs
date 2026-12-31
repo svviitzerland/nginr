@@ -90,6 +90,8 @@ pub struct Ctx {
     /// The answer depends on who asks: a `cache` around the handler that said so must not
     /// keep it.
     pub private: bool,
+    /// The same, once a variable that says something about who asks was put into a text.
+    pub shown: std::sync::atomic::AtomicBool,
     /// It is left out of the access log.
     pub quiet: bool,
     /// The `location` the request is in.
@@ -120,6 +122,7 @@ impl Ctx {
             user: None,
             peer: None,
             private: false,
+            shown: Default::default(),
             quiet: false,
             location: None,
             moved: None,
@@ -143,9 +146,13 @@ impl Ctx {
             false => self.vars.remove(&mark),
         };
     }
+    /// Whether this variable says something about who asks.
+    pub fn is_own(&self, name: &str) -> bool {
+        !self.vars.is_empty() && self.vars.contains_key(&format!("\0{name}"))
+    }
     /// A variable that decides what the answer is.
     pub fn var(&mut self, name: &str) -> Option<String> {
-        self.private |= self.vars.contains_key(&format!("\0{name}"));
+        self.private |= self.is_own(name);
         self.vars.get(name).cloned()
     }
     pub fn scheme(&self) -> &'static str {

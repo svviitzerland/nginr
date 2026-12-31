@@ -41,6 +41,14 @@ pub(super) fn is(name: &str) -> bool {
     JOBS.lock().contains_key(name) || LIVES.lock().contains_key(name)
 }
 
+/// The certificate of a name that came from a client, as soon as it is there. It may be one
+/// that could not be saved.
+pub(super) fn note(name: &str, renew: i64, until: i64) {
+    if is(name) {
+        LIVES.lock().insert(name.to_string(), Life { renew, until });
+    }
+}
+
 /// None: there is no certificate that is good. Else whether it is time for a new one.
 fn due(name: &str) -> Option<bool> {
     let life = LIVES.lock().get(name).copied();
@@ -138,6 +146,10 @@ fn from_disk(cfg: &AcmeCfg, name: &str) -> bool {
         return false;
     };
     let (renew, until) = s.times();
+    // a newer one that could not be saved stays
+    if (LIVES.lock().get(name)).is_some_and(|l| l.until > until && STORE.has(name)) {
+        return true;
+    }
     LIVES.lock().insert(name.to_string(), Life { renew, until });
     STORE.insert(&[name.to_string()], ck);
     true

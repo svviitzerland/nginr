@@ -83,6 +83,77 @@ fn order_of(n: &Node) -> usize {
     order_of_name(&n.name)
 }
 
+/// The places of all directives of a block. What takes a value from `map` or `vars` comes after
+/// the one that sets it, also when its own place is before that.
+fn orders(items: &[&Node]) -> Vec<(usize, bool)> {
+    use crate::http::handlers::map::name;
+    let mut at: Vec<_> = items.iter().map(|n| (order_of(n), false)).collect();
+    fn own(n: &Node) -> impl Iterator<Item = String> + '_ {
+        n.args
+            .iter()
+            .skip(first_arg_is_matcher(n) as usize)
+            .cloned()
+    }
+    let sets = |n: &Node| -> Vec<String> {
+        match n.name.as_str() {
+            "map" => (own(n).skip(1))
+                .filter_map(|a| name(&a).map(str::to_string))
+                .collect(),
+            "vars" => (own(n).take(1))
+                .chain(n.children().iter().map(|c| c.name.clone()))
+                .collect(),
+            _ => Vec::new(),
+        }
+    };
+    let sets: Vec<_> = items.iter().map(|n| sets(n)).collect();
+    if sets.iter().all(Vec::is_empty) && !items.iter().any(|n| n.name == "map") {
+        return at;
+    }
+    // which of the others each one waits for, and whether for the user
+    let waits = |i: usize| -> (Vec<usize>, bool) {
+        let n = items[i];
+        let texts: Vec<String> = match n.name.as_str() {
+            "map" => (own(n).take(1))
+                .chain(n.children().iter().flat_map(|c| c.args.clone()))
+                .collect(),
+            "root" => own(n).collect(),
+            "rate_limit" => (n.children().iter().filter(|c| c.name == "key"))
+                .flat_map(|c| c.args.clone())
+                .collect(),
+            _ => Vec::new(),
+        };
+        let texts: Vec<_> = texts.iter().map(|t| Template::parse(t)).collect();
+        let used = |name: &String| texts.iter().any(|t| t.names().any(|n| n == name));
+        let on = (0..items.len()).filter(|j| *j != i && sets[*j].iter().any(used));
+        (on.collect(), texts.iter().any(Template::uses_user))
+    };
+    let waits: Vec<_> = (0..items.len()).map(waits).collect();
+    // one more round for each that waits for one that waits
+    for _ in 0..items.len() {
+        let before = at.clone();
+        for (i, (on, user)) in waits.iter().enumerate() {
+            let map = items[i].name == "map";
+            if *user {
+                at[i] = at[i].max((order_of_name("basic_auth") + 1, false));
+            }
+            for j in on {
+                let (o, _) = at[*j];
+                let o = o + (items[*j].name == "vars") as usize;
+                at[i] = at[i].max((o, !map));
+            }
+        }
+        if at == before {
+            break;
+        }
+    }
+    // the last `root` counts, so they stay together
+    let root = |i: &usize| items[*i].name == "root";
+    if let Some(last) = (0..at.len()).filter(root).map(|i| at[i]).max() {
+        (0..at.len()).filter(root).for_each(|i| at[i] = last);
+    }
+    at
+}
+
 fn order_of_name(name: &str) -> usize {
     let n = match name {
         // one list, checked in the order it is written
@@ -96,10 +167,14 @@ fn order_of_name(name: &str) -> usize {
 }
 
 /// Whether args[0] should be read as a matcher for this directive.
-fn first_arg_is_matcher(n: &Node) -> bool {
+pub fn first_arg_is_matcher(n: &Node) -> bool {
     let Some(a) = n.args.first() else {
         return false;
     };
+    // two texts, whatever they look like
+    if n.name == "replace" && n.args.len() == 2 {
+        return false;
+    }
     if a.starts_with('@') || a == "*" {
         return true;
     }
@@ -114,8 +189,7 @@ fn first_arg_is_matcher(n: &Node) -> bool {
         // `try_files /maintenance.html {path}` names two files
         "try_files" => n.args.len() > 1 && a.contains('*'),
         "redir" | "rewrite" | "root" => n.args.len() > 1,
-        // `/old /new` are two texts, and `/protected/*` belongs to the directive
-        "replace" => n.args.len() > 2,
+        // `/protected/*` belongs to the directive
         "location" | "accel_redirect" => false,
         _ => true,
     }
@@ -256,7 +330,9 @@ pub fn compile_block(nodes: &[Node], b: &mut BuildCtx, sorted: bool) -> Result<V
                 return Err(crate::http::handlers::unknown(n));
             }
         }
-        items.sort_by_key(|n| order_of(n)); // stable: keeps relative order
+        let mut all: Vec<_> = orders(&items).into_iter().zip(items).collect();
+        all.sort_by_key(|(o, _)| *o); // stable: keeps relative order
+        items = all.into_iter().map(|(_, n)| n).collect();
         first_that_fits(&mut items, b);
     }
 

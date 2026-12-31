@@ -10,6 +10,7 @@
 //! app, and the app reaches none but these.
 
 use super::file_server::FileServer;
+use super::headers::NoServerHeader;
 use crate::config::parser::Node;
 use crate::http::{
     BoxFut, Ctx, Handler, HandlerResult, Next, Req, Resp, canonical_path, encode_path,
@@ -79,7 +80,11 @@ fn join(app: Resp, mut file: Resp) -> Resp {
         header::ETAG,
         header::LAST_MODIFIED,
     ];
-    let mut own = app.into_parts().0.headers;
+    let app = app.into_parts().0;
+    if app.extensions.get::<NoServerHeader>().is_some() {
+        file.extensions_mut().insert(NoServerHeader);
+    }
+    let mut own = app.headers;
     for h in gone {
         own.remove(h);
     }

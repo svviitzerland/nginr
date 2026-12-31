@@ -6,6 +6,7 @@ use http::HeaderName;
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::fmt::Write;
+use std::sync::atomic::Ordering;
 
 #[derive(Debug, Clone)]
 enum Var {
@@ -145,10 +146,13 @@ impl Template {
     }
 
     /// Whether this is about who asks and not only what is asked for.
-    pub fn personal(&self) -> bool {
+    pub fn personal(&self, ctx: &Ctx) -> bool {
         self.parts.iter().any(|p| {
             use Var::*;
             let Part::Var(v) = p else { return false };
+            if let Named(n) = v {
+                return ctx.is_own(n);
+            }
             matches!(
                 v,
                 Cookie(_)
@@ -160,13 +164,37 @@ impl Template {
                     | RemoteAddr
                     | ClientIp
                     | Country
-                    | Named(_)
             )
         })
     }
 
     pub fn raw(&self) -> &str {
         &self.raw
+    }
+
+    /// Whether the same address always gives the same text.
+    pub fn by_address(&self) -> bool {
+        self.parts.iter().all(|p| {
+            use Var::*;
+            matches!(
+                p,
+                Part::Lit(_) | Part::Var(Host | HostPort | Port | Scheme | Path | Uri)
+            )
+        })
+    }
+
+    /// Whether this takes `name` from the query.
+    pub fn uses_query(&self, name: &str) -> bool {
+        let is = |p: &Part| matches!(p, Part::Var(Var::QueryArg(q)) if q == name);
+        self.parts.iter().any(is)
+    }
+
+    /// The names from `vars`, `map` and expressions in here.
+    pub fn names(&self) -> impl Iterator<Item = &str> {
+        self.parts.iter().filter_map(|p| match p {
+            Part::Var(Var::Named(n)) => Some(n.as_str()),
+            _ => None,
+        })
     }
 
     pub fn render(&self, req: &Req, ctx: &Ctx) -> String {
@@ -404,6 +432,9 @@ fn render_var(v: &Var, req: &Req, ctx: &Ctx, out: &mut String) {
         }
         Var::Named(name) => {
             if let Some(v) = ctx.vars.get(name) {
+                if ctx.is_own(name) {
+                    ctx.shown.store(true, Ordering::Relaxed);
+                }
                 out.push_str(v);
             }
         }
