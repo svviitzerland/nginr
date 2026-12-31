@@ -11,9 +11,9 @@ nginr validate --config Nginrfile
 
 The converter follows `include`, prints a warning for everything that needs a look and keeps what it can not convert as a `# TODO nginx:` comment.
 
-`proxy_cache`, `internal`, `set_real_ip_from`, `mail` with `auth_http` and a `set` with one fixed value are converted, and `$request_uri` becomes `{orig_uri}`. The configs that Nextcloud, GitLab, Mastodon, Chatwoot, Overleaf, Sentry and wallabag ship leave no `# TODO`. Read the warnings even so, since a `map` is left out. Nextcloud in a subfolder leaves one `rewrite` to you.
+`proxy_cache`, `internal`, `set_real_ip_from`, `map`, `sub_filter`, `secure_link` with an md5, `uwsgi_pass`, `scgi_pass`, `grpc_pass`, `mail` with `auth_http` and a `set` with one fixed value are converted, and `$request_uri` becomes `{orig_uri}`. The configs that Nextcloud, GitLab, Mastodon, Chatwoot, Overleaf, Sentry and wallabag ship leave no `# TODO`. Read the warnings even so. Nextcloud in a subfolder leaves one `rewrite` to you.
 
-These work in nginr, but the converter leaves them to you (yet): `auth_request`, `error_page` with a named location or inside a location, `limit_conn`, `mirror`, `split_clients`, `geoip2`, `sticky`, `proxy_next_upstream`, `proxy_intercept_errors`, `stub_status` and `grpc_pass`. A location with `auth_request` is closed with `deny all` until you have written the login.
+These work in nginr, but the converter leaves them to you (yet): `auth_request`, `error_page` with a named location or inside a location, `limit_conn`, `mirror`, `split_clients`, `geoip2`, `sticky`, `proxy_next_upstream` and `proxy_intercept_errors`. A location with `auth_request` is closed with `deny all` until you have written the login.
 
 ## Before and after
 
@@ -91,6 +91,14 @@ The redirect, the certificate and its renewal, HTTP/2, the forwarded headers and
 | `ssl_preread on` with a `map` of names | `sni a.com { proxy app:443 }` in a `tcp/` site |
 | `ssl_client_certificate ca.pem; ssl_verify_client on;` | `tls { client_auth { trust_pool file ca.pem } }` |
 | `least_time header;` | [`lb_policy smart`](../load-balancing.md) |
+| `map $host $app { … }` | `map {host} {app} { … }` |
+| `if ($app = x) { … }` | `@x vars {app} x` and `handle @x { … }` |
+| `proxy_pass http://$app;` with a `map` | `reverse_proxy {app}` |
+| `sub_filter old new;` | `replace old new` |
+| `X-Accel-Redirect` with an `internal` location | `accel_redirect /protected/* /srv/files` |
+| `secure_link` | `secure_link {$LINK_SECRET}`, or `secure_link { md5 "…" }` for links you have already |
+| `uwsgi_pass`, `scgi_pass` | `uwsgi app:3031`, `scgi app:4000` |
+| `grpc_pass grpc://app:50051;` | `reverse_proxy h2c://app:50051` |
 | `sticky cookie srv;` | `lb_policy sticky srv` |
 | `stub_status;` | `metrics` or `status` |
 | certbot and its timer | nothing, it is built in |
@@ -134,17 +142,17 @@ This covers WordPress, Laravel and most others. A `.php` file runs only if it ex
 - `cache { ttl 10m }` keeps no answer to a visitor with a cookie unless the app sends a `Cache-Control` that allows it. nginx keeps it with `proxy_cache_valid`
 - `allow` and `deny` in a location add to the outer ones. In nginx they replace them. The converter warns when your config depends on that
 - `header` adds to the outer ones too. In nginx one `add_header` in a location drops all the outer ones
+- A `map` tells capital letters apart, and `replace` changes every place and not only the first
 - Files that start with a dot, like `.git` and `.env`, are not served
 - `X-Forwarded-*` from a client is replaced unless the client is in `trusted_proxies`
 - An upstream connection that carried an NTLM or Kerberos login is closed afterwards. NTLM needs one connection for the whole login, so it does not work through nginr
 
 ## What nginr can not do (yet)
 
-- `if`, `map` and a `set` that changes, except what matchers cover
-- `proxy_pass` to a variable that comes from a `map`
-- X-Accel-Redirect. A location with `internal` answers 404 to everybody, and the converter does not warn about files that an app sends this way
+- An `if` with more than a `return` in it, and a `set` that changes. A `map` or a matcher covers most of them
+- `proxy_pass` to an address that is put together from the request. With a `map` it works
+- `X-Accel-Redirect` to a location that asks another app. Files work
 - Lua, njs, Perl and dynamic modules
-- `sub_filter`, server side includes, image filter, secure links, WebDAV
-- uWSGI and SCGI. Run the app with an HTTP port instead
+- Server side includes, image filter, WebDAV
 
 [← All guides](../README.md)

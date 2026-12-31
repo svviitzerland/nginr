@@ -49,6 +49,7 @@ These need no file and no running nginr, and stop with Ctrl C.
 | `nginr fmt` | Format a config |
 | `nginr adapt` | Convert an nginx config |
 | `nginr hash-password` | Make a bcrypt hash for basic auth |
+| `nginr sign <url> --for 24h` <sup>experimental</sup> | Make a link for [`secure_link`](https://svviitzerland.github.io/nginr/docs/#secure-links) that works for a day. The secret comes from `NGINR_LINK_SECRET` |
 | `nginr trust` | Trust the local CA |
 
 ## Plugins

@@ -1328,6 +1328,7 @@ name = "nginr"
 version = "0.7.3"
 dependencies = [
  "ahash",
+ "aho-corasick",
  "arc-swap",
  "async-compression",
  "aws-lc-rs",

@@ -400,6 +400,9 @@ impl BuildCtx {
         self.site = site;
         self.names.clear();
         self.state.clear();
+        let mut maps = HashMap::new();
+        crate::http::handlers::map::names(all, &mut maps);
+        crate::http::placeholder::declare(maps);
         for top in all {
             self.find_state(top, top);
         }

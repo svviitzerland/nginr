@@ -6,6 +6,7 @@ pub mod dial;
 pub mod egress;
 pub mod fast;
 pub mod fastcgi;
+pub mod gateway;
 pub mod h1pool;
 mod h2pool;
 pub mod home;

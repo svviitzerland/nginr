@@ -33,6 +33,8 @@ In a folder without a `Nginrfile`, `nginr run` picks up the `Caddyfile`.
 | plugins `caddy-dns/route53`, `hetzner`, `netcup`, `duckdns` | `sudo nginr add route53`, then `tls { dns route53 {$AWS_ID} {$AWS_SECRET} }` |
 | plugin `caddy-security`, for login with OpenID Connect | `sudo nginr add oidc`, then `plugin oidc <issuer> <client id> <secret> { allow *@example.com }` |
 | plugin `caddy-plausible-analytics` | `sudo nginr add plausible`, then `plugin plausible https://plausible.io example.com` |
+| `map {host} {app} { … }` | the same |
+| plugin `replace-response` | `replace old new`, built in |
 | plugin `caddy-dynamicdns` | `dynamic_dns cloudflare {$CF_TOKEN} { domains home.example.com }` in the global options |
 | plugin `caddy-cloudflare-ip` | `sudo nginr add cloudflare-ips`, then `trusted_proxies cloudflare-ips` |
 | plugin `caddy-crowdsec-bouncer` | `crowdsec` in the global options, built in |
@@ -90,9 +92,9 @@ For another DNS provider, `dns httpreq https://my-service` calls a service of yo
 
 - On demand TLS, ACME external account binding
 - The JSON config and its API. `POST /load` takes an Nginrfile
-- `templates`, `map`, `handle_response`, `invoke`. `intercept` is there, but is [written in its own way](https://svviitzerland.github.io/nginr/docs/)
+- `templates`, `handle_response`, `invoke`. `intercept` is there, but is [written in its own way](https://svviitzerland.github.io/nginr/docs/)
 - `dynamic srv`. For names with many addresses there is [`resolve`](../platforms/README.md#a-name-for-all-copies)
-- Plugins that change bodies or bring a server of their own, like `replace-response` and `webdav`
+- Plugins that bring a server of their own, like `webdav`
 - DNS providers other than Cloudflare, Route 53, Hetzner, netcup, DuckDNS and `httpreq`
 
 [← All guides](../README.md)
