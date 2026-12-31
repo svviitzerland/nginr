@@ -40,6 +40,7 @@ Everything that is built in. How to configure each part is in the [reference](ht
 ## Security
 
 - Automatic HTTPS with ACME, plus a local CA for `localhost` and `*.test`
+- Certificates for the domains of your customers, ordered when somebody comes <sup>experimental</sup>
 - Client certificates (mTLS), for visitors and towards your apps
 - Wildcard certificates through DNS, with Cloudflare, a service of your own or a [plugin](plugins.md) for Route 53, Hetzner, netcup and DuckDNS
 - Web application firewall, automatic bans and block lists from CrowdSec

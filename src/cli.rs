@@ -225,6 +225,9 @@ pub enum Ui {
         /// They may look and change nothing
         #[arg(long)]
         look: bool,
+        /// Only take their authenticator app away, for a lost phone. The password stays
+        #[arg(long, conflicts_with = "look")]
+        no_app: bool,
         #[arg(long, default_value = ADDRESS)]
         address: String,
     },
@@ -933,13 +936,29 @@ pub fn ui(c: Ui) -> i32 {
         }
         Ui::Password {
             name,
+            no_app: true,
+            address,
+            ..
+        } => {
+            let v = json!({"name": name, "second": false});
+            ask(&address, "POST", "/ui/people", v)
+                .map(|_| println!("✓ {name} signs in with the password only"))
+        }
+        Ui::Password {
+            name,
             look,
             address,
+            ..
         } => password(&address, &name, look),
         Ui::List { address } => ask(&address, "GET", "/ui/people", Value::Null).map(|v| {
             for p in v["people"].as_array().into_iter().flatten() {
                 let look = if p["look"] == true { "  may look" } else { "" };
-                println!("  {}{look}", p["name"].as_str().unwrap_or(""));
+                let app = if p["second"] == true {
+                    "  with a code"
+                } else {
+                    ""
+                };
+                println!("  {}{look}{app}", p["name"].as_str().unwrap_or(""));
             }
         }),
         Ui::Remove { name, address } => {

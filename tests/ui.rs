@@ -174,7 +174,7 @@ async fn only_with_the_password() {
     let v: Value = serde_json::from_str(&r.text().await.unwrap()).unwrap();
     assert_eq!(
         v,
-        json!({"in": false, "ready": false, "name": null, "look": null})
+        json!({"in": false, "ready": false, "name": null, "look": null, "second": null})
     );
     assert_eq!(n.sign_in("").await.status(), 400);
     let set = json!({"old": "", "new": "somebody else was here"});
@@ -826,4 +826,67 @@ async fn no_way_around_to_the_admin_api() {
             .header("connection", connection);
         assert_eq!(r.send().await.unwrap().status(), 403, "{connection}");
     }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn with_a_code_too() {
+    let n = Real::new().await;
+    assert!(n.command(&["ui", "password"], PASSWORD).0);
+    let cookie = n.cookie().await;
+    let json =
+        |r: Response| async { serde_json::from_str::<Value>(&r.text().await.unwrap()).unwrap() };
+    let post = async |c: &str, v: Value| n.api(Method::POST, "/second", c, v).await;
+    // the password again, so that an open browser is not enough
+    assert_eq!(post("", json!({"password": PASSWORD})).await.status(), 401);
+    assert_eq!(post(&cookie, json!({"password": "x"})).await.status(), 400);
+    assert_eq!(post(&cookie, json!({"code": "123456"})).await.status(), 400);
+    let v = json(post(&cookie, json!({"password": PASSWORD})).await).await;
+    let secret = v["secret"].as_str().unwrap().to_string();
+    assert!(v["uri"].as_str().unwrap().contains(&secret));
+    // nothing has changed until a code was right
+    let old = n.cookie().await;
+    assert_eq!(
+        post(&cookie, json!({"code": "nonsense"})).await.status(),
+        400
+    );
+    let now = || {
+        let t = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH);
+        t.unwrap().as_secs()
+    };
+    let used = nginr::totp::show(&secret, now()).unwrap();
+    let r = post(&cookie, json!({"code": used})).await;
+    assert_eq!(r.status(), 200, "{}", r.text().await.unwrap());
+    let state = async |c: &str| n.api(Method::GET, "/state", c, Value::Null).await.status();
+    assert_eq!(state(&old).await, 401, "signed out elsewhere");
+
+    let login = async |c: &str| {
+        let v = json!({"user": "admin", "password": PASSWORD, "code": c});
+        n.api(Method::POST, "/login", "", v).await
+    };
+    let r = login("").await;
+    assert_eq!(r.status(), 401);
+    assert_eq!(json(r).await["code"], true);
+    assert_eq!(login(&used).await.status(), 401, "used already");
+    // a wrong password does not say that there is a code
+    let r = n.sign_in("wrong").await;
+    assert_eq!(json(r).await.get("code"), None);
+    // the right password alone does not start the count again
+    for _ in 0..2 {
+        assert_eq!(login("000000x").await.status(), 401);
+    }
+    assert_eq!(login("").await.status(), 429);
+
+    let saved = || std::fs::read_to_string(n.dir.path().join("data/saved.json")).unwrap();
+    assert!(!saved().contains(&secret), "sealed");
+    let (ok, out) = n.command(&["ui", "list"], "");
+    assert!(ok && out.contains("with a code"), "{out}");
+    // a lost phone
+    assert!(!n.command(&["ui", "password", "nobody", "--no-app"], "").0);
+    let (ok, out) = n.command(&["ui", "password", "--no-app"], "");
+    assert!(ok, "{out}");
+    let c = n.cookie().await;
+    let r = n.api(Method::GET, "/session", &c, Value::Null).await;
+    assert_eq!(json(r).await["second"], false);
+    let log = std::fs::read_to_string(n.dir.path().join("log")).unwrap();
+    assert!(!log.contains(&secret) && log.contains("needs a code now"));
 }

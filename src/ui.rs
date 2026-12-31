@@ -20,6 +20,8 @@
 //! - A browser that is signed in does nothing for another page: the cookie is
 //!   `SameSite=Strict`, and a change needs a header that other pages can not send.
 //! - Guessing is slow, and stops after a few times.
+//! - Whoever wants needs a code of an authenticator app too. Only somebody who may change
+//!   things, or is on the server, can take that away from another one.
 
 use crate::config::parser::Node;
 use crate::http::{BoxFut, Ctx, Handler, HandlerResult, Next, Req, Resp, full_body};
@@ -44,6 +46,9 @@ const SESSIONS: usize = 100;
 const GUESSES: u32 = 5;
 const WINDOW: Duration = Duration::from_secs(15 * 60);
 const SHORTEST: usize = 12;
+/// Wrong codes for one user in a `WINDOW`, from wherever. Only somebody with the password
+/// gets that far.
+const CODES: u32 = 10;
 
 struct Session {
     name: String,
@@ -54,6 +59,45 @@ struct Session {
 /// By the hash of the token. They are in memory only: a restart signs everybody out.
 static SESSIONS_NOW: LazyLock<Mutex<HashMap<[u8; 32], Session>>> = LazyLock::new(Default::default);
 static WRONG: LazyLock<Mutex<HashMap<IpAddr, (Instant, u32)>>> = LazyLock::new(Default::default);
+/// The step of the last code each user came with, and the wrong ones.
+static USED: LazyLock<Mutex<HashMap<String, Codes>>> = LazyLock::new(Default::default);
+/// Secrets that wait for their first code.
+static NEW: LazyLock<Mutex<HashMap<String, (Instant, String)>>> = LazyLock::new(Default::default);
+
+struct Codes {
+    last: u64,
+    since: Instant,
+    wrong: u32,
+}
+
+/// Is this the code of the app of `name` now? It counts once. An error: too many were wrong.
+fn code(name: &str, secret: &str, given: &str) -> Result<bool, Duration> {
+    let now = Instant::now();
+    let mut all = USED.lock();
+    let c = all.entry(name.to_string()).or_insert(Codes {
+        last: 0,
+        since: now,
+        wrong: 0,
+    });
+    if now - c.since >= WINDOW {
+        (c.since, c.wrong) = (now, 0);
+    }
+    if c.wrong >= CODES {
+        return Err(WINDOW - (now - c.since));
+    }
+    let time = crate::tls::acme::now().max(0) as u64;
+    match crate::totp::check(secret, given, time, c.last) {
+        Some(step) => {
+            (c.last, c.wrong) = (step, 0);
+            Ok(true)
+        }
+        None => {
+            c.wrong += 1;
+            Ok(false)
+        }
+    }
+}
+
 /// Each check takes a CPU for a while.
 static CHECKS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(2);
 
@@ -156,7 +200,7 @@ fn all_people(server: &Server) -> Result<Value, String> {
     let s = Saved::load(&server.current.load().global.storage)?;
     let all = s.people.iter();
     let all: Vec<_> = all
-        .map(|p| json!({"name": p.name, "look": p.look}))
+        .map(|p| json!({"name": p.name, "look": p.look, "second": p.has_second()}))
         .collect();
     Ok(json!({"people": all, "urls": urls(server)}))
 }
@@ -171,6 +215,9 @@ struct NewPerson {
     /// Left out: as it was, and for a new one everything.
     #[serde(default)]
     look: Option<bool>,
+    /// `false` takes the authenticator app away. Only they themselves can add one.
+    #[serde(default)]
+    second: Option<bool>,
     /// It must not be there yet.
     #[serde(default)]
     new: bool,
@@ -188,6 +235,9 @@ async fn put_person(server: &Arc<Server>, body: &[u8]) -> Result<Value, String> 
     let n: NewPerson = serde_json::from_slice(body)
         .map_err(|e| format!("the request is not valid, at column {}", e.column()))?;
     crate::sites::good_user(&n.name)?;
+    if n.second == Some(true) {
+        return Err("only they themselves can add an authenticator app".into());
+    }
     let hash = match n.password.as_str() {
         "" => None,
         p if p.chars().count() < SHORTEST => {
@@ -196,7 +246,7 @@ async fn put_person(server: &Arc<Server>, body: &[u8]) -> Result<Value, String> 
         p => Some(crate::sites::hash(p.to_string()).await?),
     };
     let name = n.name.clone();
-    crate::saved::change(server, |s, _| {
+    crate::saved::change(server, |s, storage| {
         let full = s.people.len() >= 200;
         let old = s.people.iter_mut().find(|p| same(&p.name, &n.name));
         match (old, hash) {
@@ -204,14 +254,19 @@ async fn put_person(server: &Arc<Server>, body: &[u8]) -> Result<Value, String> 
             (Some(p), hash) => {
                 p.hash = hash.unwrap_or(std::mem::take(&mut p.hash));
                 p.look = n.look.unwrap_or(p.look);
+                if n.second == Some(false) {
+                    p.set_second(storage, None)?;
+                }
+            }
+            (None, _) if n.second.is_some() => {
+                return Err(format!("there is nobody called {}", n.name));
             }
             (None, None) => return Err("a password is needed".into()),
             (None, Some(_)) if full => return Err("that are too many".into()),
-            (None, Some(hash)) => s.people.push(Person {
-                name: n.name,
-                hash,
-                look: n.look.unwrap_or(false),
-            }),
+            (None, Some(hash)) => {
+                let look = n.look.unwrap_or(false);
+                s.people.push(Person::new(n.name, hash, look))
+            }
         }
         somebody_left(s)
     })
@@ -219,6 +274,18 @@ async fn put_person(server: &Arc<Server>, body: &[u8]) -> Result<Value, String> 
     sign_out(&name);
     WRONG.lock().clear();
     Ok(json!({"urls": urls(server)}))
+}
+
+/// Their own authenticator app. None takes it away.
+async fn put_second(server: &Arc<Server>, me: &str, with: Option<String>) -> Result<(), String> {
+    crate::saved::change(server, |s, storage| {
+        let p = s.people.iter_mut().find(|p| p.name == me);
+        let p = p.ok_or("you are not there any more")?;
+        p.set_second(storage, with.as_deref())
+    })
+    .await?;
+    sign_out(me);
+    Ok(())
 }
 
 async fn remove_person(server: &Arc<Server>, name: &str) -> Result<Value, String> {
@@ -328,7 +395,8 @@ impl Ui {
         let me = known(&token).and_then(|n| all.iter().find(|p| p.name == n).cloned());
         if get && path == "/session" {
             let v = json!({"in": me.is_some(), "ready": !all.is_empty(),
-                "name": me.as_ref().map(|p| &p.name), "look": me.as_ref().map(|p| p.look)});
+                "name": me.as_ref().map(|p| &p.name), "look": me.as_ref().map(|p| p.look),
+                "second": me.as_ref().map(|p| p.has_second())});
             return say(StatusCode::OK, v);
         }
         let login = head.method == Method::POST && path == "/login";
@@ -338,7 +406,9 @@ impl Ui {
         }
         let may = match &me {
             // asking a provider whether it is there changes nothing
-            Some(p) if p.look => get || matches!(&*path, "/logout" | "/password" | "/ai/check"),
+            Some(p) if p.look => {
+                get || matches!(&*path, "/logout" | "/password" | "/second" | "/ai/check")
+            }
             _ => true,
         };
         if !may || (path == "/people" && me.as_ref().is_some_and(|p| p.look)) {
@@ -375,7 +445,35 @@ impl Ui {
                     }
                     Err(r) => return r,
                 }
-                let name = p.map(|p| p.name).unwrap_or_default();
+                let Some(p) = p else {
+                    return no(StatusCode::INTERNAL_SERVER_ERROR, "Something went wrong.");
+                };
+                match p.second(&storage) {
+                    Ok(None) => {}
+                    Ok(Some(_)) if field("code").trim().is_empty() => {
+                        let v =
+                            json!({"error": "The code of your app is needed too.", "code": true});
+                        return say(StatusCode::UNAUTHORIZED, v);
+                    }
+                    Ok(Some(s)) => match code(&p.name, &s, &field("code")) {
+                        Ok(true) => {}
+                        Ok(false) => {
+                            tracing::warn!("ui: a wrong code for {} from {}", p.name, ctx.client);
+                            let v = json!({"error": "That code is wrong or was used already.", "code": true});
+                            return say(StatusCode::UNAUTHORIZED, v);
+                        }
+                        Err(w) => return wait(w, "codes"),
+                    },
+                    Err(e) => {
+                        tracing::error!("ui: the authenticator app of {}: {e}", p.name);
+                        return no(
+                            StatusCode::INTERNAL_SERVER_ERROR,
+                            "Your app can not be checked. Run `nginr ui password --no-app` on the server.",
+                        );
+                    }
+                }
+                WRONG.lock().remove(&network(ctx.client));
+                let name = p.name;
                 let Ok(token) = begin(&name) else {
                     return no(StatusCode::INTERNAL_SERVER_ERROR, "Something went wrong.");
                 };
@@ -394,6 +492,7 @@ impl Ui {
                     }
                     Err(r) => return r,
                 }
+                WRONG.lock().remove(&network(ctx.client));
                 let name = me.map(|p| p.name).unwrap_or_default();
                 let new = json!({"name": name, "password": field("new")}).to_string();
                 if field("new").is_empty() {
@@ -405,6 +504,70 @@ impl Ui {
                     Ok(Ok(_)) => match begin(&name) {
                         Ok(t) => {
                             tracing::info!("ui: {name} has a new password");
+                            with_cookie(cookie, &t, ctx.tls)
+                        }
+                        Err(e) => no(StatusCode::INTERNAL_SERVER_ERROR, &e),
+                    },
+                    Ok(Err(e)) => no(StatusCode::BAD_REQUEST, &e),
+                    Err(_) => no(StatusCode::INTERNAL_SERVER_ERROR, "Something went wrong."),
+                }
+            }
+            ("POST", "/second") => {
+                let Some(me) = me else {
+                    return no(StatusCode::UNAUTHORIZED, "Sign in first.");
+                };
+                let (has, name) = (me.has_second(), me.name.clone());
+                let given = field("code");
+                let with = if given.is_empty() {
+                    match check(ctx.client, Some(&me), field("password")).await {
+                        Ok(true) => {}
+                        Ok(false) => {
+                            return no(StatusCode::BAD_REQUEST, "That is not your password.");
+                        }
+                        Err(r) => return r,
+                    }
+                    WRONG.lock().remove(&network(ctx.client));
+                    if !has {
+                        let Ok(s) = crate::totp::create() else {
+                            return no(StatusCode::INTERNAL_SERVER_ERROR, "Something went wrong.");
+                        };
+                        let uri = crate::totp::uri(&name, &s);
+                        let v = json!({"secret": s, "uri": uri});
+                        NEW.lock().insert(name, (Instant::now(), s));
+                        return say(StatusCode::OK, v);
+                    }
+                    None
+                } else {
+                    let s = NEW.lock().get(&name).cloned();
+                    let s = s.filter(|(at, _)| !has && at.elapsed() < WINDOW);
+                    let Some((_, s)) = s else {
+                        return no(StatusCode::BAD_REQUEST, "That took too long. Begin again.");
+                    };
+                    match code(&name, &s, &given) {
+                        Ok(true) => {}
+                        Ok(false) => {
+                            return no(
+                                StatusCode::BAD_REQUEST,
+                                "That code is wrong. Is the clock of your phone right?",
+                            );
+                        }
+                        Err(w) => return wait(w, "codes"),
+                    }
+                    NEW.lock().remove(&name);
+                    Some(s)
+                };
+                let on = with.is_some();
+                let who = name.clone();
+                let work = async move { put_second(&server, &who, with).await };
+                match control.spawn(work).await {
+                    Ok(Ok(())) => match begin(&name) {
+                        Ok(t) => {
+                            let what = if on {
+                                "needs a code now"
+                            } else {
+                                "needs no code any more"
+                            };
+                            tracing::info!("ui: {name} {what}, from {}", ctx.client);
                             with_cookie(cookie, &t, ctx.tls)
                         }
                         Err(e) => no(StatusCode::INTERNAL_SERVER_ERROR, &e),
@@ -484,13 +647,8 @@ fn own_page(req: &Req, host: &str) -> bool {
 
 /// Is it the password of this one? An error says to wait.
 async fn check(ip: IpAddr, who: Option<&Person>, given: String) -> Result<bool, Resp> {
-    if let Err(wait) = may_try(ip) {
-        let m = wait.as_secs().div_ceil(60);
-        let e = json!({"error": format!("Too many wrong passwords. Try again in {m} minutes.")});
-        let mut r = say(StatusCode::TOO_MANY_REQUESTS, e);
-        let v = HeaderValue::from(wait.as_secs().max(1));
-        r.headers_mut().insert(header::RETRY_AFTER, v);
-        return Err(r);
+    if let Err(w) = may_try(ip) {
+        return Err(wait(w, "passwords"));
     }
     let turn = CHECKS.acquire().await;
     let hash = who.map(|p| p.hash.clone());
@@ -503,11 +661,17 @@ async fn check(ip: IpAddr, who: Option<&Person>, given: String) -> Result<bool, 
         let hash = hash.unwrap_or_else(|| NOBODY.clone());
         bcrypt::verify(given, &hash).unwrap_or(false) && there
     });
-    let ok = run.await.unwrap_or(false);
-    if ok {
-        WRONG.lock().remove(&network(ip));
-    }
-    Ok(ok)
+    // the one who asks forgets the tries, and not before a code was right as well
+    Ok(run.await.unwrap_or(false))
+}
+
+fn wait(left: Duration, what: &str) -> Resp {
+    let m = left.as_secs().div_ceil(60);
+    let e = json!({"error": format!("Too many wrong {what}. Try again in {m} minutes.")});
+    let mut r = say(StatusCode::TOO_MANY_REQUESTS, e);
+    let v = HeaderValue::from(left.as_secs().max(1));
+    r.headers_mut().insert(header::RETRY_AFTER, v);
+    r
 }
 
 fn with_cookie(name: &str, token: &str, tls: bool) -> Resp {

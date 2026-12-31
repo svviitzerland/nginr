@@ -36,6 +36,21 @@ pub struct AcmeCfg {
     pub root: Option<PathBuf>,
     /// The names that are validated through DNS.
     pub dns: HashMap<String, Arc<Dns>>,
+    /// The account with the CA that ours belongs to.
+    pub eab: Option<Arc<Eab>>,
+}
+
+/// External account binding: what a CA with customers of its own gives out, as an id and a
+/// key.
+pub struct Eab {
+    pub id: String,
+    pub key: Vec<u8>,
+}
+
+impl std::fmt::Debug for Eab {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "Eab({})", self.id)
+    }
 }
 
 impl AcmeCfg {
@@ -46,6 +61,7 @@ impl AcmeCfg {
             storage: rt.global.storage.clone(),
             root: rt.global.acme_ca_root.clone(),
             dns: rt.certs.dns.clone(),
+            eab: rt.global.acme_eab.clone(),
         }
     }
 
@@ -71,6 +87,11 @@ pub struct Stored {
 }
 
 impl Stored {
+    /// When it is time for a new one, and when it runs out.
+    pub(super) fn times(&self) -> (i64, i64) {
+        (default_time(self.validity), self.validity.not_after)
+    }
+
     fn id(&self) -> Result<CertificateIdentifier<'static>, String> {
         CertificateIdentifier::try_from(&self.der).map(|i| i.into_owned())
     }
@@ -150,6 +171,8 @@ async fn account(cfg: &AcmeCfg) -> Result<Account, String> {
     }
     let contact: Vec<String> = cfg.email.iter().map(|e| format!("mailto:{e}")).collect();
     let contact_refs: Vec<&str> = contact.iter().map(String::as_str).collect();
+    let eab = cfg.eab.as_ref();
+    let eab = eab.map(|e| instant_acme::ExternalAccountKey::new(e.id.clone(), &e.key));
     let (acct, creds) = cfg
         .builder()?
         .create(
@@ -159,7 +182,7 @@ async fn account(cfg: &AcmeCfg) -> Result<Account, String> {
                 only_return_existing: false,
             },
             cfg.ca.clone(),
-            None,
+            eab.as_ref(),
         )
         .await
         .map_err(|e| format!("creating ACME account: {e}"))?;
@@ -487,6 +510,20 @@ async fn order(
     }
 }
 
+/// Whether the last try has failed not long ago.
+pub(super) fn waiting(domain: &str) -> bool {
+    let all = BACKOFF.lock();
+    all.get(domain).is_some_and(|(at, w)| at.elapsed() < *w)
+}
+
+/// Order one certificate now, unless that is on its way already.
+pub(super) async fn order_one(cfg: AcmeCfg, domain: &str) {
+    if ORDERED.lock().insert(domain.to_string()) {
+        let _done = Done(domain.to_string());
+        order(Arc::new(cfg), domain.to_string(), None).await;
+    }
+}
+
 /// How many certificates are ordered at once. A name that leads nowhere can take minutes, and
 /// the others should not have to wait for it.
 const AT_ONCE: usize = 8;
@@ -533,11 +570,7 @@ pub async fn manage(cfg: AcmeCfg, domains: Vec<String>) {
                     continue;
                 }
             }
-            let waiting = BACKOFF
-                .lock()
-                .get(d)
-                .is_some_and(|(at, w)| at.elapsed() < *w);
-            if waiting {
+            if waiting(d) {
                 next = next.min(now() + 60);
                 continue;
             }
@@ -620,6 +653,7 @@ mod tests {
             storage: dir.path().to_path_buf(),
             root: None,
             dns: Default::default(),
+            eab: None,
         };
         let r = tokio::time::timeout(Duration::from_secs(3600), obtain(&cfg, "a.test", None));
         let e = r.await.expect("still waiting after an hour").unwrap_err();
