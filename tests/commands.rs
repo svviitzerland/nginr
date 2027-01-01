@@ -422,6 +422,18 @@ fn sites_from_an_empty_start() {
     let (p, folder) = ok(&["site", "add", "SITE", www]);
     assert_eq!(get(p, "/a.txt"), (200, "a file".into()));
     assert_eq!(get(p, "/about").0, 404);
+    // the same address again changes the site
+    let again = cmd(&["site", "add", &folder, &one, "--rate", "50r/s"]);
+    assert_eq!(again.0, 0, "{again:?}");
+    assert_eq!(get(p, "/a.txt").1, "one /a.txt");
+    assert!(!format!("{again:?}").contains("no longer"), "{again:?}");
+    let open = cmd(&["site", "add", &folder, www]);
+    assert_eq!(open.0, 0);
+    assert!(
+        format!("{open:?}").contains("no longer has --rate."),
+        "{open:?}"
+    );
+    assert_eq!(get(p, "/a.txt"), (200, "a file".into()));
     let (p, _) = ok(&["site", "add", "SITE", www, "--spa", "--path", "/api", &one]);
     assert_eq!(get(p, "/about"), (200, "the page".into()));
     assert_eq!(get(p, "/api/users"), (200, "one /users".into()));
@@ -447,6 +459,8 @@ fn sites_from_an_empty_start() {
     assert_eq!(both.iter().collect::<Vec<_>>(), ["one /", "two /"]);
     ok(&["site", "add", "SITE", www, "--php=127.0.0.1:9000"]);
     let (p, ai) = ok(&["ai", "open", "SITE"]);
+    assert_eq!(get(p, "/v1/models").0, 401);
+    assert_ne!(cmd(&["site", "add", &ai, &one]).0, 0);
     assert_eq!(get(p, "/v1/models").0, 401);
     assert_eq!(cmd(&["ai", "open", &ai, "--remove"]).0, 0);
 
