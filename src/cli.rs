@@ -606,6 +606,33 @@ fn done(r: Result<(), String>) -> i32 {
     }
 }
 
+/// What a site that is there already looks like, so that adding it again changes it. One that was
+/// made by `nginr ai open` or `nginr ui open` is not a site that this command may replace.
+fn saved(address: &str, site: &str) -> Result<Option<Value>, String> {
+    let site = site.trim().trim_end_matches('/').to_ascii_lowercase();
+    let have = ask(address, "GET", "/sites", Value::Null)?;
+    let mut all = have["sites"].as_array().into_iter().flatten();
+    let old = all.find(|s| s["address"] == site && s["kind"] != "ai" && s["kind"] != "ui");
+    Ok(old.cloned())
+}
+
+/// What kept people out of the site until now and is not in the new command. Nobody should open
+/// a site without noticing.
+fn lost(old: &Value, new: &Value) -> Vec<&'static str> {
+    let has = |v: &Value| match v {
+        Value::Array(a) => !a.is_empty(),
+        v => !v.is_null() && *v != false,
+    };
+    let all = [
+        ("login", "--login"),
+        ("allow", "--allow"),
+        ("firewall", "--waf"),
+        ("rate", "--rate"),
+    ];
+    let gone = all.iter().filter(|(k, _)| has(&old[*k]) && !has(&new[*k]));
+    gone.map(|(_, option)| *option).collect()
+}
+
 pub fn site(c: Site) -> i32 {
     done(match c {
         Site::Add {
@@ -650,11 +677,20 @@ pub fn site(c: Site) -> i32 {
                 l => l.and_then(Result::ok),
             };
             let more = json!({"health": health, "spa": spa, "php": php, "paths": paths});
+            let old = match saved(&address, &site) {
+                Ok(old) => old,
+                Err(e) => return done(Err(e)),
+            };
             let body = json!({"address": site, "kind": kind, "to": to, "firewall": waf, "balance": balance, "login": login, "more": more,
-                "allow": allow, "rate": rate, "shows_key": true});
+                "allow": allow, "rate": rate, "shows_key": true, "was": old.as_ref().map(|o| &o["address"])});
+            let lost = old.map_or(Vec::new(), |o| lost(&o, &body));
             ask(&address, "POST", "/sites", body).map(|v| {
                 let url = v["url"].as_str().unwrap_or("");
                 println!("✓ {url}");
+                if !lost.is_empty() {
+                    let lost = lost.join(", ");
+                    println!("! It no longer has {lost}. Run this again with it to have it back");
+                }
                 for t in v["tunnels"].as_array().into_iter().flatten() {
                     at_home(url, t, "--to localhost:3000");
                 }
