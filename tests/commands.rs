@@ -426,7 +426,13 @@ fn sites_from_an_empty_start() {
     let again = cmd(&["site", "add", &folder, &one, "--rate", "50r/s"]);
     assert_eq!(again.0, 0, "{again:?}");
     assert_eq!(get(p, "/a.txt").1, "one /a.txt");
-    assert_eq!(cmd(&["site", "add", &folder, www]).0, 0);
+    assert!(!format!("{again:?}").contains("no longer"), "{again:?}");
+    let open = cmd(&["site", "add", &folder, www]);
+    assert_eq!(open.0, 0);
+    assert!(
+        format!("{open:?}").contains("no longer has --rate."),
+        "{open:?}"
+    );
     assert_eq!(get(p, "/a.txt"), (200, "a file".into()));
     let (p, _) = ok(&["site", "add", "SITE", www, "--spa", "--path", "/api", &one]);
     assert_eq!(get(p, "/about"), (200, "the page".into()));
