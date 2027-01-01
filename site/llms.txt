@@ -108,6 +108,7 @@ An app needs two variables. With the OpenAI SDK they are `OPENAI_BASE_URL=https:
 - [Docker Swarm](https://raw.githubusercontent.com/svviitzerland/nginr/main/docs/platforms/swarm.md): labels below `deploy`
 - [Nomad](https://raw.githubusercontent.com/svviitzerland/nginr/main/docs/platforms/nomad.md): tags on services
 - [Kubernetes](https://raw.githubusercontent.com/svviitzerland/nginr/main/docs/platforms/kubernetes.md): Helm chart, annotations, Ingress and Gateway API
+- [Functions](https://raw.githubusercontent.com/svviitzerland/nginr/main/docs/functions.md): code that only runs while somebody visits, with fire
 - [Load balancing](https://raw.githubusercontent.com/svviitzerland/nginr/main/docs/load-balancing.md): which copy of an app gets a request, and how to count CPU and memory
 - [Egress proxy](https://raw.githubusercontent.com/svviitzerland/nginr/main/docs/egress.md): a list of names a program may reach, and keys it never sees
 - [Tunnel](https://raw.githubusercontent.com/svviitzerland/nginr/main/docs/tunnel.md): `nginr tunnel`, for an app behind a router

@@ -14,7 +14,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent.parent
 SITE = "https://svviitzerland.github.io/nginr/"
 RAW = "https://raw.githubusercontent.com/svviitzerland/nginr/main/"
-GUIDES = ["platforms/README", "platforms/docker", "platforms/swarm", "platforms/nomad", "platforms/kubernetes", "load-balancing", "tunnel", "mail", "notify", "ai", "ui", "plugins", "security", "commands", "migrate/nginx", "migrate/caddy"]
+GUIDES = ["platforms/README", "platforms/docker", "platforms/swarm", "platforms/nomad", "platforms/kubernetes", "load-balancing", "tunnel", "functions", "mail", "notify", "ai", "ui", "plugins", "security", "commands", "migrate/nginx", "migrate/caddy"]
 
 
 class Markdown(HTMLParser):

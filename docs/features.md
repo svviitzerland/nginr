@@ -54,6 +54,7 @@ Everything that is built in. How to configure each part is in the [reference](ht
 
 - One label puts an app online in [Docker](platforms/docker.md)
 - The same in [Kubernetes](platforms/kubernetes.md), [Swarm](platforms/swarm.md) and [Nomad](platforms/nomad.md) <sup>experimental</sup>
+- [Functions](functions.md) <sup>experimental</sup> in virtual machines that sleep without visitors, with fire
 - Kubernetes with Ingress, the Gateway API and the annotations of ingress-nginx
 
 ## Operations

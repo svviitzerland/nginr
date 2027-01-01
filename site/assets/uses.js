@@ -151,6 +151,20 @@
         pick: (up, v, me) => up[(me.turn += 1) % up.length],
         how: either(['example.com'], 'Add your apps', 'nginr site add example.com localhost:3000 \\\n  --path /api localhost:4000 \\\n  --path /docs localhost:5000', 'example.com {\n\thandle_path /api/* {\n\t\treverse_proxy localhost:4000\n\t}\n\thandle_path /docs/* {\n\t\treverse_proxy localhost:5000\n\t}\n\thandle {\n\t\treverse_proxy localhost:3000\n\t}\n}', 'reverse_proxy'),
       },
+      function: {
+        lede: 'Code that only runs while somebody visits. fire starts it in a virtual machine, and nginr gives it a name and HTTPS.',
+        names: [null, 'hello.py', null], deeds: ['plain'],
+        says: 'The first visitor wakes the function. Without visitors it goes back to sleep.',
+        pick: up => up[0],
+        how: {
+          Command: [
+            ['Install fire', [['Terminal', 'git clone https://github.com/svviitzerland/fire\ncd fire && ./build.sh install']]],
+            dns('api.example.com'),
+            ['Write a function', [['hello.py', 'def handler(event):\n    return {"hello": "world"}']]],
+            ['Put it online', [['Terminal', 'fire deploy hello.py --domain api.example.com', ['--domain']]]],
+          ],
+        },
+      },
     },
     tunnel: {
       site: {
