@@ -1,6 +1,6 @@
 [package]
 name = "nginr"
-version = "0.7.4"
+version = "0.7.5"
 license = "Apache-2.0"
 description = "An extremely fast web server, reverse proxy, load balancer and AI gateway, all in one. Written in Rust."
 repository = "https://github.com/svviitzerland/nginr"
