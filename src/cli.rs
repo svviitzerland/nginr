@@ -606,6 +606,16 @@ fn done(r: Result<(), String>) -> i32 {
     }
 }
 
+/// The address of a site that is there already, so that adding it again changes it. One that was
+/// made by `nginr ai open` or `nginr ui open` is not a site that this command may replace.
+fn saved(address: &str, site: &str) -> Result<Option<String>, String> {
+    let site = site.trim().trim_end_matches('/').to_ascii_lowercase();
+    let have = ask(address, "GET", "/sites", Value::Null)?;
+    let mut all = have["sites"].as_array().into_iter().flatten();
+    let old = all.find(|s| s["address"] == site && s["kind"] != "ai" && s["kind"] != "ui");
+    Ok(old.map(|_| site))
+}
+
 pub fn site(c: Site) -> i32 {
     done(match c {
         Site::Add {
@@ -650,8 +660,12 @@ pub fn site(c: Site) -> i32 {
                 l => l.and_then(Result::ok),
             };
             let more = json!({"health": health, "spa": spa, "php": php, "paths": paths});
+            let was = match saved(&address, &site) {
+                Ok(was) => was,
+                Err(e) => return done(Err(e)),
+            };
             let body = json!({"address": site, "kind": kind, "to": to, "firewall": waf, "balance": balance, "login": login, "more": more,
-                "allow": allow, "rate": rate, "shows_key": true});
+                "allow": allow, "rate": rate, "shows_key": true, "was": was});
             ask(&address, "POST", "/sites", body).map(|v| {
                 let url = v["url"].as_str().unwrap_or("");
                 println!("✓ {url}");
